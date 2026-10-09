@@ -1,5 +1,6 @@
-// Package db 负责 SQLite 的打开、PRAGMA 断言（8.1 / 8.1.1）、写事务封装（8.1）
-// 与迁移管理（8.4）。HTTP 层与 service 层一律通过本包取到连接池，不自行打开数据库。
+// Package db 负责 SQLite 的打开、PRAGMA 断言（8.1 / 8.1.1）、写事务封装（8.1）、
+// 迁移管理（8.4，见 migrate.go）与 WAL 维护（8.2，见 wal.go）。
+// HTTP 层与 service 层一律通过本包取到连接池，不自行打开数据库。
 package db
 
 import (
@@ -7,6 +8,7 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
+	"sync"
 
 	"github.com/ncruces/go-sqlite3"
 	"github.com/ncruces/go-sqlite3/driver"
@@ -45,12 +47,25 @@ const (
 type Store struct {
 	DB     *sql.DB // 主池：HTTP 请求
 	TaskDB *sql.DB // 任务池：导入 / 备份 / 清理 / FTS 重建 / 版本裁剪（8.1 后台任务清单）
+
+	// dbPath 让 8.2 的空闲 checkpoint 能开一条瞬时独立连接（见 wal.go）。
+	dbPath string
+
+	// stopCh / wg 只属于 8.2 的空闲 checkpoint 循环，且**只由 OpenWithMigrations 启动**。
+	// 裸入口 Open 不启动它：那是一个"打开就用、用完就关"的入口（烟囱、一次性任务），
+	// 给它挂常驻 goroutine 意味着每个调用方都必须记得 Close，否则泄漏。
+	stopCh chan struct{}
+	wg     sync.WaitGroup
 }
 
 // Close 关闭两个池。
 //
 // 两个都必须关：8.2 明确"漏掉任务池会丢事务"——Close 会触发最后的 checkpoint。
 func (s *Store) Close() error {
+	// 先停循环再关池：保证 Close 返回后不再有任何语句打到已关闭的连接上。
+	// 不需要额外 TRUNCATE：SQLite 在**最后一个**连接关闭时会自动 checkpoint（8.2）。
+	s.stopIdleCheckpoint()
+
 	firstErr := s.TaskDB.Close()
 	if err := s.DB.Close(); err != nil && firstErr == nil {
 		firstErr = err
@@ -72,12 +87,39 @@ func Open(dbPath string) (*Store, error) {
 		_ = mainDB.Close()
 		return nil, fmt.Errorf("任务池打开失败: %w", err)
 	}
-	return &Store{DB: mainDB, TaskDB: taskDB}, nil
+	return &Store{DB: mainDB, TaskDB: taskDB, dbPath: dbPath}, nil
 }
 
 // DSN 只给文件路径，不附加任何下划线参数（8.1.1）。
 func DSN(dbPath string) string {
 	return "file:" + filepath.ToSlash(dbPath)
+}
+
+// openForVerify 打开一个**备份副本**用于完整性校验（5.12.3），不改变副本的任何字节。
+//
+// 【审查修正 F3】不能用 openOne：VACUUM INTO 产出的副本 `journal_mode` 是 **delete**
+// （SQLite 不把 WAL 设置写进 VACUUM INTO 的目标文件头 —— 这正是 5.12.1 所说
+// "自包含、无 -wal / -shm 依赖"的成因）。而 openOne 的 initConn 会执行
+// `PRAGMA journal_mode = WAL`，该设置**持久化写入数据库文件头**，等于"校验"这个
+// 动作把备份副本改成了 WAL 模式，并在打开期间产生 -wal / -shm、关闭时 checkpoint 回写。
+// 后果：副本不再是 5.12.1 描述的形态，mtime 与内容都变了；若校验中途崩溃还会残留
+// -wal，副本不再自包含 —— 而备份的全部意义就是"能恢复"。
+// **备份是不可变物：校验不得改变被校验物**（verify must not mutate）。
+//
+// 因此这里传一个空 init 回调：既不注册分词器（`quick_check` 用不到），
+// 也不执行任何 PRAGMA（`journal_mode` 等会写文件头）。
+//
+// 这不违反 8.1「不要自己写精简版 openOne」那条禁令 —— 它的前提是**导出**场景需要
+// 跑 FTS 查询因而依赖分词器；`PRAGMA quick_check` 既不查 FTS 表也不需要分词器。
+func openForVerify(dbPath string) (*sql.DB, error) {
+	d, err := driver.Open(DSN(dbPath), func(*sqlite3.Conn) error { return nil })
+	if err != nil {
+		return nil, err
+	}
+	d.SetMaxOpenConns(1)
+	d.SetMaxIdleConns(1)
+	d.SetConnMaxLifetime(0)
+	return d, nil
 }
 
 // initConn 是 driver.Open 的 per-connection 初始化回调（8.1 的 initConn）。
@@ -150,22 +192,6 @@ func assertPragmas(d *sql.DB) error {
 		if !ok {
 			return fmt.Errorf("PRAGMA %s = %q, want %v", ck.pragma, got, ck.want)
 		}
-	}
-	return nil
-}
-
-// CheckpointTruncate 执行 PRAGMA wal_checkpoint(TRUNCATE)（8.2）。
-//
-// 用途有二：① 备份前折叠 WAL，使备份文件自包含（5.12.1）；② 空闲期的定期 TRUNCATE，
-// 防止 WAL 长期膨胀。返回值含义见 8.1 的 concurrency 烟囱：busy=0 表示成功完成。
-func CheckpointTruncate(ctx context.Context, d *sql.DB) error {
-	var busy, log, checkpointed int
-	if err := d.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").
-		Scan(&busy, &log, &checkpointed); err != nil {
-		return fmt.Errorf("wal_checkpoint(TRUNCATE) 失败: %w", err)
-	}
-	if busy != 0 {
-		return fmt.Errorf("wal_checkpoint(TRUNCATE) 未完成: busy=%d log=%d checkpointed=%d", busy, log, checkpointed)
 	}
 	return nil
 }

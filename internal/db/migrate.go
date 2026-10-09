@@ -119,11 +119,14 @@ func OpenWithMigrations(ctx context.Context, dataDir string) (*Store, error) {
 		_ = mainDB.Close()
 		return nil, fmt.Errorf("打开任务池失败: %w", err)
 	}
-	st := &Store{DB: mainDB, TaskDB: taskDB}
+	st := &Store{DB: mainDB, TaskDB: taskDB, dbPath: dbPath}
 	if err := st.SelfCheck(ctx); err != nil {
 		_ = st.Close()
 		return nil, err
 	}
+	// 8.2：空闲 30 min 的 wal_checkpoint(TRUNCATE)。放在自检之后 ——
+	// 自检失败即启动失败，此时不该留下任何常驻 goroutine。
+	st.startIdleCheckpoint()
 	return st, nil
 }
 
@@ -162,8 +165,11 @@ func Migrate(ctx context.Context, d *sql.DB, backupDir string, migrations []Migr
 
 	for _, mig := range migrations[current:] {
 		if err := applyMigration(ctx, d, mig); err != nil {
+			// 【审查修正 F5】这里必须是 mig.Version-1，不是循环开始前读到的 current。
+			// 从 v1 升 v3 而第 2 个迁移失败时，库实际停在 v2；用 current 会说成"保持在 v1"，
+			// 让恢复的人按错误的版本去排查（现有单测注入的失败迁移恰好是第一个，测不出来）。
 			return fmt.Errorf("迁移 %03d_%s 失败，已回滚该迁移、数据库保持在版本 %d（现场保留）: %w",
-				mig.Version, mig.Name, current, err)
+				mig.Version, mig.Name, mig.Version-1, err)
 		}
 	}
 	return nil
@@ -187,6 +193,17 @@ func applyMigration(ctx context.Context, d *sql.DB, mig Migration) error {
 	return WithWriteTx(ctx, d, func(conn *sql.Conn) error {
 		// 脚本整体一次 Exec：驱动在无绑定参数时走 sqlite3_exec，会把脚本里的
 		// 多条语句逐条跑完（包括 BEGIN...END 的触发器体，不能自行按 ';' 切分）。
+		//
+		// 【审查修正 F2｜需本地验证】这条"多语句 Exec"的假设**没有被 M0 实测覆盖** ——
+		// M0 烟囱的 spikeutil/schema.go 是把 DDL 拆成 []string 逐条 Exec 的，走的不是
+		// 同一条路径。风险可控（若假设不成立，001_init.sql 只会建出第一张表，
+		// TestOpenWithMigrationsOnEmptyDir 断言 16 张表时立刻失败，不会静默），
+		// 但**必须在本地跑一次 `go test ./internal/db/` 确认**。
+		//
+		// 若确认失败，改为按语句拆分逐条执行，且**必须特殊处理触发器体的
+		// BEGIN...END**（不能按 ';' 简单切分；标准做法是累积到 sqlite3_complete() 为真，
+		// 见 pressly/goose 的 SQL 语句解析器）。8.4 只要求"每个迁移在一个事务内"，
+		// 两种写法都满足，届时改实现即可，无需改方案书。
 		if _, err := conn.ExecContext(ctx, mig.SQL); err != nil {
 			return err
 		}
@@ -246,8 +263,11 @@ func vacuumInto(ctx context.Context, d *sql.DB, targetPath, mustBeUnder string) 
 }
 
 // checkCopy 对备份副本执行 quick_check（5.12.3）。
+//
+// 用 openForVerify 而非 openOne：副本必须保持 VACUUM INTO 产出的原样
+// （delete 模式、自包含），校验过程不得改写它（见 openForVerify 的 F3 说明）。
 func checkCopy(ctx context.Context, copyPath string) error {
-	d, err := openOne(DSN(copyPath))
+	d, err := openForVerify(copyPath)
 	if err != nil {
 		return fmt.Errorf("打开备份副本失败: %w", err)
 	}

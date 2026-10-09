@@ -3,6 +3,9 @@
 -- 本文件是 7.1 建表 DDL 的**唯一落地位置**：代码中不存在第二份 CREATE（8.4 的 C 级验收）。
 -- 表名、列、约束、触发器的口径一律以方案书 7.1 为准，改 schema 必须先改本文件。
 --
+-- 已与 7.1 逐表逐列核对一致（16 张表 + notes_fts 与三个触发器），含 M0 实测要求的
+-- notes.aliases 实列与"触发器直接取 new/old.aliases"的写法（2026-10-09 同步）。
+--
 -- **为什么这里没有 PRAGMA 行**：7.1 的 DDL 片段开头有
 --   PRAGMA journal_mode = WAL;  PRAGMA foreign_keys = ON;
 -- 但迁移脚本整体在 BEGIN IMMEDIATE 事务内执行（8.4），而这两个 PRAGMA 在事务内是

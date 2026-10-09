@@ -51,7 +51,9 @@ func RegisterFTSExtension(c *sqlite3.Conn) error {
 type tokenizer struct{}
 
 // Tokenize 按 5.4.1 的规则切词：
-//   - CJK（统一汉字、扩展 A–F、假名、谚文）→ 逐字 bigram，单字独立成词；
+//   - CJK（统一汉字、扩展 A–F、假名、谚文）→ 逐字 bigram；**只有孤立单字（整段
+//     长度为 1）才独立成词**，段长 ≥ 2 一律只产 bigram —— 段末尾**不再**补单字，
+//     否则该单字会与同段 bigram 共享 position 而变成它们的"同义词"（见下方 F1）；
 //   - ASCII / 数字 → 按词切分并输出小写原形（保证大小写不敏感）；
 //   - 其余字符（标点、空白）→ 丢弃。
 //
@@ -94,21 +96,39 @@ func (tokenizer) Tokenize(_ fts5.TokenizeFlag, text, _ string, emit fts5.TokenCa
 
 		switch class {
 		case ClassCJK:
-			// 逐字 bigram：笔记软件 → 笔记 / 记软 / 软件；末字不足两个时单字成词。
+			// 逐字 bigram：笔记软件 → 笔记 / 记软 / 软件。
+			//
+			// 【审查修正 F1】只有**整段长度为 1** 的 CJK 段（前后都是非 CJK 的孤立汉字）
+			// 才输出单字 token；段长 ≥ 2 时**只输出 bigram**，不再补一个末字单字。
+			//
+			// 原实现把 x == j-1 误当成"末字不足两个"，于是每段末尾都多出一个单字
+			// （笔记软件 → 笔记/记软/软件/**件**），且与前面所有 bigram 共享同一 position
+			// （末字也带 TOKEN_COLOCATED）。按 FTS5 的语义，
+			// **同 position 的多个 token 互为同义词**（官方文档：any xToken with
+			// FTS5_TOKEN_COLOCATED "is considered to supply a synonym for the previous
+			// token"）—— 这等于向索引声明「件」是「笔记 / 记软 / 软件」的同义词。
+			//
+			// 后果是**精度损失**（不是召回损失，此处与最初的判断不同，已核实更正）：
+			// 搜「软件」时，任何含孤立「件」或以「件」收尾的 CJK 段的文档都会被召回
+			// （硬件 / 文件 / 条件 / 组件 ……），中文里这类误召回量很大。
+			// 附带代价还有：每段多一个 token 使索引膨胀，且该 token 参与
+			// BM25 的词频与长度归一化，使长短语的排序分数被系统性压低。
+			//
+			// 与 5.4.1 明文一致（"笔记软件 → 笔记、记软、软件"），也与业界通行做法一致
+			// （Lucene CJKBigramFilter、MySQL ngram parser 均为"段长 ≥2 只产 bigram"）。
+			//
 			// 区间彼此重叠，故除首个 token 外一律带 TOKEN_COLOCATED。
-			for x := i; x < j; x++ {
-				flags := fts5.TokenFlag(0)
-				if x > i {
-					flags = fts5.TOKEN_COLOCATED
+			if j-i == 1 {
+				if err := emit(0, string(runes[i:i+1]), byteOff[i], byteOff[i+1]); err != nil {
+					return err
 				}
-				if x+1 < j {
-					tok := string(runes[x : x+2])
-					if err := emit(flags, tok, byteOff[x], byteOff[x+2]); err != nil {
-						return err
+			} else {
+				for x := i; x+1 < j; x++ {
+					flags := fts5.TokenFlag(0)
+					if x > i {
+						flags = fts5.TOKEN_COLOCATED
 					}
-				} else {
-					tok := string(runes[x : x+1])
-					if err := emit(flags, tok, byteOff[x], byteOff[x+1]); err != nil {
+					if err := emit(flags, string(runes[x:x+2]), byteOff[x], byteOff[x+2]); err != nil {
 						return err
 					}
 				}
