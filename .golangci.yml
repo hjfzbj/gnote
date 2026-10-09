@@ -1,0 +1,35 @@
+# 9.3「复杂度禁令」的机器检查入口。
+# M0 阶段只开一组高信噪比的 linter，避免一上来就被风格噪音淹没。
+#
+# 【M0 实测】配置文件必须带 `version: "2"`：golangci-lint v2（当前 latest 为 2.14.0）
+# 拒绝无 version 字段的 v1 格式，报错
+#   Error: can't load config: unsupported version of the configuration: ""
+# 且 v1 的 run.skip-dirs / issues.exclude-rules 在 v2 中已改名，见下。
+version: "2"
+
+run:
+  timeout: 5m
+  tests: true
+
+linters:
+  default: none
+  enable:
+    - errcheck      # 未处理的 error 必须显式忽略
+    - govet         # go vet
+    - ineffassign
+    - staticcheck
+    - unused
+    - bodyclose
+    - misspell
+
+  # v2 起 exclusions 是 linters 的子键（v1 的 issues.exclude-rules / run.skip-dirs 已废弃）。
+  exclusions:
+    rules:
+      - path: scripts/spikes/
+        linters:
+          - errcheck   # 烟囱测试里大量"尽力而为"的忽略，不要求逐个检查
+          - bodyclose
+
+formatters:
+  enable:
+    - gofmt

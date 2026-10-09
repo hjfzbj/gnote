@@ -1,0 +1,38 @@
+# 全局默认：文本文件一律规范为 LF 入库；未列出的二进制由 text=auto 自动判定
+* text=auto eol=lf
+
+# 脚本与构建入口：强制 LF（CRLF 会让 shebang 失效）
+*.sh          text eol=lf
+Makefile      text eol=lf
+
+# Windows 批处理：唯一需要 CRLF 的一类
+*.bat         text eol=crlf
+
+# 源码与配置
+*.go          text eol=lf
+*.mod         text eol=lf
+*.sum         text eol=lf
+*.ts          text eol=lf
+*.vue         text eol=lf
+*.js          text eol=lf
+*.json        text eol=lf
+*.css         text eol=lf
+*.html        text eol=lf
+*.md          text eol=lf
+*.yml         text eol=lf
+*.yaml        text eol=lf
+*.svg         text eol=lf
+
+# 真正的二进制：禁止任何换行转换
+*.png         binary
+*.jpg         binary
+*.jpeg        binary
+*.gif         binary
+*.webp        binary
+*.avif        binary
+*.ico         binary
+*.woff        binary
+*.woff2       binary
+*.pdf         binary
+*.zip         binary
+*.wasm        binary

@@ -1,0 +1,45 @@
+# 依赖（源码不入库，凭据 go.sum / package-lock.json 入库，见 13.1.1）
+web/node_modules/
+node_modules/
+
+# 构建产物
+web/dist/
+/dist/
+
+# 本机二进制 —— 必须用精确名，禁止 /notes-server*（会误伤 notes-server.env.example）
+/notes-server
+/notes-server.exe
+
+# 运行数据
+/data/
+uploads/
+backups/
+*.db
+*.db-wal
+*.db-shm
+.jwt-secret
+notes-server.env
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+
+# AI 辅助工具的专属目录（会话、索引、记忆等本地状态）
+# 故意不根锚定：这类工具可能在工作区任意层级生成同名目录（同 uploads/ backups/ 的处理）
+# 见 13.1.2 补录条目
+.workbuddy/
+.codebuddy/
+.trae/
+.cursor/
+.claude/
+
+# 临时、日志、覆盖率
+/tmp/
+*.log
+coverage/
+web/coverage/
+
+# 注意：不要写 /vendor/，理由见 13.1.2 第 3 条
