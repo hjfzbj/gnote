@@ -14,7 +14,8 @@ import (
 
 	"github.com/ncruces/go-sqlite3"
 	"github.com/ncruces/go-sqlite3/driver"
-	"github.com/ncruces/go-sqlite3/ext/fts5"
+
+	"notes/internal/db/bigram"
 )
 
 // PRAGMA 期望值。8.1.1 要求显式执行并断言；8.2 明确 synchronous 必须是 FULL
@@ -44,12 +45,8 @@ var pragmaStatements = []string{
 //  1. 注册 FTS5 扩展与 cjk_bigram 分词器——注册是连接级的，只在这里可靠（8.3）；
 //  2. 显式执行 PRAGMA——DSN 参数不可依赖（8.1.1）。
 func InitConn(c *sqlite3.Conn) error {
-	if err := fts5.RegisterCustom(c, func(api *fts5.API) error {
-		return api.CreateTokenizer(TokenizerName, func(arg []string) (fts5.Tokenizer, error) {
-			return bigramTokenizer{}, nil
-		})
-	}); err != nil {
-		return fmt.Errorf("fts5 扩展注册失败: %w", err)
+	if err := bigram.Register(c); err != nil {
+		return err
 	}
 	return applyPragmasConn(c)
 }
@@ -59,8 +56,8 @@ func InitConn(c *sqlite3.Conn) error {
 // 用途：烟囱测试用它证明"分词器注册确实是连接级的"——缺了注册的同一条连接上
 // MATCH 查询必然报 no such tokenizer，从而反证 InitConn 的注册路径有效。
 func InitConnNoTokenizer(c *sqlite3.Conn) error {
-	if err := fts5.Register(c); err != nil {
-		return fmt.Errorf("fts5 扩展注册失败: %w", err)
+	if err := bigram.RegisterFTSExtension(c); err != nil {
+		return err
 	}
 	return applyPragmasConn(c)
 }

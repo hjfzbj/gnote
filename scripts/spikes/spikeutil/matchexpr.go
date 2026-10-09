@@ -2,6 +2,8 @@ package spikeutil
 
 import (
 	"strings"
+
+	"notes/internal/db/bigram"
 )
 
 // BuildMatchExpr 把用户输入的查询串改写成 FTS5 MATCH 表达式。
@@ -108,19 +110,19 @@ func splitSegments(s string) []segment {
 	runes := []rune(s)
 	var out []segment
 	for i := 0; i < len(runes); {
-		kind := runeKind(runes[i])
-		if kind == kindOther {
+		class := bigram.RuneClass(runes[i])
+		if class == bigram.ClassOther {
 			i++
 			continue
 		}
 		j := i
-		for j < len(runes) && runeKind(runes[j]) == kind {
+		for j < len(runes) && bigram.RuneClass(runes[j]) == class {
 			j++
 		}
 		out = append(out, segment{
 			text:  string(runes[i:j]),
 			runes: runes[i:j],
-			cjk:   kind == kindCJK,
+			cjk:   class == bigram.ClassCJK,
 		})
 		i = j
 	}
