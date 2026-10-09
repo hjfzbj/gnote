@@ -192,8 +192,11 @@ func main() {
 		fmt.Println("      → FTS5 要求重叠 token 带 TOKEN_COLOCATED（否则静默丢弃，M0 已证实）")
 		fmt.Println("      → 同段 bigram 共享同一 position")
 		fmt.Println("      → 短语查询失去“相邻同序”语义")
-		fmt.Println("    故 **5.4.4 第 7 条需修正**：引号短语应在 Go 侧按相邻 bigram 展开为 AND 组合，")
-		fmt.Println("    而不是交给 FTS5 原生短语查询（转义仍照做，见 BuildMatchExpr 的 quoteFTS5）。")
+		fmt.Println("    故 5.4.4 第 7 条按此修正：**已修正**（M0 烟囱跑完后已回填方案书并落地生产代码）")
+		fmt.Println("    —— 引号短语在 Go 侧按相邻 bigram 展开为 AND 组合，而不是交给 FTS5 原生短语查询")
+		fmt.Println("    （转义仍照做）。**生产实现见 internal/services/searchService.go 的 BuildMatchExpr**；")
+		fmt.Println("    本烟囱里的 spikeutil.BuildMatchExpr 是修正前的旧写法，**刻意保留**以便")
+		fmt.Println("    将来升级 SQLite 驱动时原样重跑（15.3 / 2.4），严禁复制到生产代码。")
 	}
 
 	ck.Done()

@@ -2,13 +2,17 @@
 
 自托管的个人笔记软件：单文件原生二进制，前端产物在构建期嵌入（11.1），数据全部落在一个 SQLite 库里。
 
-当前处于 **M1 数据层**阶段（15.4）：M0 技术验证已准出（2.5 的 15 项赌注，唯一遗留项是"目标机 HTTPS 下载"，须在**实际部署机器**上完成，开发机不算）；**M1.0 迁移框架（8.4）与 M1.1 建库与连接池（7.1–7.4、8.1–8.3）已完成**；M1.2 全文检索（5.4.4 查询端）与 M1.3 基准脚本（9.6）未开工。
+当前处于 **M1 数据层**阶段（15.4）：M0 技术验证已准出（2.5 的 15 项赌注，唯一遗留项是"目标机 HTTPS 下载"，须在**实际部署机器**上完成，开发机不算）；**M1.0 迁移框架（8.4）、M1.1 建库与连接池（7.1–7.4、8.1–8.3）、M1.2 全文检索（5.4.4 查询端 + 5.4.5 索引开关）均已完成**；M1.3 基准脚本（9.6）未开工。
 
 **M1.0 / M1.1 已落地的内容**（口径见方案书第 7、8 章）：16 张表 + `notes_fts` 与三个带 `fts_enabled` 开关的触发器（`001_init.sql`）、22 个索引（`002_indexes.sql`）、19 项 preferences 默认值（`003_preferences.sql`）；主池 + 任务池双连接池、`BEGIN IMMEDIATE` 写事务封装（含 panic 与 COMMIT 失败回滚）、五项 PRAGMA 断言（`synchronous=FULL`，按 8.2 而非 8.1.1 示例的 NORMAL）、连接级 `cjk_bigram` 注册 + 双池启动自检、迁移前自动备份与 `quick_check`、`wal_checkpoint(TRUNCATE)` 空闲 30 min 折叠 WAL。
 
 **尚未接线**：`OpenWithMigrations` 目前只被数据层自身使用，**M2.0（11.4 运行与配置）才把它接进启动流程**；`cmd/server/main.go` 仍是 M0 的占位入口（`net/http` + SPA 回退）。
 
-**验证步骤**：M1.0 / M1.1 每项修复怎么验、通过判据是什么，见 **`docs/M1.0_M1.1_验证步骤.md`**（Windows PowerShell 与 Linux bash 两套教程，判据相同；一次性验证程序一律放 `<项目根>/tmp/`，该目录已被 `.gitignore` 忽略，验完即删）。
+**M1.2 已落地的内容**（口径见方案书 5.4.4 / 5.4.5 / 8.3）：`internal/services/searchService.go` 的 `BuildMatchExpr`（查询串预处理七条规则，其中第 7 条按【M0 实测修正】把引号短语在 Go 侧展开为相邻 bigram 的 AND，**不是**交给 FTS5 原生短语查询）；`internal/db/fts.go` 的 `fts_enabled` 开关与 `rebuild` 原语，含 `WithFTSOff` —— 把 5.4.5 的"关→插入→rebuild→恢复"四步收成一个调用，**恢复由 defer 保证，调用方没有机会忘记**（不恢复＝此后所有保存都不再进 FTS，属静默数据丢失）。
+
+> `scripts/spikes/spikeutil/matchexpr.go` 里仍有一份 **M0 烟囱的旧实现**，其第 7 条是修正前的写法。这是刻意的（烟囱须能原样重跑，见 15.3 / 2.4），文件头已标注作废，**严禁复制到生产代码**。
+
+**验证步骤**：见 **`docs/M1.0_M1.1_验证步骤.md`** 与 **`docs/M1.2_验证步骤.md`**（均为 Windows PowerShell + Linux bash 双平台教程，判据相同；验证程序在 `scripts/verify/`，一条 `go run` 即可，运行时数据落在 `<项目根>/tmp/`，已被 `.gitignore` 忽略）。
 
 ## 一、三条置顶提示（11.2.3，按此顺序）
 
