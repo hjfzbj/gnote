@@ -208,10 +208,19 @@ func pragmaValue(d *sql.DB, name string) (string, error) {
 // WithWriteTx 在一个专用连接上执行 BEGIN IMMEDIATE 事务（8.1）。
 //
 // 三条强制约束：
-//  1. fn 收到的是 *sql.Conn，内部所有语句必须用它，不得回头用 d；
+//  1. fn 收到的是 *sql.Conn，内部所有语句**必须用它，不得回头用 d**；
 //  2. 必须有 panic 保护——手动 BEGIN 后 database/sql 不感知事务，panic 不回滚
 //     会让连接归还后事务悬挂，单连接池后续所有 SQL 全部卡死；
 //  3. COMMIT 失败也必须显式 ROLLBACK（磁盘满、checkpoint 失败等）。
+//
+// ⚠ **第 1 条违反后的现象极其难查，务必记住**：两个池都是 SetMaxOpenConns(1)
+// （8.1 单写者），本函数已 d.Conn() 取走唯一那条连接并 BEGIN IMMEDIATE。
+// fn 内若再用 d 查询，就是向同一个已耗尽的池要连接 —— **永久等待，直到 context
+// 超时**，表现为端点挂起后返回 500，日志里没有任何线索（Setup 端点曾真实踩过：
+// 客户端 10s 超时 → 500，且后续各组因拿不到 token 全部连带失败）。
+//
+// 需要"既能跑在池上、也能跑在事务上"的查询逻辑时，照 services.queryRower 的做法
+// 抽一个最小接口（QueryRowContext）注入，而不是在闭包里直接传 d。
 func WithWriteTx(ctx context.Context, d *sql.DB, fn func(*sql.Conn) error) error {
 	conn, err := d.Conn(ctx)
 	if err != nil {

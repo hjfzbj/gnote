@@ -1,19 +1,28 @@
-// Command notes-server —— M0 阶段的**占位入口**。
+// Command notes-server —— 原生部署的单体服务（11.4.1：唯一部署形态）。
 //
-// 它存在的唯一目的：让 11.1 的前端 embed、11.2.4 的 tzdata、11.2 的六平台交叉编译
-// 链路在 M0 就能被真实编译一遍（否则 13.1.4 的 web/dist 兜底、交叉编译矩阵、
-// 产物命名规则都无法验证）。
+// 启动流程严格按 11.4.2 的"首次启动统一行为"：**全程不退出、不启动失败**。
+// 用户下载解压后直接双击，即使目录只读、密钥无处落盘，也要能进 /setup 完成初始化。
 //
-// M2.0 将用 gin 替换这里的 net/http，并接入 5.1 认证、5.17.2 的 GET /api/ping
-// 探活端点与 11.4.2 的配置分层；业务逻辑一律不在本文件展开。
+// 业务逻辑一律不在本文件展开：配置在 internal/config，路由在 internal/routes，
+// 业务在 internal/services，HTTP 编排在 internal/handlers。
 package main
 
 import (
-	"io/fs"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
+	"notes/internal/config"
+	"notes/internal/db"
+	"notes/internal/routes"
+	"notes/internal/services"
 	"notes/web"
 
 	// 11.2.4：Windows 没有 /usr/share/zoneinfo，缺此包 time.LoadLocation 会失败，
@@ -21,44 +30,154 @@ import (
 	_ "time/tzdata"
 )
 
-func main() {
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
+// resetPassword 实现 `reset-password <newPassword>` 子命令（5.1）。
+//
+// 不校验旧密码（场景就是忘了密码），但**同样递增 token_version**、同样走迁移与
+// 启动自检，因此不会把一个坏库写得更坏。
+func resetPassword(args []string) error {
+	if len(args) != 1 || args[0] == "" {
+		return errors.New("用法: reset-password <newPassword>")
 	}
+	ctx := context.Background()
 
-	// 11.1：前端产物在编译期嵌入二进制（详见 notes/web 包注释）。
-	dist := web.Dist()
+	// 配置仍需按 11.4.2 的分层解析（DATA_DIR 可能来自配置文件）。
+	// 这里不传 CLI 覆盖：子命令只接受一个位置参数。
+	cfg, err := config.Load("", "")
+	if err != nil {
+		return err
+	}
+	store, err := db.OpenWithMigrations(ctx, cfg.DataDir)
+	if err != nil {
+		return fmt.Errorf("打开数据库失败: %w", err)
+	}
+	defer func() { _ = store.Close() }()
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		// 11.1：所有 /api/ 前缀的请求不参与 SPA 回退，避免把接口 404 变成 HTML 页面。
-		if len(r.URL.Path) >= 4 && r.URL.Path[:4] == "/api" {
-			http.NotFound(w, r)
-			return
+	if err := services.ForceResetPassword(ctx, store.DB, args[0], services.NowISO()); err != nil {
+		if errors.Is(err, services.ErrNotInitialized) {
+			return errors.New("尚未设置密码：请先启动服务并通过 /setup 设置，或设置 ADMIN_INITIAL_PASSWORD")
 		}
-		serveSPA(w, r, dist)
-	})
+		return err
+	}
+	fmt.Println("密码已重置，token_version 已递增（所有设备需重新登录）")
+	return nil
+}
 
-	log.Printf("notes-server 占位入口监听 http://localhost:%s （M2.0 将接入认证与 API）", port)
-	if err := http.ListenAndServe(":"+port, mux); err != nil { //nolint:gosec // 本机自托管，M4.4 统一收口超时
+func main() {
+	if err := run(); err != nil {
 		log.Fatal(err)
 	}
 }
 
-// serveSPA 先尝试命中真实文件，缺失时回退 index.html，
-// 保证 /note/<uid> 直接访问与刷新可用（11.1）。
-func serveSPA(w http.ResponseWriter, r *http.Request, dist fs.FS) {
-	cleaned := r.URL.Path
-	if cleaned == "/" {
-		cleaned = "index.html"
-	} else {
-		cleaned = cleaned[1:] // 去掉前导 '/'
+func run() error {
+	// 5.1 / 11.4.2 的 **CLI 子命令**：`reset-password <newPassword>`。
+	//
+	// 必须**先于 flag.Parse() 处理**：`reset-password xxx` 不是 flag，
+	// 交给 flag 解析会报 "flag provided but not defined" 并打印用法后退出。
+	//
+	// 该子命令连接数据库更新 password_hash 与 token_version 后**直接退出，
+	// 不启动 HTTP 服务**（5.1 明文）。11.2.3：文件名带平台后缀，故这里按
+	// `./notes-server-<GOOS>-<GOARCH> reset-password <newPassword>` 调用。
+	if len(os.Args) > 1 && os.Args[1] == "reset-password" {
+		return resetPassword(os.Args[2:])
 	}
-	if f, err := dist.Open(cleaned); err == nil {
-		_ = f.Close()
-		http.ServeFileFS(w, r, dist, cleaned)
-		return
+
+	// 11.4.2：CLI 参数优先级最高（临时调试、一次性覆盖）。
+	cliPort := flag.String("port", "", "监听端口（覆盖配置文件与环境变量）")
+	cliDataDir := flag.String("data-dir", "", "数据目录（覆盖配置文件与环境变量）")
+	flag.Parse()
+
+	// 配置分层：CLI > 环境变量 > notes-server.env > 内置默认值。
+	cfg, err := config.Load(*cliPort, *cliDataDir)
+	if err != nil {
+		return err
 	}
-	http.ServeFileFS(w, r, dist, "index.html")
+
+	ctx := context.Background()
+
+	// 打开数据库并执行迁移（8.4）+ 启动自检（8.3，含分词器注册与 FTS 触发器检查）。
+	store, err := db.OpenWithMigrations(ctx, cfg.DataDir)
+	if err != nil {
+		return fmt.Errorf("打开数据库失败: %w", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	// 5.15.3：四份内置模板在首次启动写入（按 name 判重，幂等）。
+	now := services.NowISO()
+	if err := services.EnsureBuiltinTemplates(ctx, store.DB, now); err != nil {
+		return fmt.Errorf("写入内置模板失败: %w", err)
+	}
+
+	// 5.2 + 7.4：收件箱系统文件夹（M2.1），并把 id 写进 preferences.inbox_folder_id。
+	if _, err := services.EnsureInboxFolder(ctx, store.DB, now); err != nil {
+		return fmt.Errorf("创建收件箱系统文件夹失败: %w", err)
+	}
+
+	// 11.4.2：ADMIN_INITIAL_PASSWORD 非空且库中无 password_hash → 直接用它初始化，
+	// 跳过 /setup（供自动化部署与 CI）。
+	if cfg.AdminInitialPassword != "" {
+		st, err := services.LoadUserState(ctx, store.DB)
+		if err != nil {
+			return err
+		}
+		if !st.Initialized {
+			if err := services.Setup(ctx, store.DB, cfg.AdminInitialPassword, now); err != nil {
+				return fmt.Errorf("按 ADMIN_INITIAL_PASSWORD 初始化失败: %w", err)
+			}
+			log.Println("已按 ADMIN_INITIAL_PASSWORD 设置初始密码，跳过 /setup")
+		}
+	}
+
+	// 进入首次设置模式时不退出，只提示（11.4.2 第 4 步）。
+	st, err := services.LoadUserState(ctx, store.DB)
+	if err != nil {
+		return err
+	}
+	if !st.Initialized {
+		log.Println("尚未设置密码：访问任意页面将重定向到 /setup")
+	}
+	if !cfg.CookieSecure {
+		log.Println("WARN: COOKIE_SECURE=false —— 仅应在本机 / 局域网 HTTP 部署时使用")
+	}
+
+	engine := routes.New(routes.Deps{
+		DB:     store.DB,
+		Secret: cfg.JWTSecret,
+		Cfg:    cfg,
+		Dist:   web.Dist(),
+	})
+
+	// 优雅退出：收到 SIGINT/SIGTERM 后给在途请求 5 秒收尾，再关闭数据库。
+	// 这是自托管软件的基本礼貌 —— 直接杀进程会让"正在保存"的请求写到一半。
+	//
+	// 超时（ReadTimeout / WriteTimeout / IdleTimeout）在 M4.4 统一收口（第 10 章），
+	// 此处不设，避免与后续的安全加固重复定义。
+	srv := &http.Server{Addr: cfg.Addr(), Handler: engine}
+	errCh := make(chan error, 1)
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			return fmt.Errorf("监听 %s 失败: %w", cfg.Addr(), err)
+		}
+	case sig := <-stop:
+		log.Printf("收到信号 %v，正在优雅退出…", sig)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("WARN: 关闭 HTTP 服务时出错: %v", err)
+		}
+	}
+
+	log.Printf("notes-server 已停止")
+	return nil
 }

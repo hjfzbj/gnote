@@ -1,0 +1,172 @@
+// Package routes 只做路由注册，**不含任何业务逻辑**（业务逻辑在 services，
+// 编排在 handlers）。本文件是路由表的总装配。
+package routes
+
+import (
+	"context"
+	"database/sql"
+	"io/fs"
+	"net/http"
+	"strings"
+
+	"github.com/gin-gonic/gin"
+
+	"notes/internal/apierr"
+	"notes/internal/config"
+	"notes/internal/handlers"
+	"notes/internal/middleware"
+	"notes/internal/services"
+)
+
+// Deps 是路由装配所需的全部依赖。
+type Deps struct {
+	DB     *sql.DB
+	Secret string
+	Cfg    *config.Config
+	Dist   fs.FS
+}
+
+// New 装配整个路由表。
+//
+// 中间件顺序（5.1 + 第 10 章）：
+//  1. gin.Logger / Recovery —— 生产必须留 Recovery，否则单个 panic 打挂整个进程；
+//  2. APIErrorHandler —— 把 handler 未捕获的错误统一转成 3.2 的响应体；
+//  3. 按分组挂载 Auth（含 tv 比对）/ AuthLite（ping）/ CSRF / RateLimit（登录）。
+func New(d Deps) *gin.Engine {
+	r := gin.New()
+
+	// 【审查修正 F2】**不信任任何代理**，强制 c.ClientIP() 取 RemoteAddr。
+	//
+	// gin 的 TrustedProxies 默认值是 0.0.0.0/0（信任一切），且 RemoteIPHeaders 含
+	// X-Forwarded-For。默认情况下 c.ClientIP() 会优先取该头 —— 攻击者只要每次请求换一个
+	// X-Forwarded-For 值，就能让登录限流器（5 次/分钟，按 IP 计数）认为是不同 IP，
+	// **5.1 的登录限流被完全绕过**，口令可无限爆破。
+	//
+	// 本项目按 11.4.1 是原生运行、无反向代理，没有任何理由信任该头。
+	// 传 nil 表示"不信任任何代理"，这是 gin 1.7+ 官方反复强调的加固项。
+	if err := r.SetTrustedProxies(nil); err != nil {
+		// SetTrustedProxies 只在传入非法 CIDR 时失败；传 nil 恒成功。
+		panic("routes.New: SetTrustedProxies(nil) 失败: " + err.Error())
+	}
+
+	r.Use(gin.Logger(), gin.Recovery())
+
+	authH := handlers.NewAuthHandler(d.DB, d.Secret, d.Cfg.CookieDomain, d.Cfg.CookieSecure)
+	folderH := handlers.NewFolderHandler(d.DB)
+	tmplH := handlers.NewTemplateHandler(d.DB)
+
+	// tokenVersion 供鉴权中间件比对（5.1）：tv 与库中不一致 → 401 TOKEN_VERSION_MISMATCH。
+	// 每次请求读一次 users 单行表：单用户系统下这是一次主键点查，成本可忽略，
+	// 且避免了在进程内缓存 token_version 带来的"改密后其他进程/其他设备不一致"问题。
+	tokenVersion := func(ctx context.Context) (int, error) {
+		st, err := services.LoadUserState(ctx, d.DB)
+		if err != nil {
+			return 0, err
+		}
+		if !st.Initialized {
+			return 0, apierr.New(apierr.Unauthenticated, "尚未设置密码")
+		}
+		return st.TokenVersion, nil
+	}
+
+	// ── 免鉴权：认证端点 ──────────────────────────────────────────────
+	// /api/auth/* 下的写端点**仍需 CSRF 头**：CSRF 防护面向所有非 GET/HEAD 的 /api/*，
+	// 不因"尚未登录"而豁免 —— 攻击者正是趁未登录时打 /setup。
+	authPub := r.Group("/api/auth")
+	authPub.Use(middleware.CSRF())
+	{
+		authPub.GET("/status", authH.Status)
+		authPub.POST("/setup", authH.Setup)
+		authPub.POST("/login",
+			middleware.RateLimit(handlers.LoginLimiterOf(authH)), authH.Login)
+	}
+
+	// ── 5.17.2 探活：只校验签名与 exp，不查库（AuthLite）────────────────
+	r.GET("/api/ping", middleware.AuthLite(d.Secret), authH.Ping)
+
+	// ── 需鉴权：业务端点 ──────────────────────────────────────────────
+	api := r.Group("/api")
+	api.Use(middleware.Auth(d.Secret, tokenVersion), middleware.CSRF())
+	{
+		auth := api.Group("/auth")
+		{
+			auth.POST("/logout", authH.Logout)
+			auth.POST("/change-password", authH.ChangePassword)
+		}
+
+		folders := api.Group("/folders")
+		{
+			folders.GET("/tree", folderH.Tree)
+			folders.POST("", folderH.Create)
+			folders.PUT("/:id", folderH.Update)
+			folders.PUT("/:id/move", folderH.Move)
+			folders.PUT("/:id/reorder", folderH.Reorder)
+			folders.DELETE("/:id", folderH.Delete)
+			folders.GET("/:id/path", folderH.Path)
+		}
+
+		templates := api.Group("/templates")
+		{
+			templates.GET("", tmplH.List)
+			templates.POST("", tmplH.Create)
+			templates.PUT("/:id", tmplH.Update)
+			templates.DELETE("/:id", tmplH.Delete)
+		}
+	}
+
+	// ── 11.1 SPA 回退 ─────────────────────────────────────────────────
+	// 所有 /api/ 前缀的请求不参与回退（否则接口 404 会变成 HTML 页面，
+	// 前端 fetch 拿到 HTML 后会 JSON 解析失败，排查成本极高）。
+	r.NoRoute(func(c *gin.Context) {
+		if len(c.Request.URL.Path) >= 4 && c.Request.URL.Path[:4] == "/api" {
+			c.JSON(http.StatusNotFound, apierr.ErrBody(apierr.NotFound, "接口不存在"))
+			return
+		}
+		serveSPA(c, d.Dist)
+	})
+
+	return r
+}
+
+// serveSPA 先尝试命中真实文件，缺失时回退 index.html，
+// 保证 /note/<uid> 直接访问与刷新可用（11.1）。
+//
+// index.html 设 no-cache（它是入口，必须每次校验）；
+// 带内容哈希的静态资源设长缓存由 11.1 的构建产物命名规则保证。
+// serveSPA 先尝试命中真实文件，缺失时回退 index.html，
+// 保证 /note/<uid> 直接访问与刷新可用（11.1）。
+//
+// 【审查修正 F8】按 11.1 设置缓存头：
+//
+//	index.html          → no-cache     （入口，必须每次校验）
+//	assets/**           → immutable    （Vite 产物的文件名带内容哈希，可永久缓存）
+//	其余（无哈希保证）    → no-cache     （保守，避免改了不生效）
+func serveSPA(c *gin.Context, dist fs.FS) {
+	cleaned := c.Request.URL.Path
+	if cleaned == "/" {
+		cleaned = "index.html"
+	} else {
+		cleaned = cleaned[1:] // 去掉前导 '/'
+	}
+	if f, err := dist.Open(cleaned); err == nil {
+		_ = f.Close()
+		setCacheControl(c, cleaned)
+		http.ServeFileFS(c.Writer, c.Request, dist, cleaned)
+		return
+	}
+	c.Header("Cache-Control", "no-cache")
+	http.ServeFileFS(c.Writer, c.Request, dist, "index.html")
+}
+
+// setCacheControl 见 serveSPA 注释（11.1）。
+func setCacheControl(c *gin.Context, name string) {
+	switch {
+	case name == "index.html":
+		c.Header("Cache-Control", "no-cache")
+	case strings.HasPrefix(name, "assets/"):
+		// 1 年 + immutable：文件名带内容哈希，内容变了文件名就变，不可能读到旧版本。
+		c.Header("Cache-Control", "public, max-age=31536000, immutable")
+	default:
+		c.Header("Cache-Control", "no-cache")
+	}
+}
