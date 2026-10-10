@@ -1,0 +1,647 @@
+package services
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+
+	"notes/internal/apierr"
+	"notes/internal/db"
+)
+
+// 笔记写操作：创建 / 更新（乐观锁）/ 回收站 / 开关 / 标签 / 移动 / 复制 / 合并 / 批量。
+
+// ConflictPayload 是 3.1 要求随 409 回传的 `server` 字段。
+//
+// 字段与 3.1 的示例一一对应：uid / version / title / content / updatedAt。
+// 前端拿 content 与本地编辑器内容做 diffLines 渲染冲突弹窗。
+type ConflictPayload struct {
+	UID       string `json:"uid"`
+	Version   int    `json:"version"`
+	Title     string `json:"title"`
+	Content   string `json:"content"`
+	UpdatedAt string `json:"updatedAt"`
+}
+
+// ── uid ──────────────────────────────────────────────────────────────
+
+// uidRe 是 1.3 / 5.17.3 的 uid 格式：22 字符 base64url（16 字节随机数）。
+var uidRe = regexp.MustCompile(`^[A-Za-z0-9_-]{22}$`)
+
+// NewUID 生成服务端 uid（16 字节 crypto/rand → 22 字符 base64url）。
+func NewUID() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// ── 读取 ─────────────────────────────────────────────────────────────
+
+// noteByID 按自增 id 读取（内部路由用 uid，故该函数主要服务回滚等已知 id 的场景）。
+// 它**包含**回收站中的笔记 —— 调用方按需判定 deletedAt。
+func GetNoteByID(ctx context.Context, d *sql.DB, id int64) (*Note, error) {
+	n, err := scanNote(ctx, d, ` WHERE n.id = ?`, id)
+	return n, err
+}
+
+// GetNote 按 uid 读取单篇（6.2：响应必须含 deletedAt）。
+func GetNote(ctx context.Context, d *sql.DB, uid string) (*Note, error) {
+	n, err := scanNote(ctx, d, ` WHERE n.uid = ?`, uid)
+	if err != nil {
+		return nil, err
+	}
+	if n == nil {
+		return nil, apierr.New(apierr.NotFound, "笔记不存在")
+	}
+	return n, nil
+}
+
+// scanNote 读一行并附带标签（5.2.1：标签用二次查询，禁止 JOIN）。
+func scanNote(ctx context.Context, d *sql.DB, where string, arg interface{}) (*Note, error) {
+	var n Note
+	var meta string
+	var folderID sql.NullInt64
+	var deleted sql.NullString
+	var pinned, fav, arch int
+	err := d.QueryRowContext(ctx,
+		`SELECT n.id, n.uid, n.title, n.content, n.metadata, n.folder_id,
+		        n.is_pinned, n.is_favorite, n.is_archived, n.deleted_at,
+		        n.version, n.word_count, n.created_at, n.updated_at
+		   FROM notes n`+where, arg).
+		Scan(&n.ID, &n.UID, &n.Title, &n.Content, &meta, &folderID,
+			&pinned, &fav, &arch, &deleted, &n.Version, &n.WordCount,
+			&n.CreatedAt, &n.UpdatedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	n.IsPinned, n.IsFavorite, n.IsArchived = pinned != 0, fav != 0, arch != 0
+	if folderID.Valid {
+		v := folderID.Int64
+		n.FolderID = &v
+	}
+	if deleted.Valid {
+		v := deleted.String
+		n.DeletedAt = &v
+	}
+	n.Metadata = json.RawMessage(meta)
+	if len(n.Metadata) == 0 {
+		n.Metadata = json.RawMessage(`{}`)
+	}
+	n.Tags = []TagRef{}
+	rows, err := d.QueryContext(ctx,
+		`SELECT t.id, t.name, COALESCE(t.color, '') FROM note_tags nt
+		   JOIN tags t ON t.id = nt.tag_id WHERE nt.note_id = ? ORDER BY t.name`, n.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var tr TagRef
+		if err := rows.Scan(&tr.ID, &tr.Name, &tr.Color); err != nil {
+			return nil, err
+		}
+		n.Tags = append(n.Tags, tr)
+	}
+	return &n, rows.Err()
+}
+
+// aliasesFromMetadata 从 metadata.aliases 数组拼出 aliases 列（7.1：必须是真实列）。
+func aliasesFromMetadata(meta string) string {
+	var m struct {
+		Aliases []string `json:"aliases"`
+	}
+	if err := json.Unmarshal([]byte(meta), &m); err != nil {
+		return ""
+	}
+	return strings.Join(m.Aliases, " ")
+}
+
+// ── 创建 ─────────────────────────────────────────────────────────────
+
+// CreateNoteInput 是 POST /api/notes 的请求体（6.2）。
+type CreateNoteInput struct {
+	Title      string
+	Content    string
+	FolderID   *int64
+	TemplateID *int64
+	UID        string // 可选：客户端预生成（5.17.3 离线新建）
+}
+
+// CreateNote 新建笔记。
+//
+// uid 的处理：**服务端未收到才生成**；收到则校验格式（不符 400）与唯一性
+// （冲突 409 UID_EXISTS，客户端重新生成后重试一次）。
+func CreateNote(ctx context.Context, d *sql.DB, in CreateNoteInput, now string) (*Note, error) {
+	uid := in.UID
+	if uid != "" && !uidRe.MatchString(uid) {
+		return nil, apierr.New(apierr.InvalidArgument, "uid 格式不符（须为 22 字符 base64url）")
+	}
+	content := in.Content
+	if in.TemplateID != nil && content == "" {
+		var tpl string
+		err := d.QueryRowContext(ctx,
+			`SELECT content FROM templates WHERE id = ?`, *in.TemplateID).Scan(&tpl)
+		if err == sql.ErrNoRows {
+			return nil, apierr.New(apierr.NotFound, "模板不存在")
+		}
+		if err != nil {
+			return nil, err
+		}
+		content = tpl
+	}
+	var newID int64
+	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+		if uid == "" {
+			u, err := NewUID()
+			if err != nil {
+				return err
+			}
+			uid = u
+		}
+		if in.FolderID != nil {
+			var n int
+			if err := conn.QueryRowContext(ctx,
+				`SELECT count(*) FROM folders WHERE id = ?`, *in.FolderID).Scan(&n); err != nil {
+				return err
+			}
+			if n == 0 {
+				return apierr.New(apierr.NotFound, "文件夹不存在")
+			}
+		}
+		// 显式预检而非依赖驱动的 UNIQUE 报错文本：ncruces 是 WASM 版 SQLite，
+		// 其错误字符串形态不保证与 C 版一致，靠 `strings.Contains(err, "UNIQUE")`
+		// 判定会在换驱动或换版本后静默退化成 500。此处已在 BEGIN IMMEDIATE 内，
+		// 预检与 INSERT 之间不存在并发窗口。UNIQUE 约束仍是最后一道保险。
+		if in.UID != "" {
+			var dup int
+			if err := conn.QueryRowContext(ctx,
+				`SELECT count(*) FROM notes WHERE uid = ?`, uid).Scan(&dup); err != nil {
+				return err
+			}
+			if dup > 0 {
+				return apierr.New(apierr.UIDExists, "uid 已存在，请重新生成后重试")
+			}
+		}
+		res, err := conn.ExecContext(ctx,
+			`INSERT INTO notes(uid, title, content, aliases, metadata, folder_id,
+			                   word_count, created_at, updated_at)
+			 VALUES(?, ?, ?, '', '{}', ?, ?, ?, ?)`,
+			uid, in.Title, content, in.FolderID, codePoints(content), now, now)
+		if err != nil {
+			if strings.Contains(err.Error(), "UNIQUE") {
+				return apierr.New(apierr.UIDExists, "uid 已存在，请重新生成后重试")
+			}
+			return err
+		}
+		newID, err = res.LastInsertId()
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return GetNoteByID(ctx, d, newID)
+}
+
+// ── 更新（乐观锁）───────────────────────────────────────────────────
+
+// UpdateNoteInput 是 PUT /api/notes/:uid 的请求体（6.2）。
+type UpdateNoteInput struct {
+	Title    string
+	Content  string
+	Metadata json.RawMessage // 为 nil 表示不更新
+	Version  int
+}
+
+// UpdateNote 保存整篇。version 不匹配 → 409 + 服务端最新内容（3.1）。
+func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, now string) (*Note, *ConflictPayload, error) {
+	var conflict *ConflictPayload
+	var id int64
+	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+		var curTitle, curContent, curMeta string
+		var curVersion int
+		var deleted sql.NullString
+		err := conn.QueryRowContext(ctx,
+			`SELECT id, title, content, metadata, version, deleted_at FROM notes WHERE uid = ?`, uid).
+			Scan(&id, &curTitle, &curContent, &curMeta, &curVersion, &deleted)
+		if err == sql.ErrNoRows {
+			return apierr.New(apierr.NotFound, "笔记不存在")
+		}
+		if err != nil {
+			return err
+		}
+		if deleted.Valid {
+			return apierr.New(apierr.InvalidArgument, "笔记在回收站中，请先恢复再编辑")
+		}
+		if curVersion != in.Version {
+			conflict = &ConflictPayload{UID: uid, Version: curVersion,
+				Title: curTitle, Content: curContent}
+			return apierr.New(apierr.VersionConflict, "笔记已在其他设备被修改")
+		}
+		// 5.9：每次改动**前**插入旧内容
+		if err := recordVersion(ctx, conn, id, curTitle, curContent, now); err != nil {
+			return err
+		}
+		meta := curMeta
+		if len(in.Metadata) > 0 {
+			meta = string(in.Metadata)
+		}
+		// 5.2：乐观锁是**单条原子 UPDATE ... WHERE uid=? AND version=?**，
+		// `RowsAffected()==0` → 409。写成"先 SELECT 判断再无条件 UPDATE"会留下
+		// 检查与写入之间的窗口；虽然本方案的单写连接池（8.1）已让该窗口闭合，
+		// 但 CAS 才是可独立成立的写法 —— 它不依赖"一定在事务里"这个前提。
+		res, err := conn.ExecContext(ctx,
+			`UPDATE notes SET title = ?, content = ?, metadata = ?, aliases = ?,
+			        word_count = ?, version = version + 1, updated_at = ?
+			  WHERE id = ? AND version = ?`,
+			in.Title, in.Content, meta, aliasesFromMetadata(meta),
+			codePoints(in.Content), now, id, in.Version)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			conflict = &ConflictPayload{UID: uid, Version: curVersion,
+				Title: curTitle, Content: curContent}
+			return apierr.New(apierr.VersionConflict, "笔记已在其他设备被修改")
+		}
+		return pruneVersions(ctx, conn, id, now)
+	})
+	if err != nil {
+		return nil, conflict, err
+	}
+	n, err := GetNoteByID(ctx, d, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	return n, nil, nil
+}
+
+// ── 回收站（5.2.2）──────────────────────────────────────────────────
+
+// TrashNote 软删除。附件**不受影响**（保留关联，恢复后立即可用）。
+func TrashNote(ctx context.Context, d *sql.DB, uid, now string) error {
+	return db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx,
+			`UPDATE notes SET deleted_at = ? WHERE uid = ? AND deleted_at IS NULL`, now, uid)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return apierr.New(apierr.NotFound, "笔记不存在或已在回收站")
+		}
+		return nil
+	})
+}
+
+// RestoreNote 从回收站恢复。
+func RestoreNote(ctx context.Context, d *sql.DB, uid string) error {
+	return db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx,
+			`UPDATE notes SET deleted_at = NULL WHERE uid = ? AND deleted_at IS NOT NULL`, uid)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return apierr.New(apierr.NotFound, "笔记不在回收站")
+		}
+		return nil
+	})
+}
+
+// DeletePermanent 彻底删除，并把该笔记的附件标记待清理（5.2.2）。
+func DeletePermanent(ctx context.Context, d *sql.DB, uid, now string) error {
+	return db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+		var id int64
+		if err := conn.QueryRowContext(ctx,
+			`SELECT id FROM notes WHERE uid = ?`, uid).Scan(&id); err != nil {
+			if err == sql.ErrNoRows {
+				return apierr.New(apierr.NotFound, "笔记不存在")
+			}
+			return err
+		}
+		if err := markOrphaned(ctx, conn, []int64{id}, now); err != nil {
+			return err
+		}
+		_, err := conn.ExecContext(ctx, `DELETE FROM notes WHERE id = ?`, id)
+		return err
+	})
+}
+
+// markOrphaned 把一批笔记的附件标记为待清理。
+//
+// 孤儿判定**必须排除回收站笔记的附件**（5.2.2）：回收站笔记的附件保持
+// orphaned_at IS NULL，否则"笔记还在回收站、附件已被物理删除"，恢复后图片全失效。
+func markOrphaned(ctx context.Context, conn *sql.Conn, ids []int64, now string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	_, err := conn.ExecContext(ctx,
+		fmt.Sprintf(`UPDATE attachments SET note_id = NULL, orphaned_at = ?
+		  WHERE note_id IN (%s) AND orphaned_at IS NULL`, placeholders(len(ids))),
+		append([]interface{}{now}, toArgs(ids)...)...)
+	return err
+}
+
+func toArgs(ids []int64) []interface{} {
+	out := make([]interface{}, 0, len(ids))
+	for _, v := range ids {
+		out = append(out, v)
+	}
+	return out
+}
+
+// ListTrash 回收站列表，按**删除时间**倒序（5.2.2），走 idx_notes_trash。
+//
+// 每项必须含 deletedAt / remainingDays / trashRetainDays 三个字段（4.10 的卡片
+// 要显示"删除时间 + 剩余天数"）。
+func ListTrash(ctx context.Context, d *sql.DB, limit int, cursor string) ([]TrashItem, *string, error) {
+	spec := SortSpec{Keys: []SortKey{SortKeyTime, SortKeyInt}}
+	cur, ae := DecodeCursor(cursor, spec)
+	if ae != nil {
+		return nil, nil, ae
+	}
+	// SELECT 列表与 5.2.1 的四份模板**逐字一致**（含 icon / cover），只多取 deleted_at。
+	q := `SELECT id, uid, title,
+       substr(content, 1, 200)  AS excerpt,
+       is_pinned, is_favorite, is_archived,
+       json_extract(metadata, '$.icon')  AS icon,
+       json_extract(metadata, '$.cover') AS cover,
+       folder_id, created_at, updated_at, version, deleted_at
+FROM notes
+WHERE deleted_at IS NOT NULL`
+	args := []interface{}{}
+	if len(cur) > 0 {
+		q += ` AND (deleted_at, id) < (?, ?)`
+		args = append(args, cur[0], cur[1])
+	}
+	q += ` ORDER BY deleted_at DESC, id DESC LIMIT ?`
+	args = append(args, limit+1)
+
+	rows, err := d.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	base := []NoteListItem{}
+	deleted := []string{}
+	for rows.Next() {
+		var it NoteListItem
+		var icon, cover sql.NullString
+		var folderID sql.NullInt64
+		var pinned, fav, arch int
+		var del string
+		if err := rows.Scan(&it.ID, &it.UID, &it.Title, &it.Excerpt, &pinned, &fav, &arch,
+			&icon, &cover, &folderID, &it.CreatedAt, &it.UpdatedAt, &it.Version, &del); err != nil {
+			return nil, nil, err
+		}
+		it.IsPinned, it.IsFavorite, it.IsArchived = pinned != 0, fav != 0, arch != 0
+		if icon.Valid {
+			v := icon.String
+			it.Icon = &v
+		}
+		if cover.Valid {
+			v := cover.String
+			it.Cover = &v
+		}
+		if folderID.Valid {
+			v := folderID.Int64
+			it.FolderID = &v
+		}
+		it.Excerpt = cleanExcerpt(it.Excerpt)
+		it.Tags = []TagRef{}
+		base = append(base, it)
+		deleted = append(deleted, del)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	var next *string
+	if len(base) > limit {
+		base = base[:limit]
+		deleted = deleted[:limit]
+		last := base[len(base)-1]
+		c, err := EncodeCursor([]interface{}{deleted[len(deleted)-1], last.ID})
+		if err != nil {
+			return nil, nil, err
+		}
+		next = &c
+	}
+	// 标签同样是每页一次批量二次查询（5.2.1 禁止 JOIN）
+	if err := attachTags(ctx, d, base); err != nil {
+		return nil, nil, err
+	}
+
+	retain := prefInt(ctx, d, "trash_retain_days", 30)
+	items := make([]TrashItem, 0, len(base))
+	for i, b := range base {
+		items = append(items, TrashItem{
+			NoteListItem:    b,
+			DeletedAt:       deleted[i],
+			RemainingDays:   remainingDays(deleted[i], retain),
+			TrashRetainDays: retain,
+		})
+	}
+	return items, next, nil
+}
+
+// remainingDays 是 5.2.2 写死的公式：
+//
+//	remainingDays = max(0, trash_retain_days - floor((now - deletedAt) / 86400))
+//
+// 按**完整天向下取整**（不足一天按 0 天计）。**不向上取整** —— 向上取整会让
+// "还剩 1 天"变成"还剩 0 天"，与清理任务的实际触发时刻对不上（清理条件是
+// deleted_at < now() - trash_retain_days，即**严格超过**才清理）。
+func remainingDays(deletedAt string, retain int) int {
+	t, err := time.Parse(time.RFC3339, deletedAt)
+	if err != nil {
+		return retain
+	}
+	days := int(time.Since(t).Hours() / 24)
+	if days < 0 {
+		days = 0
+	}
+	left := retain - days
+	if left < 0 {
+		return 0
+	}
+	return left
+}
+
+// EmptyTrash 清空回收站（5.2.2）。
+//
+// **必须独立成端点，不得用 batch 代替**：batch 有 ≤ 200 条硬上限，而"清空"
+// 语义是"全部"，用 batch 会在超限时静默截断。
+func EmptyTrash(ctx context.Context, d *sql.DB, now string) (int, error) {
+	var deleted int
+	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+		rows, err := conn.QueryContext(ctx,
+			`SELECT id FROM notes WHERE deleted_at IS NOT NULL`)
+		if err != nil {
+			return err
+		}
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+		if err := markOrphaned(ctx, conn, ids, now); err != nil {
+			return err
+		}
+		res, err := conn.ExecContext(ctx, `DELETE FROM notes WHERE deleted_at IS NOT NULL`)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		deleted = int(n)
+		return nil
+	})
+	return deleted, err
+}
+
+// ── 开关（置顶 / 收藏 / 归档）────────────────────────────────────────
+
+// SetFlag 设置 is_pinned / is_favorite / is_archived。
+//
+// value 为 nil 时**取反**（UI 的开关按钮语义）；显式传值则是幂等的设值操作。
+// 6.2 把这三个端点标注为"幂等"，指的是带 value 的用法。
+func SetFlag(ctx context.Context, d *sql.DB, uid, column string, value *bool, now string) (*Note, error) {
+	var id int64
+	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+		var cur int
+		if err := conn.QueryRowContext(ctx,
+			`SELECT id, `+column+` FROM notes WHERE uid = ?`, uid).Scan(&id, &cur); err != nil {
+			if err == sql.ErrNoRows {
+				return apierr.New(apierr.NotFound, "笔记不存在")
+			}
+			return err
+		}
+		want := cur == 0
+		if value != nil {
+			want = *value
+			// 设值语义下不刷新 updated_at：置顶/收藏不该把笔记顶到列表最前。
+		}
+		v := 0
+		if want {
+			v = 1
+		}
+		if v == cur {
+			return nil
+		}
+		_, err := conn.ExecContext(ctx,
+			`UPDATE notes SET `+column+` = ? WHERE id = ?`, v, id)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	_ = now
+	return GetNoteByID(ctx, d, id)
+}
+
+// ── 标签 ─────────────────────────────────────────────────────────────
+
+// SetNoteTags 全量覆盖式写入（5.15.2：幂等）。
+func SetNoteTags(ctx context.Context, d *sql.DB, noteID int64, tagIDs []int64) error {
+	return db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+		if len(tagIDs) > 0 {
+			rows, err := conn.QueryContext(ctx,
+				fmt.Sprintf(`SELECT id FROM tags WHERE id IN (%s)`, placeholders(len(tagIDs))),
+				toArgs(tagIDs)...)
+			if err != nil {
+				return err
+			}
+			found := 0
+			for rows.Next() {
+				found++
+			}
+			_ = rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			if found != len(tagIDs) {
+				return apierr.New(apierr.NotFound, "存在不存在的标签")
+			}
+		}
+		if _, err := conn.ExecContext(ctx,
+			`DELETE FROM note_tags WHERE note_id = ?`, noteID); err != nil {
+			return err
+		}
+		for _, tid := range tagIDs {
+			if _, err := conn.ExecContext(ctx,
+				`INSERT OR IGNORE INTO note_tags(note_id, tag_id) VALUES(?, ?)`,
+				noteID, tid); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// ── 移动 ─────────────────────────────────────────────────────────────
+
+// MoveNote 移动笔记到文件夹（folderID 为 nil 表示移到根目录）。
+func MoveNote(ctx context.Context, d *sql.DB, uid string, folderID *int64, now string) (*Note, error) {
+	var id int64
+	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+		if err := conn.QueryRowContext(ctx,
+			`SELECT id FROM notes WHERE uid = ?`, uid).Scan(&id); err != nil {
+			if err == sql.ErrNoRows {
+				return apierr.New(apierr.NotFound, "笔记不存在")
+			}
+			return err
+		}
+		if folderID != nil {
+			var n int
+			if err := conn.QueryRowContext(ctx,
+				`SELECT count(*) FROM folders WHERE id = ?`, *folderID).Scan(&n); err != nil {
+				return err
+			}
+			if n == 0 {
+				return apierr.New(apierr.NotFound, "文件夹不存在")
+			}
+		}
+		_, err := conn.ExecContext(ctx,
+			`UPDATE notes SET folder_id = ?, updated_at = ? WHERE id = ?`, folderID, now, id)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return GetNoteByID(ctx, d, id)
+}

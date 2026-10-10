@@ -1,0 +1,465 @@
+package services
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"notes/internal/apierr"
+	"notes/internal/db"
+)
+
+// 笔记重组与批量：复制 / 合并 / 批量操作（5.2）。
+
+// ── 复制 ─────────────────────────────────────────────────────────────
+
+// DuplicateNote 复制一篇笔记（5.2）。
+//
+// 四类引用分别处理：
+//  1. 正文中的 `/note/<uid>` **笔记链接**保持原样 —— 副本是独立副本，不复制出链关系；
+//  2. 正文中的 `/api/attachments/<uid>/content` **附件链接**改写为新附件 uid；
+//  3. `metadata.cover` 同样改写；
+//  4. **`metadata.imageSizes` 的键必须同步重写**（旧附件 uid → 新附件 uid），
+//     否则 5.2.3 以 uid 为键的尺寸偏好在副本里全部失效。
+//
+// 原笔记的附件**逐条新建 attachments 行**（新 uid、note_id 指向副本、
+// filepath 指向同一物理文件），物理文件因 sha256 去重不额外占空间。
+func DuplicateNote(ctx context.Context, d *sql.DB, uid, now string) (*Note, error) {
+	var newID int64
+	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+		var src struct {
+			ID       int64
+			Title    string
+			Content  string
+			Metadata string
+			FolderID sql.NullInt64
+		}
+		err := conn.QueryRowContext(ctx,
+			`SELECT id, title, content, metadata, folder_id FROM notes WHERE uid = ?`, uid).
+			Scan(&src.ID, &src.Title, &src.Content, &src.Metadata, &src.FolderID)
+		if err == sql.ErrNoRows {
+			return apierr.New(apierr.NotFound, "笔记不存在")
+		}
+		if err != nil {
+			return err
+		}
+
+		// 附件复制：新建行指向副本，物理文件共用（sha256 去重）
+		var atts []attachmentRow
+		rows, err := conn.QueryContext(ctx,
+			`SELECT uid, filename, filepath, mime_type, size, sha256
+			   FROM attachments WHERE note_id = ? AND orphaned_at IS NULL`, src.ID)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var a attachmentRow
+			if err := rows.Scan(&a.UID, &a.Filename, &a.Filepath, &a.Mime, &a.Size, &a.Sha); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			atts = append(atts, a)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+
+		newUID, err := NewUID()
+		if err != nil {
+			return err
+		}
+		res, err := conn.ExecContext(ctx,
+			`INSERT INTO notes(uid, title, content, aliases, metadata, folder_id,
+			                   word_count, created_at, updated_at)
+			 VALUES(?, ?, ?, '', ?, ?, ?, ?, ?)`,
+			newUID, src.Title+"副本", src.Content, src.Metadata, src.FolderID,
+			codePoints(src.Content), now, now)
+		if err != nil {
+			return err
+		}
+		newID, err = res.LastInsertId()
+		if err != nil {
+			return err
+		}
+
+		content := src.Content
+		meta := src.Metadata
+		idMap := make(map[string]string, len(atts))
+		for _, a := range atts {
+			nu, err := NewUID()
+			if err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(ctx,
+				`INSERT INTO attachments(uid, note_id, filename, filepath, mime_type,
+				                         size, sha256, created_at)
+				 VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+				nu, newID, a.Filename, a.Filepath, a.Mime, a.Size, a.Sha, now); err != nil {
+				return err
+			}
+			idMap[a.UID] = nu
+			old := "/api/attachments/" + a.UID + "/content"
+			neu := "/api/attachments/" + nu + "/content"
+			content = strings.ReplaceAll(content, old, neu)
+			meta = strings.ReplaceAll(meta, old, neu)
+		}
+
+		if len(atts) > 0 {
+			// imageSizes 以**附件 uid 为键**，键必须同步重写（5.2）
+			meta = rewriteImageSizeKeys(meta, idMap)
+			if _, err := conn.ExecContext(ctx,
+				`UPDATE notes SET content = ?, metadata = ? WHERE id = ?`,
+				content, meta, newID); err != nil {
+				return err
+			}
+		}
+
+		// 标签关联一并复制（note_tags 是 (note_id, tag_id) 复合主键）
+		_, err = conn.ExecContext(ctx,
+			`INSERT OR IGNORE INTO note_tags(note_id, tag_id)
+			  SELECT ?, tag_id FROM note_tags WHERE note_id = ?`, newID, src.ID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return GetNoteByID(ctx, d, newID)
+}
+
+// attachmentRow 是复制时需要逐条重建的附件行。
+type attachmentRow struct {
+	UID      string
+	Filename string
+	Filepath string
+	Mime     string
+	Size     int
+	Sha      string
+}
+
+// rewriteImageSizeKeys 把 metadata.imageSizes 的旧附件 uid 键改写成新 uid。
+//
+// 5.2 明确要求"**imageSizes 的键必须同步重写**"，否则 5.2.3 以 uid 为键的尺寸
+// 偏好在副本里全部失效 —— 表现是副本里的图片全部回到默认尺寸，用户以为是 bug。
+//
+// 只改键、不改值；解析失败时原样返回（metadata 非法不应让复制整笔失败）。
+func rewriteImageSizeKeys(meta string, idMap map[string]string) string {
+	if len(idMap) == 0 {
+		return meta
+	}
+	var m map[string]interface{}
+	if err := json.Unmarshal([]byte(meta), &m); err != nil || m == nil {
+		return meta
+	}
+	raw, ok := m["imageSizes"]
+	if !ok {
+		return meta
+	}
+	obj, ok := raw.(map[string]interface{})
+	if !ok {
+		return meta
+	}
+	next := make(map[string]interface{}, len(obj))
+	changed := false
+	for k, v := range obj {
+		if nu, exists := idMap[k]; exists {
+			next[nu] = v
+			changed = true
+			continue
+		}
+		next[k] = v
+	}
+	if !changed {
+		return meta
+	}
+	m["imageSizes"] = next
+	out, err := json.Marshal(m)
+	if err != nil {
+		return meta
+	}
+	return string(out)
+}
+
+// ── 合并 ─────────────────────────────────────────────────────────────
+
+// MergeInput 是 POST /api/notes/merge 的请求体（6.2）。
+type MergeInput struct {
+	SourceUID     string
+	SourceVersion int
+	TargetUID     string
+	TargetVersion int
+}
+
+// MergeConflict 是合并冲突时随 409 回传的**两篇**服务端最新内容（3.1 / 5.2）。
+type MergeConflict struct {
+	Source *ConflictPayload `json:"source"`
+	Target *ConflictPayload `json:"target"`
+}
+
+// MergeNotes 把 source 并入 target（5.2）。
+//
+// **两侧 version 都校验**：只校验 target 时，设备 A 编辑了 source、设备 B 编辑了
+// target，合并会把 A 的最新内容静默并入 B 且 A 完全不知情 —— 这正是 1.0 明令
+// 禁止的"最后写入直接覆盖"。
+//
+// 单事务内完成：① 校验两侧乐观锁；② 拼正文；③ source.metadata.mergedInto 指向
+// target；④ source 软删除进回收站；⑤ target 记一个版本。
+//
+// **不改其他笔记的正文** —— 指向 source 的链接按悬空处理，不自动重定向。
+func MergeNotes(ctx context.Context, d *sql.DB, in MergeInput, now string) (*Note, *MergeConflict, error) {
+	var conflict *MergeConflict
+	var targetID int64
+	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+		type row struct {
+			ID       int64
+			Title    string
+			Content  string
+			Metadata string
+			Version  int
+			Updated  string
+		}
+		load := func(u string) (*row, error) {
+			var r row
+			err := conn.QueryRowContext(ctx,
+				`SELECT id, title, content, metadata, version, updated_at FROM notes WHERE uid = ?`, u).
+				Scan(&r.ID, &r.Title, &r.Content, &r.Metadata, &r.Version, &r.Updated)
+			if err == sql.ErrNoRows {
+				return nil, apierr.New(apierr.NotFound, "笔记不存在: "+u)
+			}
+			if err != nil {
+				return nil, err
+			}
+			return &r, nil
+		}
+		src, err := load(in.SourceUID)
+		if err != nil {
+			return err
+		}
+		tgt, err := load(in.TargetUID)
+		if err != nil {
+			return err
+		}
+		if src.ID == tgt.ID {
+			return apierr.New(apierr.InvalidArgument, "不能把笔记合并到自身")
+		}
+		if src.Version != in.SourceVersion || tgt.Version != in.TargetVersion {
+			conflict = &MergeConflict{
+				Source: &ConflictPayload{UID: in.SourceUID, Version: src.Version,
+					Title: src.Title, Content: src.Content, UpdatedAt: src.Updated},
+				Target: &ConflictPayload{UID: in.TargetUID, Version: tgt.Version,
+					Title: tgt.Title, Content: tgt.Content, UpdatedAt: tgt.Updated},
+			}
+			return apierr.New(apierr.VersionConflict, "笔记已在其他设备被修改")
+		}
+		// 合并前先把 target 的当前内容入历史，让合并可回滚
+		if err := recordVersion(ctx, conn, tgt.ID, tgt.Title, tgt.Content, now); err != nil {
+			return err
+		}
+		merged := tgt.Content + "\n\n" + src.Content
+		if _, err := conn.ExecContext(ctx,
+			`UPDATE notes SET content = ?, word_count = ?, version = version + 1, updated_at = ?
+			  WHERE id = ?`, merged, codePoints(merged), now, tgt.ID); err != nil {
+			return err
+		}
+		if err := pruneVersions(ctx, conn, tgt.ID, now); err != nil {
+			return err
+		}
+		// source：写 mergedInto 后软删除
+		var m map[string]interface{}
+		if err := json.Unmarshal([]byte(src.Metadata), &m); err != nil || m == nil {
+			m = map[string]interface{}{}
+		}
+		m["mergedInto"] = in.TargetUID
+		newMeta, err := json.Marshal(m)
+		if err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx,
+			`UPDATE notes SET metadata = ?, deleted_at = ? WHERE id = ?`,
+			string(newMeta), now, src.ID); err != nil {
+			return err
+		}
+		targetID = tgt.ID
+		return nil
+	})
+	if err != nil {
+		return nil, conflict, err
+	}
+	n, err := GetNoteByID(ctx, d, targetID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return n, nil, nil
+}
+
+// ── 批量 ─────────────────────────────────────────────────────────────
+
+// BatchInput 是 POST /api/notes/batch 的请求体（6.2）。
+type BatchInput struct {
+	UIDs     []string
+	Action   string
+	FolderID *int64
+	TagID    *int64
+}
+
+// BatchFailure 描述单条失败原因。
+type BatchFailure struct {
+	UID    string `json:"uid"`
+	Reason string `json:"reason"`
+}
+
+// BatchResult 是批量操作的响应。
+//
+// **failed 恒为空**：批量是**单事务**、全成功或全失败（5.2），失败一律是整体
+// 4xx/5xx。保留该字段仅为与未来可能的"部分成功"模式兼容，前端**不得**依赖它
+// 做逐条提示。
+type BatchResult struct {
+	Succeeded int            `json:"succeeded"`
+	Failed    []BatchFailure `json:"failed"`
+}
+
+// batchMax 是 3.3 的硬上限。
+const batchMax = 200
+
+// BatchNotes 批量操作（5.2）。
+//
+// 三条硬约束：单次 ≤ 200；**单事务**全成功或全失败；**不更新 updated_at**
+// （避免整批笔记被顶到列表最前，也避免触发大量版本历史）。
+func BatchNotes(ctx context.Context, d *sql.DB, in BatchInput, now string) (*BatchResult, error) {
+	if len(in.UIDs) == 0 {
+		return nil, apierr.New(apierr.InvalidArgument, "uids 不能为空")
+	}
+	if len(in.UIDs) > batchMax {
+		return nil, apierr.New(apierr.InvalidArgument,
+			fmt.Sprintf("单次批量操作不得超过 %d 条（3.3）", batchMax))
+	}
+	res := &BatchResult{Failed: []BatchFailure{}}
+	var affected int64
+	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+		ids := make([]int64, 0, len(in.UIDs))
+		for _, u := range in.UIDs {
+			var id int64
+			if err := conn.QueryRowContext(ctx,
+				`SELECT id FROM notes WHERE uid = ?`, u).Scan(&id); err != nil {
+				if err == sql.ErrNoRows {
+					return apierr.New(apierr.NotFound, "笔记不存在: "+u)
+				}
+				return err
+			}
+			ids = append(ids, id)
+		}
+		switch in.Action {
+		case "trash":
+			rs, err := conn.ExecContext(ctx, fmt.Sprintf(
+				`UPDATE notes SET deleted_at = ? WHERE id IN (%s) AND deleted_at IS NULL`,
+				placeholders(len(ids))), append([]interface{}{now}, toArgs(ids)...)...)
+			if err != nil {
+				return err
+			}
+			// 用实际影响行数而非入参数：已进回收站的笔记不会被重复计入，
+			// 否则 succeeded 会虚高（前端据此提示"N 篇已删除"）。
+			affected, err = rs.RowsAffected()
+			if err != nil {
+				return err
+			}
+		case "restore":
+			rs, err := conn.ExecContext(ctx, fmt.Sprintf(
+				`UPDATE notes SET deleted_at = NULL WHERE id IN (%s) AND deleted_at IS NOT NULL`,
+				placeholders(len(ids))), toArgs(ids)...)
+			if err != nil {
+				return err
+			}
+			affected, err = rs.RowsAffected()
+			if err != nil {
+				return err
+			}
+		case "archive", "unarchive":
+			v := 1
+			if in.Action == "unarchive" {
+				v = 0
+			}
+			rs, err := conn.ExecContext(ctx, fmt.Sprintf(
+				`UPDATE notes SET is_archived = ? WHERE id IN (%s) AND is_archived <> ?`,
+				placeholders(len(ids))), append([]interface{}{v, v}, toArgs(ids)...)...)
+			if err != nil {
+				return err
+			}
+			affected, err = rs.RowsAffected()
+			if err != nil {
+				return err
+			}
+		case "move":
+			if in.FolderID == nil {
+				return apierr.New(apierr.InvalidArgument, "move 必须提供 folderId")
+			}
+			var n int
+			if err := conn.QueryRowContext(ctx,
+				`SELECT count(*) FROM folders WHERE id = ?`, *in.FolderID).Scan(&n); err != nil {
+				return err
+			}
+			if n == 0 {
+				return apierr.New(apierr.NotFound, "文件夹不存在")
+			}
+			rs, err := conn.ExecContext(ctx, fmt.Sprintf(
+				`UPDATE notes SET folder_id = ? WHERE id IN (%s)`,
+				placeholders(len(ids))), append([]interface{}{*in.FolderID}, toArgs(ids)...)...)
+			if err != nil {
+				return err
+			}
+			affected, err = rs.RowsAffected()
+			if err != nil {
+				return err
+			}
+		case "addTag", "removeTag":
+			if in.TagID == nil {
+				return apierr.New(apierr.InvalidArgument, in.Action+" 必须提供 tagId")
+			}
+			var n int
+			if err := conn.QueryRowContext(ctx,
+				`SELECT count(*) FROM tags WHERE id = ?`, *in.TagID).Scan(&n); err != nil {
+				return err
+			}
+			if n == 0 {
+				return apierr.New(apierr.NotFound, "标签不存在")
+			}
+			if in.Action == "addTag" {
+				for _, id := range ids {
+					rs, err := conn.ExecContext(ctx,
+						`INSERT OR IGNORE INTO note_tags(note_id, tag_id) VALUES(?, ?)`,
+						id, *in.TagID)
+					if err != nil {
+						return err
+					}
+					n, err := rs.RowsAffected()
+					if err != nil {
+						return err
+					}
+					affected += n // 已打过该标签的不重复计入（INSERT OR IGNORE 返回 0）
+				}
+			} else {
+				rs, err := conn.ExecContext(ctx, fmt.Sprintf(
+					`DELETE FROM note_tags WHERE tag_id = ? AND note_id IN (%s)`,
+					placeholders(len(ids))),
+					append([]interface{}{*in.TagID}, toArgs(ids)...)...)
+				if err != nil {
+					return err
+				}
+				affected, err = rs.RowsAffected()
+				if err != nil {
+					return err
+				}
+			}
+		default:
+			return apierr.New(apierr.InvalidArgument, "未知 action: "+in.Action)
+		}
+		res.Succeeded = int(affected)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}

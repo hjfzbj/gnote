@@ -24,6 +24,7 @@ const (
 	BackupInProgress     = "BACKUP_IN_PROGRESS"
 	DBBusy               = "DB_BUSY"
 	UIDExists            = "UID_EXISTS"
+	AlreadyExists        = "ALREADY_EXISTS"
 )
 
 // status 是错误码 → HTTP 状态码的**唯一**映射表。
@@ -33,7 +34,7 @@ func status(code string) int {
 		return http.StatusBadRequest
 	case Unauthenticated, TokenVersionMismatch:
 		return http.StatusUnauthorized
-	case VersionConflict, TaskLineMoved, UIDExists, BackupInProgress:
+	case VersionConflict, TaskLineMoved, UIDExists, BackupInProgress, AlreadyExists:
 		return http.StatusConflict
 	case RateLimited:
 		return http.StatusTooManyRequests
@@ -90,4 +91,18 @@ func ErrBody(code, message string) Body {
 // DataBody 构造成功响应体。
 func DataBody(data interface{}) Body {
 	return Body{Data: data}
+}
+
+// ListBody 是 3.3 的通用成功形态 `{ data, cursor }`。
+//
+// **末页 cursor 必须为 null**（3.3 的 B 级验收），故这里不能给 Cursor 加
+// omitempty —— 加了就没这个字段，前端读到的是 undefined 而不是 null。
+type ListBody struct {
+	Data   interface{} `json:"data"`
+	Cursor *string     `json:"cursor"`
+}
+
+// NewListBody 构造列表响应体。
+func NewListBody(data interface{}, cursor *string) ListBody {
+	return ListBody{Data: data, Cursor: cursor}
 }

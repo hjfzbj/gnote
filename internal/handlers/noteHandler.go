@@ -1,0 +1,322 @@
+package handlers
+
+import (
+	"database/sql"
+	"encoding/json"
+	"net/http"
+	"strconv"
+
+	"github.com/gin-gonic/gin"
+
+	"notes/internal/apierr"
+	"notes/internal/services"
+)
+
+// NoteHandler 是 6.2 的笔记端点。
+type NoteHandler struct {
+	db *sql.DB
+}
+
+// NewNoteHandler 构造处理器。
+func NewNoteHandler(d *sql.DB) *NoteHandler { return &NoteHandler{db: d} }
+
+// ── 路由注册顺序（不要调换）─────────────────────────────────────────
+//
+// 6.2 的路径表里 /api/notes/ 这一层同时有静态段与参数段：
+// `trash` / `batch` / `merge` 与 `:uid` 并列。gin 的路由树要求**静态子节点先于
+// 通配子节点注册**（反之会 panic "conflicts with existing wildcard"），
+// 因此 router.go 里这几个静态路由必须排在 `notes.GET("/:uid", ...)` 之前。
+//
+// 这一点已由 M2.0/M2.1 实测验证：`/api/folders/tree`（静态）与
+// `/api/folders/:id/path`（参数）就是同样的混排，运行正常。
+
+// List 是 GET /api/notes（游标分页）。
+func (h *NoteHandler) List(c *gin.Context) {
+	sortKey, ae := services.ParseSort(c.Query("sort"))
+	if ae != nil {
+		WriteError(c, ae)
+		return
+	}
+	limit, ae := services.ParseLimit(c.Query("limit"))
+	if ae != nil {
+		WriteError(c, ae)
+		return
+	}
+	p := services.ListParams{
+		Cursor: c.Query("cursor"),
+		Limit:  limit,
+		Sort:   sortKey,
+		Desc:   services.ParseOrder(c.Query("order")),
+		Filter: c.Query("filter"),
+		From:   c.Query("from"),
+		To:     c.Query("to"),
+	}
+	if v := c.Query("folderId"); v != "" {
+		id, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			WriteError(c, apierr.New(apierr.InvalidArgument, "folderId 必须是整数"))
+			return
+		}
+		p.FolderID = &id
+	}
+	if v := c.Query("tagId"); v != "" {
+		id, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			WriteError(c, apierr.New(apierr.InvalidArgument, "tagId 必须是整数"))
+			return
+		}
+		p.TagID = &id
+	}
+	items, cursor, err := services.ListNotes(c.Request.Context(), h.db, p)
+	if err != nil {
+		WriteError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, apierr.NewListBody(items, cursor))
+}
+
+// Create 是 POST /api/notes。
+func (h *NoteHandler) Create(c *gin.Context) {
+	var req struct {
+		Title      string `json:"title"`
+		Content    string `json:"content"`
+		FolderID   *int64 `json:"folderId"`
+		TemplateID *int64 `json:"templateId"`
+		UID        string `json:"uid"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		WriteError(c, apierr.New(apierr.InvalidArgument, "请求体格式错误"))
+		return
+	}
+	n, err := services.CreateNote(c.Request.Context(), h.db, services.CreateNoteInput{
+		Title: req.Title, Content: req.Content, FolderID: req.FolderID,
+		TemplateID: req.TemplateID, UID: req.UID,
+	}, services.NowISO())
+	if err != nil {
+		WriteError(c, err)
+		return
+	}
+	WriteCreated(c, n)
+}
+
+// Get 是 GET /api/notes/:uid（响应必须含 deletedAt，6.2）。
+func (h *NoteHandler) Get(c *gin.Context) {
+	uid := c.Param("uid")
+	n, err := services.GetNote(c.Request.Context(), h.db, uid)
+	if err != nil {
+		WriteError(c, err)
+		return
+	}
+	// ?fields=excerpt 时只返回摘要（4.x 的悬停预览）
+	if c.Query("fields") == "excerpt" {
+		WriteData(c, gin.H{"uid": n.UID, "title": n.Title,
+			"excerpt": services.ExcerptOf(n.Content), "version": n.Version})
+		return
+	}
+	WriteData(c, n)
+}
+
+// ListTrash 是 GET /api/notes/trash（5.2.2）。
+func (h *NoteHandler) ListTrash(c *gin.Context) {
+	limit, ae := services.ParseLimit(c.Query("limit"))
+	if ae != nil {
+		WriteError(c, ae)
+		return
+	}
+	items, cursor, err := services.ListTrash(c.Request.Context(), h.db, limit, c.Query("cursor"))
+	if err != nil {
+		WriteError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, apierr.NewListBody(items, cursor))
+}
+
+// Update 是 PUT /api/notes/:uid（乐观锁，3.1）。
+func (h *NoteHandler) Update(c *gin.Context) {
+	uid := c.Param("uid")
+	var req struct {
+		Title    string          `json:"title"`
+		Content  string          `json:"content"`
+		Metadata json.RawMessage `json:"metadata"`
+		Version  int             `json:"version"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		WriteError(c, apierr.New(apierr.InvalidArgument, "请求体格式错误"))
+		return
+	}
+	n, conflict, err := services.UpdateNote(c.Request.Context(), h.db, uid,
+		services.UpdateNoteInput{Title: req.Title, Content: req.Content,
+			Metadata: req.Metadata, Version: req.Version}, services.NowISO())
+	if err != nil {
+		if conflict != nil {
+			WriteConflict(c, apierr.VersionConflict, "笔记已在其他设备被修改", conflict)
+			return
+		}
+		WriteError(c, err)
+		return
+	}
+	WriteData(c, n)
+}
+
+// Trash / Restore 是软删除与恢复。
+func (h *NoteHandler) Trash(c *gin.Context) {
+	if err := services.TrashNote(c.Request.Context(), h.db, c.Param("uid"), services.NowISO()); err != nil {
+		WriteError(c, err)
+		return
+	}
+	WriteNoContent(c)
+}
+
+// Restore 从回收站恢复。
+func (h *NoteHandler) Restore(c *gin.Context) {
+	if err := services.RestoreNote(c.Request.Context(), h.db, c.Param("uid")); err != nil {
+		WriteError(c, err)
+		return
+	}
+	WriteNoContent(c)
+}
+
+// EmptyTrash 是 DELETE /api/notes/trash（5.2.2：清空回收站）。
+//
+// **必须独立成端点，不得用 batch 代替**：batch 有 ≤ 200 条硬上限，而"清空"语义
+// 是"全部"，用 batch 会在超限时静默截断。
+func (h *NoteHandler) EmptyTrash(c *gin.Context) {
+	n, err := services.EmptyTrash(c.Request.Context(), h.db, services.NowISO())
+	if err != nil {
+		WriteError(c, err)
+		return
+	}
+	WriteData(c, gin.H{"deleted": n})
+}
+
+// DeletePermanent 是 DELETE /api/notes/:uid/permanent。
+func (h *NoteHandler) DeletePermanent(c *gin.Context) {
+	if err := services.DeletePermanent(c.Request.Context(), h.db, c.Param("uid"), services.NowISO()); err != nil {
+		WriteError(c, err)
+		return
+	}
+	WriteNoContent(c)
+}
+
+// Duplicate 是 POST /api/notes/:uid/duplicate。
+func (h *NoteHandler) Duplicate(c *gin.Context) {
+	n, err := services.DuplicateNote(c.Request.Context(), h.db, c.Param("uid"), services.NowISO())
+	if err != nil {
+		WriteError(c, err)
+		return
+	}
+	WriteCreated(c, n)
+}
+
+// Merge 是 POST /api/notes/merge。
+func (h *NoteHandler) Merge(c *gin.Context) {
+	var req services.MergeInput
+	if err := c.ShouldBindJSON(&req); err != nil {
+		WriteError(c, apierr.New(apierr.InvalidArgument, "请求体格式错误"))
+		return
+	}
+	n, conflict, err := services.MergeNotes(c.Request.Context(), h.db, req, services.NowISO())
+	if err != nil {
+		if conflict != nil {
+			WriteConflict(c, apierr.VersionConflict, "笔记已在其他设备被修改", conflict)
+			return
+		}
+		WriteError(c, err)
+		return
+	}
+	WriteData(c, n)
+}
+
+// Batch 是 POST /api/notes/batch。
+func (h *NoteHandler) Batch(c *gin.Context) {
+	var req services.BatchInput
+	if err := c.ShouldBindJSON(&req); err != nil {
+		WriteError(c, apierr.New(apierr.InvalidArgument, "请求体格式错误"))
+		return
+	}
+	res, err := services.BatchNotes(c.Request.Context(), h.db, req, services.NowISO())
+	if err != nil {
+		WriteError(c, err)
+		return
+	}
+	WriteData(c, res)
+}
+
+// SetFlag 是三个开关端点（置顶 / 收藏 / 归档）的共用实现。
+//
+// body 带 `value` 时是**幂等的设值**；不带时取反（UI 的开关按钮语义）。
+func (h *NoteHandler) SetFlag(c *gin.Context, column string) {
+	var req struct {
+		Value *bool `json:"value"`
+	}
+	// body 允许为空（取反语义），故解析失败不报错，只忽略
+	_ = c.ShouldBindJSON(&req)
+	n, err := services.SetFlag(c.Request.Context(), h.db, c.Param("uid"), column, req.Value, services.NowISO())
+	if err != nil {
+		WriteError(c, err)
+		return
+	}
+	WriteData(c, n)
+}
+
+// Pin 置顶。
+func (h *NoteHandler) Pin(c *gin.Context) {
+	h.SetFlag(c, "is_pinned")
+}
+
+// Favorite 收藏。
+func (h *NoteHandler) Favorite(c *gin.Context) {
+	h.SetFlag(c, "is_favorite")
+}
+
+// Archive 归档。
+func (h *NoteHandler) Archive(c *gin.Context) {
+	h.SetFlag(c, "is_archived")
+}
+
+// SetTags 是 PUT /api/notes/:uid/tags（全量覆盖）。
+func (h *NoteHandler) SetTags(c *gin.Context) {
+	var req struct {
+		TagIDs []int64 `json:"tagIds"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		WriteError(c, apierr.New(apierr.InvalidArgument, "请求体格式错误"))
+		return
+	}
+	id, ok := h.noteID(c)
+	if !ok {
+		return
+	}
+	if err := services.SetNoteTags(c.Request.Context(), h.db, id, req.TagIDs); err != nil {
+		WriteError(c, err)
+		return
+	}
+	WriteNoContent(c)
+}
+
+// Move 是 PUT /api/notes/:uid/move。
+func (h *NoteHandler) Move(c *gin.Context) {
+	var req struct {
+		FolderID *int64 `json:"folderId"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		WriteError(c, apierr.New(apierr.InvalidArgument, "请求体格式错误"))
+		return
+	}
+	n, err := services.MoveNote(c.Request.Context(), h.db, c.Param("uid"), req.FolderID, services.NowISO())
+	if err != nil {
+		WriteError(c, err)
+		return
+	}
+	WriteData(c, n)
+}
+
+// noteID 把 uid 解析成自增 id。
+func (h *NoteHandler) noteID(c *gin.Context) (int64, bool) {
+	n, err := services.GetNote(c.Request.Context(), h.db, c.Param("uid"))
+	if err != nil {
+		WriteError(c, err)
+		return 0, false
+	}
+	return n.ID, true
+}

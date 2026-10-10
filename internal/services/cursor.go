@@ -1,0 +1,149 @@
+package services
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"strconv"
+	"strings"
+
+	"notes/internal/apierr"
+)
+
+// 游标分页（3.3）。
+//
+// 编码：base64(JSON 数组)，数组元素与 ORDER BY 的排序键**一一对应、顺序一致**。
+// 游标对客户端**不透明**，不得解析。
+//
+// 服务端**必须校验**数组长度与元素类型是否与当前端点、当前 sort 匹配，
+// 不匹配返回 400 INVALID_CURSOR（而非 500）。
+
+// SortKey 描述一个排序键的类型，用于游标元素的类型校验。
+type SortKey int
+
+const (
+	SortKeyTime SortKey = iota // 时间字符串（ISO8601）
+	SortKeyText                // 文本（title）
+	SortKeyInt                 // 整数（id）
+)
+
+// SortSpec 是一组排序键的定义。
+type SortSpec struct {
+	Keys []SortKey
+	// Desc 表示整体降序（行值比较的方向由 SQL 里的 < / > 决定，这里只记录语义）。
+	Desc bool
+}
+
+// ListSort 是 6.2 允许的 sort 取值（白名单），白名单外返回 400 UNKNOWN_FIELD。
+type ListSort string
+
+const (
+	SortUpdated ListSort = "updated"
+	SortCreated ListSort = "created"
+	SortTitle   ListSort = "title"
+)
+
+// sortSpecOf 返回该 sort 对应的游标排序键数组（3.3 的对照表）。
+func sortSpecOf(s ListSort) SortSpec {
+	switch s {
+	case SortCreated:
+		return SortSpec{Keys: []SortKey{SortKeyTime, SortKeyInt}}
+	case SortTitle:
+		return SortSpec{Keys: []SortKey{SortKeyText, SortKeyInt}}
+	default:
+		return SortSpec{Keys: []SortKey{SortKeyTime, SortKeyInt}}
+	}
+}
+
+// ParseSort 校验并归一化 sort 参数；白名单外返回 400 UNKNOWN_FIELD。
+func ParseSort(raw string) (ListSort, *apierr.Error) {
+	switch raw {
+	case "", "updated":
+		return SortUpdated, nil
+	case "created":
+		return SortCreated, nil
+	case "title":
+		return SortTitle, nil
+	}
+	return "", apierr.New(apierr.UnknownField, "未知排序字段: "+raw)
+}
+
+// EncodeCursor 把排序键数组编码为 3.3 的不透明游标。
+// 返回空串表示"没有下一页"（列表末页 cursor 为 null）。
+func EncodeCursor(vals []interface{}) (string, error) {
+	if len(vals) == 0 {
+		return "", nil
+	}
+	b, err := json.Marshal(vals)
+	if err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// DecodeCursor 解码并校验游标。
+//
+// 校验规则（3.3）：长度必须与 spec 一致，元素类型必须与 spec 逐位匹配。
+// 任一不符 → 400 INVALID_CURSOR。
+func DecodeCursor(raw string, spec SortSpec) ([]interface{}, *apierr.Error) {
+	if raw == "" {
+		return nil, nil
+	}
+	b, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return nil, apierr.New(apierr.InvalidCursor, "游标格式非法")
+	}
+	var arr []json.RawMessage
+	if err := json.Unmarshal(b, &arr); err != nil {
+		return nil, apierr.New(apierr.InvalidCursor, "游标格式非法")
+	}
+	if len(arr) != len(spec.Keys) {
+		return nil, apierr.New(apierr.InvalidCursor,
+			"游标元素个数应为 "+strconv.Itoa(len(spec.Keys))+"，实际 "+strconv.Itoa(len(arr)))
+	}
+	out := make([]interface{}, 0, len(arr))
+	for i, rawEl := range arr {
+		// json.Unmarshal 到 interface{} 会把数字统一解析成 float64，
+		// 这里额外用 UseNumber 之前的形态判断：JSON 原生类型即可区分。
+		var v interface{}
+		if err := json.Unmarshal(rawEl, &v); err != nil {
+			return nil, apierr.New(apierr.InvalidCursor, "游标第 "+strconv.Itoa(i+1)+" 个元素非法")
+		}
+		switch spec.Keys[i] {
+		case SortKeyInt:
+			f, ok := v.(float64)
+			if !ok || f != float64(int64(f)) {
+				return nil, apierr.New(apierr.InvalidCursor,
+					"游标第 "+strconv.Itoa(i+1)+" 个元素应为整数")
+			}
+			out = append(out, int64(f))
+		case SortKeyTime, SortKeyText:
+			s, ok := v.(string)
+			if !ok {
+				return nil, apierr.New(apierr.InvalidCursor,
+					"游标第 "+strconv.Itoa(i+1)+" 个元素应为字符串")
+			}
+			out = append(out, s)
+		}
+	}
+	return out, nil
+}
+
+// ParseLimit 校验 limit（3.3：硬上限 200，默认 50）。
+func ParseLimit(raw string) (int, *apierr.Error) {
+	if raw == "" {
+		return 50, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0, apierr.New(apierr.InvalidArgument, "limit 必须是正整数")
+	}
+	if n > 200 {
+		return 0, apierr.New(apierr.InvalidArgument, "limit 不得超过 200（3.3）")
+	}
+	return n, nil
+}
+
+// ParseOrder 校验 order 参数，默认 desc。
+func ParseOrder(raw string) bool {
+	return strings.ToLower(raw) != "asc"
+}

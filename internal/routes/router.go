@@ -54,6 +54,9 @@ func New(d Deps) *gin.Engine {
 	authH := handlers.NewAuthHandler(d.DB, d.Secret, d.Cfg.CookieDomain, d.Cfg.CookieSecure)
 	folderH := handlers.NewFolderHandler(d.DB)
 	tmplH := handlers.NewTemplateHandler(d.DB)
+	noteH := handlers.NewNoteHandler(d.DB)
+	tagH := handlers.NewTagHandler(d.DB)
+	verH := handlers.NewVersionHandler(d.DB)
 
 	// tokenVersion 供鉴权中间件比对（5.1）：tv 与库中不一致 → 401 TOKEN_VERSION_MISMATCH。
 	// 每次请求读一次 users 单行表：单用户系统下这是一次主键点查，成本可忽略，
@@ -111,6 +114,49 @@ func New(d Deps) *gin.Engine {
 			templates.POST("", tmplH.Create)
 			templates.PUT("/:id", tmplH.Update)
 			templates.DELETE("/:id", tmplH.Delete)
+		}
+
+		// ── 5.15.2 标签 ───────────────────────────────────────────────
+		tags := api.Group("/tags")
+		{
+			tags.GET("", tagH.List)
+			tags.POST("", tagH.Create)
+			tags.PUT("/:id", tagH.Update)
+			tags.DELETE("/:id", tagH.Delete)
+		}
+
+		// ── 6.2 笔记 ──────────────────────────────────────────────────
+		//
+		// **静态路由必须排在 :uid 之前**：gin 的路由树不允许在通配子节点之后再插
+		// 静态子节点（会 panic "conflicts with existing wildcard"）。
+		// M2.0/M2.1 的 /api/folders/tree + /api/folders/:id/path 已是同样混排且
+		// 实测正常，故这里照搬"静态优先"的顺序。
+		notes := api.Group("/notes")
+		{
+			notes.GET("/trash", noteH.ListTrash)
+			notes.DELETE("/trash", noteH.EmptyTrash)
+			notes.POST("/batch", noteH.Batch)
+			notes.POST("/merge", noteH.Merge)
+
+			notes.GET("", noteH.List)
+			notes.POST("", noteH.Create)
+			notes.GET("/:uid", noteH.Get)
+			notes.PUT("/:uid", noteH.Update)
+			notes.PUT("/:uid/trash", noteH.Trash)
+			notes.PUT("/:uid/restore", noteH.Restore)
+			notes.DELETE("/:uid/permanent", noteH.DeletePermanent)
+			notes.POST("/:uid/duplicate", noteH.Duplicate)
+			notes.PUT("/:uid/pin", noteH.Pin)
+			notes.PUT("/:uid/favorite", noteH.Favorite)
+			notes.PUT("/:uid/archive", noteH.Archive)
+			notes.PUT("/:uid/tags", noteH.SetTags)
+			notes.PUT("/:uid/move", noteH.Move)
+
+			// ── 5.9 版本历史 ──────────────────────────────────────────
+			notes.GET("/:uid/versions", verH.List)
+			notes.GET("/:uid/versions/:vid", verH.Get)
+			notes.GET("/:uid/versions/:vid/diff", verH.Diff)
+			notes.POST("/:uid/restore/:vid", verH.Restore)
 		}
 	}
 

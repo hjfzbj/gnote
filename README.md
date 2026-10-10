@@ -18,7 +18,8 @@
 
 > **依赖提示**：本批新增 gin / jwt / crypto / time 四个直接依赖，`go.sum` 校验和需由本地执行一次 `go mod tidy` 生成（沙箱无 Go 工具链）。
 
-**验证步骤**：见 **`docs/M1.0_M1.1_验证步骤.md`**、**`docs/M1.2_验证步骤.md`**、**`docs/M1.3_验证步骤.md`**、**`docs/M2.0_M2.1_验证步骤.md`**（均为 Windows PowerShell + Linux bash 双平台教程，判据相同；验证程序在 `scripts/verify/`，一条 `go run` 即可；基准入口 `node scripts/bench/run.mjs`。运行时数据落在 `<项目根>/tmp/`，已被 `.gitignore` 忽略）。
+**验证步骤**：见 **`docs/M1.0_M1.1_验证步骤.md`**、**`docs/M1.2_验证步骤.md`**、**`docs/M1.3_验证步骤.md`**、**`docs/M2.0_M2.1_验证步骤.md
+docs/M2.2_M2.3_M2.7_验证步骤.md`**（均为 Windows PowerShell + Linux bash 双平台教程，判据相同；验证程序在 `scripts/verify/`，一条 `go run` 即可；基准入口 `node scripts/bench/run.mjs`。运行时数据落在 `<项目根>/tmp/`，已被 `.gitignore` 忽略）。
 
 ## 一、三条置顶提示（11.2.3，按此顺序）
 
