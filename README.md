@@ -2,7 +2,7 @@
 
 自托管的个人笔记软件：单文件原生二进制，前端产物在构建期嵌入（11.1），数据全部落在一个 SQLite 库里。
 
-当前处于 **M1 数据层**阶段（15.4）：M0 技术验证已准出（2.5 的 15 项赌注，唯一遗留项是"目标机 HTTPS 下载"，须在**实际部署机器**上完成，开发机不算）；**M1.0 迁移框架（8.4）、M1.1 建库与连接池（7.1–7.4、8.1–8.3）、M1.2 全文检索（5.4.4 查询端 + 5.4.5 索引开关）均已完成**；M1.3 基准脚本（9.6）未开工。
+当前处于 **M1 数据层**阶段（15.4）：M0 技术验证已准出（2.5 的 15 项赌注，唯一遗留项是"目标机 HTTPS 下载"，须在**实际部署机器**上完成，开发机不算）；**M1.0 迁移框架（8.4）、M1.1 建库与连接池（7.1–7.4、8.1–8.3）、M1.2 全文检索（5.4.4 查询端 + 5.4.5 索引开关）、M1.3 基准脚本（9.6）均已完成**。
 
 **M1.0 / M1.1 已落地的内容**（口径见方案书第 7、8 章）：16 张表 + `notes_fts` 与三个带 `fts_enabled` 开关的触发器（`001_init.sql`）、22 个索引（`002_indexes.sql`）、19 项 preferences 默认值（`003_preferences.sql`）；主池 + 任务池双连接池、`BEGIN IMMEDIATE` 写事务封装（含 panic 与 COMMIT 失败回滚）、五项 PRAGMA 断言（`synchronous=FULL`，按 8.2 而非 8.1.1 示例的 NORMAL）、连接级 `cjk_bigram` 注册 + 双池启动自检、迁移前自动备份与 `quick_check`、`wal_checkpoint(TRUNCATE)` 空闲 30 min 折叠 WAL。
 
@@ -12,7 +12,9 @@
 
 > `scripts/spikes/spikeutil/matchexpr.go` 里仍有一份 **M0 烟囱的旧实现**，其第 7 条是修正前的写法。这是刻意的（烟囱须能原样重跑，见 15.3 / 2.4），文件头已标注作废，**严禁复制到生产代码**。
 
-**验证步骤**：见 **`docs/M1.0_M1.1_验证步骤.md`** 与 **`docs/M1.2_验证步骤.md`**（均为 Windows PowerShell + Linux bash 双平台教程，判据相同；验证程序在 `scripts/verify/`，一条 `go run` 即可，运行时数据落在 `<项目根>/tmp/`，已被 `.gitignore` 忽略）。
+**M1.3 已落地的内容**：`scripts/bench/`（9.6 基准脚本入库）。入口是 `node scripts/bench/run.mjs`，跑 Go 侧实测程序 `scripts/bench/db` 并汇总成 JSON 报告（`tmp/bench/report.json`，`tmp/` 已被 `.gitignore` 忽略）。9.6 阈值表 11 行拆为 12 项，**每项只有 pass / fail / skipped 三态**：DB 层可测的 7 项实测判定；依赖后续阶段能力的 5 项（冷启动的倒排表、保存的提及扫描、前端首屏 LCP、目标机 HTTPS、离线保存可靠性）**一律标 skipped 并写明归属阶段**，不存在"测不了就算通过"的分支。加 `--strict` 可让 skipped 也判失败（M4.1 全量基准用）。
+
+**验证步骤**：见 **`docs/M1.0_M1.1_验证步骤.md`**、**`docs/M1.2_验证步骤.md`**、**`docs/M1.3_验证步骤.md`**（均为 Windows PowerShell + Linux bash 双平台教程，判据相同；验证程序在 `scripts/verify/`，一条 `go run` 即可；基准入口 `node scripts/bench/run.mjs`。运行时数据落在 `<项目根>/tmp/`，已被 `.gitignore` 忽略）。
 
 ## 一、三条置顶提示（11.2.3，按此顺序）
 
