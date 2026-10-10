@@ -112,6 +112,12 @@ func run() error {
 		return fmt.Errorf("创建收件箱系统文件夹失败: %w", err)
 	}
 
+	// 5.5.2：内存倒排表在**启动时一次性全量加载**（1 万篇约 1.5 万个 key，< 5 MB）。
+	// 之后由单篇保存路径增量维护；导入完成后必须再调一次 RebuildMentionIndex（5.5.3）。
+	if err := services.RebuildMentionIndex(ctx, store.DB); err != nil {
+		return fmt.Errorf("构建提及倒排表失败: %w", err)
+	}
+
 	// 11.4.2：ADMIN_INITIAL_PASSWORD 非空且库中无 password_hash → 直接用它初始化，
 	// 跳过 /setup（供自动化部署与 CI）。
 	if cfg.AdminInitialPassword != "" {

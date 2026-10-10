@@ -57,6 +57,8 @@ func New(d Deps) *gin.Engine {
 	noteH := handlers.NewNoteHandler(d.DB)
 	tagH := handlers.NewTagHandler(d.DB)
 	verH := handlers.NewVersionHandler(d.DB)
+	searchH := handlers.NewSearchHandler(d.DB)
+	linkH := handlers.NewLinkHandler(d.DB)
 
 	// tokenVersion 供鉴权中间件比对（5.1）：tv 与库中不一致 → 401 TOKEN_VERSION_MISMATCH。
 	// 每次请求读一次 users 单行表：单用户系统下这是一次主键点查，成本可忽略，
@@ -152,12 +154,24 @@ func New(d Deps) *gin.Engine {
 			notes.PUT("/:uid/tags", noteH.SetTags)
 			notes.PUT("/:uid/move", noteH.Move)
 
+			// ── 5.5 / 5.6 链接与提及 ──────────────────────────────────
+			//
+			// 这三个是 :uid 之后的静态子路径，与 /:uid/versions 同构，
+			// gin 的路由树支持在参数段之后挂静态子节点（前者是**同层**才需静态优先）。
+			notes.GET("/:uid/backlinks", linkH.Backlinks)
+			notes.GET("/:uid/outgoing-links", linkH.OutgoingLinks)
+			notes.GET("/:uid/mentions", linkH.Mentions)
+
 			// ── 5.9 版本历史 ──────────────────────────────────────────
 			notes.GET("/:uid/versions", verH.List)
 			notes.GET("/:uid/versions/:vid", verH.Get)
 			notes.GET("/:uid/versions/:vid/diff", verH.Diff)
 			notes.POST("/:uid/restore/:vid", verH.Restore)
 		}
+
+		// ── 6.4 搜索与图谱 ────────────────────────────────────────
+		api.GET("/search", searchH.Search)
+		api.GET("/graph", linkH.Graph)
 	}
 
 	// ── 11.1 SPA 回退 ─────────────────────────────────────────────────

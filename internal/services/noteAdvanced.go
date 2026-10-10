@@ -211,7 +211,7 @@ type MergeConflict struct {
 // **不改其他笔记的正文** —— 指向 source 的链接按悬空处理，不自动重定向。
 func MergeNotes(ctx context.Context, d *sql.DB, in MergeInput, now string) (*Note, *MergeConflict, error) {
 	var conflict *MergeConflict
-	var targetID int64
+	var targetID, sourceID int64
 	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
 		type row struct {
 			ID       int64
@@ -282,16 +282,52 @@ func MergeNotes(ctx context.Context, d *sql.DB, in MergeInput, now string) (*Not
 			string(newMeta), now, src.ID); err != nil {
 			return err
 		}
+		// 步骤⑥：重建两篇的 note_links / note_mentions（5.2）。
+		//
+		// tasks 的重建属 **M2.6**（tasks 表与任务解析尚未落地），本批不处理；
+		// FTS 由触发器自动同步，无需手工。这里一并完成可做的一半，
+		// 不留"看起来做完了"的空注释。
+		if err := RebuildLinks(ctx, conn, tgt.ID, merged, now); err != nil {
+			return err
+		}
+		hitsT, truncT := scanMentions(merged, tgt.ID)
+		if err := WriteMentions(ctx, conn, tgt.ID, hitsT, now); err != nil {
+			return err
+		}
+		// 【审查修正 M2.4-F3】合并后正文超 200 KB 同样要标记（5.5.2"不静默丢失"）。
+		if truncT {
+			nm, err := SetMentionTruncated(tgt.Metadata, true)
+			if err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(ctx,
+				`UPDATE notes SET metadata = ? WHERE id = ?`, nm, tgt.ID); err != nil {
+				return err
+			}
+		}
+		if err := RebuildLinks(ctx, conn, src.ID, src.Content, now); err != nil {
+			return err
+		}
+		hitsS, _ := scanMentions(src.Content, src.ID)
+		if err := WriteMentions(ctx, conn, src.ID, hitsS, now); err != nil {
+			return err
+		}
 		targetID = tgt.ID
+		sourceID = src.ID
 		return nil
 	})
 	if err != nil {
 		return nil, conflict, err
 	}
+	// source 已软删除 → 从倒排表摘掉；图谱缓存整体清空（5.5.4 的"合并"行）
+	DropMentionIndex(sourceID)
+	ClearGraphCache()
 	n, err := GetNoteByID(ctx, d, targetID)
 	if err != nil {
 		return nil, nil, err
 	}
+	// target 正文已变（拼接），倒排表的 key 未变但保持同步更新一次，成本可忽略
+	UpdateMentionIndex(targetID, n.UID, n.Title, aliasesFromMetadata(string(n.Metadata)))
 	return n, nil, nil
 }
 

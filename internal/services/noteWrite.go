@@ -160,7 +160,28 @@ func CreateNote(ctx context.Context, d *sql.DB, in CreateNoteInput, now string) 
 		}
 		content = tpl
 	}
+	// 【审查修正 M2.4-F3】扫描放在 INSERT **之前**：超 200 KB 时要在 metadata 上打
+	// mentionScanTruncated 标记（5.5.2"不静默丢失"），必须赶在写库前把 metadata 定下来。
+	// 扫描只读内存倒排表，不碰数据库，放在事务外没有额外代价。
+	preHits, preTruncated := scanMentions(content, 0)
+	metaJSON := "{}"
+	if preTruncated {
+		metaJSON, _ = SetMentionTruncated(metaJSON, true)
+	}
+
 	var newID int64
+	// 【审查修正 M2.4-F6】定向回填跑在事务内，而 UpdateMentionIndex 按 5.5.2 在
+	// **提交后**才更新内存倒排表。必须在事务内、回填之前把本笔记的标题临时登记
+	// 进倒排表，否则回填扫描时"新标题"还不是 key，历史笔记里的提及永远扫不出来。
+	// undo 的撤销条件放在外层：事务失败**以及 COMMIT 失败**都要撤销，
+	// 只靠闭包内的 err 判断会漏掉后者。
+	var undoStage func()
+	committed := false
+	defer func() {
+		if undoStage != nil && !committed {
+			undoStage()
+		}
+	}()
 	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
 		if uid == "" {
 			u, err := NewUID()
@@ -196,8 +217,8 @@ func CreateNote(ctx context.Context, d *sql.DB, in CreateNoteInput, now string) 
 		res, err := conn.ExecContext(ctx,
 			`INSERT INTO notes(uid, title, content, aliases, metadata, folder_id,
 			                   word_count, created_at, updated_at)
-			 VALUES(?, ?, ?, '', '{}', ?, ?, ?, ?)`,
-			uid, in.Title, content, in.FolderID, codePoints(content), now, now)
+			 VALUES(?, ?, ?, '', ?, ?, ?, ?, ?)`,
+			uid, in.Title, content, metaJSON, in.FolderID, codePoints(content), now, now)
 		if err != nil {
 			if strings.Contains(err.Error(), "UNIQUE") {
 				return apierr.New(apierr.UIDExists, "uid 已存在，请重新生成后重试")
@@ -205,11 +226,41 @@ func CreateNote(ctx context.Context, d *sql.DB, in CreateNoteInput, now string) 
 			return err
 		}
 		newID, err = res.LastInsertId()
-		return err
+		if err != nil {
+			return err
+		}
+		// 5.5.3 回填：本笔记创建后，此前指向它 uid / 标题的悬空链接接上关系。
+		// **都不改正文**，只补 target_note_id。
+		if err := BackfillByUID(ctx, conn, newID, uid); err != nil {
+			return err
+		}
+		if err := BackfillByTitle(ctx, conn, newID, in.Title); err != nil {
+			return err
+		}
+		// 5.5.1：链接与提及都在**保存事务内**同步完成
+		if err := RebuildLinks(ctx, conn, newID, content, now); err != nil {
+			return err
+		}
+		if err := WriteMentions(ctx, conn, newID, preHits, now); err != nil {
+			return err
+		}
+		// 5.5.2 定向回填：本笔记的标题是新出现的 key，历史笔记中可能已提到它。
+		// 不做这件事，"新建笔记后历史提及不出现"就成了永久缺口。
+		//
+		// 回填内部的 scanMentions 走内存倒排表，因此必须先把新 key 登记进去
+		// （见上方 F6 说明）；此时 newID 已由 INSERT 得到，登记时机正确。
+		undoStage = StageMentionKeys(newID, uid, in.Title, "")
+		return BackfillMentionsForKeys(ctx, conn, newID,
+			changedMentionKeys("", "", in.Title, ""), now)
 	})
 	if err != nil {
 		return nil, err
 	}
+	committed = true
+	// 提交后再正式更新内存倒排表（5.5.2："同事务提交后更新内存"）。
+	// 与上面的 StageMentionKeys 幂等：先按 mentionKeys[newID] 摘掉旧值再登记。
+	UpdateMentionIndex(newID, uid, in.Title, "")
+	ClearGraphCache()
 	return GetNoteByID(ctx, d, newID)
 }
 
@@ -227,6 +278,15 @@ type UpdateNoteInput struct {
 func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, now string) (*Note, *ConflictPayload, error) {
 	var conflict *ConflictPayload
 	var id int64
+	// 同 CreateNote 的 F6：定向回填在事务内跑，新 key 需先临时登记；
+	// 未提交（含 COMMIT 失败）时靠 undo 撤销。
+	var undoStage func()
+	committed := false
+	defer func() {
+		if undoStage != nil && !committed {
+			undoStage()
+		}
+	}()
 	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
 		var curTitle, curContent, curMeta string
 		var curVersion int
@@ -256,6 +316,13 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 		if len(in.Metadata) > 0 {
 			meta = string(in.Metadata)
 		}
+		// 5.5.2 提及扫描放在 UPDATE **之前**：扫描超 200 KB 时要在 metadata 上打
+		// mentionScanTruncated 标记，必须赶在写库前把 meta 定下来。
+		// 扫描只读内存倒排表，不碰数据库，放在事务内没有持锁代价。
+		hits, truncated := scanMentions(in.Content, id)
+		if meta, err = SetMentionTruncated(meta, truncated); err != nil {
+			return err
+		}
 		// 5.2：乐观锁是**单条原子 UPDATE ... WHERE uid=? AND version=?**，
 		// `RowsAffected()==0` → 409。写成"先 SELECT 判断再无条件 UPDATE"会留下
 		// 检查与写入之间的窗口；虽然本方案的单写连接池（8.1）已让该窗口闭合，
@@ -278,15 +345,40 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 				Title: curTitle, Content: curContent}
 			return apierr.New(apierr.VersionConflict, "笔记已在其他设备被修改")
 		}
+		// 5.5.1：链接与提及与正文在同一事务内同步重建
+		if err := RebuildLinks(ctx, conn, id, in.Content, now); err != nil {
+			return err
+		}
+		if err := WriteMentions(ctx, conn, id, hits, now); err != nil {
+			return err
+		}
+		// 5.5.2 定向回填：本笔记**新出现或内容变了**的 key（5.5.2 末段判定口径），
+		// 历史笔记中可能已提到它。未变化与已删除的 key 不处理。
+		//
+		// 同 F6：回填内部的 scanMentions 走内存倒排表，新 key 必须先登记进去，
+		// 否则改名 / 新增别名后历史提及永远补不上。
+		if keys := changedMentionKeys(curTitle, aliasesFromMetadata(curMeta),
+			in.Title, aliasesFromMetadata(meta)); len(keys) > 0 {
+			undoStage = StageMentionKeys(id, uid, in.Title, aliasesFromMetadata(meta))
+			if err := BackfillMentionsForKeys(ctx, conn, id, keys, now); err != nil {
+				return err
+			}
+		}
 		return pruneVersions(ctx, conn, id, now)
 	})
 	if err != nil {
 		return nil, conflict, err
 	}
+	committed = true
 	n, err := GetNoteByID(ctx, d, id)
 	if err != nil {
 		return nil, nil, err
 	}
+	// 提交后：更新倒排表（旧 key 摘掉、新 key 登记）+ 清空图谱缓存（5.5.4）。
+	// 别名取**写库后**的 metadata：客户端未传Metadata时 meta 沿用旧值，
+	// 直接读回可保证与库中一致。
+	UpdateMentionIndex(id, n.UID, n.Title, aliasesFromMetadata(string(n.Metadata)))
+	ClearGraphCache()
 	return n, nil, nil
 }
 
@@ -294,7 +386,15 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 
 // TrashNote 软删除。附件**不受影响**（保留关联，恢复后立即可用）。
 func TrashNote(ctx context.Context, d *sql.DB, uid, now string) error {
-	return db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+	var id int64
+	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+		if err := conn.QueryRowContext(ctx,
+			`SELECT id FROM notes WHERE uid = ?`, uid).Scan(&id); err != nil {
+			if err == sql.ErrNoRows {
+				return apierr.New(apierr.NotFound, "笔记不存在")
+			}
+			return err
+		}
 		res, err := conn.ExecContext(ctx,
 			`UPDATE notes SET deleted_at = ? WHERE uid = ? AND deleted_at IS NULL`, now, uid)
 		if err != nil {
@@ -309,11 +409,19 @@ func TrashNote(ctx context.Context, d *sql.DB, uid, now string) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	// 软删除 → 摘掉倒排表 key（倒排表只收录 deleted_at IS NULL 的笔记）
+	// + 清空图谱缓存（5.5.4 表格：软删除**必须清空**）
+	DropMentionIndex(id)
+	ClearGraphCache()
+	return nil
 }
 
 // RestoreNote 从回收站恢复。
 func RestoreNote(ctx context.Context, d *sql.DB, uid string) error {
-	return db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx,
 			`UPDATE notes SET deleted_at = NULL WHERE uid = ? AND deleted_at IS NOT NULL`, uid)
 		if err != nil {
@@ -328,12 +436,25 @@ func RestoreNote(ctx context.Context, d *sql.DB, uid string) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	// 恢复 → 重新登记倒排表 key + 清空图谱缓存（5.5.4 表格：恢复**必须清空**）
+	var id int64
+	var title, aliases string
+	if e := d.QueryRowContext(ctx,
+		`SELECT id, title, aliases FROM notes WHERE uid = ?`, uid).
+		Scan(&id, &title, &aliases); e == nil {
+		UpdateMentionIndex(id, uid, title, aliases)
+	}
+	ClearGraphCache()
+	return nil
 }
 
 // DeletePermanent 彻底删除，并把该笔记的附件标记待清理（5.2.2）。
 func DeletePermanent(ctx context.Context, d *sql.DB, uid, now string) error {
-	return db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
-		var id int64
+	var id int64
+	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
 		if err := conn.QueryRowContext(ctx,
 			`SELECT id FROM notes WHERE uid = ?`, uid).Scan(&id); err != nil {
 			if err == sql.ErrNoRows {
@@ -347,6 +468,12 @@ func DeletePermanent(ctx context.Context, d *sql.DB, uid, now string) error {
 		_, err := conn.ExecContext(ctx, `DELETE FROM notes WHERE id = ?`, id)
 		return err
 	})
+	if err != nil {
+		return err
+	}
+	DropMentionIndex(id)
+	ClearGraphCache()
+	return nil
 }
 
 // markOrphaned 把一批笔记的附件标记为待清理。

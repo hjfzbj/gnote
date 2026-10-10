@@ -44,6 +44,18 @@ ORDER BY score, n.id
 LIMIT ?`
 
 // listSQL 与 listCursorSQL 是 5.2.1 的列表面两套写法（SELECT 列表完全相同）。
+// searchNarrowSQLFmt 是 5.4.3 的搜索查询 + **5.4.3.1 的收窄条件**（%s 处填收窄子句）。
+//
+// 5.4.3.1 第 2 条要求：用 1 万篇语料分别测"无过滤 / 大文件夹过滤（命中 ≥ 全库 50%）/
+// 小标签过滤（命中 ≤ 10 篇）"三种场景的 P95，**必须实测并留档**。
+const searchNarrowSQLFmt = `SELECT n.uid,
+       snippet(notes_fts, 1, '<mark>', '</mark>', '…', 64) AS excerpt,
+       bm25(notes_fts, 10.0, 1.0, 5.0)                    AS score
+FROM notes_fts JOIN notes n ON n.id = notes_fts.rowid
+WHERE notes_fts MATCH ? AND n.deleted_at IS NULL %s
+ORDER BY score, n.id
+LIMIT ?`
+
 const listSQL = `SELECT id, uid, title,
        substr(content, 1, 200)  AS excerpt,
        is_pinned, is_favorite, is_archived,
@@ -303,20 +315,26 @@ func run() error {
 	}
 	t1 := time.Now()
 	st, err = db.OpenWithMigrations(ctx, *dataDir)
-	coldStartMs := float64(time.Since(t1)) / float64(time.Millisecond)
 	if err != nil {
 		return err
 	}
+	// 【审查修正 M2.4-F4】M2.4 已落地内存倒排表（mentionService），
+	// 9.6 该项写的是"冷启动（**含内存倒排表加载**）< 3 s"，
+	// 因此这里必须补上 RebuildMentionIndex 才算测到整项 —— 本项由 skipped 转为实测。
+	if err := services.RebuildMentionIndex(ctx, st.DB); err != nil {
+		return err
+	}
+	coldStartMs := float64(time.Since(t1)) / float64(time.Millisecond)
 	defer func() { _ = st.Close() }()
 	items = append(items, item{
 		ID:        "cold_start",
 		Title:     "冷启动（含内存倒排表加载）< 3 s",
 		Section:   "9.6",
 		Threshold: "< 3000 ms",
-		Status:    "skipped",
-		Reason:    "「含内存倒排表加载」依赖 mentionService 的倒排表，属 M2.4，当前不存在；DB 层部分已实测（见 observed），但不足以判定整项",
-		Stage:     "M2.4 落地倒排表后补测",
-		Observed:  &observed{Value: coldStartMs, Unit: "ms", Scope: "OpenWithMigrations（迁移 + 8.3 启动自检 + 分词器注册），不含倒排表"},
+		Value:     ptr(coldStartMs),
+		Unit:      "ms",
+		Status:    statusOf(coldStartMs < 3000),
+		Detail:    fmt.Sprintf("OpenWithMigrations（迁移 + 8.3 启动自检 + 分词器注册）+ RebuildMentionIndex；%d 篇", *docs),
 	})
 
 	// ---------- 20 组查询 P95 ----------
@@ -386,6 +404,79 @@ func run() error {
 		Status:    statusOf(rate >= 90),
 		Detail:    fmt.Sprintf("%d / %d 组目标文档进前 20（生产 BuildMatchExpr）", hit, len(benchutil.RecallCases)),
 	})
+
+	// ---------- 5.4.3.1 第 2 条：收窄场景的查询 P95（必须实测并留档） ----------
+	//
+	// 三种场景：无过滤（上面的 query_p95 已覆盖）、大文件夹（命中 ≥ 全库 50%）、
+	// 小标签（命中 ≤ 10 篇）。任一超过 150 ms，按 5.4.3.1 本能力需**回退为仅在
+	// scope=title 下可用**，故必须实测而不是假设。
+	bigFolderID, smallTagID, hitBig, hitSmall, err := setupNarrowing(ctx, st, *docs)
+	if err != nil {
+		return err
+	}
+	type narrowScenario struct {
+		id    string
+		title string
+		where string
+		arg   int64
+		hit   int
+	}
+	scenarios := []narrowScenario{
+		{
+			id:    "search_p95_folder",
+			title: "大文件夹收窄（命中 ≥ 全库 50%）查询 P95 < 150 ms",
+			where: `AND n.folder_id = ?`,
+			arg:   bigFolderID,
+			hit:   hitBig,
+		},
+		{
+			id:    "search_p95_tag",
+			title: "小标签收窄（命中 ≤ 10 篇）查询 P95 < 150 ms",
+			where: `AND EXISTS (SELECT 1 FROM note_tags WHERE note_id = n.id AND tag_id = ?)`,
+			arg:   smallTagID,
+			hit:   hitSmall,
+		},
+	}
+	for _, sc := range scenarios {
+		sql := fmt.Sprintf(searchNarrowSQLFmt, sc.where)
+		var samples []time.Duration
+		for _, term := range benchutil.QueryTerms {
+			expr := services.BuildMatchExpr(term)
+			if expr == "" {
+				continue
+			}
+			t2 := time.Now()
+			rows, qerr := st.DB.QueryContext(ctx, sql, expr, sc.arg, 50)
+			if qerr != nil {
+				return fmt.Errorf("收窄查询 %q 失败: %w", term, qerr)
+			}
+			for rows.Next() {
+				var uid, sn string
+				var score float64
+				if err := rows.Scan(&uid, &sn, &score); err != nil {
+					_ = rows.Close()
+					return err
+				}
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			_ = rows.Close()
+			samples = append(samples, time.Since(t2))
+		}
+		p95 := benchutil.P95(samples)
+		items = append(items, item{
+			ID:        sc.id,
+			Title:     sc.title,
+			Section:   "9.6（5.4.3.1 第 2 条）",
+			Threshold: "< 150 ms（超标本能力按 5.4.3.1 回退为仅 scope=title 可用）",
+			Value:     ptr(p95),
+			Unit:      "ms",
+			Status:    statusOf(p95 < 150),
+			Detail:    fmt.Sprintf("%d 组查询；收窄后候选 %d 篇 / 全库 %d 篇", len(samples), sc.hit, *docs),
+		})
+	}
 
 	// ---------- 1 万行列表面查询 P95 ----------
 	var notes int
@@ -777,4 +868,64 @@ func maxInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// setupNarrowing 构造 5.4.3.1 第 2 条要求的两种收窄场景，返回 (大文件夹 id, 小标签 id,
+// 文件夹命中篇数, 标签命中篇数, error)。
+//
+// 大文件夹：把 **≥ 全库 50%** 的笔记归入同一个文件夹（选择性低，候选集大，
+//
+//	要扫大量被过滤掉的行才能凑够 50 条 —— 这正是 5.4.3.1 担心的放大效应）。
+//
+// 小标签：只给 **≤ 10 篇**打同一个标签（选择性高，可能扫完整个候选集才确认结果不足）。
+func setupNarrowing(ctx context.Context, st *db.Store, docs int) (int64, int64, int, int, error) {
+	var folderID int64
+	err := st.DB.QueryRowContext(ctx, `SELECT id FROM folders ORDER BY id LIMIT 1`).Scan(&folderID)
+	if err != nil {
+		if err != sql.ErrNoRows {
+			return 0, 0, 0, 0, err
+		}
+		res, err := st.DB.ExecContext(ctx,
+			`INSERT INTO folders(name, parent_id, sort_order, is_system, created_at)
+			 VALUES('bench-big', NULL, 0, 0, '2026-01-01T00:00:00Z')`)
+		if err != nil {
+			return 0, 0, 0, 0, err
+		}
+		folderID, err = res.LastInsertId()
+		if err != nil {
+			return 0, 0, 0, 0, err
+		}
+	}
+	half := docs/2 + 1
+	if _, err := st.DB.ExecContext(ctx,
+		`UPDATE notes SET folder_id = ?
+		  WHERE id IN (SELECT id FROM notes ORDER BY id LIMIT ?)`, folderID, half); err != nil {
+		return 0, 0, 0, 0, err
+	}
+	var hitBig int
+	if err := st.DB.QueryRowContext(ctx,
+		`SELECT count(*) FROM notes WHERE folder_id = ?`, folderID).Scan(&hitBig); err != nil {
+		return 0, 0, 0, 0, err
+	}
+
+	res, err := st.DB.ExecContext(ctx,
+		`INSERT INTO tags(name, color, created_at) VALUES('bench-small', '#888888', '2026-01-01T00:00:00Z')`)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	tagID, err := res.LastInsertId()
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	if _, err := st.DB.ExecContext(ctx,
+		`INSERT OR IGNORE INTO note_tags(note_id, tag_id)
+		 SELECT id, ? FROM notes ORDER BY id LIMIT 8`, tagID); err != nil {
+		return 0, 0, 0, 0, err
+	}
+	var hitSmall int
+	if err := st.DB.QueryRowContext(ctx,
+		`SELECT count(*) FROM note_tags WHERE tag_id = ?`, tagID).Scan(&hitSmall); err != nil {
+		return 0, 0, 0, 0, err
+	}
+	return folderID, tagID, hitBig, hitSmall, nil
 }
