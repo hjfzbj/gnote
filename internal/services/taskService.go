@@ -333,6 +333,28 @@ func ParseGroupBy(raw string) (string, *apierr.Error) {
 	return "", apierr.New(apierr.InvalidArgument, "groupBy 只能是 tag 或 meta:<属性名>")
 }
 
+// ResolveGroupBy 归一化看板的 groupBy（6.5 的【审查修正 M2.6-R4】）。
+//
+// 缺省（空串）时**回落到库内 preferences.kanban_group_by**，而不是硬编码 "tag"：
+// 5.7 表格把"分组依据存储"定为服务端 `preferences.kanban_group_by`，理由是"跨设备
+// 偏好走服务端"。若服务端从不读它，这一项在服务端就没有任何消费方 —— 用户改了
+// 分组依据，不传 groupBy 的调用方仍然拿到 tag 分组，跨设备同步形同虚设。
+//
+// 回落顺序：显式参数 → 库内偏好 → "tag"。库内偏好若因任何原因不合法（写入侧已校验，
+// 理论上不会发生），**退回 "tag" 而不是 400** —— 一个配置值不该让整个看板端点不可用，
+// 这与 5.8.1"时区配错可降级、不让保存失败"是同一条原则。
+func ResolveGroupBy(ctx context.Context, d *sql.DB, raw string) (string, *apierr.Error) {
+	if raw != "" {
+		return ParseGroupBy(raw)
+	}
+	if v := prefString(ctx, d, "kanban_group_by", "tag"); v != "" {
+		if g, ae := ParseGroupBy(v); ae == nil {
+			return g, nil
+		}
+	}
+	return ParseGroupBy("")
+}
+
 // ParseLimitGroups 校验 limitGroups（6.5：默认 50，上限 50）。
 func ParseLimitGroups(raw string) (int, *apierr.Error) {
 	if raw == "" {
@@ -410,18 +432,21 @@ func Kanban(ctx context.Context, d *sql.DB, p KanbanParams) (*KanbanResult, erro
 	}
 	_ = rows.Close()
 
-	// ── 步骤 1b：单独统计未分类（**无条件执行，不受 LIMIT 约束**）─────
-	// 步骤 1b 的结果只用于"未分类列恒加入"的语义说明（列本身恒渲染）。
-	// 仍要执行：它是 5.7.1 写死的步骤，且它的 WHERE 与步骤 1a 同源，
-	// 一旦拼错会以 500 暴露出来，比"算出来没人用"更好排查。
-	var untaggedCnt int64
-	if err := d.QueryRowContext(ctx, kanbanUntaggedSQL(byTag, prop, base),
-		baseArgs...).Scan(&untaggedCnt); err != nil {
-		return nil, err
-	}
-	if untaggedCnt < 0 {
-		untaggedCnt = 0
-	}
+	// ── 步骤 1b：已删除（【审查修正 M2.6-R5】）─────────────────────────
+	//
+	// 原步骤是"单独统计未分类（NULL 分组）的任务数，不受 LIMIT 约束"。它的结果
+	// **没有任何消费方**：步骤 1c 已定"未分类列恒加入"，其行数由步骤 2 的
+	// `IS NULL` 分支直接取回（步骤 2 不加 LIMIT），该计数既不影响 truncated /
+	// totalGroups / totalTasks / hiddenTasks，也不改变任何渲染结果。
+	//
+	// 保留它只会带来两个后果：
+	//   ① 每次看板请求多一次全量 COUNT（无谓 I/O，落在 9.2 的热路径上）；
+	//   ② 结果存进一个无人读取的变量，`untaggedCnt = 0` 会被 ineffassign
+	//      （.golangci.yml 已启用该 linter）判为**无效赋值**，`golangci-lint run`
+	//      出 issue，与 15.5 DoD「0 issues」直接冲突。
+	//
+	// 按"禁止死代码 + 禁止无谓 I/O"的行业通则删除该步骤与 `kanbanUntaggedSQL`；
+	// "未分类有多少条"这一语义由步骤 2 的结果集直接承载，不另设统计口径。
 
 	// ── totalGroups：非 NULL 分组的**真实**个数（不受 LIMIT 约束）──────
 	//
@@ -599,13 +624,12 @@ func kanbanGroupArgs(baseArgs []interface{}, limit int) []interface{} {
 	return append(append([]interface{}{}, baseArgs...), limit)
 }
 
-// kanbanUntaggedSQL 步骤 1b：单独统计未分类（NULL 分组）的任务数。
+// kanbanUntaggedSQL 原为步骤 1b（单独统计未分类的任务数）。
 //
-// 参数顺序 = base。
-func kanbanUntaggedSQL(byTag bool, prop, base string) string {
-	return `SELECT COUNT(*) FROM tasks t JOIN notes n ON n.id = t.note_id` + tagJoin(byTag) + `
-	         WHERE ` + base + ` AND ` + grpExpr(byTag, prop) + ` IS NULL`
-}
+// 【审查修正 M2.6-R5】已随步骤 1b 一并删除：该计数没有任何消费方（未分类列恒加入、
+// 其行数由步骤 2 的 `IS NULL` 分支直接取回），保留只会带来一次无谓的全量 COUNT 与
+// 一个无人读取的变量（后者会被 ineffassign 判为无效赋值，破坏 15.5 的 lint 门禁）。
+// 不要因为"方案书里曾经有过"就把它加回来 —— 方案书 5.7.1 已同步删除该步骤。
 
 // countGroups 统计非 NULL 分组的真实个数（**不受 LIMIT 约束**）。
 func countGroups(ctx context.Context, d *sql.DB, byTag bool, prop, base string, baseArgs []interface{}) (int, error) {

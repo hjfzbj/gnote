@@ -866,6 +866,48 @@ func partB(f *fixture) {
 	rBad3, _ := fget(f, "/api/tasks?status=maybe")
 	check(rBad3.Status == 400, "B11 status 非法 → 400",
 		fmt.Sprintf("status=%d", rBad3.Status))
+
+	// ── B12：groupBy 缺省时回落库内 preferences.kanban_group_by（M2.6-R4）──
+	//
+	// 判别力来自 B5 那批夹具：它们**没有标签**，按 tag 分组会全部落进"未分类"；
+	// 只有真的按 meta:pri 分组才会出现 key="high" / key="5"。因此这条断言若服务端
+	// 把缺省值硬编码成 tag，必然红。
+	if fmeta != 0 {
+		rGB, _ := fput(f, "/api/preferences", `{"kanban_group_by":"meta:pri"}`)
+		if rGB.Status != 200 {
+			check(false, "B12 前置：写入 kanban_group_by",
+				fmt.Sprintf("status=%d body=%s", rGB.Status, rGB.Body))
+		} else {
+			k, r := kanbanOf(f, fmt.Sprintf("&folderId=%d", fmeta))
+			if k == nil {
+				check(false, "B12 看板请求（不传 groupBy）",
+					fmt.Sprintf("status=%v body=%s", statusOf(r), bodyOf(r)))
+			} else {
+				hasHigh := false
+				for _, g := range k.Groups {
+					if g.Key != nil && *g.Key == "high" {
+						hasHigh = true
+					}
+				}
+				check(hasHigh, "B12 groupBy 缺省 → 回落库内 preferences.kanban_group_by",
+					fmt.Sprintf("groups=%v", keyList(k.Groups)))
+			}
+		}
+		// 还原，避免影响后续组
+		_, _ = fput(f, "/api/preferences", `{"kanban_group_by":"tag"}`)
+	}
+
+	// ── B13：view 取值白名单（M2.6-R7）──
+	//
+	// 原实现对任何非 "kanban" 的 view 静默按列表模式处理；拼写错误（view=kanba）
+	// 会返回列表结构的数据而响应体看不出异常，前端按看板渲染即错乱。
+	rView, _ := fget(f, "/api/tasks?view=kanba")
+	check(rView.Status == 400 && codeOf(rView.Body) == "INVALID_ARGUMENT",
+		"B13 view 取值非法 → 400 INVALID_ARGUMENT",
+		fmt.Sprintf("status=%d code=%s", rView.Status, codeOf(rView.Body)))
+	rView2, _ := fget(f, "/api/tasks?view=list")
+	check(rView2.Status == 200, "B13 view=list 走列表模式 → 200",
+		fmt.Sprintf("status=%d", rView2.Status))
 }
 
 func keyList(in []kanbanColumn) []string {
@@ -1287,6 +1329,13 @@ func partE(f *fixture) {
 	check(rTzBad.Status == 400, "E7 非法时区 → 400", fmt.Sprintf("status=%d", rTzBad.Status))
 	// 还原，避免影响后续
 	_, _ = fput(f, "/api/preferences", `{"timezone":"Asia/Shanghai"}`)
+
+	// E8：热图范围上界（M2.6-R6 / 9.3 禁止清单第 3 条）
+	// 与 GET /api/daily-notes 的 366 天同口径；没有上界时 from=0000-01-01 会把
+	// daily_stats 全表拉出来。
+	rWide, _ := fget(f, "/api/stats/heatmap?from=2019-01-01&to=2021-01-01")
+	check(rWide.Status == 400, "E8 热图范围超过 366 天 → 400",
+		fmt.Sprintf("status=%d", rWide.Status))
 }
 
 func approx(a, b float64) bool {
@@ -1445,7 +1494,7 @@ func partF(f *fixture) {
 		fmt.Sprintf("status=%d body=%s", r12.Status, r12.Body))
 	// 越界
 	r13, _ := fput(f, "/api/preferences", `{"history_max_versions":201}`)
-	check(r13.Status == 400, "F10 history_max_versions=201 → 400", fmt.Sprintf("status=%d", r13.Status))
+	check(r13.Status == 400, "F11 数值越界（history_max_versions=201）→ 400", fmt.Sprintf("status=%d", r13.Status))
 }
 
 // ── G 组：查询计划（5.7.1「M2 必须 EXPLAIN QUERY PLAN 验证」）──────────

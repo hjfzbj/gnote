@@ -21,5 +21,8 @@
       "@shared/*": ["../shared/*"]
     }
   },
-  "include": ["src/**/*.ts", "src/**/*.vue", "tests/**/*.ts", "vite.config.ts"]
+  // 【审查修正 M2.6-R8】把 ../shared/* 纳入 typecheck：shared/keys.ts 是 12 章定的
+  // preferences key 口径真源，原先它**不在任何自动化检查范围内**，于是与后端白名单
+  // 漂移了整整一套命名也没人发现。纳入后 npm run typecheck 会覆盖它。
+  "include": ["src/**/*.ts", "src/**/*.vue", "tests/**/*.ts", "vite.config.ts", "../shared/*.ts"]
 }

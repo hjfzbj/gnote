@@ -10,6 +10,7 @@ import (
 	"context"
 	"database/sql"
 	"regexp"
+	"time"
 
 	"notes/internal/apierr"
 	"notes/internal/db"
@@ -87,6 +88,15 @@ type TodayStats struct {
 // dateRe 是 daily_notes.date / daily_stats.date 的格式（YYYY-MM-DD）。
 var dateRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
 
+// maxDailyRangeDays 是"按日期范围查询"类端点的单次上界（9.3 禁止清单第 3 条
+// "禁止列表/搜索/任务端点无分页或无上限"）。
+//
+// 【审查修正 M2.6-R6】热图端点原本完全没有上界，`from=0000-01-01&to=9999-12-31`
+// 会一次性把 daily_stats 全表拉出来；而日历端点（ListDailyNotes）早有 366 天上限。
+// 两个端点共用同一个常量：日历与热图一次只查一个月，366 天（含闰年）是"整年视图"
+// 的合理上界，写成两处常量必然一处改一处忘。
+const maxDailyRangeDays = 366
+
 // Heatmap 按月聚合写作热图（5.8.4）。
 //
 // 数据源**固定为 daily_stats**（不是 notes）：按月范围查询，命中 daily_stats.date
@@ -98,6 +108,11 @@ func Heatmap(ctx context.Context, d *sql.DB, from, to string) ([]DailyStatItem, 
 	}
 	if from > to {
 		return nil, apierr.New(apierr.InvalidArgument, "from 不得晚于 to")
+	}
+	// 【审查修正 M2.6-R6】范围上界（9.3 第 3 条）。与 ListDailyNotes 的 366 天同口径。
+	if n := daysOfRange(from, to); n > maxDailyRangeDays {
+		return nil, apierr.New(apierr.InvalidArgument,
+			"单次查询范围不得超过 366 天")
 	}
 	rows, err := d.QueryContext(ctx,
 		`SELECT date, words_added, notes_touched, edits
@@ -151,9 +166,21 @@ func Today(ctx context.Context, d *sql.DB, now string) (*TodayStats, error) {
 // 只清 daily_touched_notes 则会让"当日首次"判定复活（隔天又 +1）。
 func PruneDailyStats(ctx context.Context, d *sql.DB, now string) (int64, error) {
 	days := prefInt(ctx, d, "daily_stats_retain_days", 365)
-	cutoff := parseTS(now).AddDate(0, 0, -days).Format("2006-01-02")
+	// 【审查修正 M2.6-R12】cutoff 必须按**用户时区**的"今天"回推，不能按 UTC。
+	//
+	// daily_stats.date 是用户时区的日期（7.3 / 5.8.1），而原实现直接对 UTC 时间戳
+	// 做 AddDate(-days) 再取日期 —— 它算的是"UTC 今天往前推"，与库里那些
+	// "东八区今天"写下的日期差着时区偏移，极端时区（UTC+14 / UTC-11）下会早清或
+	// 晚清一天。清理早一天就是**静默丢掉一天统计**（不可恢复），晚一天只是多留一天，
+	// 两者不对称，故必须与写入侧同口径：先取用户时区的今天，再回推天数。
+	today := todayDate(ctx, d, now)
+	base, err := time.Parse("2006-01-02", today)
+	if err != nil {
+		return 0, err
+	}
+	cutoff := base.AddDate(0, 0, -days).Format("2006-01-02")
 	var n int64
-	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+	err = db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
 		if _, err := conn.ExecContext(ctx,
 			`DELETE FROM daily_touched_notes WHERE date < ?`, cutoff); err != nil {
 			return err

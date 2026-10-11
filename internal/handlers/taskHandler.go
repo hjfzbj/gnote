@@ -24,9 +24,11 @@ func NewTaskHandler(d *sql.DB) *TaskHandler { return &TaskHandler{db: d} }
 // List 是 GET /api/tasks。
 //
 // 两种模式共用同一端点，以 `view` 区分（6.5）：
-//   - 缺省 / `view=` → 列表模式，游标分页，默认 200；
+//   - 缺省 / `view=` / `view=list` → 列表模式，游标分页，默认 200；
 //   - `view=kanban`  → 看板分组模式，**不使用游标分页**（分组是聚合结果，
 //     无单调游标），一次性返回。
+//
+// `view` 是**白名单参数**：其余取值一律 400（【审查修正 M2.6-R7】），不静默降级。
 func (h *TaskHandler) List(c *gin.Context) {
 	status, ae := services.ParseTaskStatus(c.Query("status"))
 	if ae != nil {
@@ -44,8 +46,22 @@ func (h *TaskHandler) List(c *gin.Context) {
 		return
 	}
 
-	if c.Query("view") == "kanban" {
-		groupBy, ae := services.ParseGroupBy(c.Query("groupBy"))
+	// 【审查修正 M2.6-R7】view 取值白名单："" / "list" → 列表模式，"kanban" → 看板
+	// 模式，其余一律 400。
+	//
+	// 原实现是 `if c.Query("view") == "kanban"` 否则走列表，于是 `view=kanba` 这类
+	// 拼写错误会**静默**返回列表结构的数据 —— 前端按看板渲染必然错乱，而响应体里
+	// 看不出任何异常。未知枚举值必须显式拒绝，这与 3.2 对 sort / filter 的处理一致，
+	// 也是 API 参数校验的行业通则（fail fast，而不是猜一个最接近的语义）。
+	view := c.Query("view")
+	if view != "" && view != "list" && view != "kanban" {
+		WriteError(c, apierr.New(apierr.InvalidArgument, "view 只能是 list 或 kanban"))
+		return
+	}
+
+	if view == "kanban" {
+		// 【审查修正 M2.6-R4】未传 groupBy 时回落库内 preferences.kanban_group_by。
+		groupBy, ae := services.ResolveGroupBy(c.Request.Context(), h.db, c.Query("groupBy"))
 		if ae != nil {
 			WriteError(c, ae)
 			return

@@ -143,8 +143,9 @@ func ListDailyNotes(ctx context.Context, d *sql.DB, from, to string) ([]DailyNot
 	if from > to {
 		return nil, apierr.New(apierr.InvalidArgument, "from 不得晚于 to")
 	}
-	// 上限 366 天：日历一次只查一个月，这里只是防御"传了 100 年"的误用。
-	if n := daysOfRange(from, to); n > 366 {
+	// 上限 366 天（maxDailyRangeDays，与热图端点共用，见 M2.6-R6）：
+	// 日历一次只查一个月，这里只是防御"传了 100 年"的误用。
+	if n := daysOfRange(from, to); n > maxDailyRangeDays {
 		return nil, apierr.New(apierr.InvalidArgument, "单次查询范围不得超过 366 天")
 	}
 	rows, err := d.QueryContext(ctx,
