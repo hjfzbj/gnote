@@ -320,13 +320,19 @@ func partA(c *http.Client, base string) string {
 	check(r.Status == 200, "A13b 登出不使 token 失效（老 Cookie 仍可用）",
 		fmt.Sprintf("status=%d —— 5.1 规定只有改密才让所有设备下线", r.Status))
 
-	// A14 CSRF：非 GET/HEAD 缺 X-Notes-Client → 401（5.1.1 第二道）
+	// A14 CSRF：非 GET/HEAD 缺 X-Notes-Client → 403（5.1.1 第二道）
+	//
+	// 【审查修正 M2.8-A21】原断言 401，随行为契约改为 403：方案书 5.1.1 正文写
+	// "缺失返回 401"，而 10 章验收 B① 写"→ 403"，按行业标准与验收条款取 403
+	// （理由见 internal/middleware/middleware.go 的 CSRF）。
+	// 这条断言是**唯一**受影响的历史用例：它是 m20（M2.0 批次）里对同一中间件的断言，
+	// 行为改了就必须同步改，否则回归必挂。
 	r2, err := do(c, http.MethodPost, base+"/api/auth/login", `{"password":"second-pass"}`, "", false)
 	if err != nil {
 		check(false, "A14 CSRF 头缺失", err.Error())
 	} else {
-		check(r2.Status == 401 && codeOf(r2.Body) == "UNAUTHENTICATED",
-			"A14 非 GET 缺 X-Notes-Client → 401",
+		check(r2.Status == 403 && codeOf(r2.Body) == "FORBIDDEN",
+			"A14 非 GET 缺 X-Notes-Client → 403 FORBIDDEN",
 			fmt.Sprintf("status=%d code=%s", r2.Status, codeOf(r2.Body)))
 	}
 

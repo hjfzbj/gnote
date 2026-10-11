@@ -18,13 +18,18 @@ const (
 	MimeNotAllowed       = "MIME_NOT_ALLOWED"
 	Unauthenticated      = "UNAUTHENTICATED"
 	TokenVersionMismatch = "TOKEN_VERSION_MISMATCH"
-	VersionConflict      = "VERSION_CONFLICT"
-	TaskLineMoved        = "TASK_LINE_MOVED"
-	RateLimited          = "RATE_LIMITED"
-	BackupInProgress     = "BACKUP_IN_PROGRESS"
-	DBBusy               = "DB_BUSY"
-	UIDExists            = "UID_EXISTS"
-	AlreadyExists        = "ALREADY_EXISTS"
+	// Forbidden 是【审查修正 M2.8-A21】补录的 403 码：CSRF 头缺失专用。
+	//
+	// 3.2 的 HTTP 状态码表里有「403 无权限」这一行，但 3.2 错误码表**没有**对应的
+	// code，导致实现只能借用 UNAUTHENTICATED（401）。见 middleware.CSRF 的说明。
+	Forbidden        = "FORBIDDEN"
+	VersionConflict  = "VERSION_CONFLICT"
+	TaskLineMoved    = "TASK_LINE_MOVED"
+	RateLimited      = "RATE_LIMITED"
+	BackupInProgress = "BACKUP_IN_PROGRESS"
+	DBBusy           = "DB_BUSY"
+	UIDExists        = "UID_EXISTS"
+	AlreadyExists    = "ALREADY_EXISTS"
 )
 
 // status 是错误码 → HTTP 状态码的**唯一**映射表。
@@ -34,6 +39,8 @@ func status(code string) int {
 		return http.StatusBadRequest
 	case Unauthenticated, TokenVersionMismatch:
 		return http.StatusUnauthorized
+	case Forbidden:
+		return http.StatusForbidden
 	case VersionConflict, TaskLineMoved, UIDExists, BackupInProgress, AlreadyExists:
 		return http.StatusConflict
 	case RateLimited:

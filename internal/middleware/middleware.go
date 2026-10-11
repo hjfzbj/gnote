@@ -82,7 +82,22 @@ func CSRF() gin.HandlerFunc {
 			return
 		}
 		if c.GetHeader(ClientHeader) == "" {
-			writeErr(c, apierr.New(apierr.Unauthenticated, "缺少 X-Notes-Client 头"))
+			// 【审查修正 M2.8-A21】这里必须是 **403 FORBIDDEN**，不是 401。
+			//
+			// 方案书 5.1.1 的正文写"缺失返回 401"，而 10 章验收 B① 写"→ 403"，
+			// 两者冲突。按行业标准取 403：
+			//
+			//   ① RFC 7235：401 表示"缺少/无效的身份凭证"且**必须**带
+			//      WWW-Authenticate；走到这里的请求 Cookie 是合法的、已通过 Auth，
+			//      它是"被拒绝"而不是"未认证"。
+			//   ② 主流实现的口径一致：Django 的 CsrfViewMiddleware、gorilla/csrf、
+			//      Go 生态的 csrf 中间件一律返回 403。
+			//   ③ 401 会造成**真实的可用性伤害**：前端按 4.x/5.17 的约定，401 意味着
+			//      "该去登录"（或被踢下线），于是把一个登录态完全正常的用户登出；
+			//      而重新登录也修不好这个问题，只会形成登录循环，并可能丢掉编辑器里
+			//      尚未保存的内容。403 才正确表达"这个请求被拒绝，别这么重试"。
+			//   ④ 同一条验收还要求"未登录读附件 → 401"，说明作者是刻意区分两者的。
+			writeErr(c, apierr.New(apierr.Forbidden, "缺少 X-Notes-Client 头"))
 			return
 		}
 		c.Next()

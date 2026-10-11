@@ -63,6 +63,7 @@ func New(d Deps) *gin.Engine {
 	dailyH := handlers.NewDailyNoteHandler(d.DB)
 	statH := handlers.NewStatsHandler(d.DB)
 	prefH := handlers.NewPrefHandler(d.DB)
+	attachH := handlers.NewAttachmentHandler(d.DB, d.Cfg.DataDir)
 
 	// tokenVersion 供鉴权中间件比对（5.1）：tv 与库中不一致 → 401 TOKEN_VERSION_MISMATCH。
 	// 每次请求读一次 users 单行表：单用户系统下这是一次主键点查，成本可忽略，
@@ -196,6 +197,22 @@ func New(d Deps) *gin.Engine {
 		{
 			stats.GET("/heatmap", statH.Heatmap)
 			stats.GET("/today", statH.Today)
+		}
+
+		// ── 5.10 附件与图床（6.5）─────────────────────────────────
+		//
+		// **静态段 /orphans 必须排在通配段 /:uid 之前**：gin 的路由树不允许在
+		// 通配子节点之后再插静态子节点（会 panic "conflicts with existing
+		// wildcard"）。与 /api/notes/trash 先于 /api/notes/:uid 同理。
+		atts := api.Group("/attachments")
+		{
+			atts.POST("", attachH.Upload)
+			atts.GET("/orphans", attachH.ListOrphans)
+			atts.DELETE("/orphans", attachH.PurgeOrphans)
+			atts.GET("", attachH.List)
+			atts.GET("/:uid/content", attachH.Content)
+			atts.DELETE("/:uid", attachH.Delete)
+			atts.POST("/:uid/restore", attachH.Restore)
 		}
 
 		// ── 5.16 偏好（6.5）───────────────────────────────────────

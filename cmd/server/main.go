@@ -21,6 +21,7 @@ import (
 
 	"notes/internal/config"
 	"notes/internal/db"
+	"notes/internal/jobs"
 	"notes/internal/routes"
 	"notes/internal/services"
 	"notes/web"
@@ -112,13 +113,50 @@ func run() error {
 		return fmt.Errorf("创建收件箱系统文件夹失败: %w", err)
 	}
 
-	// 5.8.2：按 daily_stats_retain_days 清理 daily_stats 与 daily_touched_notes。
-	// 清理失败只告警不退出（11.4.2：统计清理不该让服务起不来）。
-	if n, err := services.PruneDailyStats(ctx, store.DB, now); err != nil {
-		log.Printf("WARN: 清理每日统计失败: %v", err)
-	} else if n > 0 {
-		log.Printf("已清理 %d 条过期每日统计", n)
-	}
+	// ── 定时任务（internal/jobs：备份、清理、版本裁剪）───────────────────
+	//
+	// 【审查修正 M2.8-R1】5.10 要求孤儿清理"执行者固定为定时任务，每天 04:00
+	// （用户时区）一次"，原实现只在启动时跑一次 —— 长期不重启的服务永远不清理，
+	// 磁盘只增不减。这里按方案书目录树预留的 internal/jobs 落地调度宿主，
+	// 并把 5.8.2 的每日统计清理（方案书同为"启动时 + 每 24 h"）一并注册，
+	// 避免两个清理各起一个 ticker、让 04:00 与 03:00 的错峰无从落实。
+	//
+	// 后台清理走 **TaskDB**（8.1 把"清理"划入任务池），不与 HTTP 请求争主池连接。
+	// Start 同步跑一轮（等同 5.12 的"启动时补一次"），再起 30 min 判定循环。
+	sched := jobs.New(
+		func(c context.Context) *time.Location { return services.UserLocation(c, store.TaskDB) },
+		&jobs.DailyJob{
+			Name: "孤儿附件清理（5.10，04:00）",
+			Hour: 4,
+			Run: func(c context.Context) error {
+				res, err := services.PruneOrphanAttachments(c, store.TaskDB, services.NowISO())
+				if err != nil {
+					return err
+				}
+				if res.Deleted > 0 || res.Marked > 0 {
+					log.Printf("已清理 %d 个孤儿附件（释放 %d 字节），补记 %d 条漏标",
+						res.Deleted, res.Freed, res.Marked)
+				}
+				return nil
+			},
+		},
+		&jobs.DailyJob{
+			Name: "每日统计清理（5.8.2）",
+			Hour: 4,
+			Run: func(c context.Context) error {
+				n, err := services.PruneDailyStats(c, store.TaskDB, services.NowISO())
+				if err != nil {
+					return err
+				}
+				if n > 0 {
+					log.Printf("已清理 %d 条过期每日统计", n)
+				}
+				return nil
+			},
+		},
+	)
+	sched.Start(ctx)
+	defer sched.Stop()
 
 	// 5.5.2：内存倒排表在**启动时一次性全量加载**（1 万篇约 1.5 万个 key，< 5 MB）。
 	// 之后由单篇保存路径增量维护；导入完成后必须再调一次 RebuildMentionIndex（5.5.3）。

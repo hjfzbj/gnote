@@ -36,6 +36,15 @@ func userLocation(ctx context.Context, q queryRower) *time.Location {
 	return time.UTC
 }
 
+// UserLocation 是 userLocation 的导出包装，供 internal/jobs 等包按用户时区
+// 计算"今天是哪天、现在几点"（5.10 的 04:00 清理窗口、5.12 的 03:00 备份窗口）。
+//
+// 参数类型 queryRower 未导出，但调用方只需传入满足它的值（如 *sql.DB）即可，
+// 不必能写出这个类型名 —— 这与标准库里大量"接受未导出接口"的写法一致。
+func UserLocation(ctx context.Context, q queryRower) *time.Location {
+	return userLocation(ctx, q)
+}
+
 // dayWindow 返回 t 在 loc 下的日期串与"当天"的 [start, end) 两个 **UTC** 时间点。
 //
 // start / end 一律以 RFC3339 UTC 输出，可直接绑进 SQL 的范围比较

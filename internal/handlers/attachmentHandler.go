@@ -1,0 +1,245 @@
+package handlers
+
+import (
+	"database/sql"
+	"io"
+	"net/http"
+	"os"
+
+	"github.com/gin-gonic/gin"
+
+	"notes/internal/apierr"
+	"notes/internal/services"
+	"notes/internal/util"
+)
+
+// uploadSlots 是上传并发上限（5.10.3：默认 3，与前端队列一致）。
+//
+// 超过上限的第 4 个起**排队等待**（chan 阻塞），不返回 429：上传是用户显式
+// 发起的操作，排队比报错更符合预期。
+var uploadSlots = make(chan struct{}, 3)
+
+// AttachmentHandler 是 5.10 / 6.5 的附件端点。
+//
+// 它比其它 handler 多一个 dataDir：附件的物理文件落在 {DATA_DIR}/uploads 下，
+// 而 services 层不持有配置（配置只在 cmd/server 与 routes 里装配）。
+type AttachmentHandler struct {
+	db      *sql.DB
+	dataDir string
+}
+
+// NewAttachmentHandler 构造处理器。
+func NewAttachmentHandler(d *sql.DB, dataDir string) *AttachmentHandler {
+	return &AttachmentHandler{db: d, dataDir: dataDir}
+}
+
+// Upload 是 POST /api/attachments（multipart 流式落盘）。
+//
+// **`noteUid` 走 query 而不是 form 字段**：multipart 是单向流，`noteUid` 字段
+// 若排在文件段之后，流式读取时根本还没读到它 —— 用 query 可保证顺序无关。
+//
+// 一次请求只接受一个文件段：出现第二个时返回 400，而不是静默丢弃（静默丢弃
+// 会让前端以为两张图都传成功了，实际只落了一盘）。
+func (h *AttachmentHandler) Upload(c *gin.Context) {
+	noteUID := c.Query("noteUid")
+	if noteUID == "" {
+		WriteError(c, apierr.New(apierr.InvalidArgument, "缺少 noteUid"))
+		return
+	}
+	mr, err := c.Request.MultipartReader()
+	if err != nil {
+		WriteError(c, apierr.New(apierr.InvalidArgument, "请求必须是 multipart/form-data"))
+		return
+	}
+
+	uploadSlots <- struct{}{}
+	defer func() { <-uploadSlots }()
+
+	now := services.NowISO()
+	var (
+		out     *services.Attachment
+		gotFile bool
+	)
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			WriteError(c, apierr.New(apierr.InvalidArgument, "解析 multipart 失败"))
+			return
+		}
+		if part.FormName() != "file" {
+			// 非文件段（客户端若仍用 form 字段传 noteUid，这里兜底收集）。
+			if part.FormName() == "noteUid" && noteUID == "" {
+				b, _ := io.ReadAll(io.LimitReader(part, 128))
+				noteUID = string(b)
+			}
+			_ = part.Close()
+			continue
+		}
+		if gotFile {
+			_ = part.Close()
+			WriteError(c, apierr.New(apierr.InvalidArgument, "每次请求只能上传一个文件"))
+			return
+		}
+		gotFile = true
+		a, err := services.Upload(c.Request.Context(), h.db, services.UploadParams{
+			DataDir:  h.dataDir,
+			NoteUID:  noteUID,
+			Filename: part.FileName(),
+			Src:      part,
+			SizeHint: c.Request.ContentLength,
+			Now:      now,
+		})
+		_ = part.Close()
+		if err != nil {
+			WriteError(c, err)
+			return
+		}
+		out = a
+	}
+	if out == nil {
+		WriteError(c, apierr.New(apierr.InvalidArgument, "缺少文件字段 file"))
+		return
+	}
+	WriteCreated(c, out)
+}
+
+// List 是 GET /api/attachments（游标分页，6.5）。
+func (h *AttachmentHandler) List(c *gin.Context) {
+	limit, ae := services.ParseLimit(c.Query("limit"))
+	if ae != nil {
+		WriteError(c, ae)
+		return
+	}
+	p := services.ListAttachmentsParams{Cursor: c.Query("cursor"), Limit: limit, NoteUID: c.Query("noteUid")}
+	switch c.Query("orphaned") {
+	case "true":
+		t := true
+		p.Orphaned = &t
+	case "false":
+		f := false
+		p.Orphaned = &f
+	case "":
+		// 不传 = 全部
+	default:
+		WriteError(c, apierr.New(apierr.InvalidArgument, "orphaned 只能是 true 或 false"))
+		return
+	}
+	items, cursor, err := services.ListAttachments(c.Request.Context(), h.db, p)
+	if err != nil {
+		WriteError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, apierr.NewListBody(items, cursor))
+}
+
+// Content 是 GET /api/attachments/:uid/content（鉴权后返回，支持 Range / download）。
+//
+// 核心约束（第 10 章）：**不暴露静态目录**，所有附件经此端点鉴权后返回。
+// 该端点挂在 Auth 中间件之下，故未登录直接请求会得到 401。
+func (h *AttachmentHandler) Content(c *gin.Context) {
+	a, path, err := services.GetAttachmentFile(c.Request.Context(), h.db, c.Param("uid"))
+	if err != nil {
+		WriteError(c, err)
+		return
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		// 库里有行但磁盘文件没了：属数据不一致，如实报 404 而不是 500，
+		// 让前端能给出"附件已丢失"的明确提示。
+		WriteError(c, apierr.New(apierr.NotFound, "附件文件已丢失"))
+		return
+	}
+	defer func() { _ = f.Close() }()
+	st, err := f.Stat()
+	if err != nil {
+		WriteError(c, apierr.New(apierr.NotFound, "附件文件已丢失"))
+		return
+	}
+
+	// text/plain 强制 attachment（5.10.1）：内联渲染纯文本会被当作 HTML 的同源
+	// 上下文解析，是存储型 XSS 的温床。
+	kind := "inline"
+	if a.MimeType == "text/plain" || c.Query("download") == "1" {
+		kind = "attachment"
+	}
+	w := c.Writer
+	w.Header().Set("Content-Type", a.MimeType)
+	w.Header().Set("Content-Disposition", util.ContentDisposition(kind, a.Filename))
+	// 不让浏览器按内容再嗅探一次（否则 text/plain 可能被判定成 HTML）
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	// 附件按 uid 命名、内容不可变，可安全缓存；用 private 避免被共享缓存留存。
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	// ServeContent 负责 Range（206 + Content-Range）、If-Modified-Since 与 HEAD。
+	http.ServeContent(w, c.Request, a.Filename, st.ModTime(), f)
+}
+
+// Delete 是 DELETE /api/attachments/:uid → 标记待清理（不删物理文件）。
+//
+// 仍绑定笔记的附件**不禁止删除**（5.10：用户可能确实要回收空间），是否二次确认
+// 由前端判断（响应里的 noteUid 非 null 即"仍被引用"）。
+func (h *AttachmentHandler) Delete(c *gin.Context) {
+	if err := services.MarkOrphan(c.Request.Context(), h.db,
+		c.Param("uid"), services.NowISO()); err != nil {
+		WriteError(c, err)
+		return
+	}
+	WriteNoContent(c)
+}
+
+// Restore 是 POST /api/attachments/:uid/restore（5.2.2 一键恢复关联）。
+func (h *AttachmentHandler) Restore(c *gin.Context) {
+	var req struct {
+		NoteUID string `json:"noteUid"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		WriteError(c, apierr.New(apierr.InvalidArgument, "请求体格式错误"))
+		return
+	}
+	if req.NoteUID == "" {
+		WriteError(c, apierr.New(apierr.InvalidArgument, "缺少 noteUid"))
+		return
+	}
+	a, err := services.RestoreAttachment(c.Request.Context(), h.db, c.Param("uid"), req.NoteUID)
+	if err != nil {
+		WriteError(c, err)
+		return
+	}
+	WriteData(c, a)
+}
+
+// ListOrphans 是 GET /api/attachments/orphans（待清理队列，设置页可见）。
+//
+// 【审查修正 M2.8-R2】接受 `limit`（默认 50，≤ 200，与 3.3 一致）。
+// `items` 受它截断，`count` / `totalBytes` 始终是**全量**聚合。
+func (h *AttachmentHandler) ListOrphans(c *gin.Context) {
+	limit, ae := services.ParseLimit(c.Query("limit"))
+	if ae != nil {
+		WriteError(c, ae)
+		return
+	}
+	q, err := services.ListOrphans(c.Request.Context(), h.db, limit)
+	if err != nil {
+		WriteError(c, err)
+		return
+	}
+	WriteData(c, q)
+}
+
+// PurgeOrphans 是 DELETE /api/attachments/orphans（立即清理）。
+//
+// 返回的是**实际结果**而非固定值：deleted / freedBytes 来自真实的删除动作，
+// 便于前端显示"已释放 X MB"。
+func (h *AttachmentHandler) PurgeOrphans(c *gin.Context) {
+	res, err := services.PurgeOrphans(c.Request.Context(), h.db)
+	if err != nil {
+		WriteError(c, err)
+		return
+	}
+	WriteData(c, map[string]interface{}{
+		"deleted":    res.Deleted,
+		"freedBytes": res.Freed,
+	})
+}
