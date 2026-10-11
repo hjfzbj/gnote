@@ -34,6 +34,12 @@ type DailyJob struct {
 	Name string
 	// Hour 是用户时区的小时（0–23），当前时刻的小时 >= Hour 才算"已到窗口"。
 	Hour int
+	// InWindow 是**可选的**窗口判定，非 nil 时**取代** Hour 的判定。
+	//
+	// 备份需要的是"恰好落在 03:00–03:59 这一个小时"（5.12 的低峰窗口），
+	// 而 Hour 的口径是"已过整点"（04:00 也算），语义更宽。给需要精确窗口的任务
+	// 留一个缝，比把 Hour 改成范围更不容易误用。
+	InWindow func(t time.Time) bool
 	// Run 执行一次任务。返回 error 时**只记 WARN 不重试**：清理任务本身幂等，
 	// 下一次日期窗口会自然补上，重试反而会在数据库繁忙时叠加压力。
 	Run func(ctx context.Context) error
@@ -101,6 +107,14 @@ func (s *Scheduler) loop(ctx context.Context) {
 }
 
 // tick 遍历全部任务，执行其中"到期的"。force 为 true 时忽略整点条件（启动时）。
+// inWindow 判定某时刻是否落在该任务的窗口内（force 时不调用）。
+func (j *DailyJob) inWindow(t time.Time) bool {
+	if j.InWindow != nil {
+		return j.InWindow(t)
+	}
+	return t.Hour() >= j.Hour
+}
+
 func (s *Scheduler) tick(ctx context.Context, force bool) {
 	loc := s.location(ctx)
 	now := time.Now().In(loc)
@@ -112,7 +126,7 @@ func (s *Scheduler) tick(ctx context.Context, force bool) {
 		if j.lastDate == today {
 			continue // 今天已经跑过
 		}
-		if !force && now.Hour() < j.Hour {
+		if !force && !j.inWindow(now) {
 			continue // 还没到今天的窗口
 		}
 		if err := j.Run(ctx); err != nil {

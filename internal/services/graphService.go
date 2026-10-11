@@ -239,6 +239,16 @@ func globalGraph(ctx context.Context, d *sql.DB, limit int) (*GraphResult, error
 func bfsGraph(ctx context.Context, d *sql.DB, centerID int64, depth, limit int, all bool) (*GraphResult, error) {
 	visited := map[int64]bool{centerID: true}
 	frontier := []int64{centerID}
+	// 【审查修正 M2.10-E1｜边必须去重】
+	//
+	// 双向 BFS 会把同一条边**收两次**：第 k 轮的正向查询拿到 (a,b)，
+	// 第 k+1 轮从 b 出发的反向查询又会拿到 (a,b)。不去重的后果有两层：
+	//   ① 响应里的 edges 出现重复项 —— 前端 cytoscape 会把它画成两条重叠的边；
+	//   ② **degree 被重复计数**（同一条边计两次），节点度数虚高，
+	//      而 degree 是前端决定节点大小的依据，视觉上直接错。
+	// 去重键是 (from,to) 有序对：note_links 的 (source,target) 是有方向的，
+	// A→B 与 B→A 是两条不同的边，不能合并。
+	seenEdge := map[[2]int64]bool{}
 	rawEdges := []struct{ from, to int64 }{}
 	truncated := false
 
@@ -257,15 +267,39 @@ func bfsGraph(ctx context.Context, d *sql.DB, centerID int64, depth, limit int, 
 				return nil, err
 			}
 			for rows.Next() {
+				// a 恒为 **本层这一侧**（= col，即 IN 里命中的那一列），
+				// b 恒为 **对侧**（= other，即待扩散的邻居）。
 				var a, b int64
 				if err := rows.Scan(&a, &b); err != nil {
 					_ = rows.Close()
 					return nil, err
 				}
+				// 【审查修正 M2.10-C1｜反向扩散被交换方向后吞掉，入链根本不进图】
+				//
+				// 原写法是 `if dir == "rev" { a, b = b, a }` **先交换**，再用
+				// `if !visited[b] { next[b] = true }` 扩散。但 b 在交换后已经变成
+				// **本层这一侧**（frontier 里的节点，必然已 visited），于是
+				// `visited[b]` 恒为真 —— **反向查询永远扩散不出任何新节点**。
+				//
+				// 后果：图谱实际只走"出链"方向，**所有入链都不出现**。
+				// 双向链接的知识网络退化成单向树，反链面板有数据、图谱里却连不上，
+				// 观感像是"链接坏了"。
+				//
+				// 它藏得住，是因为既有用例的语料是一条**纯出链**的链
+				// （A→B→C），正向就够了，反向有没有都能过。
+				//
+				// 修法：扩散用**未交换**的 b（对侧），方向归一化只用在一对
+				// 局部变量上，不再改动 a / b 本身。
+				from, to := a, b
 				if dir == "rev" {
-					a, b = b, a // 统一成 (source, target) 方向
+					from, to = b, a // 统一成 (source, target) 方向
 				}
-				rawEdges = append(rawEdges, struct{ from, to int64 }{a, b})
+				key := [2]int64{from, to}
+				if !seenEdge[key] {
+					seenEdge[key] = true
+					rawEdges = append(rawEdges, struct{ from, to int64 }{from, to})
+				}
+				// 扩散的是**对侧**，与方向无关
 				if !visited[b] {
 					next[b] = true
 				}

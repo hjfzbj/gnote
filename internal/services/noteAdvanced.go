@@ -435,9 +435,25 @@ func BatchNotes(ctx context.Context, d *sql.DB, in BatchInput, now string) (*Bat
 			if in.Action == "unarchive" {
 				v = 0
 			}
+			// 【审查修正 M2.10-C4｜实参顺序错位：批量归档改的是**别的笔记**】
+			//
+			// 占位符顺序是 `SET ?` → `IN (?)` → `<> ?`，而原实参写成
+			// `append([]interface{}{v, v}, toArgs(ids)...)` = [v, v, id...]，
+			// 于是 `IN` 绑成了 v（0 或 1）、`<>` 绑成了笔记 id ——
+			// 批量归档实际改的是 **id = v 的那条笔记**（通常是库里最早的某篇），
+			// 用户勾选的那批**纹丝不动**。
+			//
+			// 比"没生效"更糟的是它**静默**：返回 200、succeeded 还可能是 1
+			// （确实改到了另一行），前端提示"N 篇已归档"，用户看到的却是一篇
+			// 无关笔记被归档、自己选的没变 —— 且已不可撤销地污染了别人的状态。
+			//
+			// 正确顺序必须是 [v, ids..., v]：SET / IN / <> 各就各位。
+			// 同文件其余分支（trash / restore / move / removeTag）顺序都对，
+			// 只有这一处错位。
+			args := append([]interface{}{v}, toArgs(ids)...)
 			rs, err := conn.ExecContext(ctx, fmt.Sprintf(
 				`UPDATE notes SET is_archived = ? WHERE id IN (%s) AND is_archived <> ?`,
-				placeholders(len(ids))), append([]interface{}{v, v}, toArgs(ids)...)...)
+				placeholders(len(ids))), append(args, v)...)
 			if err != nil {
 				return err
 			}
@@ -514,6 +530,23 @@ func BatchNotes(ctx context.Context, d *sql.DB, in BatchInput, now string) (*Bat
 	})
 	if err != nil {
 		return nil, err
+	}
+	// 【审查修正 M2.10-B2｜批量软删 / 恢复必须清图谱缓存】
+	//
+	// 单篇的 TrashNote / RestoreNote 都清了（noteWrite.go），但批量的
+	// `trash` / `restore` 分支漏了 —— 它们改的是**同一批** `deleted_at`，
+	// 而 5.5.4 第 5 步正是靠 `deleted_at IS NULL` 过滤节点的。漏清的后果是：
+	// 批量删掉一批笔记后，图谱上这批节点**仍然在**，而列表、搜索、反链里都已经
+	// 看不见它们 —— 又一处"只有图谱能看见已删笔记"，与该条注释要防的现象同源。
+	//
+	// archive / unarchive 也清：5.5.4 表格写的是"不清空"，理由是"节点集不变"，
+	// 但 `isArchived` 就在节点载荷里，不清会让该字段长期停留在旧值（见
+	// noteWrite.SetFlag 的 M2.10-C2 说明）。表格本身也写了"清空也不算错"。
+	// move / addTag / removeTag **不清**：与图谱无关。
+	// 只在**确实影响到了行**时清，空操作不清（缓存重建有成本）。
+	if res.Succeeded > 0 && (in.Action == "trash" || in.Action == "restore" ||
+		in.Action == "archive" || in.Action == "unarchive") {
+		ClearGraphCache()
 	}
 	return res, nil
 }

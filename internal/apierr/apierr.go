@@ -28,8 +28,15 @@ const (
 	RateLimited      = "RATE_LIMITED"
 	BackupInProgress = "BACKUP_IN_PROGRESS"
 	DBBusy           = "DB_BUSY"
-	UIDExists        = "UID_EXISTS"
-	AlreadyExists    = "ALREADY_EXISTS"
+	// DatabaseCorrupt 是【审查修正 M2.11-B1】补录的 503 码：运行期检测到库损坏。
+	//
+	// 5.12.3 最后一行要求"任何 SQL 返回 SQLITE_CORRUPT / SQLITE_NOTADB 时，
+	// 立即停止写入并置服务为只读降级态，HTTP 层返回 503"。3.2 表内此前没有对应
+	// 的 code，而 DB_BUSY 的语义是"后台任务持写锁"（可重试），把"库坏了"
+	// 报成可重试会让客户端反复重试 —— 与"绝不在损坏库上重试写入"直接冲突。
+	DatabaseCorrupt = "DATABASE_CORRUPT"
+	UIDExists       = "UID_EXISTS"
+	AlreadyExists   = "ALREADY_EXISTS"
 )
 
 // status 是错误码 → HTTP 状态码的**唯一**映射表。
@@ -47,7 +54,7 @@ func status(code string) int {
 		return http.StatusTooManyRequests
 	case DiskFull:
 		return http.StatusInsufficientStorage
-	case DBBusy:
+	case DBBusy, DatabaseCorrupt:
 		return http.StatusServiceUnavailable
 	case NotFound:
 		return http.StatusNotFound

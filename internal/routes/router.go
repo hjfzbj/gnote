@@ -64,6 +64,8 @@ func New(d Deps) *gin.Engine {
 	statH := handlers.NewStatsHandler(d.DB)
 	prefH := handlers.NewPrefHandler(d.DB)
 	attachH := handlers.NewAttachmentHandler(d.DB, d.Cfg.DataDir)
+	// 5.12 备份：需要 cfg（取 DATA_DIR 与展开 backup_dir 占位符）
+	backupH := handlers.NewBackupHandler(d.DB, d.Cfg)
 
 	// tokenVersion 供鉴权中间件比对（5.1）：tv 与库中不一致 → 401 TOKEN_VERSION_MISMATCH。
 	// 每次请求读一次 users 单行表：单用户系统下这是一次主键点查，成本可忽略，
@@ -96,7 +98,9 @@ func New(d Deps) *gin.Engine {
 
 	// ── 需鉴权：业务端点 ──────────────────────────────────────────────
 	api := r.Group("/api")
-	api.Use(middleware.Auth(d.Secret, tokenVersion), middleware.CSRF())
+	// 5.12.3：只读降级态守卫必须**在最内层**（CSRF 之后）：损坏时应先被 503 拦下，
+	// 而不是让请求先走到业务代码去碰库。
+	api.Use(middleware.Auth(d.Secret, tokenVersion), middleware.CSRF(), middleware.ReadOnlyGuard())
 	{
 		auth := api.Group("/auth")
 		{
@@ -222,6 +226,17 @@ func New(d Deps) *gin.Engine {
 		// ── 6.4 搜索与图谱 ────────────────────────────────────────
 		api.GET("/search", searchH.Search)
 		api.GET("/graph", linkH.Graph)
+
+		// ── 5.12 备份（6.5）────────────────────────────────────────
+		//
+		// 注意 `/api/backup/:jobId` 与 `/api/backups` 是两个不同的前缀：
+		// 前者是任务轮询，后者是目录列表。Gin 的路由树能正确区分，
+		// 但两者**不可**合并成 `/api/backups/:jobId` —— 那会让 "backups"
+		// 这个字面段与 :jobId 冲突。
+		api.POST("/backup", backupH.Create)
+		api.GET("/backup/:jobId", backupH.Status)
+		api.GET("/backups", backupH.List)
+		api.DELETE("/backups/:name", backupH.Delete)
 	}
 
 	// ── 11.1 SPA 回退 ─────────────────────────────────────────────────

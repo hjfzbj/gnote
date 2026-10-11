@@ -713,6 +713,20 @@ func SetFlag(ctx context.Context, d *sql.DB, uid, column string, value *bool, no
 	if err != nil {
 		return nil, err
 	}
+	// 【审查修正 M2.10-C2｜归档必须清图谱缓存，缓存的 isArchived 不能是旧值】
+	//
+	// 5.5.4 的清空策略表把"归档 / 取消归档"列为**不清空**，理由是
+	// "归档节点照常显示（`isArchived` 字段），节点集不变"。
+	// 这条理由只考虑了**节点集**，忽略了 `isArchived` 本身就在节点载荷里：
+	// 不清空 → 缓存里的 `isArchived` 是归档**之前**的值，且没有任何后续操作
+	// 保证它会被刷新（置顶 / 收藏 / 移动都不清），于是节点会一直显示为未归档。
+	//
+	// 方案书同一行写明"清空也不算错，但无收益"—— 而这里**有**收益。
+	// 按行业通则（缓存失效必须覆盖被缓存载荷的**全部**字段，而不只是其中一部分），
+	// 对 `is_archived` 单独清空。pin / favorite 不在图谱响应里，无需清。
+	if column == "is_archived" {
+		ClearGraphCache()
+	}
 	_ = now
 	return GetNoteByID(ctx, d, id)
 }

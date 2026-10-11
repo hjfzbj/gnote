@@ -9,6 +9,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"flag"
 	"fmt"
@@ -19,17 +20,56 @@ import (
 	"syscall"
 	"time"
 
+	"notes/internal/apierr"
 	"notes/internal/config"
 	"notes/internal/db"
 	"notes/internal/jobs"
 	"notes/internal/routes"
 	"notes/internal/services"
+	"notes/internal/util"
 	"notes/web"
 
 	// 11.2.4：Windows 没有 /usr/share/zoneinfo，缺此包 time.LoadLocation 会失败，
 	// 日历与写作统计全部错乱。统一 embed（约 +450 KB）让二进制在任意平台自洽。
 	_ "time/tzdata"
 )
+
+// autoBackup 是 5.12 的自动备份判定，由调度器每 30 min 调一次。
+//
+// 判定条件（方案书"调度口径"第 2 条）**两个同时满足**才真正执行：
+//
+//	① 距上次成功备份 ≥ backup_interval_hours；
+//	② 当前时刻落在用户时区的低峰窗口内（03:00–03:59，由 InWindow 保证）。
+//
+// 第 3 条"启动时补一次"由调度器的 Start(force) 覆盖：force 时忽略窗口，
+// 但**本函数仍校验间隔** —— 否则每次开机都会无谓地备份一次。
+// 反过来也成立：服务只在白天运行时永远等不到 03:00，靠启动补备份兜底，
+// 这是方案书明确接受的行为（备份频率实际等于开机频率）。
+func autoBackup(ctx context.Context, d *sql.DB, cfg *config.Config) error {
+	if !services.PrefBool(ctx, d, "backup_enabled", true) {
+		return nil
+	}
+	dir := services.ResolveBackupDir(ctx, d, cfg.DataDir)
+	last, ok := services.LastSuccessfulBackup(dir)
+	interval := services.PrefInt(ctx, d, "backup_interval_hours", 24)
+	if ok {
+		elapsed := time.Since(last)
+		if elapsed < time.Duration(interval)*time.Hour {
+			return nil // 间隔未到
+		}
+	}
+	env := services.BackupEnv{DataDir: cfg.DataDir, BackupDir: dir}
+	_, ae := services.StartBackup(ctx, d, env, services.NowISO())
+	if ae != nil {
+		// 已在执行中不算错误（手动备份撞上自动备份是正常情形）
+		if ae.Code == apierr.BackupInProgress {
+			return nil
+		}
+		return ae
+	}
+	log.Printf("已触发自动备份（上次成功备份距今超过 %d 小时）", interval)
+	return nil
+}
 
 // resetPassword 实现 `reset-password <newPassword>` 子命令（5.1）。
 //
@@ -95,12 +135,46 @@ func run() error {
 
 	ctx := context.Background()
 
+	// 5.12.5：`DATA_DIR` 不得位于网络文件系统。
+	//
+	// **【审查修正 M2.11-B1｜检测必须在建库之前】** 原先这段放在
+	// `OpenWithMigrations` **之后**：那一刻数据库文件、迁移、乃至迁移前的备份
+	// 目录都已经在网络盘上落了地。等检测报出来，用户改到本地磁盘后，
+	// 网络盘上仍留着一个用 WAL 写过的库（正是本节要防止的东西），
+	// 而迁移前备份也会写到网络盘。阻断的意义是"别在这上面落第一个字节"，
+	// 放到建库之后就只剩"打印一句话"了。
+	//
+	// SQLite 官方明确说明 WAL 模式不适用于网络文件系统：`-shm` 依赖的共享内存与
+	// POSIX 建议锁在 NFS / SMB 上语义不可靠，可能直接导致数据库损坏。
+	//
+	// 检测本身失败（平台不支持 / 系统调用出错）→ **只打 WARN 不阻断**：宁可漏过
+	// 一次，也不能因为一个探测把用户的服务卡在启动不了的状态。
+	if netFS, err := util.OnNetworkFS(cfg.DataDir); err != nil {
+		log.Printf("WARN: 无法检测 DATA_DIR 是否为网络文件系统（继续启动）: %v", err)
+	} else if netFS {
+		return fmt.Errorf("DATA_DIR（%s）位于网络文件系统：SQLite WAL 在此类文件系统上可能损坏数据库。"+
+			"请改到本地磁盘，或改用块存储（iSCSI / FC）挂载", cfg.DataDir)
+	}
+
 	// 打开数据库并执行迁移（8.4）+ 启动自检（8.3，含分词器注册与 FTS 触发器检查）。
 	store, err := db.OpenWithMigrations(ctx, cfg.DataDir)
 	if err != nil {
 		return fmt.Errorf("打开数据库失败: %w", err)
 	}
 	defer func() { _ = store.Close() }()
+
+	// 5.12.3：启动时执行 `PRAGMA quick_check`，非 ok 即**启动失败**。
+	//
+	// 不得带病启动：在坏库上继续写入会把损坏范围扩大到原本完好的页。
+	// 用 quick_check 而非 integrity_check：后者在 1 万篇库上耗时数秒到数十秒，
+	// 而启动是每次开机都要走的路径；目标是"别在坏库上继续写"，quick_check 足够。
+	if res, err := db.QuickCheck(ctx, store.DB); err != nil {
+		return fmt.Errorf("启动自检（quick_check）失败: %w", err)
+	} else if res != "ok" {
+		return fmt.Errorf("数据库文件已损坏（quick_check=%q）。请从 backups/ 恢复（见 5.12.4）："+
+			"先整个复制一份 DATA_DIR 留作取证，再用 backup-<时间戳>/notes.db 替换 notes.db，"+
+			"并删除 -wal 与 -shm 后重启。数据目录：%s", res, cfg.DataDir)
+	}
 
 	// 5.15.3：四份内置模板在首次启动写入（按 name 判重，幂等）。
 	now := services.NowISO()
@@ -152,6 +226,16 @@ func run() error {
 					log.Printf("已清理 %d 条过期每日统计", n)
 				}
 				return nil
+			},
+		},
+		&jobs.DailyJob{
+			// 5.12 自动备份：与 04:00 的清理错开（方案书要求"与备份 03:00 错开"）。
+			Name: "自动备份（5.12，03:00 低峰）",
+			// 窗口是**恰好** 03:00–03:59，不是"已过 03:00"—— 后者会把 04:00 之后
+			// 的每一次判定都算进窗口，与"低峰时段"的本意不符。
+			InWindow: func(t time.Time) bool { return t.Hour() == 3 },
+			Run: func(c context.Context) error {
+				return autoBackup(c, store.DB, cfg)
 			},
 		},
 	)

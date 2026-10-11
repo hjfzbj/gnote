@@ -228,7 +228,14 @@ func WithWriteTx(ctx context.Context, d *sql.DB, fn func(*sql.Conn) error) error
 	}
 	defer func() { _ = conn.Close() }() // 注册在先，故最后执行；panic 恢复的 defer 后注册、先执行
 
+	// 【审查修正 M2.11-B1】所有写事务共用的入口是"检测运行期损坏"的唯一
+	// 合理位置：写路径全部经过它，而逐条 SQL 加判定既不现实也必然漏。
+	// 命中即置全局只读降级态，此后非 GET 请求一律 503（见 middleware.ReadOnlyGuard），
+	// **不再往坏库里写一个字节**。
 	if _, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		if IsCorruptErr(err) {
+			MarkCorrupt()
+		}
 		return err
 	}
 
@@ -241,11 +248,17 @@ func WithWriteTx(ctx context.Context, d *sql.DB, fn func(*sql.Conn) error) error
 
 	if err = fn(conn); err != nil {
 		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		if IsCorruptErr(err) {
+			MarkCorrupt()
+		}
 		return err
 	}
 
 	if _, cerr := conn.ExecContext(ctx, "COMMIT"); cerr != nil {
 		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		if IsCorruptErr(cerr) {
+			MarkCorrupt()
+		}
 		return cerr
 	}
 	return nil

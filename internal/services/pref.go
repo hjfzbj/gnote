@@ -25,6 +25,19 @@ func prefString(ctx context.Context, q queryRower, key, def string) string {
 	return v
 }
 
+// PrefInt / PrefBool 是 prefInt / prefBool 的导出包装，供 services 之外的调用方
+// （cmd/server 的自动备份判定、internal/jobs）读取数值型偏好。
+//
+// 参数类型 queryRower 未导出，但调用方只需传入满足它的值（如 *sql.DB）即可，
+// 不必能写出这个类型名 —— 这与标准库里大量"接受未导出接口"的写法一致。
+func PrefInt(ctx context.Context, q queryRower, key string, def int) int {
+	return prefInt(ctx, q, key, def)
+}
+
+func PrefBool(ctx context.Context, q queryRower, key string, def bool) bool {
+	return prefBool(ctx, q, key, def)
+}
+
 // prefInt 读取整数型偏好；缺失、空串或非法数字时回退 def。
 func prefInt(ctx context.Context, q queryRower, key string, def int) int {
 	raw := prefString(ctx, q, key, "")
