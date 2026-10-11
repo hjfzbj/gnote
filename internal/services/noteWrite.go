@@ -250,8 +250,16 @@ func CreateNote(ctx context.Context, d *sql.DB, in CreateNoteInput, now string) 
 		// 回填内部的 scanMentions 走内存倒排表，因此必须先把新 key 登记进去
 		// （见上方 F6 说明）；此时 newID 已由 INSERT 得到，登记时机正确。
 		undoStage = StageMentionKeys(newID, uid, in.Title, "")
-		return BackfillMentionsForKeys(ctx, conn, newID,
-			changedMentionKeys("", "", in.Title, ""), now)
+		if err := BackfillMentionsForKeys(ctx, conn, newID,
+			changedMentionKeys("", "", in.Title, ""), now); err != nil {
+			return err
+		}
+		// 5.7.1：tasks 是正文的派生索引，新建即要解析落表。
+		if err := RebuildTasks(ctx, conn, newID, content, now); err != nil {
+			return err
+		}
+		// 5.8.2：新建是一次保存，delta = 全篇码点数（old 视为空）。
+		return recordDailyStat(ctx, conn, newID, "", content, now)
 	})
 	if err != nil {
 		return nil, err
@@ -363,6 +371,14 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 			if err := BackfillMentionsForKeys(ctx, conn, id, keys, now); err != nil {
 				return err
 			}
+		}
+		// 5.7.1：正文变了 → tasks 必须重建（先删后插）。
+		if err := RebuildTasks(ctx, conn, id, in.Content, now); err != nil {
+			return err
+		}
+		// 5.8.2：增量统计只累计正增量，删除内容不倒扣目标进度。
+		if err := recordDailyStat(ctx, conn, id, curContent, in.Content, now); err != nil {
+			return err
 		}
 		return pruneVersions(ctx, conn, id, now)
 	})

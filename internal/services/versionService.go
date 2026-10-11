@@ -329,6 +329,17 @@ func RestoreVersion(ctx context.Context, d *sql.DB, noteID, vid int64, version i
 				Title: curTitle, Content: curContent}
 			return apierr.New(apierr.VersionConflict, "笔记已在其他设备被修改")
 		}
+		// 正文被回滚改写 → 三个派生索引必须重建（与 UpdateNote 同一口径）。
+		// tasks 尤其不能漏：少这一句，回滚后的任务会停留在回滚前的状态。
+		if err := RebuildLinks(ctx, conn, noteID, target, now); err != nil {
+			return err
+		}
+		if err := RebuildTasks(ctx, conn, noteID, target, now); err != nil {
+			return err
+		}
+		if err := recordDailyStat(ctx, conn, noteID, curContent, target, now); err != nil {
+			return err
+		}
 		return pruneVersions(ctx, conn, noteID, now)
 	})
 	if err != nil {

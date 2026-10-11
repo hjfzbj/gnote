@@ -59,6 +59,10 @@ func New(d Deps) *gin.Engine {
 	verH := handlers.NewVersionHandler(d.DB)
 	searchH := handlers.NewSearchHandler(d.DB)
 	linkH := handlers.NewLinkHandler(d.DB)
+	taskH := handlers.NewTaskHandler(d.DB)
+	dailyH := handlers.NewDailyNoteHandler(d.DB)
+	statH := handlers.NewStatsHandler(d.DB)
+	prefH := handlers.NewPrefHandler(d.DB)
 
 	// tokenVersion 供鉴权中间件比对（5.1）：tv 与库中不一致 → 401 TOKEN_VERSION_MISMATCH。
 	// 每次请求读一次 users 单行表：单用户系统下这是一次主键点查，成本可忽略，
@@ -162,12 +166,41 @@ func New(d Deps) *gin.Engine {
 			notes.GET("/:uid/outgoing-links", linkH.OutgoingLinks)
 			notes.GET("/:uid/mentions", linkH.Mentions)
 
+			// ── 5.7.2 拖拽改任务状态 ──────────────────────────────────
+			notes.PUT("/:uid/task-status", taskH.SetStatus)
+
 			// ── 5.9 版本历史 ──────────────────────────────────────────
 			notes.GET("/:uid/versions", verH.List)
 			notes.GET("/:uid/versions/:vid", verH.Get)
 			notes.GET("/:uid/versions/:vid/diff", verH.Diff)
 			notes.POST("/:uid/restore/:vid", verH.Restore)
 		}
+
+		// ── 5.7 任务与看板（6.5）──────────────────────────────────
+		api.GET("/tasks", taskH.List)
+
+		// ── 5.15.4 每日笔记（6.3）─────────────────────────────────
+		//
+		// **静态段 /today 必须排在通配段 /:date 之前**：gin 的路由树不允许在
+		// 通配子节点之后再插静态子节点（会 panic "conflicts with existing
+		// wildcard"）。与 /api/notes/trash 先于 /api/notes/:uid 同理。
+		daily := api.Group("/daily-notes")
+		{
+			daily.POST("/today", dailyH.Today)
+			daily.POST("/:date", dailyH.ByDate)
+			daily.GET("", dailyH.Range)
+		}
+
+		// ── 5.8 写作统计（6.5）────────────────────────────────────
+		stats := api.Group("/stats")
+		{
+			stats.GET("/heatmap", statH.Heatmap)
+			stats.GET("/today", statH.Today)
+		}
+
+		// ── 5.16 偏好（6.5）───────────────────────────────────────
+		api.GET("/preferences", prefH.Get)
+		api.PUT("/preferences", prefH.Update)
 
 		// ── 6.4 搜索与图谱 ────────────────────────────────────────
 		api.GET("/search", searchH.Search)

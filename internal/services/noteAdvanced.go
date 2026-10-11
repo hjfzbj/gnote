@@ -122,7 +122,17 @@ func DuplicateNote(ctx context.Context, d *sql.DB, uid, now string) (*Note, erro
 		_, err = conn.ExecContext(ctx,
 			`INSERT OR IGNORE INTO note_tags(note_id, tag_id)
 			  SELECT ?, tag_id FROM note_tags WHERE note_id = ?`, newID, src.ID)
-		return err
+		if err != nil {
+			return err
+		}
+		// 5.7.1：tasks 是正文的**派生索引**，副本带着同样的正文就必须有同样的任务。
+		// 这与 note_links 不同 —— 后者是关系数据，"副本不复制出链关系"是刻意的；
+		// tasks 不重建的话，副本的任务会在任务视图里凭空消失。
+		if err := RebuildTasks(ctx, conn, newID, content, now); err != nil {
+			return err
+		}
+		// 5.8.2：复制是一次新建，delta = 全篇码点数。
+		return recordDailyStat(ctx, conn, newID, "", content, now)
 	})
 	if err != nil {
 		return nil, err
@@ -282,12 +292,15 @@ func MergeNotes(ctx context.Context, d *sql.DB, in MergeInput, now string) (*Not
 			string(newMeta), now, src.ID); err != nil {
 			return err
 		}
-		// 步骤⑥：重建两篇的 note_links / note_mentions（5.2）。
-		//
-		// tasks 的重建属 **M2.6**（tasks 表与任务解析尚未落地），本批不处理；
-		// FTS 由触发器自动同步，无需手工。这里一并完成可做的一半，
-		// 不留"看起来做完了"的空注释。
+		// 步骤⑥：重建两篇的 note_links / note_mentions / tasks（5.2）。
+		// FTS 由触发器自动同步，无需手工。
 		if err := RebuildLinks(ctx, conn, tgt.ID, merged, now); err != nil {
+			return err
+		}
+		if err := RebuildTasks(ctx, conn, tgt.ID, merged, now); err != nil {
+			return err
+		}
+		if err := recordDailyStat(ctx, conn, tgt.ID, tgt.Content, merged, now); err != nil {
 			return err
 		}
 		hitsT, truncT := scanMentions(merged, tgt.ID)
@@ -310,6 +323,11 @@ func MergeNotes(ctx context.Context, d *sql.DB, in MergeInput, now string) (*Not
 		}
 		hitsS, _ := scanMentions(src.Content, src.ID)
 		if err := WriteMentions(ctx, conn, src.ID, hitsS, now); err != nil {
+			return err
+		}
+		// source 正文未变（只是被软删除），重建是为了让 tasks 与正文保持一致；
+		// 不记日常统计 —— 软删除不是一次编辑。
+		if err := RebuildTasks(ctx, conn, src.ID, src.Content, now); err != nil {
 			return err
 		}
 		targetID = tgt.ID

@@ -37,7 +37,7 @@ var wantTables = []string{
 var wantIndexes = []string{
 	"idx_notes_updated", "idx_notes_created", "idx_notes_title", "idx_notes_title_d",
 	"idx_notes_folder", "idx_links_source", "idx_links_target", "idx_links_uid",
-	"idx_mentions_src", "idx_mentions_tgt", "idx_tasks_status", "idx_tasks_note",
+	"idx_mentions_src", "idx_mentions_tgt", "idx_tasks_note_line",
 	"idx_versions_note", "idx_attach_note", "idx_attach_orphan", "idx_attach_sha",
 	"idx_note_tags_tag", "idx_daily_note", "idx_notes_trash", "idx_versions_time",
 	"idx_notes_pinned", "idx_notes_favorite",

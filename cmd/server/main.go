@@ -112,6 +112,14 @@ func run() error {
 		return fmt.Errorf("创建收件箱系统文件夹失败: %w", err)
 	}
 
+	// 5.8.2：按 daily_stats_retain_days 清理 daily_stats 与 daily_touched_notes。
+	// 清理失败只告警不退出（11.4.2：统计清理不该让服务起不来）。
+	if n, err := services.PruneDailyStats(ctx, store.DB, now); err != nil {
+		log.Printf("WARN: 清理每日统计失败: %v", err)
+	} else if n > 0 {
+		log.Printf("已清理 %d 条过期每日统计", n)
+	}
+
 	// 5.5.2：内存倒排表在**启动时一次性全量加载**（1 万篇约 1.5 万个 key，< 5 MB）。
 	// 之后由单篇保存路径增量维护；导入完成后必须再调一次 RebuildMentionIndex（5.5.3）。
 	if err := services.RebuildMentionIndex(ctx, store.DB); err != nil {
