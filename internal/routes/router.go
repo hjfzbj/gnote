@@ -66,6 +66,9 @@ func New(d Deps) *gin.Engine {
 	attachH := handlers.NewAttachmentHandler(d.DB, d.Cfg.DataDir)
 	// 5.12 备份：需要 cfg（取 DATA_DIR 与展开 backup_dir 占位符）
 	backupH := handlers.NewBackupHandler(d.DB, d.Cfg)
+	// 5.11 导入导出
+	exportH := handlers.NewExportHandler(d.DB, d.Cfg.DataDir)
+	importH := handlers.NewImportHandler(d.DB, d.Cfg.DataDir)
 
 	// tokenVersion 供鉴权中间件比对（5.1）：tv 与库中不一致 → 401 TOKEN_VERSION_MISMATCH。
 	// 每次请求读一次 users 单行表：单用户系统下这是一次主键点查，成本可忽略，
@@ -237,6 +240,15 @@ func New(d Deps) *gin.Engine {
 		api.GET("/backup/:jobId", backupH.Status)
 		api.GET("/backups", backupH.List)
 		api.DELETE("/backups/:name", backupH.Delete)
+
+		// ── 5.11 导入导出（6.5）──────────────────────────────────────
+		//
+		// `/api/import/:jobId` 与 `/api/export` 是两个不同前缀，不存在冲突。
+		// 注意 GET /api/export 是**同步流式**：不落临时文件、无 jobId。
+		api.GET("/export", exportH.Export)
+		api.POST("/import", importH.Create)
+		api.GET("/import/:jobId", importH.Status)
+		api.DELETE("/import/:jobId", importH.Cancel)
 	}
 
 	// ── 11.1 SPA 回退 ─────────────────────────────────────────────────

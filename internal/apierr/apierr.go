@@ -37,6 +37,28 @@ const (
 	DatabaseCorrupt = "DATABASE_CORRUPT"
 	UIDExists       = "UID_EXISTS"
 	AlreadyExists   = "ALREADY_EXISTS"
+	// JobNotFound 是【审查修正 M2.12-E1】补录的 404 码：导入任务不存在。
+	//
+	// 5.11.3.5 明文写"重启后轮询 GET /api/import/:jobId 会得到 404 `JOB_NOT_FOUND`"，
+	// 但 3.2 表的 NOT_FOUND 一行又把"导入任务"列进了它的触发场景 —— 两个 code 打架。
+	// 拆成独立码的理由：**前端需要区分这两种 404**。NOT_FOUND 是"你找的东西不存在"
+	// （用户操作错误），而 JOB_NOT_FOUND 在导入场景下的真实含义是"任务状态已随进程
+	// 重启丢失"，UI 要提示"导入任务已中断（服务重启），已导入 N 篇，可重新上传剩余
+	// 文件" —— 这是完全不同的引导，共用一个 code 只能靠"当前在哪个端点"去猜，很脆。
+	JobNotFound = "JOB_NOT_FOUND"
+	// JobNotCancellable 是【审查修正 M2.12-E2】补录的 409 码：任务已终态，无法取消。
+	//
+	// 6.5 规定 DELETE /api/import/:jobId 在已终态时返回 409，但 3.2 表内没有语义相符的
+	// 409 码：VERSION_CONFLICT 是乐观锁、ALREADY_EXISTS 是资源重复，借用它们会把
+	// "任务已结束"误报成完全不同的故障。
+	JobNotCancellable = "JOB_NOT_CANCELLABLE"
+	// Internal 是 3.2 表最后一行 `INTERNAL` / 500 的常量。
+	//
+	// **【审查修正 M2.12-E3】** 该码此前只有字符串字面量，全项目（response.go、
+	// middleware.go 及 M2.12 新增的 importHandler）都直接写 `apierr.New("INTERNAL", …)`。
+	// 3.2 验收 C① 要求"错误码常量集中定义"，字面量散落会让改名与检索都失效。
+	// 新增代码一律改用本常量（存量字面量属跨批次欠账，不在本批改动范围内）。
+	Internal = "INTERNAL"
 )
 
 // status 是错误码 → HTTP 状态码的**唯一**映射表。
@@ -48,7 +70,8 @@ func status(code string) int {
 		return http.StatusUnauthorized
 	case Forbidden:
 		return http.StatusForbidden
-	case VersionConflict, TaskLineMoved, UIDExists, BackupInProgress, AlreadyExists:
+	case VersionConflict, TaskLineMoved, UIDExists, BackupInProgress, AlreadyExists,
+		JobNotCancellable:
 		return http.StatusConflict
 	case RateLimited:
 		return http.StatusTooManyRequests
@@ -56,7 +79,7 @@ func status(code string) int {
 		return http.StatusInsufficientStorage
 	case DBBusy, DatabaseCorrupt:
 		return http.StatusServiceUnavailable
-	case NotFound:
+	case NotFound, JobNotFound:
 		return http.StatusNotFound
 	default:
 		return http.StatusInternalServerError

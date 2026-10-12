@@ -99,6 +99,13 @@ type UploadParams struct {
 	Src      io.Reader // multipart part，流式读取
 	SizeHint int64     // 请求体大小上界，用于磁盘预检；<= 0 时按 50 MB 计
 	Now      string
+	// WantedUID 期望沿用的 uid（导出包回导时用）。
+	//
+	// **仅当该 uid 未被占用时**才采用，占用了就退回自动生成 ——
+	// 5.11.2 的附件 uid 冲突规则正是"已被本地占用时一律新建行（新 uid）"。
+	// 这样"导出 → 导入"在干净库上能做到正文**逐字节一致**（验收 B②），
+	// 而在重复导入的场景下又能避开 note_id 二义与误删。
+	WantedUID string
 }
 
 // Upload 流式落盘并建行（5.10.3）。
@@ -115,9 +122,20 @@ func Upload(ctx context.Context, d *sql.DB, p UploadParams) (*Attachment, error)
 	if p.NoteUID == "" {
 		return nil, apierr.New(apierr.InvalidArgument, "缺少 noteUid")
 	}
-	uid, err := NewUID()
-	if err != nil {
-		return nil, err
+	uid := p.WantedUID
+	if uid != "" {
+		var taken int
+		if err := d.QueryRowContext(ctx,
+			`SELECT count(*) FROM attachments WHERE uid = ?`, uid).Scan(&taken); err != nil || taken > 0 {
+			uid = "" // 已被占用（或查询失败）→ 退回自动生成，不复用已有行
+		}
+	}
+	if uid == "" {
+		var err error
+		uid, err = NewUID()
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// ── 1) 读前 512 字节：嗅探魔数（**落盘前**完成，脏数据不落盘）────
