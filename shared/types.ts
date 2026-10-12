@@ -2,15 +2,11 @@
 // **手动保持同步**。修改 API 时两端同时更新（Code Review 检查项）。
 // CI 只比对关键枚举（错误码、status、action）的常量集合，不做全量类型生成。
 //
-// 【审查修正 M2.6-R13｜口径归口说明】`internal/shared/types.go` **目前尚不存在**
-// （12 章要求的这一份随 M3.1 一并建立，见 15.4 的 M3.1 实现范围）。在此之前：
-//   · 错误码常量集合的后端真源 = internal/apierr/apierr.go；
-//   · preferences key 集合的后端真源 = internal/services/prefStore.go 的 prefKeys；
-//   · 字数统计口径的真源 = shared/count.ts（本目录，前后端各自实现等价逻辑）。
-// 本批（M2.6 / M2.9）不新建 internal/shared/types.go —— 那属于 12 章的整体交付，
-// 提前建一个只装一部分类型的文件反而会成为第二处漂移源。
+// 【M3.1】后端侧 `internal/shared/types.go` 已随本批建立，12 章的验收 B 项
+// （"故意改一侧枚举常量 → CI 失败"）自此**才真正可比**——此前只有本文件一侧，
+// 比对永远通过，反而掩盖漂移。scripts/verify/m31 承担这项比对。
 
-/** 3.2 错误码表。与后端 internal/apierr/apierr.go 必须一致。 */
+/** 3.2 错误码表。与后端 internal/shared/types.go 的 ErrorCode 集合必须**逐项相同**。 */
 export const ErrorCode = {
   INVALID_ARGUMENT: 'INVALID_ARGUMENT',
   UNKNOWN_FIELD: 'UNKNOWN_FIELD',
@@ -21,17 +17,23 @@ export const ErrorCode = {
   MIME_NOT_ALLOWED: 'MIME_NOT_ALLOWED',
   UNAUTHENTICATED: 'UNAUTHENTICATED',
   TOKEN_VERSION_MISMATCH: 'TOKEN_VERSION_MISMATCH',
+  FORBIDDEN: 'FORBIDDEN',
   VERSION_CONFLICT: 'VERSION_CONFLICT',
   TASK_LINE_MOVED: 'TASK_LINE_MOVED',
   RATE_LIMITED: 'RATE_LIMITED',
   BACKUP_IN_PROGRESS: 'BACKUP_IN_PROGRESS',
   DB_BUSY: 'DB_BUSY',
+  DATABASE_CORRUPT: 'DATABASE_CORRUPT',
   UID_EXISTS: 'UID_EXISTS',
+  ALREADY_EXISTS: 'ALREADY_EXISTS',
+  JOB_NOT_FOUND: 'JOB_NOT_FOUND',
+  JOB_NOT_CANCELLABLE: 'JOB_NOT_CANCELLABLE',
+  INTERNAL: 'INTERNAL',
 } as const
 
 export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode]
 
-/** 笔记状态。 */
+/** 笔记状态。与后端 NoteStatuses 必须一致。 */
 export const NoteStatus = {
   ACTIVE: 'active',
   ARCHIVED: 'archived',
@@ -40,7 +42,7 @@ export const NoteStatus = {
 
 export type NoteStatus = (typeof NoteStatus)[keyof typeof NoteStatus]
 
-/** 版本历史 / 导入任务的动作枚举。 */
+/** 版本历史 / 导入任务的动作枚举。与后端 Actions 必须一致。 */
 export const Action = {
   CREATE: 'create',
   UPDATE: 'update',
@@ -76,4 +78,18 @@ export interface VersionConflictPayload {
     content: string
     updatedAt: string
   }
+}
+
+/**
+ * 5.1：认证状态（GET /api/auth/status）。
+ *
+ * 字段名以**后端实际返回为准**：`authenticated` + `needsSetup`（见
+ * internal/handlers/authHandler.go 的 Status）。这里不写 `initialized`——
+ * 后端没这个字段，前端按它判定会永远读到 undefined，路由守卫会把
+ * "已初始化但未登录"误判成"需要初始化"，把用户送去 /setup（该端点已永久关闭，
+ * 于是卡死在 403）。
+ */
+export interface AuthStatus {
+  authenticated: boolean
+  needsSetup: boolean
 }
