@@ -66,6 +66,14 @@
   --c-border: #d0d7de;
   --c-surface: #ffffff;
   --c-bg: #f6f8fa;
+  /*
+   * 骨架屏填充色：**不能复用 --c-border**。
+   * border 色是为 1px 描边调的，用作大面积填充块时会明显偏重，脉动时整片
+   * 区域像"黑影"在闪（实测）。骨架屏应贴近背景、只比它略深一点。
+   * --c-skeleton-hi 是 shimmer 扫过时的高光位。
+   */
+  --c-skeleton: #eaeef2;
+  --c-skeleton-hi: #f6f8fa;
 }
 
 /* 深色主题：只覆盖变量，不重复定义样式（4.6 主题一行）。 */
@@ -80,6 +88,8 @@
   --c-border: #30363d;
   --c-surface: #161b22;
   --c-bg: #0d1117;
+  --c-skeleton: #21262d;
+  --c-skeleton-hi: #30363d;
 }
 
 /* 跟随系统：仅在未显式指定 data-theme 时生效。
@@ -96,6 +106,8 @@
     --c-border: #30363d;
     --c-surface: #161b22;
     --c-bg: #0d1117;
+    --c-skeleton: #21262d;
+    --c-skeleton-hi: #30363d;
   }
 }
 

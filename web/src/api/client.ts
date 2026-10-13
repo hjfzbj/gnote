@@ -61,6 +61,11 @@ interface RequestOptions {
    */
   noRetry?: boolean
   signal?: AbortSignal
+  /**
+   * 是否返回**完整**响应体 `{ data, cursor }` 而不剥 data（列表类请求必需）。
+   * 详见 request 的说明。
+   */
+  full?: boolean
 }
 
 /** 401 的处理钩子。由 router 注入（避免 api 层直接依赖 router 造成循环引用）。 */
@@ -96,6 +101,12 @@ function parseRetryAfter(v: string | null): number | null {
  * 非 2xx 一律抛 ApiRequestError —— **不返回 null、不返回 undefined**。
  * 返回空值会让调用方写出 `if (!res) return` 这种把失败当成功的分支，
  * 是"虚假通过"最常见的来源。
+ *
+ * 【审查修正 M3.2-R18】`full: true` 时**不剥 `data`**，原样返回 `{ data, cursor }`。
+ *
+ * 为什么需要它：3.3 的列表形态是 `{ data: T[], cursor }`，`cursor` 是 `data` 的
+ * **兄弟字段**。默认路径返回 `json.data` 会把 cursor 一起丢掉，前端拿不到下一页游标
+ * —— 于是"只能加载第一页"，而且不报错。列表类请求必须走 `full`。
  */
 export async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
   const method = (opts.method ?? 'GET').toUpperCase()
@@ -129,6 +140,7 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
         // 2xx 却带 error 字段：后端契约异常，按错误处理而不是静默返回 data。
         throw new ApiRequestError(json.error.code, json.error.message, res.status)
       }
+      if (opts.full) return json as T
       return (json as ApiResponse<T>).data as T
     }
 
@@ -174,4 +186,12 @@ export const api = {
   put: <T>(path: string, body?: unknown, opts?: RequestOptions) =>
     request<T>(path, { ...opts, method: 'PUT', body }),
   del: <T>(path: string, opts?: RequestOptions) => request<T>(path, { ...opts, method: 'DELETE' }),
+  /**
+   * 列表专用（3.3）：返回**完整** `{ data, cursor }`，不剥 data。
+   *
+   * 用 `api.get` 拿列表会丢 cursor（见 request 的注释），表现为"只加载第一页"
+   * 且无任何报错。
+   */
+  getList: <T>(path: string, opts?: RequestOptions) =>
+    request<ApiResponse<T>>(path, { ...opts, method: 'GET', full: true }),
 }

@@ -49,12 +49,33 @@ export default defineConfig({
     // 该 chunk 只在用户插入 Mermaid 代码块时才按需加载，与 2.3 的"首屏主包
     // < 250 KB gzip"无关（gzip 后 143 kB，且不在入口静态闭包里）。
     //
-    // 之所以敢把阈值抬到 700 而不是简单地设 0 关掉：真正的首屏体积闸门不在构建器
-    // 这里，而在 scripts/spikes/vite-build.mjs —— 它读 .vite/manifest.json 算入口的
-    // **静态 import 闭包**并断言 gzip < 250 KB。本阈值只用于兜住"异步块异常膨胀"
-    // 这一类回归，仍会在超过 700 kB 时报警，不是静音。
+    // 【M0 实测】默认 500 kB 阈值会在 mermaid 那个 662 kB 的**异步** chunk 上报警。
+    // 该 chunk 只在用户插入 Mermaid 代码块时才按需加载，与 2.3 的"首屏主包
+    // < 250 KB gzip"无关（gzip 后 143 kB，且不在入口静态闭包里）。
+    //
+    // 真正的首屏体积闸门不在构建器这里，而在 scripts/spikes/vite-build.mjs ——
+    // 它读 .vite/manifest.json 算入口的**静态 import 闭包**并断言 gzip < 250 KB。
+    // 本阈值只兜"异步块异常膨胀"，**不设 0 关掉**。
+    //
+    // 【M3.2 决策】阈值**保持 700，不再跟随产物上调**。已知会触发它的只有
+    // cpp-BXkqSLqP.js（≈797 kB min / 61 kB gzip）—— Shiki 的 C++ TextMate 语法本体，
+    // 5.3.2 固定 16 种语言里 cpp 在列，且按语言懒加载（正文出现 ```cpp 才拉）。
+    // 语法文件本身就这么大，压不下去。
+    //
+    // 之所以不把它抬到 900 消掉：那是"追着产物抬阈值"的军备竞赛 —— 将来再加一种
+    // 语法大语言（如 C#）又会超，每次都要改配置，而配置改动本身会掩盖真实回归。
+    // 这条告警因此**容忍**，登记在 docs/M3.2_验证步骤.md 的"已知构建告警"里。
     chunkSizeWarningLimit: 700,
 
+    // 【M3.2 决策】Rolldown 的 `checks.bundlerTimings` 保持默认（开启），其输出
+    //   [PLUGIN_TIMINGS] JavaScript callbacks ran for 4.6s of this 6.2s build (74%)
+    //   - plugin vite:css-post renderChunk (55%, 3.4s, 131 calls)
+    // 是**构建期性能建议**，不是正确性问题：131 次调用 ≈ chunk 数量（Shiki 按语言
+    // 逐一切分所致），每次 ~26 ms。
+    //
+    // 曾考虑关掉它以避免每次构建刷屏，但最终**保留**：关掉等于丢掉唯一一条
+    // perf 回归线索，而"刷屏"的代价只是多几行输出。该告警同样登记在
+    // docs/M3.2_验证步骤.md 的"已知构建告警"里，判据是"构建耗时是否显著变长"。
     rolldownOptions: {
       output: {
         codeSplitting: {

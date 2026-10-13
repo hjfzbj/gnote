@@ -172,9 +172,16 @@ func ListNotes(ctx context.Context, d *sql.DB, p ListParams) ([]NoteListItem, *s
 	case "archived":
 		where = append(where, "is_archived = 1")
 	case "favorite":
-		where = append(where, "is_favorite = 1")
+		// 【审查修正 M3.2-R1】4.10 的 chip 表原文：收藏 / 置顶是"在**全部**基础上
+		// 叠加 is_favorite=1 / is_pinned=1（**同样不含归档**）"。
+		//
+		// 此前只加 is_favorite = 1，漏了 is_archived = 0，于是"已归档 + 已收藏"的
+		// 笔记会出现在收藏筛选里 —— 与 4.10 明写的"归档笔记不会出现在全部里，
+		// 也不会与筛选叠加出现"直接冲突，且用户会据此以为归档失败。
+		// 该缺陷不报错、分页也正常，只有"归档后仍能在收藏里看到它"才暴露。
+		where = append(where, "is_archived = 0", "is_favorite = 1")
 	case "pinned":
-		where = append(where, "is_pinned = 1")
+		where = append(where, "is_archived = 0", "is_pinned = 1")
 	default:
 		return nil, nil, apierr.New(apierr.InvalidArgument, "未知 filter: "+p.Filter)
 	}

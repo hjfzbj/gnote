@@ -1,0 +1,354 @@
+<script setup lang="ts">
+// 4.3.2 笔记卡片。
+//
+// 卡片是列表的**唯一**渲染单元（卡片 / 列表 / 紧凑三种模式共用本组件，
+// 只切换样式类），避免"三种模式各写一份"导致的字段漂移。
+
+import { computed } from 'vue'
+import type { NoteListItem } from '@shared/types'
+
+const props = withDefaults(
+  defineProps<{
+    note: NoteListItem
+    /** card / list / compact —— 4.3.2 三种视图。 */
+    mode?: 'card' | 'list' | 'compact'
+    /** 4.4.2.5：多选模式下的勾选框。 */
+    selectable?: boolean
+    selected?: boolean
+    /** 回收站模式：主操作是"恢复"，不是"打开"。 */
+    trash?: boolean
+    /** 剩余 N 天自动清理（trash_retain_days - 已过天数）。 */
+    remainDays?: number | null
+    /**
+     * 删除时间（回收站卡片专用，4.3.2："删除时间 + 剩余 N 天"）。
+     *
+     * 【审查修正 M3.2-R4】此前直接拿 `note.updatedAt` 当删除时间显示。
+     * 两个问题：
+     *   1. 数值是错的 —— 回收站列表（5.2.2）有专门的 `deletedAt`，
+     *      `updatedAt` 只是"最后编辑时间"，二者可以相差数月；
+     *   2. 类型是错的 —— `NoteListItem` 里根本没有 deletedAt 字段，
+     *      回收站用的是另一个结构 `TrashItem`，字段集不同。
+     * 故显式作为独立 prop 传入：传了就显示，没传就不显示"删除时间"这一项，
+     * **绝不拿别的字段冒充**（显示错误的日期比不显示更糟）。
+     */
+    deletedAt?: string | null
+  }>(),
+  {
+    mode: 'card',
+    selectable: false,
+    selected: false,
+    trash: false,
+    remainDays: null,
+    deletedAt: null,
+  },
+)
+
+defineEmits<{
+  (e: 'toggle-select', uid: string): void
+  (e: 'restore', uid: string): void
+  (e: 'purge', uid: string): void
+}>()
+
+/** 4.3.2：标签最多显示 3 个，超出显示 +N。 */
+const MAX_TAGS = 3
+
+const shownTags = computed(() => props.note.tags.slice(0, MAX_TAGS))
+const extraTagCount = computed(() => Math.max(0, props.note.tags.length - MAX_TAGS))
+
+/** 4.3.2：封面只在**卡片视图**下作为 16:9 横幅显示；列表 / 紧凑不显示。 */
+const showCover = computed(() => props.mode === 'card' && !!props.note.cover)
+
+const coverUrl = computed(() =>
+  props.note.cover ? `/api/attachments/${props.note.cover}/content` : '',
+)
+
+const badges = computed(() => {
+  const out: { key: string; text: string }[] = []
+  if (props.note.isPinned) out.push({ key: 'pinned', text: '置顶' })
+  if (props.note.isFavorite) out.push({ key: 'favorite', text: '收藏' })
+  if (props.note.isArchived) out.push({ key: 'archived', text: '已归档' })
+  return out
+})
+
+/** 时间显示：同一天内只显示时间，跨年显示年份（列表高密度，长日期会挤掉标题）。 */
+const timeText = computed(() => {
+  const d = new Date(props.note.updatedAt)
+  if (Number.isNaN(d.getTime())) return props.note.updatedAt
+  const now = new Date()
+  const sameDay = d.toDateString() === now.toDateString()
+  if (sameDay) {
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  }
+  if (d.getFullYear() === now.getFullYear()) {
+    return `${d.getMonth() + 1}月${d.getDate()}日`
+  }
+  return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`
+})
+
+const title = computed(() => props.note.title || '未命名')
+</script>
+
+<template>
+  <article class="card" :class="[`card-${mode}`]" :data-uid="note.uid" :data-mode="mode">
+    <img v-if="showCover" class="card-cover" :src="coverUrl" alt="" loading="lazy" />
+
+    <div class="card-main">
+      <label v-if="selectable" class="card-check">
+        <input
+          type="checkbox"
+          :checked="selected"
+          :aria-label="`选择 ${title}`"
+          @change="$emit('toggle-select', note.uid)"
+        />
+      </label>
+
+      <div class="card-head">
+        <span v-if="note.icon" class="card-icon" aria-hidden="true">{{ note.icon }}</span>
+        <router-link class="card-title" :to="`/note/${note.uid}`">{{ title }}</router-link>
+      </div>
+
+      <!-- 4.3.2：摘要由服务端 substr(前 200) + 剥离标记生成，前端原样显示。 -->
+      <p v-if="mode !== 'compact'" class="card-excerpt">{{ note.excerpt }}</p>
+
+      <div class="card-meta">
+        <span class="card-time">{{ timeText }}</span>
+        <span v-for="b in badges" :key="b.key" class="card-badge" :data-kind="b.key">
+          {{ b.text }}
+        </span>
+        <span v-for="t in shownTags" :key="t.id" class="card-tag">{{ t.name }}</span>
+        <span v-if="extraTagCount > 0" class="card-tag card-tag-more">+{{ extraTagCount }}</span>
+      </div>
+
+      <!-- 4.3.2：回收站卡片显示"删除时间 + 剩余 N 天自动清理"。 -->
+      <!-- deletedAt 缺失时只显示剩余天数，不拿 updatedAt 冒充（见 props 说明）。 -->
+      <p v-if="trash" class="card-trash">
+        <template v-if="deletedAt">删除于 {{ deletedAt.slice(0, 10) }}</template>
+        <template v-if="remainDays !== null">
+          {{ deletedAt ? ' · ' : '' }}剩余 {{ remainDays }} 天自动清理
+        </template>
+      </p>
+    </div>
+
+    <!-- 4.3.2：回收站主操作是"恢复"与"彻底删除"，不是"打开"。 -->
+    <div v-if="trash" class="card-actions">
+      <button class="card-btn" type="button" @click="$emit('restore', note.uid)">恢复</button>
+      <button class="card-btn card-btn-danger" type="button" @click="$emit('purge', note.uid)">
+        彻底删除
+      </button>
+    </div>
+  </article>
+</template>
+
+<style scoped>
+.card {
+  display: flex;
+  flex-direction: column;
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+/*
+ * 4.3.2 三态视图。**三者必须有各自的规则，不得共用同一条选择器**。
+ *
+ * 【审查修正 M3.2-R22】原实现把 `.card-list` 与 `.card-compact` 写成**同一条规则**，
+ * 于是两种视图渲染结果完全相同（实测现象：切到"紧凑"只少了摘要，其余与"列表"一样）。
+ * 这违反了 4.3.2"三种视图"的语义 —— 用户切换后看不到任何变化，会以为切换失效。
+ *
+ * 另修两处叠加问题：
+ * ① `.card` 在**没有封面时只有 `.card-main` 一个子元素**，此时 `flex-direction`
+ *    在 row / column 之间切换**不产生任何视觉差异**（单子元素的排布方向无从体现）。
+ *    因此三态的区分必须落在 padding / 边框 / 字号 / 摘要行数上，不能只靠方向；
+ * ② `.card-main` 自带 padding，列表 / 紧凑若再给 `.card` 加 padding 会**内边距翻倍**
+ *    （实测现象："列表的框框的内边距更大"）。故这两态把 `.card-main` 的 padding 归零，
+ *    由外层统一控制。
+ */
+
+/*
+ * 卡片：竖排 —— 标题 / 摘要 / 元信息各占一行，有边框圆角与背景，封面为顶部横幅。
+ */
+.card-card {
+  flex-direction: column;
+}
+
+/*
+ * 列表：**横向一行** —— [标题] [摘要] [时间·徽标·标签]，只有底部一条分隔线，
+ * **无卡片框、无背景**。
+ *
+ * 差异必须落在**结构**上（横排 vs 竖排、有无边框背景），不能只改内边距 ——
+ * 只改 padding / radius 时三种视图在用户眼里仍然是"同一种卡片"
+ * （实测反馈："卡片和列表的呈现样式完全一致，差别仅在内边距"）。
+ */
+.card-list {
+  flex-direction: row;
+  align-items: center;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--c-border);
+  border-radius: 0;
+  padding: var(--sp-2) var(--sp-3);
+}
+
+.card-list .card-main {
+  flex-direction: row;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: 0;
+}
+
+.card-list .card-excerpt {
+  -webkit-line-clamp: 1;
+  line-clamp: 1;
+  flex: 1;
+  min-width: 0;
+}
+
+/* 元信息推到行尾 —— 列表行的通行排布，也是"横排"最直观的证据。 */
+.card-list .card-meta {
+  margin-left: auto;
+  flex: none;
+}
+
+/*
+ * 紧凑：单行更密 —— [标题] [元信息]，无摘要、无边框、无背景、小字号。
+ *
+ * 与列表的**可观察差异**：字号更小、行高更矮、无底部分隔线、无摘要。
+ * 仅"少一条线 + 少一行摘要"不足以让用户确认切换生效，故字号与垂直密度
+ * 也必须不同。
+ */
+.card-compact {
+  flex-direction: row;
+  align-items: center;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 2px var(--sp-3);
+  font-size: var(--fs-12);
+}
+
+.card-compact .card-main {
+  flex-direction: row;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 0;
+}
+
+.card-compact .card-title {
+  font-size: var(--fs-14);
+}
+
+.card-compact .card-meta {
+  margin-left: auto;
+  flex: none;
+}
+
+/* 4.3.2：封面 16:9 居中裁剪，仅卡片视图。 */
+.card-cover {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  display: block;
+  background: var(--c-bg);
+}
+
+.card-main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  min-width: 0;
+  flex: 1;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.card-icon {
+  flex: none;
+  font-size: var(--fs-16);
+}
+
+.card-title {
+  font-size: var(--fs-16);
+  font-weight: 600;
+  color: var(--c-text);
+  text-decoration: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.card-excerpt {
+  margin: 0;
+  font-size: var(--fs-14);
+  color: var(--c-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  align-items: center;
+  font-size: var(--fs-12);
+  color: var(--c-muted);
+}
+
+.card-badge {
+  padding: 0 var(--sp-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--c-border);
+}
+
+.card-badge[data-kind='pinned'] {
+  color: var(--c-accent);
+  border-color: var(--c-accent);
+}
+
+.card-badge[data-kind='archived'] {
+  color: var(--c-warning);
+  border-color: var(--c-warning);
+}
+
+.card-tag {
+  padding: 0 var(--sp-2);
+  border-radius: var(--radius-sm);
+  background: var(--c-bg);
+}
+
+.card-trash {
+  margin: 0;
+  font-size: var(--fs-12);
+  color: var(--c-danger);
+}
+
+.card-actions {
+  display: flex;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  border-top: 1px solid var(--c-border);
+}
+
+.card-btn {
+  padding: var(--sp-1) var(--sp-3);
+  font-size: var(--fs-14);
+  color: var(--c-text);
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+}
+
+.card-btn-danger {
+  color: var(--c-danger);
+  border-color: var(--c-danger);
+}
+</style>

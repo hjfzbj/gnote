@@ -14,6 +14,8 @@ import mark from 'markdown-it-mark'
 import alerts from 'markdown-it-github-alerts'
 import { tasklist } from '@mdit/plugin-tasklist'
 import anchor from 'markdown-it-anchor'
+import { lineNumbers } from './lines'
+import { fenceRenderer } from './fence'
 
 export interface PipelineOptions {
   /** 5.6 大纲跳转依赖标题锚点 id。 */
@@ -35,7 +37,18 @@ export function createMarkdown(options: PipelineOptions = {}): MarkdownInstance 
   md.use(emoji)
   md.use(mark) // ==高亮==
   md.use(alerts) // > [!NOTE] 五种警示块
-  md.use(tasklist) // - [ ] 任务列表
+
+  // 【M3.4】任务列表必须**可点击**（5.3.1 表格），插件默认 `disabled: true`。
+  // 只把 CSS 的 pointer-events 打开是不够的 —— 禁用的 input 不会派发 click，
+  // 预览区勾选会静默失效。必须在渲染层去掉 disabled 属性。
+  md.use(tasklist, { disabled: false })
+
+  // 自研 fence renderer：输出占位，高亮在阶段二（5.3.1 / 5.3.2）。
+  fenceRenderer(md)
+
+  // 行号插件放在最后：它要给 checkbox_input 打 data-line，而 checkbox 是
+  // tasklist 在 core 阶段才插入的 token（见 lines.ts 的顺序说明）。
+  lineNumbers(md)
 
   if (options.headingAnchors !== false) {
     md.use(anchor) // 默认即为"只生成 id，不插 permalink 链接"
@@ -50,7 +63,45 @@ export function createMarkdown(options: PipelineOptions = {}): MarkdownInstance 
 // 首屏立刻多出 ~77 KB gzip（2.5 的 Vite 烟囱实测结论）。
 async function mathPlugin() {
   const mod = await import('@vscode/markdown-it-katex')
-  return mod.default
+
+  /*
+   * 【审查修正 M3.2-R29】原实现只取 `mod.default`，而实测**每篇笔记都报
+   * "公式插件加载失败"** —— 说明取到的不是函数。
+   *
+   * 该包是 CJS（`module.exports = fn`）。不同打包器 / interop 配置下，动态
+   * import 的形态可能是 `{ default: fn }`，也可能整个模块对象就是 fn 本身。
+   * 只认 `default` 时后者会拿到 undefined，`md.use(undefined)` 抛错。
+   *
+   * 修复：两种形态都认，并**显式校验是函数** —— 不是函数就抛带真实类型的错，
+   * 而不是让 `md.use` 抛一句无信息量的错。
+   */
+  /*
+   * 【审查修正 M3.2-R34】上一版只解一层 default，实测**仍然每篇都降级**。
+   * 只解一层不够：该包由 TS 编译为 CJS（exports.default = fn 且带 __esModule），
+   * 再经打包器 interop 后，动态 import 的结果可能是
+   *   fn  /  { default: fn }  /  { default: { default: fn } }
+   * 三种形态之一，取决于 optimizeDeps 是否介入、以及是否经过二次 interop。
+   *
+   * 故改为**逐层剥 default**（最多 3 层，防止 pathological 循环），每层都记录
+   * 观察到的形态，失败时把所有层级信息打进错误消息 —— 否则只剩一句"加载失败"，
+   * 只能靠猜。
+   */
+  const seen: string[] = []
+  let cur: unknown = mod
+  for (let i = 0; i < 3; i++) {
+    seen.push(typeof cur)
+    if (typeof cur === 'function') return cur as Parameters<MarkdownInstance['use']>[0]
+    if (cur && typeof cur === 'object' && 'default' in (cur as object)) {
+      cur = (cur as { default: unknown }).default
+      continue
+    }
+    break
+  }
+  const keys = cur && typeof cur === 'object' ? Object.keys(cur as object).join(',') : '-'
+  throw new Error(
+    `公式插件导出形态不符：逐层类型=[${seen.join(' → ')}]，keys=${keys}，` +
+      `模块=${typeof mod}`,
+  )
 }
 
 /** 启用数学公式识别（只识别 $...$ / $$...$$，渲染由懒加载的 KaTeX 负责）。 */

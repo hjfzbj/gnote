@@ -30,7 +30,15 @@ const routes: RouteRecordRaw[] = [
     // 修改密码**必须已登录**（5.1：需要校验旧密码），故归入需认证区。
     component: () => import('../views/ChangePasswordView.vue'),
   },
-  { path: '/', name: 'home', component: () => import('../views/HomeView.vue') },
+  // 【M3.2】列表接管首页。M3.1 的 HomeView 是骨架占位，自本批起由真实列表承载。
+  { path: '/', name: 'home', component: () => import('../views/NoteListView.vue') },
+  // 【M3.2】笔记详情路由先挂占位（编辑器属第 3 批 M3.3）。
+  // 若缺这条，点击卡片会被下面的兜底路由重定向回列表，表现为"点了没反应"。
+  {
+    path: '/note/:uid',
+    name: 'note',
+    component: () => import('../views/NoteStubView.vue'),
+  },
   // 11.1 SPA 回退：后端已把未知路径回退到 index.html，但前端仍需一条兜底路由，
   // 否则直接访问 /note/<uid>（后续批次）会白屏且控制台无报错。
   { path: '/:pathMatch(.*)*', redirect: '/' },

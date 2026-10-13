@@ -93,3 +93,72 @@ export interface AuthStatus {
   authenticated: boolean
   needsSetup: boolean
 }
+
+/** 5.2.1 列表项的标签引用（每页一次批量二次查询后归并，禁止 JOIN）。 */
+export interface NoteTagRef {
+  id: number
+  name: string
+  color?: string
+}
+
+/**
+ * 5.2.1 四份模板的统一字段。卡片所需的摘要 / 状态徽标 / 图标 / 封面全部在此，
+ * 前端**不得**为展示这些字段而二次查询（5.2.1 明令禁止）。
+ *
+ * 【M3.2】与后端 internal/services/noteService.go 的 NoteListItem 逐字段对应。
+ * 12 章：两份定义手动同步，改动 API 时两端同时更新。
+ */
+export interface NoteListItem {
+  id: number
+  uid: string
+  title: string
+  excerpt: string
+  isPinned: boolean
+  isFavorite: boolean
+  isArchived: boolean
+  /** 缺失时为 null（SQL NULL），前端按"无图标"处理。 */
+  icon: string | null
+  cover: string | null
+  folderId: number | null
+  createdAt: string
+  updatedAt: string
+  version: number
+  tags: NoteTagRef[]
+}
+
+/**
+ * 4.3.2 / 5.16：列表视图模式。
+ *
+ * **默认值只有一个 `card`，不按设备形态区分**（5.2 / 7.4 一致）。桌面窄列
+ * 的紧凑样式是**渲染层按容器宽度自动降级**，不是另一个默认值——把自适应
+ * 写成"桌面默认紧凑"会让跨设备同步的 preference 无法表达。
+ */
+export const ListViewMode = {
+  CARD: 'card',
+  LIST: 'list',
+  COMPACT: 'compact',
+} as const
+
+export type ListViewMode = (typeof ListViewMode)[keyof typeof ListViewMode]
+
+/**
+ * 4.10：列表筛选 chip。
+ *
+ * 语义必须写死（4.10 原表）：列表 SQL 恒带 `is_archived = 0 AND deleted_at IS NULL`，
+ * 因此"全部"= 不含归档、不含回收站；"归档"是**唯一**能看到归档笔记的入口。
+ */
+export const ListFilter = {
+  ALL: 'all',
+  FAVORITE: 'favorite',
+  PINNED: 'pinned',
+  ARCHIVED: 'archived',
+} as const
+
+export type ListFilter = (typeof ListFilter)[keyof typeof ListFilter]
+
+/** 5.16：偏好项（前端只用得到其中一部分，故全部可选）。 */
+export interface Preferences {
+  list_view_mode?: ListViewMode
+  trash_retain_days?: number
+  [key: string]: unknown
+}
