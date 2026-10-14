@@ -177,24 +177,8 @@ const cliSampleWindows = 'notes-server-windows-amd64.exe'
   display: block;
 }
 
-/* 4.13 表单：必须有可见 label（不是只有 placeholder） */
-.field-label {
-  display: block;
-  margin-bottom: var(--sp-2);
-  font-size: var(--fs-14);
-  color: var(--c-muted);
-}
-
-.field-input {
-  display: block;
-  width: 100%;
-  padding: var(--sp-2) var(--sp-3);
-  font-size: var(--fs-16);
-  color: var(--c-text);
-  background: var(--c-bg);
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm);
-}
+/* 表单原语 .field-label / .field-input 已统一到全局 tokens.css：
+ * 三处认证视图共用同一份，避免聚焦反馈这类改动只落在一处（第六轮 UI 问题 2）。 */
 
 /* 错误区高度固定，避免报错时按钮跳动（跳动会让用户误触） */
 .auth-error {

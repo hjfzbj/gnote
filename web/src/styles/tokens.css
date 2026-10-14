@@ -37,8 +37,17 @@
   --font-sans: -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  /* 内容列最大宽度：分屏模式下由布局层覆盖为 none（4.4.2.3） */
-  --content-max-width: 720px;
+  /*
+   * 内容列最大宽度：分屏模式下由布局层覆盖为 none（4.4.2.3）。
+   *
+   * 【M3.3 第三轮 UI 修正】720 → 800。判据不是"觉得宽"，而是排版学的行长
+   * 区间：45–75 字符（Bringhurst《The Elements of Typographic Style》）。
+   * 中文按字宽 = 字号折算，16px 正文下 800px 列宽去掉两侧各 16px 内边距
+   * = 768px ≈ 48 个中文字符，正落在区间中段；与 Notion / Typora / 语雀的
+   * 默认阅读列同一集群（700–800px）。原 720px 的正文只有 688px ≈ 43 字，
+   * 用户实测"窄得不够舒适"（第三轮问题 3）。
+   */
+  --content-max-width: 800px;
 
   /* 层级：内容 0 / 吸顶 10 / 抽屉 100 / 模态 1000 / Toast 1100 */
   --z-sticky: 10;
@@ -158,12 +167,105 @@ input {
   font: inherit;
 }
 
-/* 4.13 键盘可达：焦点圈可见。
- * 用 :focus-visible 而不是 :focus——后者会让鼠标点击也出现焦点圈，
- * 反而促使实现者写 outline: none 把键盘焦点也一起干掉。 */
+/*
+ * 4.13 键盘可达：焦点圈可见，但**只属于键盘**。
+ *
+ * 两层规则，顺序不可颠倒：
+ *   ① `:focus { outline: none }` 先关掉一切焦点环——包括 UA 默认的点线框
+ *      （Firefox / Windows Chrome 把它画在表单控件的边框**内侧**、比边框小
+ *      一圈，用户实测明确要求"鼠标点击不要这一圈"）。不显式关掉它，
+ *      `:focus-visible` 支持不全的旧浏览器上点线框就会回来。
+ *   ② `:focus-visible { outline: 2px solid accent }` 再把键盘聚焦的可见环
+ *      加回来。两条同特异性 (0,1,0)，后者写在后面 ⇒ 键盘聚焦时赢、显示环；
+ *      鼠标点击时 `:focus-visible` 不匹配 ⇒ 只有 ① 生效、无环。
+ *
+ * 鼠标用户的聚焦反馈由各组件自己的 `:focus` / `:focus-within` 边框变色承担
+ * （.title-input / .field-input / .cm-host 三处同一口径），不是没有反馈。
+ * 曾经偷懒写成"只保留 :focus-visible"——在旧浏览器上 UA 点线框直接透出来。
+ */
+:focus {
+  outline: none;
+}
 :focus-visible {
   outline: 2px solid var(--c-accent);
   outline-offset: 2px;
+}
+
+/*
+ * 文本输入类控件：焦点指示**只用边框变色，不画环**。
+ *
+ * 为什么必须对表单控件特判：Chrome 的 `:focus-visible` 启发式对文本输入是
+ * "**任何聚焦方式都匹配**"（实测点击密码框 `fv === true`）——只靠上面两条
+ * 全局规则，鼠标点击输入框照样画出 2px 环，正是用户明确要求去掉的东西。
+ * 这里用特异性 (0,1,1) 压过全局 `:focus-visible` (0,1,0)：点击与键盘都
+ * 不画环，焦点可见性由组件自身的边框变色承担（.title-input / .field-input /
+ * .cm-host:focus-within 三处，与 GitHub / Notion / VS Code 对文本输入的
+ * 处理一致——4.13 要求的是"焦点可见"，边框变色同样满足）。
+ *
+ * 按钮等非文本控件不受影响，仍走全局 :focus-visible 的 2px 环。
+ */
+input:focus-visible,
+textarea:focus-visible,
+[contenteditable]:focus-visible {
+  outline: none;
+}
+
+/*
+ * CodeMirror 的内容区是动态插入的 DOM，**不受 Vue scoped 样式约束**，
+ * 故其焦点环规则必须写在全局。聚焦反馈由外层 .cm-host:focus-within 的
+ * 边框变色承担（NoteEditorView），这里只负责不让任何环画到文字区上方。
+ */
+.cm-content:focus {
+  outline: none;
+}
+/*
+ * 【M3.3 第六轮修正】CM6 **自己的基础主题**里带了一条聚焦虚线框：
+ *     .cm-editor.cm-focused { outline: 1px dotted #212121 }
+ *   （源码注释写着 "Provide a simple default outline to make sure a focused
+ *     editor is visually distinct"）。它是在**运行时**由 StyleModule 注入
+ *   <style> 的，特异性 (0,2,0) 高于上面全局 `:focus` 的 (0,1,0)，
+ *   所以"编辑框被点击后有一圈虚线把内容框起来"只靠全局规则压不掉。
+ *
+ * 这里用带父级限定（0,3,0）的选择器确定性压过去——不用 `!important`：
+ * 同等特异性时胜负取决于 CM 注入的 <style> 与本表的先后顺序，而运行时注入
+ * 的位置不由我们控制。聚焦可见性不降级：由外层 `.cm-host:focus-within`
+ * 的边框变强调色承担，与标题框、登录框同一口径。
+ */
+.cm-host .cm-editor.cm-focused {
+  outline: none;
+}
+
+/*
+ * 表单原语（4.13）：`field-label` / `field-input` 被**三处**认证视图共用
+ * （Login / Setup / ChangePassword），此前各视图在自己的 scoped 块里各抄一份。
+ * 本轮给输入框加聚焦反馈（边框变强调色）时只改了 LoginView 一份，
+ * 于是出现"登录页有蓝色聚焦边框、设置密码页没有"的不一致 ——
+ * 复制粘贴的样式块必然漂移。统一提到全局，单一事实来源，新表单自动继承。
+ */
+.field-label {
+  display: block;
+  margin-bottom: var(--sp-2);
+  font-size: var(--fs-14);
+  color: var(--c-muted);
+}
+.field-input {
+  display: block;
+  width: 100%;
+  padding: var(--sp-2) var(--sp-3);
+  font-size: var(--fs-16);
+  color: var(--c-text);
+  background: var(--c-bg);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  transition: border-color var(--transition);
+}
+/*
+ * 鼠标聚焦反馈 = 边框变强调色，与标题输入框、编辑卡片同一口径。
+ * 不加 outline：焦点环已被用户明确要求去掉（上方 `:focus` 规则），
+ * 键盘聚焦的可见环仍由全局 `:focus-visible` 承担（4.13 要求焦点可见）。
+ */
+.field-input:focus {
+  border-color: var(--c-accent);
 }
 
 /* 4.13 语义：图标本身对读屏隐藏（图标按钮另给 aria-label） */

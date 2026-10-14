@@ -1,6 +1,6 @@
 module notes
 
-go 1.27.1
+go 1.27.2
 
 // 【M2.0 新增】后端 API 依赖，版本取自 2.1 技术栈表的锁定值（均已核验）。
 // 沙箱无 Go 工具链，此处为手工声明；**请在本地执行一次 `go mod tidy`**：
@@ -19,9 +19,9 @@ require (
 	//   ② tidy 另在 go.sum 补入 golang.org/x/text v0.41.0 的校验和（在 go-sqlite3
 	//      的依赖链上，属基线"未 tidy"遗留），**以 tidy 结果为准**。
 	// 其余三项是它的传递依赖，保留 indirect。
-	github.com/ncruces/go-sqlite3 v0.35.4
-	golang.org/x/crypto v0.57.0
-	golang.org/x/sys v0.48.0
+	github.com/ncruces/go-sqlite3 v0.35.6
+	golang.org/x/crypto v0.58.0
+	golang.org/x/sys v0.49.0
 	golang.org/x/time v0.16.0
 )
 
@@ -43,7 +43,7 @@ require (
 	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/modern-go/concurrent v0.0.0-20180306012644-bacd9c7ef1dd // indirect
 	github.com/modern-go/reflect2 v1.0.2 // indirect
-	github.com/ncruces/go-sqlite3-wasm/v5 v5.0.35304 // indirect
+	github.com/ncruces/go-sqlite3-wasm/v6 v6.3.35304 // indirect
 	github.com/ncruces/julianday v1.0.0 // indirect
 	github.com/pelletier/go-toml/v2 v2.2.4 // indirect
 	github.com/quic-go/qpack v0.6.0 // indirect
@@ -52,7 +52,7 @@ require (
 	github.com/ugorji/go/codec v1.3.1 // indirect
 	go.mongodb.org/mongo-driver/v2 v2.5.0 // indirect
 	golang.org/x/arch v0.22.0 // indirect
-	golang.org/x/net v0.58.0 // indirect
-	golang.org/x/text v0.42.0 // indirect
+	golang.org/x/net v0.60.0 // indirect
+	golang.org/x/text v0.43.0 // indirect
 	google.golang.org/protobuf v1.36.10 // indirect
 )

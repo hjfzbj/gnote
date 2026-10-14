@@ -195,3 +195,59 @@ export const api = {
   getList: <T>(path: string, opts?: RequestOptions) =>
     request<ApiResponse<T>>(path, { ...opts, method: 'GET', full: true }),
 }
+
+// ───────────────────────────────────────────────────────────────────────────
+// 5.17.1 网络层失败分类
+//
+// 网络层失败**没有 HTTP 状态码**（fetch 直接抛异常），必须由 api 层统一判定，
+// 组件不得自行判断。判据写死在此处，理由同文件头：分散判断会让"漏一种形态"
+// 无法被发现。
+//
+// 关键约束（5.17.1）：`navigator.onLine` **只作加速信号**，不得单独作为离线
+// 判据。真正的离线判定依据是"写请求的实际结果"，解除依据是 `GET /api/ping`。
+// ───────────────────────────────────────────────────────────────────────────
+
+/** 网络层失败（无 HTTP 状态码）。5.17.1 的 "fetch TypeError" / "AbortError"。 */
+export class NetworkError extends Error {
+  readonly kind: 'unreachable' | 'timeout'
+  constructor(kind: 'unreachable' | 'timeout', message: string) {
+    super(message)
+    this.name = 'NetworkError'
+    this.kind = kind
+  }
+}
+
+/** 自设超时（毫秒）。超时属**歧义失败**——请求可能已到达服务端。 */
+export const REQUEST_TIMEOUT_MS = 15000
+
+/**
+ * 把 fetch 抛出的异常归一为 NetworkError。
+ *
+ * `AbortError` 单独识别：它既可能是调用方主动 cancel，也可能是自设超时触发。
+ * 只有后者才属于网络层失败（5.17.1 表格第 2 行）。
+ */
+export function classifyFetchError(e: unknown): NetworkError | null {
+  if (e instanceof NetworkError) return e
+  if (e instanceof DOMException && e.name === 'AbortError') {
+    return new NetworkError('timeout', '请求超时')
+  }
+  if (e instanceof TypeError) {
+    // "Failed to fetch" / "NetworkError when attempting to fetch resource"
+    return new NetworkError('unreachable', e.message || '网络不可达')
+  }
+  return null
+}
+
+/**
+ * 5.17.1：往 fetch 的 init 里注入超时信号与 keepalive。
+ *
+ * keepalive 用于 5.17.5 的"最后一次 flush"——它让浏览器在页面终止后代为把请求
+ * 发完。**不能用 sendBeacon**：它无法携带自定义头，而所有非 GET 请求必须带
+ * `X-Notes-Client: 1`（5.1 CSRF 双保险之一），且它读不到响应、无法判定成败。
+ */
+export interface SendOptions extends RequestOptions {
+  /** 5.17.5：页面终止时的最后一次 flush。载荷上限 64 KiB，见 flushOnHide。 */
+  keepalive?: boolean
+  /** 超时毫秒数，默认 REQUEST_TIMEOUT_MS。 */
+  timeoutMs?: number
+}

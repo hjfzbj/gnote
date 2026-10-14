@@ -1,0 +1,450 @@
+// 保存链路：5.17.3 标准动作序列、歧义消解（三方比较）、5.17.5 最后一次 flush。
+//
+// **本文件最容易写错的地方**是三方比较的第 3 行（5.17.3 原文强调）：直觉写法是
+// "拿到新 version 直接 PUT"，但 version 一旦匹配服务端就会接受——另一设备的改动
+// 被静默覆盖，用户毫无察觉。三方比较是唯一能区分"我自己重放"与"别人改过"的
+// 手段，这也正是 outbox 必须存 baseContent 的原因。
+
+import { ApiRequestError, api, classifyFetchError } from '../api/client'
+import { ErrorCode } from '@shared/types'
+import * as outbox from './outbox'
+import { type DeferReason, defer, markDirty, setState, status } from './connection'
+
+/** 冲突请求：由 flush 抛出，交给 UI 弹 3.1 的冲突弹窗。 */
+export interface ConflictPayload {
+  uid: string
+  title: string
+  serverVersion: number
+  serverTitle: string
+  serverContent: string
+  localTitle: string
+  localContent: string
+}
+
+export class ConflictError extends Error {
+  readonly payload: ConflictPayload
+  constructor(p: ConflictPayload) {
+    super('版本冲突')
+    this.name = 'ConflictError'
+    this.payload = p
+  }
+}
+
+/**
+ * 4.4.2.1：**自动保存**遇 409 时不得直接弹窗。
+ *
+ * 自动保存是 1.5 s 防抖触发的，用户正在连续输入；此时弹出模态框会打断写作，
+ * 且用户大概率正在打字、随手一点就可能选错出口。方案书为此写死了另一条路径：
+ * 暂停自动保存定时器 + 状态栏显示"版本冲突 · 点击解决"，**用户显式点击**后才
+ * 按 3.1 弹窗。
+ *
+ * 故冲突载荷先存在这里，由 UI 在用户点击时取走。
+ */
+let pending: ConflictPayload | null = null
+
+export function pendingConflict(): ConflictPayload | null {
+  return pending
+}
+
+export function clearPendingConflict(): void {
+  pending = null
+}
+
+/**
+ * 冲突裁决的**状态收口**：清掉该笔记的待落库快照、本地草稿（含其它标签页写的）
+ * 与悬空的冲突载荷。
+ *
+ * 3.1 的三个出口里，`另存为副本` 与 `放弃我的修改` 都意味着本地内容已另有归宿
+ * （副本笔记里 / 明确不要了）。此时队列里那份快照若不清掉，它会继续参与 flush：
+ * GET + 三方比较 → 基准还是旧的 → 又撞同一把乐观锁 → **再次弹窗**，用户被钉在
+ * 循环里；草稿不清，则下一次进入笔记又会问"是否恢复草稿"（用户实测）。
+ *
+ * `保留我的修改` **不能**走这里：它的内容还要靠队列里那份快照发出去，清了就没了。
+ */
+export function settleConflict(uid: string): void {
+  outbox.purgeDraft(uid)
+  clearPendingConflict()
+}
+
+/**
+ * 冲突弹窗被关闭但**未裁决**（`Esc`）时，把载荷还回 `pending`。
+ *
+ * `openConflict()` 取出载荷后会清空 pending。此时若直接关掉弹窗，状态栏虽然还
+ * 显示"版本冲突 · 点击解决"，再点却取不到载荷 —— 用户再也打不开这个弹窗，
+ * 冲突永远无法裁决。故关闭时必须还回去（仅当队列里仍有该笔记的快照时才需要）。
+ */
+export function restorePendingConflict(p: ConflictPayload): void {
+  pending = p
+}
+
+let onConflict: ((p: ConflictPayload) => Promise<void>) | null = null
+let onOrphan: ((uid: string, title: string) => void) | null = null
+
+export interface SaveHandlers {
+  conflict: (p: ConflictPayload) => Promise<void>
+  orphan: (uid: string, title: string) => void
+}
+
+/**
+ * 注册冲突 / 孤儿处理器。
+ *
+ * **返回上一组处理器**，调用方须在卸载时用它交还（5.17.5：编辑器页与根级
+ * App 都注册时，后注册者会永久覆盖前者；离开编辑器页后若不交还，冲突弹窗
+ * 会持续指向已销毁的组件 —— 表现为"冲突了但没有任何弹窗"）。
+ */
+export function setSaveHandlers(h: SaveHandlers): SaveHandlers {
+  const prev: SaveHandlers = {
+    conflict: onConflict ?? (async () => {}),
+    orphan: onOrphan ?? (() => {}),
+  }
+  onConflict = h.conflict
+  onOrphan = h.orphan
+  return prev
+}
+
+/** 5.17.1：把失败归为暂缓 reason。507 DISK_FULL 单独处理（不重试、不进暂缓）。 */
+function reasonOf(e: unknown): DeferReason {
+  if (e instanceof ApiRequestError) {
+    if (e.status === 401) return 'auth_expired'
+    if (e.status === 507 || e.code === ErrorCode.DISK_FULL) return 'disk_full'
+    if (e.status === 503) return e.code === ErrorCode.DB_BUSY ? 'db_busy' : 'server_busy'
+    if (e.status >= 500 || e.status === 429) return 'server_busy'
+  }
+  return 'offline'
+}
+
+export function isNetworkFailure(e: unknown): boolean {
+  return classifyFetchError(e) !== null
+}
+
+/**
+ * 一次保存尝试。
+ *
+ * 返回 true 表示服务端已确认落库。抛 ConflictError 表示需要用户裁决。
+ * 其余失败按 5.17.1 归类并返回 false（调用方置暂缓）。
+ */
+async function putOnce(it: outbox.OutboxItem): Promise<boolean> {
+  try {
+    const n = await api.put<{ version: number }>(`/api/notes/${it.uid}`, {
+      title: it.title,
+      content: it.content,
+      version: it.baseVersion,
+    })
+    // 5.17.3 出队顺序：**仅在 200 之后**移除快照，并**随后**删草稿。
+    outbox.advanceBase(it.uid, n.version, it.content, it.title)
+    outbox.dequeue(it.uid)
+    return true
+  } catch (e) {
+    if (e instanceof ApiRequestError && e.code === ErrorCode.VERSION_CONFLICT) {
+      const s = e.server as { version?: number; title?: string; content?: string } | undefined
+      throw new ConflictError({
+        uid: it.uid,
+        title: it.title,
+        serverVersion: s?.version ?? it.baseVersion,
+        serverTitle: s?.title ?? '',
+        serverContent: s?.content ?? '',
+        localTitle: it.title,
+        localContent: it.content,
+      })
+    }
+    throw e
+  }
+}
+
+/**
+ * 5.17.3 歧义消解：探活成功后**先** GET 读服务端最新，再做三方比较。
+ *
+ * 不采用客户端幂等键（reqId）方案——那需要加列与服务端重放识别，与"不引入复杂"
+ * 的原则不符；歧义失败是低频事件，一次 GET 代价可忽略。
+ */
+async function resolveAndPut(it: outbox.OutboxItem): Promise<boolean> {
+  let sv: { version: number; title: string; content: string } | null = null
+  try {
+    sv = await api.get<{ version: number; title: string; content: string }>(
+      `/api/notes/${it.uid}`,
+      { headers: { 'Cache-Control': 'no-store' } },
+    )
+  } catch (e) {
+    if (e instanceof ApiRequestError && e.status === 404) {
+      if (it.isNew) {
+        // 离线新建：GET 404 说明从未创建成功，走 POST 携带原 uid。
+        try {
+          await api.post(`/api/notes`, { uid: it.uid, title: it.title, content: it.content })
+          outbox.dequeue(it.uid)
+          return true
+        } catch (e2) {
+          if (
+            e2 instanceof ApiRequestError &&
+            e2.code === ErrorCode.UID_EXISTS
+          ) {
+            // 16 字节随机空间下碰撞概率可忽略；重新生成后重试一次即足够。
+            throw e2
+          }
+          throw e2
+        }
+      }
+      // 笔记已被删除：丢弃快照并明确提示，**不得静默丢弃**。
+      outbox.dequeue(it.uid)
+      onOrphan?.(it.uid, it.title)
+      return true
+    }
+    throw e
+  }
+  if (!sv) throw new Error('GET 返回空')
+
+  const sameLocal = sv.content === it.content && sv.title === it.title
+  //
+  // 【M3.3 实测修正】草稿恢复来源的快照**没有 baseContent**（5.17.4 的草稿结构
+  // 只持久化 baseVersion，扫描时按空填入）。沿用 content 比较有二选一的坏结果：
+  //   · 拿空基准比 → 恒不成立 → 每次恢复都掉进第三行"有别的写入"→ 弹冲突 →
+  //     队列不清 → 草稿留着 → 下次打开又提示恢复，**死循环**；
+  //   · 拿本次 GET 的内容填基准 → 恒成立 → 直接 PUT 覆盖他设备的改动，
+  //     违反 1.0 红线（3413 行明文禁止）。
+  //
+  // 正确判据是 **version**：乐观锁的 version 单调递增，"服务端 version == 我改动
+  // 前的基准"即**证明**这段时间内没有任何写入（含我自己的重放）。这正是 5.17.4
+  // 只要求草稿存 baseVersion 的原因 —— 不需要 baseContent 也能做出安全判定。
+  const sameBase = it.fromDraft
+    ? sv.version === it.baseVersion
+    : sv.content === it.baseContent && sv.title === it.baseTitle
+
+  if (sameLocal) {
+    // 歧义成功：请求其实已落库，只是响应丢了。**不弹冲突弹窗**。
+    outbox.advanceBase(it.uid, sv.version, it.content, it.title)
+    outbox.dequeue(it.uid)
+    return true
+  }
+  if (sameBase) {
+    // 期间无人改过：用 GET 返回的新 version 提交本地内容，安全。
+    it.baseVersion = sv.version
+    return putOnce(it)
+  }
+  // 离线期间有别的写入：**必须弹冲突弹窗**，禁止直接 PUT。
+  throw new ConflictError({
+    uid: it.uid,
+    title: it.title,
+    serverVersion: sv.version,
+    serverTitle: sv.title,
+    serverContent: sv.content,
+    localTitle: it.title,
+    localContent: it.content,
+  })
+}
+
+/** 是否处于"需要歧义消解"的暂缓恢复（首次进入 flush 时走 GET）。 */
+let resuming = false
+
+/**
+ * flush / save 的并发互斥。
+ *
+ * 两者都会对同一篇笔记发 PUT 且都带 baseVersion。并发时会出现「两个请求都拿
+ * 同一个 version 提交」：第一个把 version 推到 N+1，第二个立刻 409 ——
+ * 表现就是**单机、单标签、独自编辑却被弹「内容已在其它设备编辑」**。
+ * 探活 tick 触发的 flush 与编辑器自动保存恰好会在服务刚恢复的那一刻撞上。
+ */
+let flushing: Promise<boolean> | null = null
+let savingNow: Promise<boolean> | null = null
+
+/**
+ * flush 整个队列（5.17.3 标准动作序列第 5–6 步）。
+ *
+ * 冲突弹窗必须**串行弹出**（处理完一篇再弹下一篇），禁止同时堆叠多个模态框。
+ */
+export function flush(): Promise<boolean> {
+  // 已在跑就复用同一个 Promise：并发调用者共享结果，而不是各发一轮 PUT。
+  if (flushing) return flushing
+  flushing = doFlush().finally(() => {
+    flushing = null
+  })
+  return flushing
+}
+
+async function doFlush(): Promise<boolean> {
+  if (savingNow) await savingNow.catch(() => false)
+  const list = outbox.items()
+  if (list.length === 0) return true
+  resuming = true
+  let allOk = true
+  for (const it of list) {
+    try {
+      // 队列里**每一项**都可能是"歧义失败"（请求已落库、响应丢失），因此
+      // 每项都要歧义消解，不能只在第一次做。若后续项改用 putOnce，它们会带
+      // 旧 version 命中乐观锁 → 409 → 用户独自编辑却被弹冲突（5.17.3 要防的
+      // 正是这个）。多一次 GET 的代价远小于误报冲突。
+      const ok = resuming ? await resolveAndPut(it) : await putOnce(it)
+      if (!ok) allOk = false
+    } catch (e) {
+      if (e instanceof ConflictError) {
+        resuming = false
+        setState('conflict')
+        await onConflict?.(e.payload)
+        allOk = false
+        break // 串行：等用户裁决完再继续
+      }
+      const r = reasonOf(e)
+      if (r === 'disk_full') {
+        setState('error', 'disk_full')
+        return false
+      }
+      defer(r)
+      return false
+    }
+  }
+  resuming = false
+  return allOk
+}
+
+/**
+ * 冲突的两种呈现（4.4.2.1 写死，不得合并）。
+ *
+ * 手动保存：直接弹 3.1 的冲突弹窗 —— 用户就是为保存而点的，弹窗是他要的结果。
+ * 自动保存：**只置 `conflict` 态并把载荷留在 `pending`**，由状态栏的
+ * "版本冲突 · 点击解决"等用户主动点击。
+ */
+async function handleConflict(p: ConflictPayload, manual: boolean): Promise<void> {
+  setState('conflict')
+  if (manual) {
+    pending = null
+    await onConflict?.(p)
+    return
+  }
+  pending = p
+}
+
+/** 保存来源。4.4.2.1：自动保存与手动保存走**不同**的冲突交互路径。 */
+export interface SaveOptions {
+  /** true = 用户显式触发（按钮 / Ctrl+S）；false = 1.5 s 防抖自动保存。 */
+  manual?: boolean
+  /**
+   * true = **只入队并落草稿，不发请求**（5.17.3）。返回 true 表示"已入队"，
+   * 不表示"服务端已确认"。
+   *
+   * 草稿恢复必须走这条路。恢复属于典型的**歧义失败**场景：页面被销毁时那次请求
+   * 到底落库了没有、关闭期间有没有别的设备改过，客户端一概不知。直接拿草稿里的
+   * baseVersion 发 PUT，只要期间有任何写入就是 409 → 弹窗 → 队列不清 → 草稿留着
+   * → 下次打开又提示恢复，用户被钉在循环里。正确顺序是：先入队（落草稿），再由
+   * `flush()` 做 GET + 三方比较，按 5.17.3 的三行表决定出队 / 提交 / 弹窗。
+   */
+  enqueueOnly?: boolean
+}
+
+/**
+ * 普通保存入口（编辑器自动保存 / 手动保存共用）。
+ *
+ * 顺序写死（5.17.3）：① 落草稿 → ② 发 PUT → ③ 网络层失败重试 1 次 →
+ * ④ 仍失败置 deferred 并停止定时器、启动探活。
+ */
+export function save(
+  it: Omit<outbox.OutboxItem, 'updatedAt' | 'clientId'>,
+  opts: SaveOptions = {},
+): Promise<boolean> {
+  // 与 flush 互斥（见 flush 上方注释）：登记本次在途 Promise，供 flush 等待。
+  const p = saveItem(it, opts.manual === true, opts.enqueueOnly === true)
+  savingNow = p.finally(() => {
+    if (savingNow === p) savingNow = null
+  })
+  return p
+}
+
+async function saveItem(
+  it: Omit<outbox.OutboxItem, 'updatedAt' | 'clientId'>,
+  manual: boolean,
+  enqueueOnly: boolean,
+): Promise<boolean> {
+  // ① 先落草稿，再发请求。顺序颠倒等于在请求在途期间裸奔。
+  const ok = outbox.enqueue(it)
+  if (!ok) {
+    // 5.17.4：草稿写不进去是**本地配额**问题，不是服务器磁盘满。
+    // 归错类会把"请立即复制正文"变成"服务器磁盘已满"，用户去找一个根本
+    // 不存在的磁盘故障，而真正该做的动作（备份正文）被埋掉。
+    setState('error', 'quota')
+    return false
+  }
+  if (enqueueOnly) {
+    // 内容已进 outbox 且已落草稿，到此为止：等 flush 做 GET + 三方比较再决定
+    // 提交还是弹窗（5.17.3）。
+    //
+    // 用 markDirty 而不是 setState('dirty')：后者会把 deferred / conflict 打回
+    // dirty，黄条随之消失（4.12 的可见判据是 deferred / error）。
+    markDirty()
+    return true
+  }
+  setState('saving')
+  // 与 flush 互斥：flush 正在跑就等它结束。若它已把本篇成功提交并出队，
+  // 本次无需再发 PUT（再发会带旧 version → 409 → 假冲突弹窗）。
+  if (flushing) {
+    await flushing.catch(() => false)
+    if (!outbox.get(it.uid)) return true
+  }
+  const snap = outbox.get(it.uid)!
+  try {
+    return await putOnce(snap)
+  } catch (e) {
+    if (e instanceof ConflictError) {
+      await handleConflict(e.payload, manual)
+      return false
+    }
+    if (isNetworkFailure(e)) {
+      // ③ 网络层失败：重试 1 次（同 baseVersion）。单次失败不立即判定离线
+      // （可能是瞬时抖动），代价是约 1 s 延迟，换来"抖一下就弹黄条"的误报消失。
+      try {
+        return await putOnce(outbox.get(it.uid)!)
+      } catch (e2) {
+        if (e2 instanceof ConflictError) {
+          await handleConflict(e2.payload, manual)
+          return false
+        }
+        // 用**第二次**的错误归类：两次失败原因可能不同（先超时、后 503 DB_BUSY）。
+        // 沿用第一次的 e 会把 db_busy 误报成 offline，文案与退避随之错位。
+        const r2 = reasonOf(e2)
+        if (r2 === 'disk_full') {
+          setState('error', 'disk_full')
+          return false
+        }
+        defer(r2)
+        return false
+      }
+    }
+    const r = reasonOf(e)
+    if (r === 'disk_full') {
+      setState('error', 'disk_full')
+      return false
+    }
+    defer(r)
+    return false
+  }
+}
+
+/**
+ * 5.17.5：页面隐藏时的最后一次 flush。
+ *
+ * 载荷 > 60 KiB 时**只落草稿、不发请求**——keepalive / sendBeacon 的 64 KiB 上限
+ * 会让超限请求被静默丢弃，那比不发更糟（用户以为发出去了）。
+ */
+export function flushOnHide(): void {
+  const list = outbox.items()
+  // 5.17.5：暂缓态下**只落草稿，不发请求** —— 请求注定失败，而 keepalive
+  // 配额（64 KiB）有限，浪费它会挤掉真正能成功的那一次。
+  const deferred = status().state === 'deferred'
+  for (const it of list) {
+    outbox.writeDraft(it)
+    if (deferred) continue
+    if (outbox.exceedsKeepalive(JSON.stringify({ title: it.title, content: it.content }))) continue
+    const body = JSON.stringify({
+      title: it.title,
+      content: it.content,
+      version: it.baseVersion,
+    })
+    // keepalive 让浏览器在页面终止后代为把请求发完。不能用 sendBeacon：
+    // 它无法携带自定义头（5.1 要求 X-Notes-Client），也无法读取响应判定成败。
+    void fetch(`/api/notes/${it.uid}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'X-Notes-Client': '1' },
+      credentials: 'same-origin',
+      keepalive: true,
+      body,
+    }).catch(() => {
+      /* 页面正在销毁，失败由下次打开时的草稿恢复兜底 */
+    })
+  }
+}

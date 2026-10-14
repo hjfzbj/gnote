@@ -1,0 +1,1848 @@
+<script setup lang="ts">
+// 4.4.2 编辑器区域结构：标题栏 / 工具栏 / 正文 / 状态栏 四段固定结构。
+// 缺任何一段都会导致某项能力无处安放。
+//
+// 保存状态机的六种取值（4.4.2.4）+ 5.17 的离线保护。
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { EditorState } from '@codemirror/state'
+import { EditorView, keymap } from '@codemirror/view'
+import { history, historyKeymap, defaultKeymap } from '@codemirror/commands'
+import { markdown } from '@codemirror/lang-markdown'
+import { api, ApiRequestError, classifyFetchError } from '../api/client'
+import { ErrorCode } from '@shared/types'
+import * as save from '../sync/save'
+import * as outbox from '../sync/outbox'
+import {
+  type SyncStatus,
+  setState,
+  subscribe,
+  markDirty,
+  probeNow,
+} from '../sync/connection'
+import { setBackupProvider, copyContent, downloadMarkdown } from '../sync/backup'
+import { pushToast } from '../ui/toast'
+import { runCommand, type CommandName } from '../editor/commands'
+import { toggleTaskLine } from '../editor/taskline'
+import ConflictDialog from '../components/ConflictDialog.vue'
+import NotePreview from '../components/NotePreview.vue'
+import {
+  Bold,
+  Italic,
+  Strikethrough,
+  Highlighter,
+  Heading,
+  Heading1,
+  Heading2,
+  Heading3,
+  Heading4,
+  List,
+  ListOrdered,
+  ListChecks,
+  Quote,
+  Code,
+  SquareCode,
+  Link as LinkIcon,
+  Image as ImageIcon,
+  Table as TableIcon,
+  Star,
+  Pin,
+  Columns2,
+  Eye,
+  Pencil,
+  Save,
+  ArrowLeft,
+  Ellipsis,
+  Maximize2,
+  Minimize2,
+} from '@lucide/vue'
+
+/**
+ * 4.4.2.3 三种模式：仅编辑 / 仅预览 / 分屏。
+ *
+ * 默认进入**预览**：打开一篇已存在的笔记，第一诉求是"看"，不是"改"；
+ * 默认进编辑态会让"打开即进入可修改状态"成为常态，误触改字的代价由用户承担。
+ */
+type Mode = 'edit' | 'preview' | 'split'
+const mode = ref<Mode>('preview')
+
+/** 4.4.2.3：分屏后每栏需 ≥ 420px，反推视口需 ≥ 1440px。 */
+const SPLIT_MIN_PANE_PX = 420
+const SPLIT_MIN_VIEWPORT_PX = 1440
+/** 分隔条可拖动范围（4.4.2.3：30%–70%）。 */
+const SPLIT_MIN_RATIO = 0.3
+const SPLIT_MAX_RATIO = 0.7
+/**
+ * 分隔条自身占位（与 .split-divider 的 flex-basis 一致）。
+ *
+ * 栏宽判定要先把它扣掉：分隔条是 flex 兄弟项，不扣就会把 4px 算进某一栏，
+ * 420px 边界上产生 2px 误差（早降级/晚降级各一次）。
+ */
+const SPLIT_DIVIDER_PX = 4
+
+/**
+ * 4.4.2.3 / 4.6：正文区的阅读舒适宽度。
+ *
+ * 与编辑区同一口径（`--content-max-width`，方案书 934 行：编辑与预览共用、
+ * 宽屏居中）。默认**不要全屏**——超过该宽度的行串行率显著上升；同时提供
+ * 一个图标按钮在全屏 / 窄栏之间切换（用户明确要求，行业惯例同 Obsidian
+ * 的阅读视图）。
+ *
+ * **自动处理最小宽度**：视口 ≤ 舒适宽度时窄栏没有意义（列与视口等宽甚至
+ * 更宽，还会挤出双向滚动条），此时自动回到全屏，不需要用户手动切。
+ *
+ * 【M3.3 第三轮 UI 修正】720 → 800，与 tokens.css 的令牌同步（排版学
+ * 45–75 字符区间，正文 768px ≈ 48 个中文字符）。**这两个数必须一起改**：
+ * 阈值小于令牌时，视口落在两者之间会出现"窄栏已满却仍居中"的怪状态。
+ */
+const PREVIEW_COMFORT_PX = 800
+
+/** 用户显式选择：true = 全屏铺满；false（默认）= 舒适宽度窄栏。 */
+const previewWide = ref(false)
+
+interface NoteDTO {
+  uid: string
+  title: string
+  content: string
+  version: number
+  deletedAt: string | null
+  isPinned?: boolean
+  isFavorite?: boolean
+  metadata?: { imageSizes?: Record<string, 'small' | 'medium' | 'full'> }
+}
+
+const route = useRoute()
+const router = useRouter()
+
+const uid = computed(() => String(route.params.uid ?? ''))
+const note = ref<NoteDTO | null>(null)
+const title = ref('')
+const loading = ref(true)
+const loadErr = ref('')
+
+/** 4.10：deletedAt 非空 = 回收站笔记 = 只读态。自动保存定时器不启动。 */
+const readOnly = computed(() => !!note.value?.deletedAt)
+
+/** 4.4.2.1 收藏 / 置顶：两个图标开关，当前态高亮。 */
+const isPinned = ref(false)
+const isFavorite = ref(false)
+
+// 服务端基准（三方比较用）
+const baseVersion = ref(0)
+const baseContent = ref('')
+const baseTitle = ref('')
+
+const status = ref<SyncStatus>({ state: 'synced', reason: null, pending: 0, attempt: 0 })
+let unsub: (() => void) | null = null
+
+let view: EditorView | null = null
+const host = ref<HTMLDivElement | null>(null)
+const bodyEl = ref<HTMLElement | null>(null)
+const previewRef = ref<{ rootEl: () => HTMLElement | null } | null>(null)
+
+/**
+ * 编辑器内容的外部镜像。
+ *
+ * 切到预览时宿主 div 被 v-else 卸载，而 view 仍持有已销毁的 DOM 节点；
+ * 切回编辑时新 div 建好，但 `!view` 为 false 故不重建 —— 表现为「正文没了、
+ * 连编辑框都没了」，必须返回首页重进才恢复。销毁前把内容存到这里，
+ * 重建时灌回去即可。
+ */
+let docText = ''
+
+/** 预览用的正文副本：随击键更新，供 NotePreview 渲染（分屏同步滚动的基础）。 */
+const contentRef = ref('')
+
+/** 1.5 s 防抖自动保存（5.17.4 与草稿同一拍）。 */
+const AUTOSAVE_MS = 1500
+let timer: number | null = null
+const dirty = ref(false)
+/**
+ * 自动保存是否已暂停（4.4.2.1 / 4.4.2.4）。
+ *
+ * 三个态都必须暂停：`deferred`、`error`、`conflict`。前两个由 5.17.2 的探活
+ * flush 统一接管（否则一边退避探活、一边每 1.5 s 再发请求）；`conflict` 必须
+ * 等用户裁决，继续自动保存只会不断撞同一把乐观锁。
+ */
+let autoPaused = false
+
+/**
+ * 5.8.3：字符数按**码点**计算（不用 `.length`，它按 UTF-16 code unit，一个
+ * emoji 会被算成 2）。
+ *
+ * 这里用 `codePointAt` 步进而不是 `[...s].length`：后者会先建一个长度等于字数
+ * 的临时数组，长文每次统计多一次 O(n) 分配（见下方 scheduleStats 的防抖说明）。
+ */
+function charCount(s: string): number {
+  let n = 0
+  for (let i = 0; i < s.length; ) {
+    i += (s.codePointAt(i) ?? 0) > 0xffff ? 2 : 1
+    n++
+  }
+  return n
+}
+
+/** 词数：`match` 返回全部匹配同样会建中间数组，改用 exec 循环计数。 */
+function wordCount(s: string): number {
+  const re = /[\p{L}\p{N}]+/gu
+  let n = 0
+  while (re.exec(s) !== null) n++
+  return n
+}
+
+/**
+ * 4.4.2.4：字符数 · 词数（**200 ms 防抖**，与预览渲染同一拍）。
+ *
+ * 【第七轮】原实现是 `computed(() => charCount(currentText()))`。`currentText()`
+ * 读的是**非响应式**的 `view` / `docText`，这个 computed 实际只依赖 `note.value`
+ * —— Vue 于是把它永久缓存住：编辑正文时状态栏的计数**纹丝不动**（只有替换
+ * note 对象的少数几条路径会刷新它）。5.8.3 的口径是对的，问题出在响应式上。
+ *
+ * 改成 ref + 防抖后副作用还有两个：① 计数真的会跟着输入走；② O(n) 的统计从
+ * "每击键一次"降为"每 200 ms 一次"。
+ */
+const stats = ref({ chars: 0, words: 0 })
+let statsTimer: number | null = null
+
+function scheduleStats(): void {
+  if (statsTimer !== null) return
+  statsTimer = window.setTimeout(() => {
+    statsTimer = null
+    const t = currentText()
+    stats.value = { chars: charCount(t), words: wordCount(t) }
+  }, 200)
+}
+
+function stopStats(): void {
+  if (statsTimer !== null) {
+    window.clearTimeout(statsTimer)
+    statsTimer = null
+  }
+}
+
+function currentText(): string {
+  return view ? view.state.doc.toString() : docText || (note.value?.content ?? '')
+}
+
+/**
+ * 把正文推给预览副本。
+ *
+ * 【第七轮性能】只在**分屏**下做。这一步是 `doc.toString()` —— 一次 O(文档
+ * 长度) 的全量拷贝，每个击键都要来一次；而它的唯一消费者是 NotePreview，
+ * 单栏编辑模式下那个组件根本没挂载，拷出来的字符串当即成为垃圾。
+ * 进预览 / 分屏时 destroyEditor 与 setContentText 各补一次（那是一次额模式
+ * 切换一次的代价，不是每键一次）。
+ */
+function syncPreview(): void {
+  if (mode.value === 'split') contentRef.value = currentText()
+}
+
+/** 把整篇正文替换为 text（编辑区或镜像，取决于编辑器是否挂载）。 */
+function setContentText(text: string): void {
+  if (view) {
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } })
+  } else {
+    docText = text
+  }
+  contentRef.value = text
+  scheduleStats()
+}
+
+async function load(): Promise<void> {
+  loading.value = true
+  loadErr.value = ''
+  try {
+    const n = await api.get<NoteDTO>(`/api/notes/${uid.value}`)
+    note.value = n
+    title.value = n.title
+    baseVersion.value = n.version
+    baseContent.value = n.content
+    baseTitle.value = n.title
+    docText = n.content
+    contentRef.value = n.content
+    isPinned.value = !!n.isPinned
+    isFavorite.value = !!n.isFavorite
+    if (view) {
+      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: n.content } })
+    }
+    scheduleStats()
+    checkDraft()
+  } catch (e) {
+    // 5.17.1：网络层失败说人话，不把 TypeError 原文（"Failed to fetch"）甩给
+    // 用户。判定一律走 api 层导出的 classifyFetchError，组件不自行判断。
+    const ne = classifyFetchError(e)
+    loadErr.value =
+      e instanceof ApiRequestError
+        ? `${e.code}`
+        : ne
+          ? '网络不可达（服务未启动或离线）'
+          : String(e)
+    // 5.13 / 5.17.3：**草稿存在但 GET 404 = 离线新建、尚未创建成功**。
+    // 原实现在此直接结束，离线新建的内容永远找不回来（草稿躺在 localStorage
+    // 里却没有入口）—— 违反 5.17.0 原则 3「绝不静默丢弃」。
+    checkOrphanDraft()
+  } finally {
+    loading.value = false
+  }
+}
+
+/** 起一个 1.5 s 的自动保存定时器。 */
+function armTimer(): void {
+  if (timer !== null) clearTimeout(timer)
+  timer = window.setTimeout(() => void doSave(false), AUTOSAVE_MS)
+}
+
+function scheduleSave(): void {
+  // 预览态不是编辑上下文：标题与正文都不应触发自动保存。
+  // 分屏态**要**保存（编辑区仍在），故只排除 preview。
+  if (readOnly.value || mode.value === 'preview') return
+  syncPreview()
+  scheduleStats()
+  dirty.value = true
+  // 用 markDirty 而非 setState('dirty')：后者会把 deferred 打回 dirty，
+  // 黄条随之消失（4.12 可见判据是 deferred/error），用户每敲一个字就看到
+  // 告警闪一下又没了。手动 4 判据要求离线期间黄条**常驻**。
+  markDirty()
+  if (autoPaused) {
+    //
+    // 5.17.2 的"停止自动保存定时器"停的是**发请求**，不是停止落盘。
+    //
+    //    5.17.4 的写入时机是"与 1.5 s 防抖同一拍"，而防抖在暂停期间照样在跑
+    //    （用户还在输入）。若这里直接 return，快照与草稿就冻结在**进入暂缓那一刻**：
+    //    5.17.0 承诺的"服务不可用期间继续编辑 RPO = 0（关闭页面也不丢）"随之落空，
+    //    用户关页面后恢复出来的，正是进入暂缓前保存过的那份 —— 于是一口咬定
+    //    "恢复功能没生效"，而真正的原因是后续输入根本没进草稿。
+    outbox.updateContent(uid.value, title.value, currentText())
+    return
+  }
+  armTimer()
+}
+
+/** 4.4.2.4：进入暂缓 / 错误 / 冲突态时停止自动保存定时器。 */
+function applyAutoPause(s: SyncStatus): void {
+  const shouldPause = s.state === 'deferred' || s.state === 'error' || s.state === 'conflict'
+  if (shouldPause) {
+    autoPaused = true
+    if (timer !== null) {
+      clearTimeout(timer)
+      timer = null
+    }
+    return
+  }
+  if (autoPaused) {
+    autoPaused = false
+    // 恢复后若仍有未落库改动，立即补一次——否则要等用户再敲一个字才保存。
+    if (dirty.value && timer === null) armTimer()
+  }
+}
+
+/** 最近一次**提交给服务端**的内容（用于推进本地基准）。 */
+let lastSubmitted: { content: string; title: string } | null = null
+
+/**
+ * 采用服务端已确认的基准。
+ *
+ * 探活恢复后的 flush 是**连接层**驱动的（save.flush），它成功后会更新
+ * outbox 的 confirmedVersion 并出队，但编辑器的 baseVersion 并不知情——
+ * 于是下一次自动保存仍拿旧 version 提交 → 409 → 弹出「内容已在其它设备编辑」。
+ * 这就是"单机独自编辑却报冲突"的成因：不是真有别人改，而是本地基准没跟上。
+ * 因此每次状态广播都要尝试同步一次。
+ */
+function adoptBaseline(): void {
+  if (outbox.get(uid.value)) return // 仍有待落库项，基准尚未确认
+  const v = outbox.confirmedVersion(uid.value)
+  if (v == null || !lastSubmitted) return
+  baseVersion.value = v
+  baseContent.value = lastSubmitted.content
+  baseTitle.value = lastSubmitted.title
+  // 已确认落库：清掉脏标记，避免卸载/切模式时又发一次重复 PUT。
+  if (currentText() === lastSubmitted.content && title.value === lastSubmitted.title) {
+    dirty.value = false
+  }
+}
+
+/**
+ * @param manual true = 用户显式触发（保存按钮 / Ctrl+S）。
+ *
+ * 4.4.2.1：自动保存遇 409 **不弹窗**，只置 conflict 态等用户点击状态栏；
+ * 手动保存遇 409 才立即弹 3.1 的冲突弹窗。
+ */
+async function doSave(manual: boolean): Promise<void> {
+  if (readOnly.value || !note.value) return
+  lastSubmitted = { content: currentText(), title: title.value }
+  await save.save(
+    {
+      uid: uid.value,
+      title: title.value,
+      content: currentText(),
+      baseVersion: baseVersion.value,
+      baseContent: baseContent.value,
+      baseTitle: baseTitle.value,
+      isNew: false,
+    },
+    { manual },
+  )
+  const it = outbox.get(uid.value)
+  if (!it) {
+    // 出队即成功：推进本地基准。
+    //
+    // version 必须取**服务端响应**确认过的值。原实现用
+    // 「note.version + 1」猜测，而 note.version 是加载时的快照、从未被服务端
+    // 响应更新过：第二次保存时服务端已是 v3、客户端仍按 v2 提交 → 必然 409 →
+    // 用户独自编辑却反复被弹冲突窗。这正是「动不动跳冲突」的根因。
+    adoptBaseline()
+    dirty.value = false
+    // 队列里可能还有**别的**笔记待落库，此时不能宣告"已保存"。
+    if (outbox.size() === 0) setState('synced')
+  }
+}
+
+/**
+ * 用户点击状态栏的"版本冲突 · 点击解决"（4.4.2.1）。
+ *
+ * 自动保存路径下冲突载荷被留在 save 模块里，只有这里才把它取出来弹窗 ——
+ * 否则正在连续输入的用户会被一个自己没触发的模态框打断。
+ */
+function openConflict(): void {
+  const p = save.pendingConflict()
+  if (!p) return
+  save.clearPendingConflict()
+  conflict.value = p
+}
+
+const conflict = ref<save.ConflictPayload | null>(null)
+
+// 5.13 + 5.17.4 草稿恢复：重新打开该笔记时，若草稿 content ≠ 服务端 content，
+// **弹一次**提示。
+//
+// **不比较时间戳**：原写法"草稿时间 > 服务端 updatedAt"依赖客户端时钟不落后于
+// 服务端，而时钟漂移、系统时间错误、时区配置错误都会让该条件恒不成立 →
+// 恢复提示永不出现 → 草稿静默作废，兜底形同虚设。content 不同本身就是充分条件。
+const draftPrompt = ref<{
+  content: string
+  title: string
+  baseVersion: number
+  isNew: boolean
+} | null>(null)
+
+function checkDraft(): void {
+  if (!note.value || readOnly.value) return
+  const d = outbox.scanDrafts().find((x) => x.uid === uid.value)
+  if (!d) return
+  if (d.content === note.value.content) {
+    // 内容一致说明上次已成功落库，草稿是残留，清掉。
+    outbox.purgeDraft(uid.value)
+    return
+  }
+  draftPrompt.value = {
+    content: d.content,
+    title: d.title,
+    baseVersion: d.baseVersion,
+    isNew: false,
+  }
+}
+
+/** 22 字符 base64url（16 字节随机），与 1.3 / 5.17.3 的 uid 规格一致。 */
+function generateUid(): string {
+  const b = new Uint8Array(16)
+  crypto.getRandomValues(b)
+  let s = ''
+  for (const x of b) s += String.fromCharCode(x)
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+/** 离线新建草稿的落地：POST 携带原 uid（5.17.3），而非对不存在的 uid 发 PUT。 */
+async function createFromDraft(): Promise<void> {
+  const body = { uid: uid.value, title: title.value, content: currentText() }
+  try {
+    const n = await api.post<NoteDTO>('/api/notes', body)
+    note.value = n
+    title.value = n.title
+    baseVersion.value = n.version
+    baseContent.value = n.content
+    baseTitle.value = n.title
+    outbox.purgeDraft(uid.value)
+    dirty.value = false
+    setState('synced')
+  } catch (e) {
+    if (e instanceof ApiRequestError && e.code === ErrorCode.UID_EXISTS) {
+      // 方案书 498：客户端重新生成后重试一次。16 字节随机空间下碰撞概率可忽略。
+      const nu = generateUid()
+      try {
+        const n2 = await api.post<NoteDTO>('/api/notes', { ...body, uid: nu })
+        outbox.purgeDraft(uid.value)
+        note.value = n2
+        baseVersion.value = n2.version
+        dirty.value = false
+        setState('synced')
+        await router.replace(`/note/${nu}`)
+        return
+      } catch {
+        /* 落到下方统一报错 */
+      }
+    }
+    loadErr.value = e instanceof ApiRequestError ? `${e.code}` : String(e)
+  }
+}
+
+/**
+ * GET 404 且本地有草稿 —— 离线新建的恢复入口（5.13 / 5.17.3）。
+ * 先把草稿内容装进编辑器，让用户看到自己的东西，再问要不要创建。
+ */
+function checkOrphanDraft(): void {
+  const d = outbox.scanDrafts().find((x) => x.uid === uid.value)
+  if (!d) return
+  note.value = {
+    uid: uid.value,
+    title: d.title,
+    content: d.content,
+    version: 0,
+    deletedAt: null,
+  }
+  title.value = d.title
+  baseVersion.value = d.baseVersion
+  baseContent.value = ''
+  baseTitle.value = ''
+  loadErr.value = ''
+  contentRef.value = d.content
+  draftPrompt.value = {
+    content: d.content,
+    title: d.title,
+    baseVersion: d.baseVersion,
+    isNew: true,
+  }
+}
+
+async function restoreDraft(): Promise<void> {
+  const d = draftPrompt.value
+  draftPrompt.value = null
+  if (!d) return
+  //
+  // ① 把草稿内容装进编辑器 —— **必须走 setContentText 覆盖预览镜像**。
+  //
+  //    原实现只写 `if (view) view.dispatch(...)`，而默认视图模式是 preview
+  //    （4.4.2.3：打开一篇已存在的笔记，第一诉求是"看"），此时编辑器宿主 div
+  //    根本没渲染、`view` 为 null —— 内容既不进编辑区也不进预览副本，用户看到
+  //    的就是"点了恢复，正文还是上次保存的"。更糟的是紧随其后的 doSave 会把
+  //    **服务端内容**当成本地改动提交：PUT 一成功就出队删草稿，草稿内容被自己
+  //    的请求抹掉 —— 5.17.0 原则 3「绝不静默丢弃」的反例。
+  setContentText(d.content)
+  if (d.title) title.value = d.title
+  baseVersion.value = d.baseVersion
+  baseContent.value = ''
+  baseTitle.value = ''
+  dirty.value = true
+
+  if (d.isNew) {
+    // 离线新建：本次 load 的 GET 已确认 404（服务端没有这篇），可直接 POST。
+    await createFromDraft()
+    return
+  }
+  //
+  // ② 恢复是**歧义失败**场景，禁止直接 PUT（5.17.3 第三行明文）。
+  //
+  //    页面被销毁那一刻的请求到底落库没有、关闭期间有没有别的设备改过，客户端
+  //    一概不知。拿草稿里的 baseVersion 直接 PUT，只要期间有写入就是 409 →
+  //    弹窗 → 队列不清 → 草稿留着 → 下次打开又提示恢复，用户被钉在循环里。
+  //    正确顺序：先入队落草稿，再由 flush 做 GET + 三方比较，按三行表处置。
+  lastSubmitted = { content: d.content, title: title.value }
+  await save.save(
+    {
+      uid: uid.value,
+      title: title.value,
+      content: d.content,
+      baseVersion: d.baseVersion,
+      baseContent: '',
+      baseTitle: '',
+      isNew: false,
+      fromDraft: true,
+    },
+    { enqueueOnly: true },
+  )
+  const ok = await save.flush()
+  //
+  // flush 平时由连接层的探活循环驱动，成功后由 tick 广播 synced 并顺带让编辑器
+  // 跟进基准；这里是我们**主动**调用的，没有那次广播。不同步基准，下一次自动
+  // 保存就会拿响应前的旧 version 撞 409 —— 又是"我一个人编辑却说被别的设备改过"。
+  adoptBaseline()
+  if (ok && outbox.size() === 0) setState('synced')
+}
+
+function discardDraft(): void {
+  // 清草稿要连**其它标签页**写的键一起清（scanDrafts 看的是并集）：只删自己这份，
+  // 旧草稿会在下次进入笔记时浮出来，表现为"丢弃了却还问"。
+  save.settleConflict(uid.value)
+  draftPrompt.value = null
+  // 丢弃后本地不再有未落库改动：撤销脏标记与定时器，防止 1.5 s 后又把内容存回草稿。
+  dirty.value = false
+  if (timer !== null) {
+    clearTimeout(timer)
+    timer = null
+  }
+  lastSubmitted = null
+  // 悬空的冲突态必须一起清：载荷已不在，状态栏却仍显示"版本冲突 · 点击解决"，
+  // 点了还没有反应（用户实测）。仅当没有别的笔记待落库时才宣告已保存。
+  if (status.value.state === 'conflict' && outbox.size() === 0) setState('synced')
+}
+
+async function onConflictAction(action: 'mine' | 'copy' | 'theirs'): Promise<void> {
+  const p = conflict.value
+  conflict.value = null
+  if (!p) return
+  if (action === 'mine') {
+    // 以 server.version 为基线重试一次 PUT（仍冲突则再次弹窗）。
+    // 这条路**不能**清队列：内容还要靠队列里那份快照发出去。
+    baseVersion.value = p.serverVersion
+    await doSave(true)
+    return
+  }
+  //
+  // 另存为副本 / 放弃我的修改：本地内容已另有归宿，**必须**清掉队列快照与草稿。
+  // 不清则 flush 会继续拿旧基准撞乐观锁、反复弹窗，草稿也会让下次进入笔记时
+  // 再问"是否恢复"（用户实测的死循环）。
+  save.settleConflict(uid.value)
+  //
+  // 采用服务端内容必须走 **setContentText**，不能只 `if (view) view.dispatch(...)`：
+  // 默认视图模式是 preview（4.4.2.3），此时 view 为 null，docText 与 contentRef
+  // 仍留着"我输掉的那个版本"。于是下一次自动保存会把它 PUT 回服务端 ——
+  // **静默覆盖别人的改动**（1.0 红线），并且草稿被重新写出来、提示再次出现。
+  setContentText(p.serverContent)
+  if (p.serverTitle) title.value = p.serverTitle
+  baseVersion.value = p.serverVersion
+  baseContent.value = p.serverContent
+  baseTitle.value = p.serverTitle
+  if (note.value) {
+    // 状态栏的版本号也要跟上，否则用户看到的是裁决前的旧版本。
+    // （版本号只在状态栏显示一处，标题栏那个重复的已去掉。）
+    note.value = {
+      ...note.value,
+      version: p.serverVersion,
+      title: p.serverTitle,
+      content: p.serverContent,
+    }
+  }
+  // 已采用服务端内容：本地不再有未落库改动。清脏标记并撤销可能已 armed 的定时器
+  // （setContentText 的 dispatch 会经 scheduleSave 把 dirty 置真），否则 1.5 s 后会
+  // 拿着旧内容再发一次保存。
+  dirty.value = false
+  if (timer !== null) {
+    clearTimeout(timer)
+    timer = null
+  }
+  lastSubmitted = { content: p.serverContent, title: p.serverTitle }
+  setState('synced')
+}
+
+/**
+ * 冲突弹窗被关闭但未裁决（`Esc`，4.12）。
+ *
+ * 载荷必须还回 `pending`：`openConflict` 取出时已清空，直接关掉弹窗会让状态栏的
+ * "版本冲突 · 点击解决"变成点了没反应，冲突再也无法裁决。
+ */
+function onConflictDismiss(): void {
+  const p = conflict.value
+  conflict.value = null
+  if (p && outbox.get(uid.value)) save.restorePendingConflict(p)
+}
+
+/**
+ * 5.17.0：预览区任务 checkbox 勾选 —— 阅读模式"不保存"的**唯一例外**。
+ *
+ * 勾选即改正文并走普通 PUT（进 outbox）。漏掉它，阅读模式下勾待办会静默丢失。
+ * 行号来自 lines.ts 打的 `data-line`（1-based，与后端 taskService 同口径），
+ * 由 NotePreview 的 `closest('[data-line]')` 取出后经 `toggle-task` 事件送来。
+ */
+function onToggleTask(line: number): void {
+  if (readOnly.value) return
+  const cur = currentText()
+  const next = toggleTaskLine(cur, line)
+  // 点到的不是任务行（或行号越界）：不变更即不保存，不发无意义的请求。
+  if (next === cur) return
+  setContentText(next)
+  dirty.value = true
+  void doSave(false)
+}
+
+/** 4.4.2.1 收藏 / 置顶开关。失败要显式提示——点了没反应等于没做。 */
+async function toggleFlag(kind: 'pin' | 'favorite'): Promise<void> {
+  if (!note.value || readOnly.value) return
+  const want = kind === 'pin' ? !isPinned.value : !isFavorite.value
+  try {
+    const n = await api.put<NoteDTO>(
+      `/api/notes/${uid.value}/${kind === 'pin' ? 'pin' : 'favorite'}`,
+      { value: want },
+    )
+    isPinned.value = !!n.isPinned
+    isFavorite.value = !!n.isFavorite
+  } catch (e) {
+    pushToast(
+      `设置${kind === 'pin' ? '置顶' : '收藏'}失败：${e instanceof ApiRequestError ? e.code : String(e)}`,
+      'error',
+      () => void toggleFlag(kind),
+    )
+  }
+}
+
+/** 销毁前先把内容存进 docText，避免切回编辑时正文丢失。 */
+function destroyEditor(): void {
+  if (!view) return
+  docText = view.state.doc.toString()
+  contentRef.value = docText
+  view.destroy()
+  view = null
+}
+
+function buildEditor(): void {
+  if (view || !host.value) return
+  view = new EditorView({
+    parent: host.value,
+    state: EditorState.create({
+      doc: docText || (note.value?.content ?? ''),
+      extensions: [
+        history(),
+        keymap.of([...defaultKeymap, ...historyKeymap]),
+        markdown(),
+        EditorView.editable.of(!readOnly.value),
+        EditorView.lineWrapping,
+        // 形参显式标注：沙箱与部分环境拿不到 @codemirror/view 的类型声明，
+        // 隐式 any 在 strict 下会直接编译失败（TS7006）。
+        EditorView.updateListener.of((u: { docChanged: boolean }) => {
+          if (u.docChanged) scheduleSave()
+        }),
+        // 失焦即保存：只有 Ctrl+S 与 1.5 s 防抖时，用户点向别处（或直接关页面）
+        // 那一刻的改动会丢。返回 false 表示不拦截事件。
+        EditorView.domEventHandlers({
+          blur: () => {
+            if (dirty.value && !readOnly.value) void doSave(false)
+            return false
+          },
+        }),
+      ],
+    }),
+  })
+}
+
+// ── 4.4.2.2 工具栏 ────────────────────────────────────────────────────
+//
+// 桌面端常驻 12 个（4.4.2.2 原文顺序），图片与表格进"更多"下拉。
+// 按钮**只复用命令**，不新增渲染逻辑。
+
+interface CmdButton {
+  kind: 'cmd'
+  name: CommandName
+  label: string
+  icon: unknown
+}
+
+/** 下拉触发器：自己不执行命令，展开后才给出真正的命令项。 */
+interface DropButton {
+  kind: 'drop'
+  menu: 'heading' | 'more'
+  label: string
+  icon: unknown
+}
+
+type ToolButton = CmdButton | DropButton
+
+/**
+ * 【第七轮】标题按钮由"一键 H2"改成下拉：4.4.2.2 把常驻按钮钉死在 12 个、
+ * "更多"钉死在 2 项，H1 / H3 / H4 既挤不进第 13 个按钮位，也不该混进"更多"
+ * （那两项的使用频率是按"显著低于前 12 个"挑出来的）。
+ *
+ * 于是标题仍是那**一个**按钮位，只是点开后给 4 档 —— 这也是 Obsidian /
+ * 腾讯文档 / Notion 的通行做法。触发图标用**通用 Heading**（不是 Heading2），
+ * 否则按钮看起来像"只能出 H2"。
+ */
+const HEADING_BUTTONS: CmdButton[] = [
+  { kind: 'cmd', name: 'heading1', label: '一级标题', icon: Heading1 },
+  { kind: 'cmd', name: 'heading2', label: '二级标题', icon: Heading2 },
+  { kind: 'cmd', name: 'heading3', label: '三级标题', icon: Heading3 },
+  { kind: 'cmd', name: 'heading4', label: '四级标题', icon: Heading4 },
+]
+
+const MAIN_BUTTONS: ToolButton[] = [
+  { kind: 'cmd', name: 'bold', label: '加粗', icon: Bold },
+  { kind: 'cmd', name: 'italic', label: '斜体', icon: Italic },
+  { kind: 'cmd', name: 'strike', label: '删除线', icon: Strikethrough },
+  { kind: 'cmd', name: 'highlight', label: '高亮', icon: Highlighter },
+  { kind: 'drop', menu: 'heading', label: '标题级别', icon: Heading },
+  { kind: 'cmd', name: 'bullet', label: '无序列表', icon: List },
+  { kind: 'cmd', name: 'ordered', label: '有序列表', icon: ListOrdered },
+  { kind: 'cmd', name: 'task', label: '任务列表', icon: ListChecks },
+  { kind: 'cmd', name: 'quote', label: '引用', icon: Quote },
+  { kind: 'cmd', name: 'inlineCode', label: '行内代码', icon: Code },
+  { kind: 'cmd', name: 'codeBlock', label: '代码块', icon: SquareCode },
+  { kind: 'cmd', name: 'link', label: '链接', icon: LinkIcon },
+]
+
+/** 4.4.2.2：进"更多"下拉的两项（使用频率显著低于前 12 个）。 */
+const MORE_BUTTONS: CmdButton[] = [
+  { kind: 'cmd', name: 'image', label: '图片', icon: ImageIcon },
+  { kind: 'cmd', name: 'table', label: '表格', icon: TableIcon },
+]
+
+/**
+ * 当前展开的下拉（互斥）。
+ *
+ * 用单一枚举而不是 `moreOpen` / `headingOpen` 两个布尔：两个布尔需要在每一处
+ * 打开动作里记得把另一个关掉，漏一处就会出现两个浮层同时挂着的怪状态。
+ */
+const openMenu = ref<'none' | 'heading' | 'more'>('none')
+
+function toggleMenu(m: 'heading' | 'more'): void {
+  openMenu.value = openMenu.value === m ? 'none' : m
+}
+
+const editing = computed(() => mode.value === 'edit' || mode.value === 'split')
+const toolbarDisabled = computed(() => readOnly.value || mode.value === 'preview')
+
+function onTool(name: CommandName): void {
+  openMenu.value = 'none'
+  if (!view) return
+  runCommand(view, name)
+  syncPreview()
+  scheduleStats()
+  dirty.value = true
+  markDirty()
+  if (!autoPaused) armTimer()
+}
+
+// ── 4.4.2.3 分屏 ──────────────────────────────────────────────────────
+
+const splitRatio = ref(0.5)
+const viewportWidth = ref(typeof window === 'undefined' ? 0 : window.innerWidth)
+const degradeNotice = ref('')
+const dragging = ref(false)
+
+/**
+ * 预览区是否走舒适宽度窄栏（4.4.2.3 / 4.6）。
+ *
+ * 三个"铺满"条件，任一成立即放弃窄栏：
+ *   · **分屏态**：每栏已经比窄栏还窄，再套 720px 上限只会更挤，还会与分隔条
+ *     拖动互相打架（方案书 782 行：分屏取消该上限）；
+ *   · **用户显式选了全屏**；
+ *   · **视口 ≤ 舒适宽度**：窄栏没有意义，自动全屏（见 PREVIEW_COMFORT_PX）。
+ */
+const previewNarrow = computed(() => {
+  if (mode.value === 'split') return false
+  if (previewWide.value) return false
+  return viewportWidth.value > PREVIEW_COMFORT_PX
+})
+
+/** 全屏态是否生效（仅预览态可见效，供按钮高亮）。 */
+const previewFullOn = computed(() => mode.value === 'preview' && !previewNarrow.value)
+
+/** 切换按钮的说明文案：不可用时说清为什么，而不是一个灰按钮。 */
+const widthToggleTitle = computed(() => {
+  if (mode.value === 'split') return '双栏模式下预览按栏宽铺满，无需切换'
+  if (mode.value === 'edit') return '仅预览模式可切换阅读宽度'
+  return previewNarrow.value ? '切换为全屏预览' : '切换为舒适宽度预览'
+})
+
+/** 4.4.2.3：分屏只在 ≥ 1440px 可用。 */
+const splitAvailable = computed(() => viewportWidth.value >= SPLIT_MIN_VIEWPORT_PX)
+
+function setMode(m: Mode): void {
+  if (m === 'split' && !splitAvailable.value) {
+    // 自动降级必须**对用户可见**（4.4.2.3 明文）：1080–1440px 是最常见的桌面
+    // 宽度，悄悄不给分屏会被当成 bug。
+    degradeNotice.value = `当前窗口宽度 ${viewportWidth.value}px 不足，已切换为单栏；≥ ${SPLIT_MIN_VIEWPORT_PX}px 可使用分屏`
+    mode.value = 'edit'
+    return
+  }
+  degradeNotice.value = ''
+  mode.value = m
+}
+
+/** 任一侧 < 420px 时自动降级为单栏（4.4.2.3）。 */
+function checkSplitWidth(): void {
+  if (mode.value !== 'split') return
+  const w = bodyEl.value?.clientWidth ?? 0
+  if (w === 0) return
+  // 可用宽度 = 正文区宽 - 分隔条占位；两栏按比例分这剩下的部分。
+  const avail = w - SPLIT_DIVIDER_PX
+  const left = avail * splitRatio.value
+  const right = avail * (1 - splitRatio.value)
+  if (left < SPLIT_MIN_PANE_PX || right < SPLIT_MIN_PANE_PX) {
+    degradeNotice.value = `分屏后每栏需 ≥ ${SPLIT_MIN_PANE_PX}px，当前窗口宽度不足，已切换为单栏`
+    mode.value = 'edit'
+  }
+}
+
+function onResize(): void {
+  viewportWidth.value = window.innerWidth
+  if (mode.value === 'split' && !splitAvailable.value) {
+    degradeNotice.value = `当前窗口宽度 ${viewportWidth.value}px 不足，已切换为单栏；≥ ${SPLIT_MIN_VIEWPORT_PX}px 可使用分屏`
+    mode.value = 'edit'
+    return
+  }
+  checkSplitWidth()
+}
+
+function onDividerDown(e: PointerEvent): void {
+  dragging.value = true
+  const el = e.currentTarget as HTMLElement | null
+  el?.setPointerCapture?.(e.pointerId)
+  //
+  // 【第七轮性能】pointermove / pointerup 只在**拖动期间**挂：挂成全局常驻时，
+  // 鼠标在页面上每移动一个像素都会进一次回调（哪怕用户只是在读文档），而
+  // onDividerMove 里第一行就是 `if (!dragging) return`。按需挂接后这条判断
+  // 连同事件本身的开销一起消失。
+  window.addEventListener('pointermove', onDividerMove)
+  window.addEventListener('pointerup', onDividerUp)
+}
+
+function onDividerMove(e: PointerEvent): void {
+  if (!dragging.value || !bodyEl.value) return
+  const r = bodyEl.value.getBoundingClientRect()
+  if (r.width === 0) return
+  const ratio = (e.clientX - r.left) / r.width
+  splitRatio.value = Math.min(SPLIT_MAX_RATIO, Math.max(SPLIT_MIN_RATIO, ratio))
+}
+
+function onDividerUp(): void {
+  dragging.value = false
+  window.removeEventListener('pointermove', onDividerMove)
+  window.removeEventListener('pointerup', onDividerUp)
+}
+
+// ── 分屏同步滚动（5.6 / 4.4.2.3）──────────────────────────────────────
+//
+// 双向映射按 data-line：编辑器取可视区顶部所在行 → 预览区找 ≤ 该行的最后一个
+// `[data-line]` 节点；反向同理。用行号而不是"滚动比例"，是因为编辑区与渲染区
+// 的高度并不成比例（一个代码块源码 3 行、渲染后 20 行）。
+
+let syncLock = false
+let syncEls: { editor: HTMLElement; preview: HTMLElement } | null = null
+
+/**
+ * 预览区 `[data-line]` 节点的**快照**。
+ *
+ * 【第七轮性能】原实现在每个 scroll 事件里 `querySelectorAll('[data-line]')`
+ * 再 `Array.from(...)`。滚动是每帧一次的高频事件，而这份节点列表只在**渲染
+ * 结果**变化时才变 —— 长文滚动时等于每帧做一次全量子树查询 + 一次数组分配。
+ * 改为渲染结束后（`@rendered` → attachSync）快照一次，滚动回调只读缓存。
+ */
+let lineNodes: HTMLElement[] = []
+
+function snapshotLineNodes(): void {
+  const pv = syncEls?.preview
+  lineNodes = pv ? Array.from(pv.querySelectorAll<HTMLElement>('[data-line]')) : []
+}
+
+function editorScrolled(): void {
+  if (mode.value !== 'split' || !view || syncLock || !syncEls) return
+  const pv = syncEls.preview
+  const sc = view.scrollDOM
+  const r = sc.getBoundingClientRect()
+  const pos = view.posAtCoords({ x: r.left + 4, y: r.top + 4 }, false)
+  if (pos == null) return
+  const line = view.state.doc.lineAt(pos).number
+  const nodes = lineNodes
+  if (nodes.length === 0) return
+  let target: HTMLElement | null = null
+  for (let i = 0; i < nodes.length; i++) {
+    const ln = Number(nodes[i].getAttribute('data-line'))
+    if (Number.isFinite(ln) && ln <= line) target = nodes[i]
+    else break
+  }
+  target = target ?? (nodes[0] as HTMLElement)
+  syncLock = true
+  const pr = pv.getBoundingClientRect()
+  const tr = target.getBoundingClientRect()
+  pv.scrollTop += tr.top - pr.top - 8
+  window.requestAnimationFrame(() => {
+    syncLock = false
+  })
+}
+
+function previewScrolled(): void {
+  if (mode.value !== 'split' || !view || syncLock || !syncEls) return
+  const pv = syncEls.preview
+  const pr = pv.getBoundingClientRect()
+  const nodes = lineNodes
+  let best: HTMLElement | null = null
+  for (let i = 0; i < nodes.length; i++) {
+    if (nodes[i].getBoundingClientRect().top <= pr.top + 8) best = nodes[i]
+    else break
+  }
+  if (!best) return
+  const ln = Number(best.getAttribute('data-line'))
+  if (!Number.isFinite(ln)) return
+  const doc = view.state.doc
+  const lineNo = Math.min(Math.max(1, Math.trunc(ln)), doc.lines)
+  syncLock = true
+  view.dispatch({
+    effects: EditorView.scrollIntoView(doc.line(lineNo).from, { y: 'start' }),
+  })
+  window.requestAnimationFrame(() => {
+    syncLock = false
+  })
+}
+
+function detachSync(): void {
+  if (!syncEls) return
+  syncEls.editor.removeEventListener('scroll', editorScrolled)
+  syncEls.preview.removeEventListener('scroll', previewScrolled)
+  syncEls = null
+  lineNodes = []
+}
+
+/** 预览渲染完成后再挂：此时 `[data-line]` 节点才存在。 */
+function attachSync(): void {
+  if (mode.value !== 'split' || !view) return
+  detachSync()
+  const pv = previewRef.value?.rootEl()
+  const sc = view.scrollDOM
+  if (!pv || !sc) return
+  sc.addEventListener('scroll', editorScrolled, { passive: true })
+  pv.addEventListener('scroll', previewScrolled, { passive: true })
+  syncEls = { editor: sc, preview: pv }
+  snapshotLineNodes()
+}
+
+// ── 5.13.1 / 5.17.2 Ctrl+S ────────────────────────────────────────────
+//
+// 暂缓态下按保存要的是"一个明确答复"（5.17.2 原文），不得静默点击。
+
+async function onSaveShortcut(): Promise<void> {
+  if (status.value.state === 'deferred') {
+    pushToast('正在尝试重新连接…')
+    // probeNow 会把退避计时重置为 1 s（5.17.2）。
+    const ok = await probeNow()
+    pushToast(
+      ok ? '已恢复，正在保存改动' : '仍无法连接，改动已保存在本地',
+      ok ? 'info' : 'error',
+      ok ? null : () => void probeNow(),
+    )
+    return
+  }
+  await doSave(true)
+}
+
+function onKeydown(e: KeyboardEvent): void {
+  if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) {
+    e.preventDefault()
+    void onSaveShortcut()
+  }
+}
+
+let prevHandlers: save.SaveHandlers | null = null
+let unsetBackup: (() => void) | null = null
+
+onMounted(async () => {
+  unsub = subscribe((s) => {
+    status.value = s
+    // 每次状态广播都尝试同步基准——flush 成功后连接层只会 setState('synced')，
+    // 编辑器若不跟进就会在下一次自动保存时拿旧 version 撞 409。
+    adoptBaseline()
+    applyAutoPause(s)
+  })
+  // 编辑器页接管冲突处理（三个出口需要操作编辑器内容，App 根级做不到）。
+  // **必须保存并交还上一组**：否则离开编辑器后 onConflict 仍指向已销毁组件，
+  // 列表页触发 flush 冲突时表现为"卡在队列里但没有任何弹窗"。
+  prevHandlers = save.setSaveHandlers({
+    conflict: async (p) => {
+      conflict.value = p
+    },
+    orphan: (_uid, t) => {
+      loadErr.value = `笔记《${t}》已被删除，本地未保存的改动未应用`
+    },
+  })
+  // 5.17.4 / 4.12：quota 与 disk_full 时的两个备份出口需要当前正文，
+  // 而连接状态条拿不到它，故在此登记提供方，卸载时注销。
+  unsetBackup = setBackupProvider(() => ({ title: title.value, content: currentText() }))
+
+  window.addEventListener('keydown', onKeydown)
+  window.addEventListener('resize', onResize)
+
+  await load()
+  docText = note.value?.content ?? ''
+  if (mode.value !== 'preview') {
+    await nextTick()
+    buildEditor()
+  }
+})
+
+// 模式切换：进预览销毁（内容存 docText），回编辑重建（内容灌回去）。
+// 缺这段时切回编辑会出现「正文没了、编辑框也没了」，只能返回首页重进。
+watch(mode, async (m) => {
+  if (m === 'preview') {
+    // 进预览前先把未保存改动落盘（必须在 destroy 之前，currentText 依赖 view）。
+    if (dirty.value && !readOnly.value) await doSave(false)
+    detachSync()
+    destroyEditor()
+    return
+  }
+  // edit ↔ split 之间也要**销毁后重建**：宿主 div 随分支切换被卸载重建，
+  // 而 view 仍持有已销毁的旧节点 —— 不重建会表现为"切到分屏后编辑器不见了"。
+  destroyEditor()
+  await nextTick()
+  buildEditor()
+  if (m === 'split') {
+    await nextTick()
+    checkSplitWidth()
+    attachSync()
+  }
+})
+
+onBeforeUnmount(() => {
+  // 切换笔记 / 离开编辑器：**立即 flush 这一拍**，不得 clearTimeout 了事
+  // （1153 明确"切换笔记时立即 flush"）。草稿虽已落盘，但 flush 能让内容
+  // 当场进服务端，避免"明明保存了却要等下次打开才恢复"的困惑。
+  if (timer !== null) {
+    clearTimeout(timer)
+    timer = null
+    if (dirty.value && !readOnly.value) void doSave(false)
+  }
+  unsub?.()
+  if (prevHandlers) {
+    save.setSaveHandlers(prevHandlers)
+    prevHandlers = null
+  }
+  unsetBackup?.()
+  unsetBackup = null
+  window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('resize', onResize)
+  // 拖动中被卸载时也要摘掉（正常路径由 onDividerUp 摘）。
+  window.removeEventListener('pointermove', onDividerMove)
+  window.removeEventListener('pointerup', onDividerUp)
+  detachSync()
+  stopStats()
+  // doSave 依赖 view.state 取值，必须在 destroy 之前完成派发。
+  view?.destroy()
+  view = null
+})
+
+watch(readOnly, (ro) => {
+  if (view) view.dispatch({ effects: [] })
+  // 只读态下停止自动保存（4.10 补充）。
+  if (ro && timer !== null) {
+    clearTimeout(timer)
+    timer = null
+  }
+})
+
+/**
+ * 「已保存」是**瞬时**提示：约 2 s 后淡出为空白（4.4.2.4 / 手动 2 判据）。
+ *
+ * 而不淡出会让它永久占据状态栏，与"未保存"无法区分——用户看不出这次是
+ * 保存成功了还是又变脏了。反过来「未保存」**必须常驻**（同判据），因此
+ * 只有 synced 参与淡出。
+ */
+const syncedFlash = ref(false)
+let flashTimer: number | null = null
+
+watch(
+  () => status.value.state,
+  (s) => {
+    if (flashTimer !== null) {
+      clearTimeout(flashTimer)
+      flashTimer = null
+    }
+    if (s !== 'synced') {
+      syncedFlash.value = false
+      return
+    }
+    syncedFlash.value = true
+    flashTimer = window.setTimeout(() => {
+      syncedFlash.value = false
+      flashTimer = null
+    }, 2000)
+  },
+)
+
+onBeforeUnmount(() => {
+  if (flashTimer !== null) {
+    clearTimeout(flashTimer)
+    flashTimer = null
+  }
+})
+
+function statusText(): string {
+  const s = status.value
+  if (s.state === 'synced') return '已保存'
+  if (s.state === 'saving') return '正在保存…'
+  // 常驻，不淡出：这是"有改动没落库"的告警，必须一直可见。
+  if (s.state === 'dirty') return '未保存'
+  if (s.state === 'conflict') return '版本冲突 · 点击解决'
+  if (s.state === 'deferred') {
+    return s.pending > 0 ? `暂缓保存 · ${s.pending} 项待保存` : '暂缓保存'
+  }
+  if (s.state === 'error') return '无法保存'
+  return ''
+}
+
+/** synced 且已过淡出窗口 → 透明（文字仍在 DOM 中，靠 opacity 过渡淡出）。 */
+const stDim = computed(() => status.value.state === 'synced' && !syncedFlash.value)
+
+/** 4.4.2.4：`error` 态必须给出两个备份出口（5.17.4）。 */
+const showBackup = computed(() => status.value.state === 'error')
+
+async function onCopyBody(): Promise<void> {
+  const ok = await copyContent()
+  pushToast(ok ? '正文已复制到剪贴板' : '复制失败，请手动选中正文复制', ok ? 'info' : 'error')
+}
+
+function onDownloadBody(): void {
+  const ok = downloadMarkdown()
+  pushToast(ok ? '已下载 .md 文件' : '下载失败，请手动复制正文', ok ? 'info' : 'error')
+}
+
+const imageSizes = computed(() => note.value?.metadata?.imageSizes)
+</script>
+
+<template>
+  <div class="editor">
+    <!-- 4.4.2.1 标题栏 -->
+    <header class="titlebar">
+      <button class="back" type="button" aria-label="返回首页" title="返回首页" @click="router.push('/')">
+        <ArrowLeft :size="20" />
+      </button>
+      <!--
+        标题：**预览态不是编辑上下文**（与"预览态正文编辑区不出现"同一口径，
+        Obsidian / Notion / Bear 的阅读视图标题均为静态文本）。
+        曾做成"预览态也给一个 readonly input"——仍可点击聚焦、还有一圈
+        readonly 虚线边框，用户实测反馈"预览模式标题框可以被聚焦，且聚焦后
+        外面有一层虚线"。故预览态改渲染不可聚焦的 <h1>，编辑 / 分屏保留输入框。
+      -->
+      <input
+        v-if="mode !== 'preview'"
+        v-model="title"
+        class="title-input"
+        :readonly="readOnly"
+        placeholder="无标题"
+        aria-label="笔记标题"
+        @input="scheduleSave"
+      />
+      <h1 v-else class="title-text">{{ title || '无标题' }}</h1>
+      <span v-if="readOnly" class="ro">只读（回收站）</span>
+      <span v-else-if="mode === 'preview'" class="ro">预览中（只读）</span>
+      <span class="grow" />
+      <!-- 4.4.2.1：收藏 / 置顶两个图标开关，当前态高亮 -->
+      <button
+        class="flag"
+        type="button"
+        :class="{ on: isPinned }"
+        :aria-pressed="isPinned"
+        aria-label="置顶"
+        :disabled="readOnly"
+        @click="toggleFlag('pin')"
+      >
+        <Pin :size="20" />
+      </button>
+      <button
+        class="flag"
+        type="button"
+        :class="{ on: isFavorite }"
+        :aria-pressed="isFavorite"
+        aria-label="收藏"
+        :disabled="readOnly"
+        @click="toggleFlag('favorite')"
+      >
+        <Star :size="20" />
+      </button>
+      <!--
+        版本号只在状态栏显示一处（4.4.2.4：状态栏右段版本号）。标题栏曾也放
+        一个，同一信息出现两遍，用户会以为是两个不同的东西。
+      -->
+    </header>
+
+    <!-- 4.4.2.2 工具栏 -->
+    <div class="toolbar">
+      <!--
+        @mousedown.prevent 是手动 10a 的修复关键之一（DOM 侧）：mousedown 的默认
+        动作是把焦点移到按钮上，编辑器随即失焦；失焦后 CM6 不再同步 DOM 选区，
+        程序化 dispatch 的选区映射就落不到屏幕上。拦住默认动作后编辑器始终持有
+        焦点。ProseMirror 官方菜单栏示例同样这么做。
+
+        【第七轮】它只管 DOM 侧，**并不够**：状态侧还得靠行级命令自己算出新光标
+        （见 editor/commands.ts 的 applyLineEdits），否则光标在行首时会被 CM6 的
+        默认映射留在插入内容之前，屏幕上照样看不出光标跟着走。
+      -->
+      <template v-for="b in MAIN_BUTTONS" :key="b.kind === 'drop' ? b.menu : b.name">
+        <button
+          v-if="b.kind === 'cmd'"
+          class="tb"
+          type="button"
+          :disabled="toolbarDisabled"
+          :aria-label="b.label"
+          :title="b.label"
+          @mousedown.prevent
+          @click="onTool((b as CmdButton).name)"
+        >
+          <component :is="b.icon" :size="20" />
+        </button>
+        <!--
+          标题下拉（第七轮）：仍然是第 5 个按钮位，点开才有 H1–H4。
+          菜单里的每一项自己也用 @mousedown.prevent —— 浮层里的按钮与工具栏
+          按钮一样会把焦点抢走，光标同样回不去。
+        -->
+        <div v-else-if="b.menu === 'heading'" class="tb-drop">
+          <button
+            class="tb"
+            type="button"
+            :disabled="toolbarDisabled"
+            :class="{ active: openMenu === 'heading' }"
+            aria-label="标题级别"
+            aria-haspopup="true"
+            :aria-expanded="openMenu === 'heading'"
+            title="标题级别（H1–H4）"
+            @mousedown.prevent
+            @click="toggleMenu('heading')"
+          >
+            <component :is="b.icon" :size="20" />
+          </button>
+          <div v-if="openMenu === 'heading' && !toolbarDisabled" class="tb-menu">
+            <button
+              v-for="hb in HEADING_BUTTONS"
+              :key="hb.name"
+              class="tb-menu-item"
+              type="button"
+              @mousedown.prevent
+              @click="onTool(hb.name)"
+            >
+              <component :is="hb.icon" :size="20" />
+              <span>{{ hb.label }}</span>
+            </button>
+          </div>
+        </div>
+      </template>
+
+      <span class="tb-sep" />
+      <div class="tb-drop">
+        <button
+          class="tb"
+          type="button"
+          :disabled="toolbarDisabled"
+          aria-label="更多"
+          aria-haspopup="true"
+          :aria-expanded="openMenu === 'more'"
+          title="更多"
+          @mousedown.prevent
+          @click="toggleMenu('more')"
+        >
+          <!--
+            "更多"用横向三点（Ellipsis）—— 行业标准的"还有更多"语义。
+            曾复用图片图标（MORE_BUTTONS[0]），用户以为点是插图片（手动 10b）。
+          -->
+          <Ellipsis :size="20" />
+        </button>
+        <div v-if="openMenu === 'more' && !toolbarDisabled" class="tb-menu">
+          <button
+            v-for="b in MORE_BUTTONS"
+            :key="b.name"
+            class="tb-menu-item"
+            type="button"
+            @mousedown.prevent
+            @click="onTool(b.name)"
+          >
+            <component :is="b.icon" :size="20" />
+            <span>{{ b.label }}</span>
+          </button>
+        </div>
+      </div>
+
+      <span class="grow" />
+      <!-- 保存用图标（不用文字）：快捷键只进 title，不占工具栏宽度 -->
+      <button
+        class="tb tb-save"
+        type="button"
+        :disabled="readOnly || mode === 'preview'"
+        aria-label="保存"
+        title="保存（Ctrl+S）"
+        @mousedown.prevent
+        @click="doSave(true)"
+      >
+        <Save :size="20" />
+      </button>
+      <button
+        class="tb"
+        type="button"
+        :class="{ active: mode === 'edit' }"
+        aria-label="编辑"
+        title="编辑"
+        @click="setMode('edit')"
+      >
+        <Pencil :size="20" />
+      </button>
+      <button
+        class="tb"
+        type="button"
+        :class="{ active: mode === 'preview' }"
+        aria-label="预览"
+        title="预览"
+        @click="setMode('preview')"
+      >
+        <Eye :size="20" />
+      </button>
+      <button
+        class="tb"
+        type="button"
+        :class="{ active: mode === 'split' }"
+        aria-label="分屏"
+        :title="splitAvailable ? '分屏（≥1440px）' : '分屏需窗口 ≥1440px'"
+        @click="setMode('split')"
+      >
+        <Columns2 :size="20" />
+      </button>
+      <!--
+        阅读宽度切换（默认窄栏居中，可切全屏）。图标表示"点下去的动作"：
+        当前是窄栏 → 显示放大（去全屏）；当前全屏 → 显示缩小（回窄栏）。
+        编辑态看不到预览、双栏态预览本就铺满，故这两种态禁用并说明原因。
+      -->
+      <button
+        class="tb"
+        type="button"
+        :class="{ active: previewFullOn }"
+        :disabled="mode !== 'preview'"
+        :aria-label="previewNarrow ? '全屏预览' : '舒适宽度预览'"
+        :title="widthToggleTitle"
+        @click="previewWide = !previewWide"
+      >
+        <Maximize2 v-if="previewNarrow" :size="20" />
+        <Minimize2 v-else :size="20" />
+      </button>
+    </div>
+
+    <p v-if="degradeNotice" class="degrade" role="status">{{ degradeNotice }}</p>
+
+    <!-- 4.4.2.3 正文区 -->
+    <div ref="bodyEl" class="body">
+      <div v-if="loading" class="ph">加载中…</div>
+      <div v-else-if="loadErr" class="ph err">加载失败：{{ loadErr }}</div>
+      <NotePreview
+        v-else-if="mode === 'preview'"
+        :content="contentRef"
+        :image-sizes="imageSizes"
+        :disabled="readOnly"
+        :narrow="previewNarrow"
+        @toggle-task="onToggleTask"
+      />
+      <template v-else-if="mode === 'split'">
+        <!--
+          分屏两栏的宽度**只由分隔条比例决定**：基准归零、grow 各占一份。
+           *
+           * 原实现：编辑栏 `flex-basis: 50%`、预览栏 `flex: 1 1 auto`（内容
+           * 基准）。于是预览栏的基准宽度等于其内容的 max-content —— 长段落
+           * 不断行时可达数万 px，两栏一起 shrink，编辑栏被按比例挤到
+           * **272px**（1600px 视口、两段长文实测；预览栏独吞 1324px）。
+           * 这就是用户报的"双栏模式下编辑那一侧太窄"（第四轮问题 2a）。
+           *
+           * 基准归零后，内容再也影响不了栏宽；窄不下去时各栏自行滚动
+           * （.split-pane 有 min-width:0 + overflow:hidden）。比例仍由
+           * splitRatio 驱动，拖动分隔条的语义不变。
+        -->
+        <div class="split">
+          <div class="split-pane" :style="{ flexGrow: splitRatio, flexBasis: 0 }">
+            <div ref="host" class="cm-host split-cm" />
+          </div>
+          <div
+            class="split-divider"
+            role="separator"
+            aria-orientation="vertical"
+            @pointerdown="onDividerDown"
+          />
+          <div
+            class="split-pane split-preview"
+            :style="{ flexGrow: 1 - splitRatio, flexBasis: 0 }"
+          >
+            <NotePreview
+              ref="previewRef"
+              :content="contentRef"
+              :image-sizes="imageSizes"
+              :disabled="readOnly"
+              @toggle-task="onToggleTask"
+              @rendered="attachSync"
+            />
+          </div>
+        </div>
+      </template>
+      <div v-else ref="host" class="cm-host" />
+    </div>
+
+    <!-- 4.4.2.4 状态栏 -->
+    <footer class="statusbar">
+      <span>{{ stats.chars }} 字符 · {{ stats.words }} 词</span>
+      <span
+        class="st"
+        :class="[status.state, { dim: stDim, clickable: status.state === 'conflict' }]"
+        @click="status.state === 'conflict' ? openConflict() : null"
+      >
+        {{ statusText() }}
+      </span>
+      <span class="st-right">
+        <!-- 5.17.4 / 4.12：兜底失效时给出两个备份出口 -->
+        <template v-if="showBackup">
+          <button class="sb-btn" type="button" @click="onCopyBody">复制正文</button>
+          <button class="sb-btn" type="button" @click="onDownloadBody">下载 .md</button>
+        </template>
+        <span class="ver">v{{ note?.version ?? 0 }}</span>
+      </span>
+    </footer>
+
+    <div v-if="draftPrompt" class="draft-bar" role="status">
+      <span>{{
+        draftPrompt.isNew ? '检测到未保存的新笔记，是否创建？' : '检测到未保存的草稿，是否恢复？'
+      }}</span>
+      <button class="dbtn primary" type="button" @click="restoreDraft">
+        {{ draftPrompt.isNew ? '创建笔记' : '恢复草稿' }}
+      </button>
+      <button class="dbtn" type="button" @click="discardDraft">丢弃草稿</button>
+    </div>
+
+    <ConflictDialog :payload="conflict" @resolve="onConflictAction" @close="onConflictDismiss" />
+  </div>
+</template>
+
+<style scoped>
+.editor {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+.titlebar {
+  height: 56px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 1px solid var(--c-border);
+  padding: 0 12px;
+}
+/*
+ * 标题输入框：**必须有一条可见边框**（UI-1）。
+ *
+ * 曾做成 `border: none; background: transparent` 的"无框输入"，只有聚焦时
+ * 才有虚线 outline —— 用户看到的是"屏幕上一条不知道能不能点的文字"，
+ * 可编辑性完全没有视觉提示。行业惯例（Notion / 语雀 / 各 CMS）都是给输入框
+ * 一条常驻描边，聚焦时再强调。
+ */
+.title-input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-surface);
+  color: var(--c-text);
+  font-size: 16px;
+  padding: var(--sp-2) var(--sp-3);
+  outline: none;
+  transition: border-color var(--transition);
+}
+.title-input:focus {
+  border-color: var(--c-accent);
+}
+.title-input:read-only {
+  /* 回收站只读态（编辑 / 分屏上下文下）：边框仍在（可编辑性提示不该消失），颜色降一档。 */
+  color: var(--c-muted);
+  border-style: dashed;
+}
+/*
+ * 预览态的标题：静态文本，**不是输入框**（行业标准：阅读视图标题不可编辑）。
+ *
+ * 视觉与编辑态标题对齐（同字号、同占位），但无边框、无背景、不可聚焦——
+ * 预览态整个都不是编辑上下文，留一个能点的输入框只会让用户以为可以改标题。
+ * <h1> 语义同时服务读屏与文档大纲。
+ */
+.title-text {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: var(--sp-2) var(--sp-3);
+  font-size: var(--fs-16);
+  font-weight: 600;
+  line-height: var(--lh-body);
+  color: var(--c-text);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.grow {
+  flex: 1;
+}
+/* 返回按钮：图标形态，与工具栏按钮同规格（28px / 20px 图标）。 */
+.back {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--c-muted);
+  border-radius: 4px;
+  cursor: pointer;
+}
+.back:hover {
+  color: var(--c-text);
+  border-color: var(--c-border);
+}
+.ro {
+  color: var(--c-warning);
+  font-size: 12px;
+}
+.ver {
+  color: var(--c-muted);
+  font-size: 12px;
+}
+.flag {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--c-muted);
+  border-radius: 4px;
+  padding: 4px;
+  cursor: pointer;
+}
+.flag.on {
+  color: var(--c-accent);
+  border-color: var(--c-accent);
+}
+.flag:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.toolbar {
+  height: 40px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-bottom: 1px solid var(--c-border);
+  padding: 0 12px;
+  position: relative;
+}
+.tb {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--c-muted);
+  border-radius: 4px;
+  cursor: pointer;
+}
+.tb:hover:not(:disabled) {
+  color: var(--c-text);
+  border-color: var(--c-border);
+}
+.tb:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.tb.active {
+  border-color: var(--c-accent);
+  color: var(--c-accent);
+}
+.tb-save {
+  color: var(--c-text);
+}
+.tb-save:hover:not(:disabled) {
+  color: var(--c-accent);
+}
+.tb-sep {
+  width: 1px;
+  height: 20px;
+  background: var(--c-border);
+  margin: 0 4px;
+}
+/* 菜单挂在自己按钮的容器上：工具栏宽度随按钮增减变化，
+   写死 right 偏移会在布局一变时就错位。 */
+.tb-drop {
+  position: relative;
+  display: inline-flex;
+}
+.tb-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: 4px;
+  padding: 4px;
+  min-width: 140px;
+}
+.tb-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: none;
+  background: transparent;
+  color: var(--c-text);
+  padding: 6px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.tb-menu-item:hover {
+  background: var(--c-bg);
+}
+.degrade {
+  margin: 0;
+  padding: 6px 12px;
+  font-size: 12px;
+  color: var(--c-warning);
+  background: var(--c-surface);
+  border-bottom: 1px solid var(--c-border);
+}
+.body {
+  flex: 1;
+  overflow: auto;
+  min-height: 0;
+}
+/*
+ * 正文编辑区：与外层预览同一口径的可见边框卡片（UI-1）。
+ *
+ * 曾是无框的裸编辑区，与"文档卡片"的视觉约定不符；CM6 自身不画任何边框，
+ * 不在此处补就永远没有。内边距同时保证文字不贴边框（CM6 默认无左右内边距）。
+ */
+.cm-host {
+  max-width: var(--content-max-width);
+  margin: 0 auto;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-lg);
+  background: var(--c-surface);
+  overflow: hidden;
+  /* 内边距在边框内侧：既撑开文字与边框的距离，也让滚动条不压边框。 */
+  padding: var(--sp-4);
+  transition: border-color var(--transition);
+}
+/*
+ * 编辑卡片持有焦点时的反馈：边框变强调色，与标题输入框同一口径。
+ *
+ * 为什么不用 outline：① 卡片自己已有边框，再画一圈 focus ring 是双框；
+ * ② UA 默认点线框（部分浏览器画在边框内侧、比边框小一圈）正是用户明确
+ * 要求去掉的东西（见 tokens.css 的 :focus 规则与 0.5 节问题 1）。
+ * 焦点环本身没有删除——键盘聚焦仍有 :focus-visible 的可见环（4.13）。
+ */
+.cm-host:focus-within {
+  border-color: var(--c-accent);
+}
+/*
+ * 4.4.2.3：分屏时取消 720px 上限，按栏宽铺满。
+ *
+ * 【M3.3 第五轮修正】`margin: 0` 不能删：`.cm-host` 是 `.split-pane`
+ * （flex column）的 item，基础规则里的 `margin: 0 auto` 是**交叉轴
+ * auto margin** —— 它会把 item 的交叉尺寸变成 fit-content（内容宽）！
+ * 实测短笔记下编辑卡片塌到 74px（长笔记才涨到栏宽 798px），正是用户报的
+ * "编辑框随内容撑大"。分屏态要的是**撑满栏宽**，故必须把 auto margin
+ * 清零，让 align-items:stretch 接管。
+ */
+.cm-host.split-cm {
+  max-width: none;
+  margin: 0;
+  padding: var(--sp-4);
+}
+.split {
+  display: flex;
+  height: 100%;
+  min-height: 0;
+}
+.split-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex-grow: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+}
+/*
+ * 预览栏：宽度由模板里的 flexGrow / flexBasis 内联样式按分隔条比例驱动，
+ * 这里**不再写 flex 简写** —— `flex: 1 1 auto` 的内容基准会被长段落绑架，
+ * 把编辑栏挤到 272px（见模板注释，第三轮问题 2）。
+ *
+ * 水平内边距也一并取消（原 `padding: 0 16px`）：改由 NotePreview 的
+ * .np-body 统一提供 32px。两处叠加会把正文挤成 48px 边距；而原来那 16px
+ * 也被用户判为"预览那一侧右侧直接贴边，缺内边距"（第三轮问题 2）。
+ */
+.split-preview {
+  padding: 0;
+}
+.split-divider {
+  flex: 0 0 4px;
+  cursor: col-resize;
+  background: var(--c-border);
+}
+.split-divider:hover {
+  background: var(--c-accent);
+}
+.ph {
+  padding: 24px;
+  color: var(--c-muted);
+}
+.err {
+  color: var(--c-danger);
+}
+.statusbar {
+  height: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-top: 1px solid var(--c-border);
+  padding: 0 12px;
+  font-size: 12px;
+  color: var(--c-muted);
+}
+.st-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.sb-btn {
+  border: 1px solid var(--c-danger);
+  background: transparent;
+  color: var(--c-danger);
+  border-radius: 4px;
+  padding: 1px 8px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.draft-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  background: var(--c-warning);
+  color: #1a1a1a;
+  font-size: 13px;
+}
+.dbtn {
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+  border-radius: 4px;
+  padding: 2px 10px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.dbtn.primary {
+  background: #1a1a1a;
+  color: var(--c-warning);
+}
+.st {
+  transition: opacity 0.5s ease;
+}
+.st.dim {
+  opacity: 0;
+}
+.st.clickable {
+  cursor: pointer;
+  text-decoration: underline;
+}
+.st.dirty {
+  color: var(--c-warning);
+}
+.st.deferred {
+  color: var(--c-warning);
+}
+.st.conflict,
+.st.error {
+  color: var(--c-danger);
+}
+</style>

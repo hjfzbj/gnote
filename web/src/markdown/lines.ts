@@ -22,6 +22,8 @@
 interface LineToken {
   type: string
   map: [number, number] | null
+  /** 行内子 token（checkbox_input 就在这里），只在 inline 节点上非空。 */
+  children?: LineToken[]
   attrSet(name: string, value: string): unknown
 }
 
@@ -66,18 +68,26 @@ export function lineNumbers(mdInstance: unknown): void {
     let lastItemLine = 0
 
     for (const token of state.tokens) {
-      if (token.type === 'checkbox_input') {
-        // 任务复选框：继承所属列表项的行号（5.3.1 的 data-line 定位依赖它）。
-        if (lastItemLine > 0) {
-          token.attrSet('data-line', String(lastItemLine))
-        }
-        continue
-      }
-
       if (token.type === 'list_item_open') {
         const line = token.map ? token.map[0] + 1 : 0
         lastItemLine = line
         if (line > 0) token.attrSet('data-line', String(line))
+        continue
+      }
+
+      //
+      // 行内子 token 必须单独遍历：`checkbox_input` 是 **inline 的 children**，
+      // 不在 `state.tokens` 里。只在顶层循环里判它等于死代码 —— data-line 从未
+      // 打到 checkbox 上，5.3.1 的"点击勾选定位源码行"于是静默失效（取不到行号
+      // 被调用方当作 0 丢弃，不报错）。这是手动 13 的根因。
+      //
+      // 到达 inline 时它前面的 list_item_open 已把 lastItemLine 设好，直接继承。
+      if (token.type === 'inline' && Array.isArray(token.children)) {
+        for (const child of token.children) {
+          if (child.type === 'checkbox_input' && lastItemLine > 0) {
+            child.attrSet('data-line', String(lastItemLine))
+          }
+        }
         continue
       }
 

@@ -1142,8 +1142,13 @@ func partC(root string) {
 
 	// C21i：骨架屏必须与真实卡片**同构** —— 继承当前视图模式的排布。
 	// 只查"有 card-skeleton"抓不到它：修复前也有，只是竖排三条线。
+	//
+	// 【判据修正 M3.3】`${...}` 在 RE2 里不是字面量：`$` 是"文本末尾"锚点，
+	// 后面的 `{effectiveMode}` 无法解析成重复算子才退化成字面量 —— 于是整个
+	// 正则要求 `card-` 之后立刻到文本末尾，**恒不匹配**，判据恒红。
+	// 必须转义成 `\$`（用 strings.Contains 更直白，这里保留正则只为与相邻判据同构）。
 	check(regexp.MustCompile(`class="card card-skeleton"`).MatchString(viewNoCmt) &&
-		regexp.MustCompile(`:class="`+"`card-${effectiveMode}`"+`"`).MatchString(viewNoCmt),
+		strings.Contains(viewNoCmt, ":class=\"`card-${effectiveMode}`\""),
 		"C21i 骨架屏继承当前视图模式（与真实卡片同构，不得一律竖排）",
 		"骨架屏未绑定 card-${effectiveMode}，切到列表/紧凑态时会整体重排")
 

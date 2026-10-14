@@ -10,6 +10,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api, ApiRequestError } from '../api/client'
 import { ListFilter, ListViewMode, type ApiResponse, type NoteListItem } from '@shared/types'
 import NoteCard from '../components/NoteCard.vue'
+import WelcomeGuide from '../components/WelcomeGuide.vue'
 
 /** 4.10 / 9.5：无限滚动到 2000 条停止加载并提示使用搜索。 */
 const MAX_ITEMS = 2000
@@ -307,6 +308,14 @@ const emptyText = computed(() => {
     : '无匹配笔记，试试清空筛选'
 })
 
+/**
+ * 5.13 / 15.4「第 3 批补充」：首次使用（全部筛选下确认为零篇）显示欢迎引导，
+ * 而不是一行占位文案。筛选无结果不是"首次使用"，不显示引导。
+ */
+const showWelcome = computed(
+  () => emptyText.value !== '' && filter.value === ListFilter.ALL,
+)
+
 onMounted(async () => {
   // 4.3.2：视图模式取自 preferences，默认 card。
   try {
@@ -530,7 +539,22 @@ onBeforeUnmount(() => {
         @toggle-select="toggleSelect"
       />
 
-      <p v-if="emptyText" class="list-empty">{{ emptyText }}</p>
+      <WelcomeGuide v-if="showWelcome" />
+      <!--
+        4.12 全局规范：空状态「一律包含：一句说明 + 一个主操作按钮 +（可选）一句提示」。
+        筛选无结果此前只有一行文字，缺主操作按钮 —— 4.10 的文案"试试清空筛选"
+        本身就把主操作指向了"清空筛选"，这里把它做成可点击的按钮而非只写在文案里。
+      -->
+      <div v-else-if="emptyText" class="list-empty">
+        <p class="list-empty-text">{{ emptyText }}</p>
+        <button
+          class="list-empty-btn"
+          type="button"
+          @click="setFilter(ListFilter.ALL)"
+        >
+          清空筛选
+        </button>
+      </div>
 
       <div ref="sentinelEl" class="list-sentinel" aria-hidden="true"></div>
       <!--
@@ -711,6 +735,20 @@ onBeforeUnmount(() => {
   font-size: var(--fs-14);
   color: var(--c-muted);
   text-align: center;
+}
+
+.list-empty-text {
+  margin: 0 0 var(--sp-3);
+}
+
+.list-empty-btn {
+  padding: var(--sp-2) var(--sp-4);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--c-text);
+  font-size: var(--fs-14);
+  cursor: pointer;
 }
 
 .list-sentinel {

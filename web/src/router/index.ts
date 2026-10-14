@@ -16,6 +16,15 @@
 // **status 每次导航都查，不缓存**：改密会递增 token_version 让**所有设备**下线
 // （5.1），缓存会让已下线的客户端在缓存期内仍显示"已登录"，直到某个写操作 401
 // 才暴露——那时用户可能已经写了一段内容。一次 GET 的代价远小于这个风险。
+//
+// 【手动 8 修正】status 查询失败要**区分失败性质**，只有 401 才送登录页：
+//
+//   · **401**：登录态确实失效 → 去 /login（与 setUnauthorizedHandler 同一出口）。
+//   · **网络层失败**（服务未起 / 离线 / 超时）：**放行**。5.17 的离线流程靠
+//     本地草稿与 outbox 承接（5.17.3），跳登录页会让"服务没起来"伪装成
+//     "需要登录"——用户反复输密码却毫无进展，而真正该看到的编辑器页与
+//     "检测到未保存的新笔记，是否创建？"被这道跳转吞掉。各页面自己会展示
+//     加载失败（列表页）或草稿恢复提示（编辑器页）。
 
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
 import { api, ApiRequestError, setUnauthorizedHandler } from '../api/client'
@@ -32,12 +41,13 @@ const routes: RouteRecordRaw[] = [
   },
   // 【M3.2】列表接管首页。M3.1 的 HomeView 是骨架占位，自本批起由真实列表承载。
   { path: '/', name: 'home', component: () => import('../views/NoteListView.vue') },
-  // 【M3.2】笔记详情路由先挂占位（编辑器属第 3 批 M3.3）。
+  // 【M3.3】编辑器接管 /note/:uid。M3.2 的 NoteStubView 是占位，自本批起由
+  // 4.4.2 的四段结构（标题栏 / 工具栏 / 正文 / 状态栏）承载。
   // 若缺这条，点击卡片会被下面的兜底路由重定向回列表，表现为"点了没反应"。
   {
     path: '/note/:uid',
     name: 'note',
-    component: () => import('../views/NoteStubView.vue'),
+    component: () => import('../views/NoteEditorView.vue'),
   },
   // 11.1 SPA 回退：后端已把未知路径回退到 index.html，但前端仍需一条兜底路由，
   // 否则直接访问 /note/<uid>（后续批次）会白屏且控制台无报错。
@@ -60,8 +70,6 @@ export function getLastStatusError(): string | null {
 }
 
 router.beforeEach(async (to) => {
-  // status 自身失败（网络断开 / 服务未起）时**不放行也不跳转**：
-  // 跳 /login 会让"服务没起来"伪装成"需要登录"，用户反复输密码却毫无进展。
   let st: AuthStatus
   try {
     st = await api.get<AuthStatus>('/api/auth/status')
@@ -69,10 +77,15 @@ router.beforeEach(async (to) => {
   } catch (e) {
     lastStatusError =
       e instanceof ApiRequestError ? e.message : e instanceof Error ? e.message : String(e)
-    // 首次进入时仍需要落到某个页面以显示错误，放 /login（它自身会展示该错误）。
-    if (to.path !== '/login' && to.path !== '/setup') {
-      return { path: '/login', query: { err: 'status' } }
+    //
+    // 只有 401 才送登录页。网络层失败（fetch 直接抛 TypeError / AbortError，
+    // 没有 HTTP 状态码）一律放行——理由见文件头【手动 8 修正】。
+    //
+    if (e instanceof ApiRequestError && e.status === 401) {
+      return { path: '/login', query: { reason: 'unauthorized' } }
     }
+    // 离线/服务未起：让用户进到他想去的页面。编辑器页会据此走
+    // checkOrphanDraft（5.13 / 5.17.3）给出草稿恢复入口。
     return true
   }
 

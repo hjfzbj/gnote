@@ -181,23 +181,7 @@ async function goLogin() {
   margin-top: var(--sp-4);
 }
 
-.field-label {
-  display: block;
-  margin-bottom: var(--sp-2);
-  font-size: var(--fs-14);
-  color: var(--c-muted);
-}
-
-.field-input {
-  display: block;
-  width: 100%;
-  padding: var(--sp-2) var(--sp-3);
-  font-size: var(--fs-16);
-  color: var(--c-text);
-  background: var(--c-bg);
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm);
-}
+/* 表单原语 .field-label / .field-input 已统一到全局 tokens.css（见 LoginView 说明）。 */
 
 .auth-error {
   min-height: 20px;

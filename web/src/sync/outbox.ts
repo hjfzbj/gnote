@@ -1,0 +1,348 @@
+// 5.17.3 待落库队列（outbox）与 5.17.4 草稿（localStorage）。
+//
+// **本文件最关键的一行是写入顺序**：先落草稿，再发请求。两行顺序颠倒，等于
+// 在请求在途的那段时间里没有任何兜底（5.17.4 原文）。
+//
+// 为什么用 localStorage 而不是 IndexedDB：localStorage 是**同步** API，
+// setItem() 返回时数据已落盘；IndexedDB 是异步事务，页面被销毁时事务可能尚未
+// 提交——恰恰在最需要兜底的那一刻不可靠。这是硬技术依据，不得因为"IndexedDB
+// 容量大"而改用。
+//
+// 队列不是操作日志，而是"每篇笔记一个待落库快照"。保存动作是整篇 PUT，因此
+// 同一篇笔记的多次改动只保留最后一次（中间态合并、最后一次胜出）。
+
+const DRAFT_PREFIX = 'draft:'
+/** 篇数上限（5.17.4）。主约束是字节预算，篇数是副约束。 */
+const MAX_ITEMS = 20
+/** 全局字节预算 2 MB（按字符数计，5.17.4）。 */
+const MAX_BYTES = 2 * 1024 * 1024
+/** 单篇正文上限：超过则不写草稿，走 quota 告警（5.17.4）。 */
+const MAX_ITEM_BYTES = 512 * 1024
+
+/** outbox 快照。baseContent/baseTitle 是三方比较的基准（5.17.3）。 */
+export interface OutboxItem {
+  uid: string
+  title: string
+  content: string
+  /** 我这次改动所基于的服务端版本号。缺了它下一次保存必然 409。 */
+  baseVersion: number
+  /** 我这次改动所基于的服务端正文。三方比较的基准。 */
+  baseContent: string
+  /** 我这次改动所基于的服务端标题。 */
+  baseTitle: string
+  /** 是否为离线新建（尚未成功创建）。 */
+  isNew: boolean
+  updatedAt: number
+  clientId: string
+  /**
+   * 快照来自**草稿恢复**（5.17.4）——即 baseContent / baseTitle 不可用。
+   *
+   * 5.17.4 的草稿结构只持久化 `baseVersion`，不存 baseContent（重开页面时会由
+   * GET 重新取得）。因此这类快照的三方比较**不能**用 `serverContent === baseContent`
+   * 判定：空基准会让该条件恒不成立，于是每次恢复都掉进"离线期间有别的写入"分支
+   * → 弹冲突 → 队列不清 → 草稿留着 → 下次打开又提示恢复，死循环。
+   * see save.ts 的 resolveAndPut：本标记为 true 时改用 **version** 判定。
+   */
+  fromDraft?: boolean
+}
+
+/** 草稿的持久化形态（5.17.4）。必须含 baseVersion。 */
+interface DraftRecord {
+  uid: string
+  title: string
+  content: string
+  baseVersion: number
+  updatedAt: number
+  clientId: string
+  /**
+   * 是否为离线新建（尚未成功创建）。
+   *
+   * 漏掉这个字段，草稿恢复后会一律变成 isNew=false，flush 时 GET 404 便走
+   * "笔记已被删除"分支 → 丢弃快照。**离线新建的内容就这样被静默丢弃**
+   * （5.17.0 原则 3：绝不静默丢弃）。旧草稿不存在该字段，按 false 兜底。
+   */
+  isNew?: boolean
+}
+
+/**
+ * 每标签页一个 clientId（5.17.6）：存 sessionStorage —— 刷新保持、新标签不同。
+ *
+ * 若草稿 key 只含 uid，两个标签会互相覆盖草稿，在离线场景下这就是丢内容。
+ */
+function clientIdOf(): string {
+  const KEY = 'gnote:clientId'
+  let v = sessionStorage.getItem(KEY)
+  if (!v) {
+    v = crypto.randomUUID()
+    sessionStorage.setItem(KEY, v)
+  }
+  return v
+}
+
+export const CLIENT_ID = clientIdOf()
+
+function draftKey(uid: string): string {
+  return `${DRAFT_PREFIX}${CLIENT_ID}:${uid}`
+}
+
+function byteLen(s: string): number {
+  // 5.17.4 明确"按字符数计"预算。用 UTF-16 code unit 近似，与 localStorage
+  // 的实际占用同量级。
+  return s.length
+}
+
+/** 内存中的待落库队列。key = uid。 */
+const outbox = new Map<string, OutboxItem>()
+
+type QuotaListener = (title: string) => void
+type QuotaFatalListener = () => void
+
+let onEvicted: QuotaListener | null = null
+let onQuotaFatal: QuotaFatalListener | null = null
+
+export function setDraftListeners(evicted: QuotaListener, fatal: QuotaFatalListener): void {
+  onEvicted = evicted
+  onQuotaFatal = fatal
+}
+
+/**
+ * 扫描全部草稿键（5.17.6：按前缀扫描，键数上限 = 20 × 标签数）。
+ * 同一 uid 取 updatedAt 最新的一份。
+ */
+export function scanDrafts(): OutboxItem[] {
+  const byUid = new Map<string, OutboxItem>()
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i)
+    if (!k || !k.startsWith(DRAFT_PREFIX)) continue
+    let rec: DraftRecord
+    try {
+      rec = JSON.parse(localStorage.getItem(k) ?? '') as DraftRecord
+    } catch {
+      continue
+    }
+    if (!rec || typeof rec.uid !== 'string') continue
+    const prev = byUid.get(rec.uid)
+    if (prev && prev.updatedAt >= rec.updatedAt) continue
+    byUid.set(rec.uid, {
+      uid: rec.uid,
+      title: rec.title,
+      content: rec.content,
+      baseVersion: rec.baseVersion,
+      // 草稿不持久化 baseContent（它是"我改动前"的服务端内容，重开页面时会
+      // 由 GET 重新取得），此处置空，由 flush 前的 GET 填补。
+      baseContent: '',
+      baseTitle: '',
+      isNew: rec.isNew === true,
+      updatedAt: rec.updatedAt,
+      clientId: rec.clientId,
+      fromDraft: true,
+    })
+  }
+  return [...byUid.values()]
+}
+
+/** 当前全部快照，按 updatedAt 升序（5.17.3：flush 顺序）。 */
+export function items(): OutboxItem[] {
+  return [...outbox.values()].sort((a, b) => a.updatedAt - b.updatedAt)
+}
+
+export function size(): number {
+  return outbox.size
+}
+
+export function get(uid: string): OutboxItem | undefined {
+  return outbox.get(uid)
+}
+
+/** 全局字节占用。 */
+function totalBytes(): number {
+  let n = 0
+  for (const it of outbox.values()) n += byteLen(it.content) + byteLen(it.title)
+  return n
+}
+
+/** 按 LRU（updatedAt 最旧）淘汰一篇，释放空间。返回被淘汰项。 */
+function evictOldest(): OutboxItem | null {
+  let oldest: OutboxItem | null = null
+  for (const it of outbox.values()) {
+    if (!oldest || it.updatedAt < oldest.updatedAt) oldest = it
+  }
+  if (!oldest) return null
+  outbox.delete(oldest.uid)
+  try {
+    localStorage.removeItem(draftKey(oldest.uid))
+  } catch {
+    /* 删除失败不影响内存态 */
+  }
+  return oldest
+}
+
+/**
+ * 写 localStorage 草稿。
+ *
+ * **必须在 fetch 之前调用**（5.17.4）。失败时按 LRU 淘汰后重试一次，仍失败才
+ * 升级为 quota 告警——不得省略"先淘汰再重试"直接告警。
+ *
+ * @returns false 表示草稿未落盘（单篇超限或配额确实写不进），调用方必须升级告警。
+ */
+export function writeDraft(it: OutboxItem): boolean {
+  if (byteLen(it.content) > MAX_ITEM_BYTES) return false
+
+  const rec: DraftRecord = {
+    uid: it.uid,
+    title: it.title,
+    content: it.content,
+    baseVersion: it.baseVersion,
+    updatedAt: it.updatedAt,
+    clientId: it.clientId,
+    isNew: it.isNew,
+  }
+  const raw = JSON.stringify(rec)
+  const key = draftKey(it.uid)
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      localStorage.setItem(key, raw)
+      return true
+    } catch {
+      // QuotaExceededError：先按 LRU 淘汰后重试一次。
+      const ev = evictOldest()
+      if (ev) onEvicted?.(ev.title || ev.uid)
+      else break // 无项可淘汰，配额确实写不进
+    }
+  }
+  onQuotaFatal?.()
+  return false
+}
+
+/**
+ * 入队（并同步落草稿）。
+ *
+ * 顺序：**先写草稿，再更新内存队列**。草稿写不进去时仍然入队（内存里保住内容），
+ * 但返回 false 让调用方升级为可见告警（5.17.0 原则 3：绝不静默丢弃）。
+ */
+export function enqueue(it: Omit<OutboxItem, 'updatedAt' | 'clientId'>): boolean {
+  const full: OutboxItem = { ...it, updatedAt: Date.now(), clientId: CLIENT_ID }
+  const ok = writeDraft(full)
+  outbox.set(full.uid, full)
+
+  // 超预算：LRU 淘汰最旧的，被淘汰者必须提示。
+  while (outbox.size > MAX_ITEMS || totalBytes() > MAX_BYTES) {
+    const ev = evictOldest()
+    if (!ev || ev.uid === full.uid) break
+    onEvicted?.(ev.title || ev.uid)
+  }
+  return ok
+}
+
+/**
+ * 推进**已有**快照的内容并同步落草稿（5.17.4 的写入时机：与 1.5 s 防抖同一拍）。
+ *
+ * 5.17.2 规定"进入暂缓态**停止自动保存定时器**"，停的是**发请求**——不是停止
+ * 落盘。若在暂停期间只把内容留在内存镜像里，5.17.0 承诺的"服务不可用期间继续
+ * 编辑 RPO = 0（关闭页面也不丢）"会退化成"关页面丢失自进入暂态以来的全部输入"：
+ * 草稿里躺着的是**进入暂缓那一刻**的内容，用户恢复出来一看，正是上次保存过的
+ * 东西，于是认为恢复功能坏了。
+ *
+ * 只更新**已有**快照（返回 false 而不凭空入队）：凭空入队会让一篇从未失败过的
+ * 笔记也冒出待落库项，进而点亮黄条并注册 beforeunload —— 那是误报。
+ */
+export function updateContent(uid: string, title: string, content: string): boolean {
+  const it = outbox.get(uid)
+  if (!it) return false
+  it.title = title
+  it.content = content
+  it.updatedAt = Date.now()
+  return writeDraft(it)
+}
+
+/** 出队。仅在服务端返回 200 **之后**调用，随后删草稿（顺序不可颠倒）。 */
+export function dequeue(uid: string): void {
+  outbox.delete(uid)
+  try {
+    localStorage.removeItem(draftKey(uid))
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
+ * 5.17.3 基准推进：保存成功后必须用响应的 version 更新 baseVersion，
+ * **同时**把本次提交的 content/title 写入 baseContent/baseTitle（并清 isNew）。
+ *
+ * 漏掉 version 那一步，下一次保存必然 409（用户会看到"我一个人编辑却一直报冲突"）；
+ * 漏掉 baseContent 那一步，三方比较失去基准。
+ */
+/** 服务端确认过的最新 version（保存成功后读回，用于推进下一次提交基准）。 */
+const confirmed = new Map<string, number>()
+
+export function confirmedVersion(uid: string): number | null {
+  return confirmed.has(uid) ? confirmed.get(uid)! : null
+}
+
+export function advanceBase(uid: string, version: number, content: string, title: string): void {
+  const it = outbox.get(uid)
+  if (!it) return
+  it.baseVersion = version
+  it.baseContent = content
+  it.baseTitle = title
+  it.isNew = false
+  // 记录服务端确认过的 version，供调用方在出队后读回。
+  //
+  // 出队后 item 已不存在，调用方无从取回新 version。此前编辑器只能靠
+  // 「note.version + 1」猜测，而 note.version 是加载时的快照、从未被服务端
+  // 响应更新过 —— 于是第二次保存必然拿旧 version 提交 → 409 →
+  // 用户一个人编辑却反复看到冲突弹窗。
+  confirmed.set(uid, version)
+}
+
+/**
+ * 丢弃某一篇的草稿（冲突裁决 / 用户点"丢弃草稿" / 笔记被删除）。
+ *
+ * **必须删掉所有标签页写的键，不能只删当前 clientId 的那一个**。
+ *
+ * `scanDrafts()` 按 `draft:` 前缀扫**全部**键、同一 uid 取 updatedAt 最新的一份，
+ * 也就是说草稿提示的判定看到的是所有标签页（含早前会话）的**并集**。若只删自己
+ * 这一份，另一标签页留下的旧草稿会在下一次进入笔记时浮出来 —— 表现为"点了丢弃
+ * 草稿，返回再进还问一遍"，用户实测的死循环。
+ *
+ * 键形如 `draft:<clientId>:<uid>`，按结构精确切分：不用 `endsWith(':'+uid)`，
+ * 因为 uid 之间可能互为后缀（如 `abc` 与 `xabc`）。
+ */
+export function purgeDraft(uid: string): void {
+  outbox.delete(uid)
+  const dead: string[] = []
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i)
+    if (!k || !k.startsWith(DRAFT_PREFIX)) continue
+    const rest = k.slice(DRAFT_PREFIX.length)
+    const sep = rest.indexOf(':')
+    if (sep < 0) continue
+    if (rest.slice(sep + 1) === uid) dead.push(k)
+  }
+  for (const k of dead) {
+    try {
+      localStorage.removeItem(k)
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/**
+ * 5.17.5：序列化后请求体 > 60 KiB 时不做网络 flush。
+ *
+ * fetch(keepalive) 与 sendBeacon 的载荷上限都是 64 KiB（65,536 字节）。5 KB 的
+ * 平均正文安全，但长文会超限并被**静默丢弃**——漏掉这条，"最后一道拦截"会在
+ * 最需要它的长文场景下失效。
+ */
+export const KEEPALIVE_LIMIT_BYTES = 60 * 1024
+
+export function exceedsKeepalive(body: string): boolean {
+  return byteLen(body) > KEEPALIVE_LIMIT_BYTES
+}
+
+/** 清空（仅供测试与登出）。 */
+export function clearAll(): void {
+  for (const uid of [...outbox.keys()]) dequeue(uid)
+}
