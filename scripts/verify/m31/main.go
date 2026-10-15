@@ -77,6 +77,7 @@ func run() error {
 	}
 	fmt.Println("=== A. 前后端枚举一致性（12 章 / 验收 B）===")
 	partA(root)
+	partT(root)
 	fmt.Println("\n=== B. 前端配置与 API 层约定（13 章 / 5.1.1）===")
 	partB(root)
 	fmt.Println("\n=== C. 登录页与改密页（4.11 / 验收 C）===")
@@ -87,6 +88,7 @@ func run() error {
 	partE(root)
 	fmt.Println("\n=== F. 三栏布局骨架（4.4.1 / 4.2 / 4.4.4：第 15 章审查补录入 M3.1）===")
 	partF(root)
+	partV(root)
 	return nil
 }
 
@@ -523,6 +525,24 @@ func partD(root string) {
 	// needsSetup / authenticated 来自 status 端点，而不是读 Cookie（httpOnly 读不到）。
 	check(strings.Contains(r, "/api/auth/status"),
 		"D8 认证态取自 GET /api/auth/status（Cookie 是 httpOnly，读不到）", "未找到")
+
+	// ── V6：status 查询失败必须**区分失败性质** ──────────────────────────
+	//
+	// 5.1 明文："仅 **401**（登录态失效）跳 `/login`；**网络层失败**
+	// （服务未起 / 离线 / 超时）一律**放行** —— 5.17 的离线流程靠本地草稿与
+	// outbox 承接"。
+	//
+	// 这是**测试覆盖审查**发现的缺口：D2–D8 钉住了守卫的跳转与判定顺序，
+	// 唯独没有钉"网络层失败要放行"。而这条一旦写反，用户离线打开页面会被
+	// 直接踢到登录页 —— 反复输密码毫无进展，真正该看到的草稿恢复提示
+	// 被这道跳转吞掉。
+	check(strings.Contains(r, "e.status === 401") && strings.Contains(r, "return true"),
+		"V6 status 查询失败时：仅 401 跳登录，网络层失败放行（5.1）",
+		"不区分性质时，离线打开页面会被踢到登录页，5.17 的草稿恢复入口被吞掉")
+	// 反过来钉住：不得写成 catch 里一律跳登录。
+	check(!regexp.MustCompile(`(?s)catch \(e\) \{\s*return \{ path: '/login'`).MatchString(r),
+		"V7 守卫的 catch 里不得无条件跳登录（5.1：网络层失败必须放行）",
+		"无条件跳登录会让服务未起被误判为需要登录")
 }
 
 // ── E. 构建产物与 SPA 回退（11.1 / 9.5）───────────────────────────────
@@ -868,4 +888,105 @@ func partF(root string) {
 		strings.Contains(tk, "--z-modal: 1000") && strings.Contains(tk, "--z-toast: 1100"),
 		"F30 4.6 的四级 z-index 令牌齐全（吸顶 10 / 抽屉 100 / 模态 1000 / Toast 1100）",
 		"令牌缺失会让所有 var() 静默回落到默认值")
+}
+
+// partT：【第十四轮代码审查补录】SFC 块结构守卫 + 图标按钮语义。
+//
+// 本轮发现的是两种**新形态**：
+//
+//	① 代码写在 Vue SFC 的 `<style>` **之后**（不在任何块内）——它在文件里、看着
+//	   像实现了，但 SFC 编译器根本不解析它，等于没写。第 11 轮是"JS 在、CSS 不在"
+//	   （跨文件），本轮是"代码在、位置不对"（跨块）。
+//	② 图标按钮只有"×"这类符号文本，无 `aria-label`（4.13「语义」）。
+func partT(root string) {
+	// ── T1/T2：SFC 块外不得残留代码 ────────────────────────────────
+	//
+	// 这条对**所有** .vue 做全量扫描，是通用守卫：下次再有人把代码写到
+	// `</style>` 之后，跑脚本就过不去。
+	orphans := []string{}
+	for _, f := range []string{
+		"web/src/App.vue",
+		"web/src/components/AppShell.vue",
+		"web/src/components/ConnectionBar.vue",
+		"web/src/components/ConfirmDialog.vue",
+		"web/src/components/ConflictDialog.vue",
+		"web/src/components/ContextMenu.vue",
+		"web/src/components/FilterChip.vue",
+		"web/src/components/FloatingToolbar.vue",
+		"web/src/components/InfoPanel.vue",
+		"web/src/components/NoteCard.vue",
+		"web/src/components/NotePreview.vue",
+		"web/src/components/PickerDialog.vue",
+		"web/src/components/PropertyPanel.vue",
+		"web/src/components/SearchPanel.vue",
+		"web/src/components/SidebarNav.vue",
+		"web/src/components/WelcomeGuide.vue",
+		"web/src/views/NoteEditorView.vue",
+		"web/src/views/NoteListView.vue",
+		"web/src/views/NoteStubView.vue",
+		"web/src/views/EmptyView.vue",
+		"web/src/views/HomeView.vue",
+		"web/src/views/LoginView.vue",
+		"web/src/views/SetupView.vue",
+		"web/src/views/ChangePasswordView.vue",
+	} {
+		src := readFile(filepath.Join(root, f))
+		last := 0
+		for _, tag := range []string{"</style>", "</script>", "</template>"} {
+			if i := strings.LastIndex(src, tag); i >= 0 {
+				if e := i + len(tag); e > last {
+					last = e
+				}
+			}
+		}
+		if strings.TrimSpace(src[last:]) != "" {
+			orphans = append(orphans, f)
+		}
+	}
+	check(len(orphans) == 0,
+		"T1 所有 SFC 在最后一个块标签之后没有残留代码（异常清单："+strings.Join(orphans, ", ")+"）",
+		"写在 </style> 之后的代码不属任何块，SFC 编译器不解析 —— 在文件里但等于没写")
+
+	shell := stripComments(readFile(filepath.Join(root, "web/src/components/AppShell.vue")))
+	check(strings.Contains(shell, "onBeforeUnmount(() => {") &&
+		strings.Contains(shell, "removeEventListener('gnote:open-folder'"),
+		"T2 AppShell 卸载时移除 window 上的 'gnote:open-folder' 监听器",
+		"监听器挂 window 上不随组件消失，热更新/重建时会重复注册")
+
+	// ── T3：Toast 关闭按钮必须有 aria-label ────────────────────────
+	app := stripComments(readFile(filepath.Join(root, "web/src/App.vue")))
+	check(strings.Contains(app, `aria-label="关闭提示"`),
+		"T3 Toast 关闭按钮有 aria-label（4.13「语义」：图标按钮必须有 aria-label）",
+		"按钮内容是乘号字符，读屏无从知道它是关闭")
+}
+
+// partV：【测试覆盖审查补录】4.6 设计令牌的**深 / 浅 / 跟随系统三态**。
+//
+// 15.4 的 M3.1 实现范围里明确写了「4.6（设计令牌落地：`web/src/styles/tokens.css`
+// 的深/浅/跟随系统三态）」，但脚本此前只钉了 z-index 那四个令牌（F30），
+// **没有钉三态本身**——也就是说"深色主题整块被删掉"不会有任何一个判据变红。
+//
+// 这是覆盖审查的典型缺口：范围里写了，实现也做了，但没有任何断言看着它。
+func partV(root string) {
+	tk := stripComments(readFile(filepath.Join(root, "web/src/styles/tokens.css")))
+
+	// 浅色是默认值（写在 :root 里），深色靠 data-theme 覆盖。
+	check(regexp.MustCompile(`(?m)^\s*--c-text\s*:`).MatchString(tk) &&
+		strings.Contains(tk, "--c-surface:") && strings.Contains(tk, "--c-bg:"),
+		"V1 浅色主题令牌定义在 :root（4.6 默认态）",
+		"")
+	check(strings.Contains(tk, ":root[data-theme='dark']"),
+		"V2 深色主题是一套变量覆盖，不是重复定义样式（4.6「主题一行」）",
+		"把深色写成另一套选择器会让主题切换只能改一半")
+	check(strings.Contains(tk, "@media (prefers-color-scheme: dark)") &&
+		strings.Contains(tk, ":root:not([data-theme='light'])"),
+		"V3 跟随系统用 @media 而非 JS 判定（4.6：避免首屏闪白）",
+		"用 JS 判定时 CSS 生效前会先渲染浅色，深色用户看到白闪")
+	// 三态必须覆盖同一批令牌，否则某个态下会有变量回落。
+	check(strings.Count(tk, "--c-text:") >= 3 && strings.Count(tk, "--c-bg:") >= 3,
+		"V4 三个主题块覆盖同一批语义色（深 / 浅 / 跟随系统）",
+		"少一个态会让该态下的组件回落到兜底色")
+	check(strings.Contains(tk, "prefers-reduced-motion"),
+		"V5 prefers-reduced-motion 已响应（4.6 / 4.13）",
+		"")
 }

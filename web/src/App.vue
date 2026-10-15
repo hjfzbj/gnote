@@ -232,7 +232,18 @@ function onEscalateDownload(): void {
         >
           重试
         </button>
-        <button class="toast-btn" type="button" @click="dismissToast(t.id)">×</button>
+        <!--
+          4.13「语义」：图标按钮必须有 `aria-label`，图标本身 `aria-hidden`。
+          本按钮的唯一内容是"×"，读屏会念成"乘号"，用户无从知道它是关闭。
+        -->
+        <button
+          class="toast-btn"
+          type="button"
+          aria-label="关闭提示"
+          @click="dismissToast(t.id)"
+        >
+          <span aria-hidden="true">×</span>
+        </button>
       </div>
     </div>
   </div>

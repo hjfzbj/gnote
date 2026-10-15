@@ -144,7 +144,12 @@ watch(html, async () => {
 watch(() => props.disabled, () => applyTaskState(el.value))
 
 // 分屏时正文随击键变化：不做防抖会每个按键都触发一次完整渲染（含 KaTeX /
-// mermaid 增强），长文下直接掉帧。200 ms 与 5.13 字数统计同一拍。
+// mermaid 增强），长文下直接掉帧。
+//
+// **150 ms**（5.3「渲染时机约束」与 9.5 两处明文），**不是**字数统计的 200 ms
+// （4.4.2.4 / 5.8.3）——两者是两条独立的口径，合并成同一拍会让预览比规定慢
+// 50 ms。此处单列常量，避免再次被"与字数统计同拍"的说法带偏。
+const RENDER_DEBOUNCE_MS = 150
 let debounce: number | null = null
 watch(
   () => props.content,
@@ -153,7 +158,7 @@ watch(
     debounce = window.setTimeout(() => {
       debounce = null
       void renderNow()
-    }, 200)
+    }, RENDER_DEBOUNCE_MS)
   },
   { immediate: true },
 )

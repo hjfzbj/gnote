@@ -268,6 +268,8 @@ func run() error {
 	fmt.Println("\n=== I. 编辑器增强与内置图床（5.13 / 5.10.2：第 15 章审查补录入 M3.3）===")
 	partI(root)
 	partN(root)
+	partS(root)
+	partW(root)
 	return nil
 }
 
@@ -1643,4 +1645,66 @@ func partN(root string) {
 	check(strings.Contains(ev, "文件较大"),
 		"N4 该提示是告知而非拒绝（5.10.2：允许上传）",
 		"")
+}
+
+// partS：【第十三轮代码审查补录】5.17.7 的升级告警是**两个**阈值，不是一条。
+//
+// 5.17.7 原文："持续离线 ≥ 30 分钟，**或**累计未落库改动 ≥ 200 次"。
+// 此前只实现了 30 分钟那一条 —— 高频短时离线（网络反复抖动、每敲几个字掉一次）
+// 永远触发不了告警：每次掉线只有几十秒，但改动已累积几百次，风险反而比
+// "安静地离线半小时"更高。
+func partS(root string) {
+	conn := stripComments(readFile(filepath.Join(root, "web/src/sync/connection.ts")))
+
+	check(strings.Contains(conn, "ESCALATE_CHANGES"),
+		"S2 5.17.7 第二阈值「累计未落库改动 ≥ 200 次」已实现（原文是或的关系）",
+		"只实现 30 分钟那一条，高频短时离线永远触发不了告警")
+	check(strings.Contains(conn, "elapsed >= ESCALATE_MS || deferredChanges >= ESCALATE_CHANGES"),
+		"S3 两个阈值是「或」的关系，不是「且」",
+		"写成「且」要两个条件同时满足才告警，等于把阈值提到不可替代的高度")
+	check(strings.Contains(conn, "deferredChanges++"),
+		"S4 未落库改动有计数点（每次进入暂缓 +1）", "")
+	check(strings.Contains(conn, "deferredChanges = 0"),
+		"S5 落库成功后计数清零（否则第二次离线会立刻又触发升级）",
+		"")
+}
+
+// partW：【测试覆盖审查补录】5.17.5 三道拦截的**注册层级与完整性**。
+//
+// 5.17.5 的 C 项验收第 ⑨ 条写的是"`beforeunload` / `visibilitychange` 在
+// **应用根级**注册，不在编辑器组件内"。此前脚本钉住了 beforeunload 的注册条件
+// （脏时注册、保存后移除），但**整份脚本里搜不到 `visibilitychange`** ——
+// 也就是说"把切后台那道拦截删掉"不会让任何判据变红。
+//
+// 这道拦截恰恰是最常用的一道：移动端切后台、关闭标签、跳转前**必触发**
+// visibilitychange，而 beforeunload 在移动端 Safari 上根本不触发。
+func partW(root string) {
+	lc := stripComments(readFile(filepath.Join(root, "web/src/sync/lifecycle.ts")))
+	app := stripComments(readFile(filepath.Join(root, "web/src/App.vue")))
+
+	// ① 三道都在（visibilitychange / pagehide / beforeunload）。
+	check(strings.Contains(lc, "'visibilitychange'"),
+		"W1 注册 visibilitychange → hidden（5.17.5 第 ① 道，最可靠）",
+		"移动端 Safari 不触发 beforeunload，少了这道等于移动端完全没拦截")
+	check(strings.Contains(lc, "'pagehide'"),
+		"W2 注册 pagehide 兜底（5.17.5 第 ② 道：覆盖 bfcache）",
+		"")
+	check(strings.Contains(lc, "'beforeunload'"),
+		"W3 注册 beforeunload（5.17.5 第 ③ 道）",
+		"")
+
+	// ② 必须在**应用根级**注册，不能挂在编辑器组件里。
+	// 用户可能"编辑 → 切到列表页 → 关标签"，列表页没有编辑器实例。
+	check(strings.Contains(app, "installLifecycle"),
+		"W4 三道拦截在应用根级安装（App.vue），不在编辑器组件内（5.17.5）",
+		"挂在编辑器内时，切到列表页再关标签这道路径完全没有拦截")
+	check(!strings.Contains(stripComments(readFile(filepath.Join(root,
+		"web/src/views/NoteEditorView.vue"))), "addEventListener('visibilitychange'"),
+		"W5 编辑器组件内不得自己注册 visibilitychange（5.17.5 明文）",
+		"两处各注册一份会让切后台写两次草稿，且编辑器卸载后漏掉")
+
+	// ③ hidden 时必须**同步**写草稿（localStorage 是同步 API，这一步必然完成）。
+	check(strings.Contains(lc, "writeDraft"),
+		"W6 切后台时同步落草稿（5.17.4：localStorage 是同步 API）",
+		"只发网络 flush 不发草稿时，页面被杀掉就真丢了")
 }

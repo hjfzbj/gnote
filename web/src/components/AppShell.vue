@@ -148,6 +148,14 @@ function labelOf(key: NavKey): string {
   }
   return map[key] ?? '该视图'
 }
+
+// 4.4.1：左栏点文件夹 → 收窄中间栏。事件来自 SidebarNav（跨组件、非父子关系）。
+//
+// **必须移除**：监听器挂在 window 上，不随组件卸载消失。AppShell 虽是根组件，
+// 但热更新 / 路由重建时会重新挂载，重复注册会让一次点击触发多次 setScope。
+onBeforeUnmount(() => {
+  window.removeEventListener('gnote:open-folder', onOpenFolder)
+})
 </script>
 
 <template>
@@ -327,8 +335,3 @@ function labelOf(key: NavKey): string {
   }
 }
 </style>
-
-
-onBeforeUnmount(() => {
-  window.removeEventListener('gnote:open-folder', onOpenFolder)
-})

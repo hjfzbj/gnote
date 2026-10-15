@@ -209,6 +209,7 @@ func run() error {
 	partD(root)
 	partE(root)
 	partH(root)
+	partU(root)
 	partQ(root)
 	return nil
 }
@@ -1425,6 +1426,16 @@ func partQ(root string) {
 		"Q9 渲染管线赋给 DOM 的 class 全部有对应 CSS（无样式元素清单："+strings.Join(orphans, ", ")+"）",
 		"JS 造元素而样式表缺规则 = 该能力在视觉上不成立")
 
+	// ── S1：预览渲染防抖是 150 ms，不是字数统计的 200 ms ──────────────
+	//
+	// 5.3「渲染时机约束」与 9.5 两处明文 150 ms；4.4.2.4 / 5.8.3 的字数统计才是
+	// 200 ms。两条独立口径被合并成"同一拍"后，预览比规定慢 50 ms —— 数值类差异
+	// 不会让功能消失，只会让它悄悄偏离，是正向用例永远抓不到的一类。
+	pv := stripComments(readFile(filepath.Join(root, "web/src/components/NotePreview.vue")))
+	check(strings.Contains(pv, "RENDER_DEBOUNCE_MS = 150"),
+		"S1 预览渲染防抖为 150 ms（5.3 / 9.5），且不与字数统计的 200 ms 混用",
+		"写 200 ms 会让预览比规定慢 50 ms")
+
 	// ── Q10：遮罩必须随组件卸载关闭 ──────────────────────────────────
 	//
 	// 遮罩是**追加到 body** 上的，不在组件 DOM 里，Vue 卸载组件不会带走它。
@@ -1436,4 +1447,33 @@ func partQ(root string) {
 	check(strings.Contains(np, "closeLightbox()") && strings.Contains(st, "closeLightbox()"),
 		"Q10 预览组件卸载时显式关闭 lightbox（遮罩挂在 body 上，不会随组件消失）",
 		"切走视图后黑色遮罩一直盖在新页面上")
+}
+
+// partU：【测试覆盖审查补录】5.3.5 公式插件的导出形态必须逐层剥 default。
+//
+// 这是**测试项目本身的缺口**，不是实现缺口：`docs/M3.2_验证步骤.md` 第 7 节
+// 写着"本轮已改（R34）"，但脚本里**根本没有 R34 这条断言**（R 组最大到 R33）。
+// 也就是说这个"实测每篇都降级"的修复项没有任何自动化判据钉住 —— 改回去也
+// 不会有人发现，只能等实机看到公式没渲染。
+//
+// 教训：文档里写了修正编号，**必须**回头确认脚本里有同名判据。本轮审查
+// 就是靠"文档引用了脚本里不存在的编号"这条线索把它找出来的。
+func partU(root string) {
+	fmt.Println("\n=== U. 公式插件导出形态（5.3.5，测试覆盖审查补录）===")
+	pp := stripComments(readFile(filepath.Join(root, "web/src/markdown/pipeline.ts")))
+
+	check(strings.Contains(pp, "let cur: unknown = mod") &&
+		regexp.MustCompile(`for \(let i = 0; i < 3; i\+\+\)`).MatchString(pp),
+		"U1 公式插件导出形态逐层剥 default（最多 3 层，5.3.5 / R34）",
+		"只解一层时实测每篇都降级：该包经 TS→CJS→interop 后可能是 {default:{default:fn}}")
+
+	// 剥的过程中必须逐层记录形态，否则失败时只剩一句"加载失败"，只能靠猜。
+	check(strings.Contains(pp, "const seen: string[] = []") && strings.Contains(pp, "seen.push(typeof cur)"),
+		"U2 逐层记录观察到的形态（失败时打进错误消息）",
+		"不记录形态时，报错只剩一句无信息量的加载失败")
+
+	// 必须显式校验是函数，而不是让 md.use 抛无信息量的错。
+	check(strings.Contains(pp, "typeof cur === 'function'"),
+		"U3 显式校验拿到的是函数（5.3.5）",
+		"不校验时 md.use(undefined) 抛出的是无信息量的错误")
 }

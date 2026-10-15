@@ -105,6 +105,20 @@ let escalated = false
 /** 5.17.7：持续离线 ≥ 30 分钟升级为模态告警一次。 */
 const ESCALATE_MS = 30 * 60 * 1000
 
+/**
+ * 5.17.7 的**第二个**阈值：累计未落库改动 ≥ 200 次。
+ *
+ * 方案书给的是"**或**"——两个阈值满足任一即升级。只实现 30 分钟那一条的话，
+ * 高频短时离线（网络反复抖动、每敲几个字就掉一次）永远触发不了告警：
+ * 每次掉线只有几十秒，但改动已经累积了几百次，风险反而比"安静地离线半小时"
+ * 更高。故两条都要。
+ *
+ * 计数口径：每有一次「本该落库却没落库」的改动 +1（即每次进入暂缓的保存尝试），
+ * flush 全部成功后清零。
+ */
+const ESCALATE_CHANGES = 200
+let deferredChanges = 0
+
 let onEscalate: ((minutes: number) => void) | null = null
 let onFlush: (() => Promise<boolean>) | null = null
 let onReconnected: ((n: number) => void) | null = null
@@ -175,6 +189,9 @@ async function tick(): Promise<boolean> {
       setState('saving')
       const done = await onFlush()
       if (done) {
+        // 全部落库：累计改动归零（否则第二次离线会立刻又触发升级）。
+        deferredChanges = 0
+        escalated = false
         setState('synced')
         onReconnected?.(n)
         return true
@@ -189,7 +206,8 @@ async function tick(): Promise<boolean> {
   cur.attempt = ++attempt
   if (!offlineSince) offlineSince = Date.now()
   const elapsed = Date.now() - offlineSince
-  if (!escalated && elapsed >= ESCALATE_MS && onEscalate) {
+  // 5.17.7：两个阈值是"或"的关系，满足任一即升级。
+  if (!escalated && onEscalate && (elapsed >= ESCALATE_MS || deferredChanges >= ESCALATE_CHANGES)) {
     escalated = true
     onEscalate(Math.floor(elapsed / 60000))
   }
@@ -205,6 +223,8 @@ function schedule(): void {
 
 /** 进入暂缓态并启动探活（5.17.3 标准动作序列第 4 步）。 */
 export function defer(reason: DeferReason): void {
+  // 5.17.7 第二阈值的计数点：又一次"本该落库却没落库"的改动。
+  deferredChanges++
   setState('deferred', reason)
   if (timer === null) {
     if (!offlineSince) offlineSince = Date.now()
@@ -229,6 +249,7 @@ export function stopProbing(): void {
   attempt = 0
   offlineSince = 0
   escalated = false
+  deferredChanges = 0
 }
 
 /**
