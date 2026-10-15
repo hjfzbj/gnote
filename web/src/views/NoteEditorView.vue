@@ -26,6 +26,17 @@ import { runCommand, type CommandName } from '../editor/commands'
 import { toggleTaskLine } from '../editor/taskline'
 import ConflictDialog from '../components/ConflictDialog.vue'
 import NotePreview from '../components/NotePreview.vue'
+import PropertyPanel from '../components/PropertyPanel.vue'
+import InfoPanel from '../components/InfoPanel.vue'
+// 面板宽度（320px）与挤压分界（1440px）写在 CSS 里（见 .panel 的媒体查询），
+// 常量本身留在 state/panel.ts 作为**规格真源**，由 m35 的判据比对二者一致。
+import { readPanelState, togglePanel, writePanelState, type PanelKind } from '../state/panel'
+import { takeSearchNav } from '../state/searchNav'
+import {
+  normalizeMetadata,
+  type Metadata as RawMetadata,
+} from '../metadata/custom'
+import { SearchQuery, findNext, search as cmSearch, setSearchQuery } from '@codemirror/search'
 import {
   Bold,
   Italic,
@@ -55,6 +66,9 @@ import {
   Ellipsis,
   Maximize2,
   Minimize2,
+  SlidersHorizontal,
+  Info,
+  X,
 } from '@lucide/vue'
 
 /**
@@ -100,6 +114,13 @@ const PREVIEW_COMFORT_PX = 800
 /** 用户显式选择：true = 全屏铺满；false（默认）= 舒适宽度窄栏。 */
 const previewWide = ref(false)
 
+/**
+ * 6.2 单篇笔记的完整形态。
+ *
+ * 【第 4 批补充】属性面板要读到 `metadata`（图标 / 封面 / 别名 / 自定义属性）、
+ * `folderId`、`tags`、`createdAt` / `updatedAt`。此前只声明了编辑器用到的六个
+ * 字段 —— 属性面板按它取 `metadata` 会永远读到 undefined，且不报错。
+ */
 interface NoteDTO {
   uid: string
   title: string
@@ -108,7 +129,22 @@ interface NoteDTO {
   deletedAt: string | null
   isPinned?: boolean
   isFavorite?: boolean
-  metadata?: { imageSizes?: Record<string, 'small' | 'medium' | 'full'> }
+  /** 后端是 json.RawMessage：可能是任意对象，也可能是 null。 */
+  metadata?: RawMetadata | null
+  folderId?: number | null
+  createdAt?: string
+  updatedAt?: string
+  tags?: { id: number; name: string; color?: string }[]
+}
+
+/** 预览用的图片尺寸映射（`metadata.imageSizes`，5.14）。 */
+function imageSizesOf(m: RawMetadata | null | undefined): Record<string, 'small' | 'medium' | 'full'> {
+  const o = normalizeMetadata(m)
+  const v = o['imageSizes']
+  if (v && typeof v === 'object' && !Array.isArray(v)) {
+    return v as Record<string, 'small' | 'medium' | 'full'>
+  }
+  return {}
 }
 
 const route = useRoute()
@@ -204,12 +240,23 @@ function wordCount(s: string): number {
 const stats = ref({ chars: 0, words: 0 })
 let statsTimer: number | null = null
 
+/**
+ * 信息面板（大纲 / 导图）要读正文。
+ *
+ * **必须是 ref**：模板里直接写 `:content="currentText()"` 读的是非响应式的
+ * `view` / `docText`，Vue 建立不起依赖 —— 表现为"打开信息面板，输入一大段，
+ * 大纲纹丝不动"。与状态栏计数同一个坑（4.4.2.4 那条），故挂在**同一个 200 ms
+ * 防抖**上，不额外增加每击键一次的开销。
+ */
+const panelContent = ref('')
+
 function scheduleStats(): void {
   if (statsTimer !== null) return
   statsTimer = window.setTimeout(() => {
     statsTimer = null
     const t = currentText()
     stats.value = { chars: charCount(t), words: wordCount(t) }
+    panelContent.value = t
   }, 200)
 }
 
@@ -262,11 +309,15 @@ async function load(): Promise<void> {
     contentRef.value = n.content
     isPinned.value = !!n.isPinned
     isFavorite.value = !!n.isFavorite
+    // 属性面板的本地真源：之后所有 metadata 变更都在这个对象上做增量。
+    metadataObj.value = normalizeMetadata(n.metadata)
     if (view) {
       view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: n.content } })
     }
     scheduleStats()
     checkDraft()
+    // 从搜索面板跳转进来的关键词高亮（一次性，取走即清空）。
+    applySearchNav()
   } catch (e) {
     // 5.17.1：网络层失败说人话，不把 TypeError 原文（"Failed to fetch"）甩给
     // 用户。判定一律走 api 层导出的 classifyFetchError，组件不自行判断。
@@ -375,6 +426,10 @@ async function doSave(manual: boolean): Promise<void> {
       uid: uid.value,
       title: title.value,
       content: currentText(),
+      // 4.4.2.5：图标 / 封面 / 别名 / 自定义属性都在 metadata 里，走**同一条**
+      // PUT + 乐观锁（触发版本历史与 FTS 重建）。标签与文件夹另走各自的端点，
+      // 不在这里（它们不带 version）。
+      metadata: metadataObj.value,
       baseVersion: baseVersion.value,
       baseContent: baseContent.value,
       baseTitle: baseTitle.value,
@@ -701,6 +756,13 @@ function buildEditor(): void {
       extensions: [
         history(),
         keymap.of([...defaultKeymap, ...historyKeymap]),
+        /*
+         * 5.4「跳转后关键词高亮」依赖它：`setSearchQuery` 是 `search()` 扩展
+         * 里的 StateEffect，没有这个扩展就没人处理它 —— 从搜索结果跳进来
+         * 会静默不高亮。它**不开面板**（`searchPanelOpen` 默认 false），
+         * 只是把搜索状态挂上，代价可忽略。
+         */
+        cmSearch(),
         markdown(),
         EditorView.editable.of(!readOnly.value),
         EditorView.lineWrapping,
@@ -1062,6 +1124,9 @@ onMounted(async () => {
     await nextTick()
     buildEditor()
   }
+  // 5.6 跳转协议：直接打开（或刷新）带 `?line=` 的链接时也要定位到该行。
+  await nextTick()
+  applyLineJump()
 })
 
 // 模式切换：进预览销毁（内容存 docText），回编辑重建（内容灌回去）。
@@ -1189,7 +1254,178 @@ function onDownloadBody(): void {
   pushToast(ok ? '已下载 .md 文件' : '下载失败，请手动复制正文', ok ? 'info' : 'error')
 }
 
-const imageSizes = computed(() => note.value?.metadata?.imageSizes)
+const imageSizes = computed(() => imageSizesOf(note.value?.metadata))
+
+// ─────────────────────────────────────────────────────────────────────────
+// 4.4.2.5 属性面板 + 4.4.3.2 信息面板
+//
+// 两个面板**共用一个状态变量**（state/panel.ts 的 `togglePanel`），互斥由类型
+// 保证：一个变量不可能同时等于 'property' 与 'info'。默认值取自 localStorage，
+// 故"上次打开的是属性面板"在重进后被记住（4.4.2.5：折叠状态存 localStorage）。
+// ─────────────────────────────────────────────────────────────────────────
+
+const panel = ref<PanelKind | null>(readPanelState())
+
+function togglePanelOf(kind: PanelKind): void {
+  panel.value = togglePanel(panel.value, kind)
+  writePanelState(panel.value)
+}
+
+/**
+ * metadata 的**唯一本地真源**。
+ *
+ * 属性面板改的是 metadata，而 metadata 走 `PUT /api/notes/:uid`（带乐观锁、
+ * 与正文同一个 version）。若面板自己去发 PUT，就会与编辑器的自动保存争用同一
+ * 个 version —— "两个请求都拿同一个 version 提交" 的必然结果是后者 409。
+ * 故面板只把新的 metadata 上抛到这里，由既有保存链路统一提交。
+ */
+const metadataObj = ref<Record<string, unknown>>({})
+
+/** 属性面板的 metadata 变更 → 并入保存链路。 */
+function onMetadata(next: Record<string, unknown>): void {
+  metadataObj.value = next
+  // 只受**回收站只读态**约束：`预览态不是编辑上下文` 说的是**正文**，
+  // 而属性面板改的是笔记的属性（标签 / 封面 / 别名…），在预览态照样是有意义的
+  // 操作（行业惯例：Notion / Obsidian 的阅读视图同样能改属性）。
+  if (readOnly.value) return
+  dirty.value = true
+  markDirty()
+  if (autoPaused) return
+  armTimer()
+}
+
+/** 标签写入成功（端点在面板内打），只回写本地引用，不重载整篇。 */
+function onTagsChanged(tags: { id: number; name: string; color?: string }[]): void {
+  if (note.value) note.value = { ...note.value, tags }
+}
+
+/** 移动成功：端点返回的是更新后的 folderId。 */
+function onFolderChanged(folderId: number | null): void {
+  if (note.value) note.value = { ...note.value, folderId }
+}
+
+/** 面板内的失败统一走 Toast（4.12：失败反馈全局唯一）。 */
+function onPanelError(msg: string): void {
+  pushToast(msg, 'error')
+}
+function onPanelSaved(msg: string): void {
+  pushToast(msg)
+}
+
+// ── 4.4.3.2 大纲点击 → 跳到对应行 ──────────────────────────────────────
+
+/**
+ * 跳到本篇第 N 行（1-based，与 `data-line` 同基准）。
+ *
+ * 编辑 / 分屏：直接把光标设到该行行首（CM6 的 `line(n).from`）。
+ * 仅预览：编辑器没挂载，改为滚动预览区里对应的 `[data-line="N"]` 节点。
+ * 两种都做，否则"在预览态点大纲没反应"会被当成大纲坏了。
+ */
+function gotoLine(line: number): void {
+  const n = Math.max(1, line)
+  if (view && (mode.value === 'edit' || mode.value === 'split')) {
+    const total = view.state.doc.lines
+    const ln = Math.min(n, total)
+    const pos = view.state.doc.line(ln).from
+    view.dispatch({
+      selection: { anchor: pos },
+      effects: EditorView.scrollIntoView(pos, { y: 'center' }),
+    })
+    view.focus()
+    return
+  }
+  const root = previewRef.value?.rootEl()
+  if (!root) return
+  const el = root.querySelector<HTMLElement>(`[data-line="${n}"]`)
+  if (el) el.scrollIntoView({ block: 'center' })
+}
+
+/** 信息面板里点另一篇笔记：直接换路由（编辑器随 uid 重新加载）。 */
+function openNote(target: string, line?: number): void {
+  // 5.6 跳转协议：反链上下文行携带 `line`（该行在**被打开的那篇**里，服务端
+  // 返回的 contexts[].line 就是来源笔记里的命中行）。出链**不能带** ——
+  // OutgoingLink.line 是链接写在**当前篇**里的行号，带到目标篇没有意义。
+  if (line !== undefined && Number.isFinite(line) && line >= 1) {
+    void router.push({ path: `/note/${target}`, query: { line: String(Math.floor(line)) } })
+    return
+  }
+  void router.push(`/note/${target}`)
+}
+
+// ── 5.4 跳转后关键词高亮（复用 @codemirror/search，不自建匹配逻辑）──────
+
+/**
+ * 从搜索面板跳转进来时，把关键词装进 CM6 的搜索状态并跳到首个匹配。
+ *
+ * 必须**先**有 `search()` 扩展（见 createEditor），否则 `setSearchQuery`
+ * 这个 StateEffect 没有任何字段处理它 —— 表现为"跳进来了但什么都没高亮"，
+ * 且不报任何错。
+ */
+function applySearchNav(): void {
+  const term = takeSearchNav()
+  if (!term || !view) return
+  try {
+    view.dispatch({
+      effects: setSearchQuery.of(new SearchQuery({ search: term, caseSensitive: false })),
+    })
+    findNext(view)
+    view.focus()
+  } catch {
+    /* 高亮失败不影响正文本身，静默降级（用户仍停在正确的笔记上） */
+  }
+}
+
+// ── 5.6 跳转协议：`/note/:uid?line=<行号>` ──────────────────────────────
+
+/**
+ * 落地 5.6「跳转协议（全局统一）」的 **line 半边**。
+ *
+ * 协议原文：有 `anchor` 则滚动到该 id 对应的标题；无 `anchor` 有 `line` 则滚动到
+ * 该行；两者都无则打开到顶部。本批只消费 `line` —— 唯一的生产者是信息面板的
+ * **反向链接上下文**（backlinks 返回的 contexts[].line 就在被打开的那篇里）。
+ * `anchor` 半边的消费方是 5.3.1 的内部锚点链接，随渲染管线收口，未在此实现。
+ */
+function applyLineJump(): void {
+  const raw = route.query.line
+  if (raw === undefined || raw === null) return
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n < 1) return
+  gotoLine(Math.floor(n))
+}
+
+// ── 换篇：同一条路由记录下的 uid 变化 ──────────────────────────────────
+
+/**
+ * **本批最关键的一处修复**：Vue Router 对同一条路由记录（`/note/:uid`）是
+ * **复用组件实例**的 —— 从 `/note/A` 推到 `/note/B` 时组件不卸载、不重挂，
+ * `onMounted` 不会二次执行。没有这个 watch 时：
+ *
+ *   · 信息面板点出链 / 反链、搜索面板点结果，地址栏变成 B，界面仍显示 A 的
+ *     标题与正文，且**不报任何错**（用户点"跳转"看到的是纹丝不动）；
+ *   · `onBeforeUnmount` 里"切换笔记立即 flush"那一段对此路径完全不生效
+ *     （组件没有卸载），A 的未保存改动要等下一次巧合才落库。
+ *
+ * 依赖 `[uid, line]` 两者而不只 uid：同篇内只改行号（在反链面板里点当前篇的
+ * 另一条上下文）也要能跳过去。
+ */
+watch(
+  [() => uid.value, () => route.query.line],
+  async ([n, ln], [o, ol]) => {
+    if (n === o && ln === ol) return
+    if (n !== o) {
+      // 与 onBeforeUnmount 同一口径：先把旧篇这一拍 flush 掉再换篇。
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+        if (dirty.value && !readOnly.value) await doSave(false)
+      }
+      // load() 内部会：灌正文（view 存在时直接 dispatch）、重置 metadata 基准、
+      // 重排统计、检查草稿、消费搜索跳转高亮。
+      await load()
+    }
+    applyLineJump()
+  },
+)
 </script>
 
 <template>
@@ -1241,6 +1477,34 @@ const imageSizes = computed(() => note.value?.metadata?.imageSizes)
         @click="toggleFlag('favorite')"
       >
         <Star :size="20" />
+      </button>
+      <!--
+        4.4.2.5 / 4.4.3.2：属性面板与信息面板的**唯一入口**（4.4.4 验收 C：
+        "属性按钮只有一处（标题栏）"）。
+        二者**互斥**（共用一个状态变量，见 script 里的 `togglePanelOf`）：
+        同时展开会各占 320px，把正文行宽挤到不可用。
+      -->
+      <button
+        class="flag"
+        type="button"
+        :class="{ on: panel === 'property' }"
+        :aria-pressed="panel === 'property'"
+        aria-label="属性面板"
+        title="属性面板（标签 / 笔记本 / 图标 / 封面 / 别名 / 自定义属性）"
+        @click="togglePanelOf('property')"
+      >
+        <SlidersHorizontal :size="20" />
+      </button>
+      <button
+        class="flag"
+        type="button"
+        :class="{ on: panel === 'info' }"
+        :aria-pressed="panel === 'info'"
+        aria-label="信息面板"
+        title="信息面板（大纲 / 出链 / 反向链接 / 思维导图）"
+        @click="togglePanelOf('info')"
+      >
+        <Info :size="20" />
       </button>
       <!--
         版本号只在状态栏显示一处（4.4.2.4：状态栏右段版本号）。标题栏曾也放
@@ -1408,18 +1672,26 @@ const imageSizes = computed(() => note.value?.metadata?.imageSizes)
     <p v-if="degradeNotice" class="degrade" role="status">{{ degradeNotice }}</p>
 
     <!-- 4.4.2.3 正文区 -->
-    <div ref="bodyEl" class="body">
-      <div v-if="loading" class="ph">加载中…</div>
-      <div v-else-if="loadErr" class="ph err">加载失败：{{ loadErr }}</div>
-      <NotePreview
-        v-else-if="mode === 'preview'"
-        :content="contentRef"
-        :image-sizes="imageSizes"
-        :disabled="readOnly"
-        :narrow="previewNarrow"
-        @toggle-task="onToggleTask"
-      />
-      <template v-else-if="mode === 'split'">
+    <div ref="bodyEl" class="body" :class="{ 'body-with-panel': panel !== null }">
+      <!--
+        正文：面板**不降低正文行宽**（4.4.2.5）。
+        视口 < 1440px 时面板是**覆盖式**（浮于正文之上，正文保持 800px 列宽）；
+        ≥ 1440px 时改为**挤压式**（正文区收窄）。两个面板共用同一套规则与同一个
+        容器 —— 4.4.3.2 明文"不得各写一套，否则同一位置会出现两种不同的动画与
+        布局行为"。判定用**纯 CSS 媒体查询**，不引入 resize 监听（性能优先）。
+      -->
+      <div class="body-main">
+        <div v-if="loading" class="ph">加载中…</div>
+        <div v-else-if="loadErr" class="ph err">加载失败：{{ loadErr }}</div>
+        <NotePreview
+          v-else-if="mode === 'preview'"
+          :content="contentRef"
+          :image-sizes="imageSizes"
+          :disabled="readOnly"
+          :narrow="previewNarrow"
+          @toggle-task="onToggleTask"
+        />
+        <template v-else-if="mode === 'split'">
         <!--
           分屏两栏的宽度**只由分隔条比例决定**：基准归零、grow 各占一份。
            *
@@ -1458,7 +1730,57 @@ const imageSizes = computed(() => note.value?.metadata?.imageSizes)
           </div>
         </div>
       </template>
-      <div v-else ref="host" class="cm-host" />
+        <div v-else ref="host" class="cm-host" />
+      </div>
+
+      <!--
+        4.4.2.5 / 4.4.3.2 右侧面板容器。
+
+        属性面板与信息面板**共用这一个容器**：互斥由 `panel` 的单值语义保证，
+        容器只负责"当前该显示哪一个"。这样"两个面板同时展开"不是靠约定避免的，
+        而是**不可能发生**。
+      -->
+      <aside
+        v-if="panel !== null"
+        class="panel"
+        :aria-label="panel === 'property' ? '属性面板' : '信息面板'"
+      >
+        <button
+          class="panel-close"
+          type="button"
+          aria-label="关闭面板"
+          title="关闭面板"
+          @click="togglePanelOf(panel)"
+        >
+          <X :size="18" />
+        </button>
+
+        <PropertyPanel
+          v-if="panel === 'property'"
+          :uid="uid"
+          :folder-id="note?.folderId ?? null"
+          :tags="note?.tags ?? []"
+          :metadata="metadataObj"
+          :version="note?.version ?? 0"
+          :created-at="note?.createdAt ?? ''"
+          :updated-at="note?.updatedAt ?? ''"
+          :char-count="stats.chars"
+          :read-only="readOnly"
+          @metadata="onMetadata"
+          @tags-changed="onTagsChanged"
+          @folder-changed="onFolderChanged"
+          @error="onPanelError"
+          @saved="onPanelSaved"
+        />
+        <InfoPanel
+          v-else
+          :uid="uid"
+          :content="panelContent"
+          @goto-line="gotoLine"
+          @open-note="openNote"
+          @error="onPanelError"
+        />
+      </aside>
     </div>
 
     <!-- 4.4.2.4 状态栏 -->
@@ -1691,10 +2013,76 @@ const imageSizes = computed(() => note.value?.metadata?.imageSizes)
   background: var(--c-surface);
   border-bottom: 1px solid var(--c-border);
 }
+/*
+ * 正文区。
+ *
+ * 【第 4 批】改成 **flex row 容器**：正文（.body-main）与右侧面板（.panel）
+ * 是它的两个子项。面板的挤压 / 覆盖两种形态**只由一条媒体查询切换**，
+ * 不引入任何 resize 监听（性能优先，与 4.4.2.3 的"判据放 computed、
+ * 不要 resize 监听"同一口径）。
+ */
 .body {
   flex: 1;
-  overflow: auto;
   min-height: 0;
+  display: flex;
+  position: relative;
+  overflow: hidden;
+}
+.body-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: auto;
+}
+/*
+ * 4.4.2.5 / 4.4.3.2：右侧面板，宽 320px。
+ *
+ * 默认（视口 < 1440px）是**覆盖式**：`position: absolute` 浮于正文之上，
+ * 正文行宽保持 `--content-max-width`（800px）不变 —— 方案书原文
+ * "面板打开时**不降低正文行宽**"。
+ */
+.panel {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 320px;
+  flex: 0 0 320px;
+  background: var(--c-surface);
+  border-left: 1px solid var(--c-border);
+  box-shadow: var(--shadow-2);
+  z-index: var(--z-drawer);
+  overflow: hidden;
+}
+/*
+ * ≥ 1440px 改为**挤压式**：面板回到流内（static），正文区被它收窄。
+ *
+ * 两个面板共用这一条规则（4.4.3.2："不得各写一套，否则同一位置会出现两种
+ * 不同的动画与布局行为"）。
+ */
+@media (min-width: 1440px) {
+  .panel {
+    position: static;
+    box-shadow: none;
+  }
+}
+.panel-close {
+  position: absolute;
+  top: var(--sp-2);
+  right: var(--sp-2);
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  color: var(--c-muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+}
+.panel-close:hover {
+  color: var(--c-text);
+  border-color: var(--c-border);
 }
 /*
  * 正文编辑区：与外层预览同一口径的可见边框卡片（UI-1）。

@@ -162,3 +162,90 @@ export interface Preferences {
   trash_retain_days?: number
   [key: string]: unknown
 }
+
+// ───────────────────────────────────────────────────────────────────────────
+// 【M3.5 / M3.6（第 4 批）新增 DTO】
+//
+// 12 章：两份定义手动同步。以下每一项都与后端 `internal/services` 里对应的
+// Go 结构体**逐字段对应**（字段名即 JSON tag，连大小写都不改），不在前端另起
+// 别名 —— 别名会让"后端改了字段、前端静默读到 undefined"这类漂移无法被发现。
+// ───────────────────────────────────────────────────────────────────────────
+
+/** 5.4.3.1：匹配区间。**码点**偏移，基准是 `excerpt` 本身（不是原文）。 */
+export interface SearchMatch {
+  start: number
+  end: number
+}
+
+/** 6.4 搜索结果的一项（对应 services.SearchItem）。 */
+export interface SearchItem {
+  uid: string
+  title: string
+  /** 纯文本摘要（服务端已剥掉 `<mark>`）；**不含任何 HTML**。 */
+  excerpt: string
+  matches: SearchMatch[]
+  score: number
+  /** 搜索是**全库检索**，归档笔记要出现并带"已归档"徽标（4.10）。 */
+  isArchived: boolean
+}
+
+/** 6.4 搜索的专用响应契约：`{ data, total, hasMore }`，**没有 cursor**。 */
+export interface SearchResult {
+  data: SearchItem[]
+  /** 最多统计到 1000（3.3）：真实命中更多时返回 1000 + hasMore。 */
+  total: number
+  hasMore: boolean
+}
+
+/** 5.5.1：命中行 ±1 行的上下文（对应 services.LinkContext）。 */
+export interface LinkContext {
+  line: number
+  snippet: string
+}
+
+/** 5.5.1 反向链接的一条来源（对应 services.BacklinkRef）。同一来源可有多行命中。 */
+export interface BacklinkRef {
+  uid: string
+  title: string
+  contexts: LinkContext[]
+}
+
+/** 5.6 出链面板的一项（对应 services.OutgoingLink）。 */
+export interface OutgoingLink {
+  uid: string
+  title: string
+  line: number
+  /** 目标笔记不存在（悬空链接）。 */
+  isDangling: boolean
+}
+
+/**
+ * 6.5 附件（对应 services.Attachment）。
+ *
+ * `noteUid` **必须存在**（未绑定时为 `null`）—— 属性面板的"本篇附件列表"
+ * 与附件管理页的"仍被引用"判定都依赖它。
+ */
+export interface Attachment {
+  uid: string
+  noteUid: string | null
+  filename: string
+  mimeType: string
+  size: number
+  sha256: string
+  createdAt: string
+  orphanedAt: string | null
+}
+
+/**
+ * 5.15.2 标签（对应 services.Tag）。
+ *
+ * 与 `NoteTagRef` 的区别：本类型是**标签端点**的返回形态（含 `noteCount`），
+ * `NoteTagRef` 是列表项里内联的标签引用（不含）。二者不可互相替代 ——
+ * 用 `NoteTagRef` 去渲染标签管理页会永远读不到笔记数。
+ */
+export interface TagItem {
+  id: number
+  name: string
+  color?: string
+  noteCount?: number
+}

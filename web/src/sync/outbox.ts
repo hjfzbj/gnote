@@ -35,6 +35,18 @@ export interface OutboxItem {
   updatedAt: number
   clientId: string
   /**
+   * 【第 4 批】4.4.2.5：图标 / 封面 / 别名 / 自定义属性都在 `metadata` 里，
+   * 走 `PUT /api/notes/:uid` 的**同一把乐观锁**。
+   *
+   * 它是快照的一部分，而不是"保存时另发一个请求"：另发请求会与本篇的正文保存
+   * 争用同一个 version（两个请求都拿同一个 version 提交 → 后者必然 409），
+   * 用户会看到"我一个人编辑却报冲突"。随快照一起走，则一次 PUT 同时提交正文与
+   * metadata，version 只推进一次。
+   *
+   * 可选：绝大多数保存不带它（后端对缺失的 metadata 保持原值）。
+   */
+  metadata?: Record<string, unknown>
+  /**
    * 快照来自**草稿恢复**（5.17.4）——即 baseContent / baseTitle 不可用。
    *
    * 5.17.4 的草稿结构只持久化 `baseVersion`，不存 baseContent（重开页面时会由
@@ -62,6 +74,8 @@ interface DraftRecord {
    * （5.17.0 原则 3：绝不静默丢弃）。旧草稿不存在该字段，按 false 兜底。
    */
   isNew?: boolean
+  /** 与 OutboxItem.metadata 同源：离线期间改的属性也要能恢复（5.17.0 原则 3）。 */
+  metadata?: Record<string, unknown>
 }
 
 /**
@@ -136,6 +150,7 @@ export function scanDrafts(): OutboxItem[] {
       updatedAt: rec.updatedAt,
       clientId: rec.clientId,
       fromDraft: true,
+      metadata: rec.metadata,
     })
   }
   return [...byUid.values()]
@@ -196,6 +211,7 @@ export function writeDraft(it: OutboxItem): boolean {
     updatedAt: it.updatedAt,
     clientId: it.clientId,
     isNew: it.isNew,
+    metadata: it.metadata,
   }
   const raw = JSON.stringify(rec)
   const key = draftKey(it.uid)

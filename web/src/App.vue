@@ -10,9 +10,15 @@
 //   · 5.17.5 离开页面三道拦截 —— 注册范围写死为"outbox 非空"，与当前处于哪个
 //     页面无关。用户完全可能在"编辑 → 断网 → 切到列表页 → 关闭标签"这条路径上
 //     丢内容，而列表页没有状态栏。
+//
+// 【第 4 批】新增第三个全局挂载：4.10 的 **`Ctrl+K` 搜索面板**。它同样必须是
+// 根级的 —— 4.10 写死"桌面端入口 = `Ctrl+K` 模态框（覆盖全屏，**不占栏**）"，
+// 而"栏"只存在于列表页/编辑器页；挂在任何页面内都会让"在设置页按 Ctrl+K"
+// 变成无反应。
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import ConnectionBar from './components/ConnectionBar.vue'
+import SearchPanel from './components/SearchPanel.vue'
 import { type SyncStatus, subscribe, startNetworkSignals, setHandlers } from './sync/connection'
 import { installLifecycle } from './sync/lifecycle'
 import * as save from './sync/save'
@@ -27,16 +33,38 @@ const status = ref<SyncStatus>({ state: 'synced', reason: null, pending: 0, atte
 const conflict = ref<ConflictPayload | null>(null)
 const toasts = ref<ToastItem[]>([])
 const escalateMsg = ref('')
+/**
+ * 4.10：`Ctrl+K` 搜索面板。
+ *
+ * 用 `v-if` 而不是 `v-show`：面板每次打开都要重新聚焦输入框、重新取一次
+ * 列表上下文（`listContext`），藏在 DOM 里只会让这些"打开时该做的事"变成
+ * 需要额外清理的状态。
+ */
+const searchOpen = ref(false)
 
 let unsubStatus: (() => void) | null = null
 let unLifecycle: (() => void) | null = null
 let unsubToast: (() => void) | null = null
+
+/**
+ * 5.13.1：`search` 的默认键位是 `Ctrl+K`（`commandPalette` 才是 `Ctrl+P`）。
+ *
+ * `e.preventDefault()` 是必须的 —— 不拦的话 Chrome 会把 `Ctrl+K` 交给地址栏
+ * 的搜索前缀（"在 google.com 搜索…"），面板压根不出现。
+ */
+function onShortcut(e: KeyboardEvent): void {
+  if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
+    e.preventDefault()
+    searchOpen.value = true
+  }
+}
 
 onMounted(() => {
   unsubStatus = subscribe((s) => (status.value = s))
   unsubToast = subscribeToasts((items) => (toasts.value = items))
   startNetworkSignals()
   unLifecycle = installLifecycle()
+  window.addEventListener('keydown', onShortcut)
 
   save.setSaveHandlers({
     // 冲突弹窗**串行**弹出：处理完一篇再弹下一篇，禁止同时堆叠多个模态框。
@@ -71,6 +99,7 @@ onBeforeUnmount(() => {
   unsubStatus?.()
   unLifecycle?.()
   unsubToast?.()
+  window.removeEventListener('keydown', onShortcut)
 })
 
 function showToast(msg: string, kind: 'info' | 'error' = 'info'): void {
@@ -151,6 +180,9 @@ function onEscalateDownload(): void {
     <div class="app-main">
       <router-view />
     </div>
+
+    <!-- 4.10 搜索面板：覆盖全屏的模态框，不占栏（故挂在根级）。 -->
+    <SearchPanel v-if="searchOpen" @close="searchOpen = false" />
 
     <!-- 4.12 Toast：底部居中，最多 2 条堆叠，失败态带重试。 -->
     <div class="toasts" role="status" aria-live="polite">

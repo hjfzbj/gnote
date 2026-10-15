@@ -11,6 +11,8 @@ import { api, ApiRequestError } from '../api/client'
 import { ListFilter, ListViewMode, type ApiResponse, type NoteListItem } from '@shared/types'
 import NoteCard from '../components/NoteCard.vue'
 import WelcomeGuide from '../components/WelcomeGuide.vue'
+import FilterChip from '../components/FilterChip.vue'
+import { clearListContext } from '../state/listContext'
 
 /** 4.10 / 9.5：无限滚动到 2000 条停止加载并提示使用搜索。 */
 const MAX_ITEMS = 2000
@@ -317,6 +319,14 @@ const showWelcome = computed(
 )
 
 onMounted(async () => {
+  // 4.10：搜索面板的收窄 chip 默认值取自"当前列表所处的文件夹 / 标签"。
+  // 列表当前只有 全部/收藏/置顶/归档 四个 chip（文件夹 / 标签筛选入口在
+  // 侧边栏，4.4.4，尚未落地），所以**每次进入列表都显式清空上下文**：
+  // 不写的话模块级 ref 会带着上一次会话的值漂到这里，搜索面板的两枚 chip
+  // 会带着一个列表根本不存在的筛选条件亮起来。侧边栏落地后，此处由
+  // setListContext 接管（同一对函数，见 state/listContext.ts）。
+  clearListContext()
+
   // 4.3.2：视图模式取自 preferences，默认 card。
   try {
     type Prefs = { list_view_mode?: ListViewMode }
@@ -361,19 +371,23 @@ onBeforeUnmount(() => {
 <template>
   <main class="list">
     <header class="list-bar">
+      <!--
+        4.10：筛选 chip 与搜索面板顶部的收窄 chip **复用同一个组件**
+        （FilterChip），样式 / 交互 / 选中态只有一份。此前是本视图 scoped 的
+        `.chip`，搜索面板要用只能抄一份，抄完必然漂移。
+
+        这里的语义是"切换列表口径"，故 `role="tab"`（父级 role="tablist"）；
+        搜索面板那两枚是"叠加筛选条件"，用 `aria-pressed`。二者不可混用。
+      -->
       <div class="list-chips" role="tablist" aria-label="列表筛选">
-        <button
+        <FilterChip
           v-for="c in CHIPS"
           :key="c.key"
-          class="chip"
-          :class="{ 'chip-on': filter === c.key }"
-          type="button"
+          :text="c.text"
+          :on="filter === c.key"
           role="tab"
-          :aria-selected="filter === c.key"
           @click="setFilter(c.key)"
-        >
-          {{ c.text }}
-        </button>
+        />
       </div>
 
       <!-- 4.3.2：切换入口在中间栏右上角。 -->
@@ -593,7 +607,15 @@ onBeforeUnmount(() => {
   gap: var(--sp-2);
 }
 
-.chip,
+/*
+ * `.chip` / `.chip-on` **已从本视图删除**，改由 `components/FilterChip.vue`
+ * 承载（4.10：搜索面板与列表筛选器复用同一套）。
+ *
+ * 为什么不留一份"兜底"：Vue 的 scoped 样式会把父级作用域属性打到子组件
+ * **根节点**上，于是这里留下的 `.chip` 会照样命中 FilterChip —— 两处样式
+ * 同时生效、特异性相同，胜负取决于编译顺序，改一个地方等于掷骰子。
+ * `.mode`（视图切换）与 chip 只是碰巧长得像，语义不同，故保留在这里。
+ */
 .mode {
   padding: var(--sp-1) var(--sp-3);
   font-size: var(--fs-14);
@@ -603,7 +625,6 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-lg);
 }
 
-.chip-on,
 .mode-on {
   color: var(--c-text);
   border-color: var(--c-accent);

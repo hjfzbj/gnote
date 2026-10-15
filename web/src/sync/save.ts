@@ -129,6 +129,9 @@ async function putOnce(it: outbox.OutboxItem): Promise<boolean> {
       title: it.title,
       content: it.content,
       version: it.baseVersion,
+      // 4.4.2.5：metadata 随正文一起提交（同一把乐观锁）。缺失字段不传，
+      // 后端对 null / 缺失保持原值，不会把属性清掉。
+      metadata: it.metadata,
     })
     // 5.17.3 出队顺序：**仅在 200 之后**移除快照，并**随后**删草稿。
     outbox.advanceBase(it.uid, n.version, it.content, it.title)
@@ -434,6 +437,7 @@ export function flushOnHide(): void {
       title: it.title,
       content: it.content,
       version: it.baseVersion,
+      metadata: it.metadata,
     })
     // keepalive 让浏览器在页面终止后代为把请求发完。不能用 sendBeacon：
     // 它无法携带自定义头（5.1 要求 X-Notes-Client），也无法读取响应判定成败。
