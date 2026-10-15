@@ -1,0 +1,139 @@
+<script setup lang="ts">
+// 4.4.3.1 桌面端右键菜单（必须有）。
+//
+// 【方案书第 15 章审查补录】4.4.3.1 此前**未被 15.4 任何子阶段认领**
+// （M3.5 只写了 4.4.2.5 / 4.4.3.2），而 4.4.3.1 明文"桌面端必须有等价入口，
+// 否则复制、合并、移动、彻底删除、版本历史这些只有菜单里才有的操作在桌面端
+// 无路可走"。现补入 **M3.5（第 4 批）**，与同属 4.4.3 的信息面板同批收口。
+//
+// 本组件是**受控**的：只渲染 items 并回抛 key，不含任何业务分支。
+// 菜单内容由各挂载点自己给（笔记列表项 / 编辑器选区 / 文件夹树节点 / 标签 /
+// 预览区图片各有一张表，见 4.4.3.1），这样新增挂载点不必改本组件。
+
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+
+interface MenuItem {
+  key: string
+  text: string
+  /** 未落地的项：给出批次说明，不做"点了没反应"的假入口。 */
+  hint?: string
+  danger?: boolean
+}
+
+const props = withDefaults(
+  defineProps<{
+    open: boolean
+    x: number
+    y: number
+    items: MenuItem[]
+  }>(),
+  { open: false },
+)
+
+const emit = defineEmits<{
+  (e: 'select', key: string): void
+  (e: 'close'): void
+}>()
+
+const el = ref<HTMLElement | null>(null)
+/** 视口内翻转后的实际坐标：贴边弹出会被裁掉，看不全等于没有。 */
+const pos = ref({ left: 0, top: 0 })
+
+function place(): void {
+  const w = el.value?.offsetWidth ?? 180
+  const h = el.value?.offsetHeight ?? 0
+  const left = props.x + w > window.innerWidth ? Math.max(0, props.x - w) : props.x
+  const top = props.y + h > window.innerHeight ? Math.max(0, props.y - h) : props.y
+  pos.value = { left, top }
+}
+
+function onDocDown(e: MouseEvent): void {
+  if (!props.open) return
+  if (el.value && e.target instanceof Node && el.value.contains(e.target)) return
+  emit('close')
+}
+
+function onKey(e: KeyboardEvent): void {
+  if (!props.open) return
+  if (e.key === 'Escape') emit('close')
+}
+
+watch(() => [props.open, props.x, props.y], () => {
+  if (props.open) requestAnimationFrame(place)
+})
+
+onMounted(() => {
+  document.addEventListener('mousedown', onDocDown)
+  window.addEventListener('keydown', onKey)
+  window.addEventListener('resize', onDocDown)
+})
+
+onBeforeUnmount(() => {
+  document.removeEventListener('mousedown', onDocDown)
+  window.removeEventListener('keydown', onKey)
+  window.removeEventListener('resize', onDocDown)
+})
+
+function pick(item: MenuItem): void {
+  emit('select', item.key)
+  emit('close')
+}
+</script>
+
+<template>
+  <div
+    v-if="open"
+    ref="el"
+    class="ctx"
+    role="menu"
+    :style="{ left: `${pos.left}px`, top: `${pos.top}px` }"
+  >
+    <button
+      v-for="it in items"
+      :key="it.key"
+      class="ctx-item"
+      :class="{ 'ctx-danger': it.danger }"
+      type="button"
+      role="menuitem"
+      :title="it.hint ?? it.text"
+      @click="pick(it)"
+    >
+      {{ it.text }}
+    </button>
+  </div>
+</template>
+
+<style scoped>
+.ctx {
+  position: fixed;
+  z-index: 400;
+  min-width: 168px;
+  padding: 4px;
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: 6px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
+  display: flex;
+  flex-direction: column;
+}
+.ctx-item {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--c-text);
+  text-align: left;
+  padding: 7px 10px;
+  border-radius: 4px;
+  font-size: 13px;
+  min-height: 32px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ctx-item:hover {
+  background: var(--c-hover, var(--c-border));
+}
+.ctx-danger {
+  color: var(--c-danger);
+}
+</style>

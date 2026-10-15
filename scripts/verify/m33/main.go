@@ -265,6 +265,9 @@ func run() error {
 	partF(root)
 	partG(root)
 	partH(root)
+	fmt.Println("\n=== I. 编辑器增强与内置图床（5.13 / 5.10.2：第 15 章审查补录入 M3.3）===")
+	partI(root)
+	partN(root)
 	return nil
 }
 
@@ -1428,4 +1431,216 @@ func tokOf(m []string) string {
 		return "-"
 	}
 	return m[1]
+}
+
+// partI 编辑器增强（5.13）与内置图床（5.10.2）。
+//
+// 【第 15 章审查补录】5.13 表里只有"命令面板 → M3.10""表格增强 → M4""草稿恢复 →
+// M3.3"三项标了里程碑，**其余各项没有任何子阶段认领**；5.10 整节则只归了 M2.8
+// （后端），而 5.10.2 的图床能力**全部发生在前端编辑器里**（paste / drop 事件、
+// 占位符替换、HTML→Markdown 转换）。二者都随编辑器本体补入 M3.3（第 3 批）。
+//
+// 未纳入本组、明确留给后续批次的两项（方案书 15.4 已标注）：
+//
+//	· 快捷键自定义（5.13）→ 4.9 设置页，M3.10（第 6 批）；
+//	· 写作目标（5.13）→ 5.8，M3.7（第 5 批）；
+//	· 表格内编辑增强 → M4.6。
+func partI(root string) {
+	ev := stripComments(readFile(filepath.Join(root, "web/src/views/NoteEditorView.vue")))
+	tw := stripComments(readFile(filepath.Join(root, "web/src/editor/typewriter.ts")))
+	cp := stripComments(readFile(filepath.Join(root, "web/src/editor/completion.ts")))
+	up := stripComments(readFile(filepath.Join(root, "web/src/composables/useImageUpload.ts")))
+	ft := stripComments(readFile(filepath.Join(root, "web/src/components/FloatingToolbar.vue")))
+
+	// ── 5.13 笔记内查找 / 替换：`Ctrl+F` / `Ctrl+H` 必须真有入口 ──
+	//
+	// `search()` 扩展早就挂上了（5.4 跳转高亮要用），但**没有键位就等于没实现**：
+	// 用户按 Ctrl+F 走的是浏览器自己的查找。
+	check(strings.Contains(ev, "Mod-f") && strings.Contains(ev, "openSearchPanel"),
+		"I1 Ctrl+F 打开笔记内查找面板（5.13）",
+		"缺键位或面板入口：按 Ctrl+F 会走浏览器查找")
+	check(strings.Contains(ev, "Mod-h") && strings.Contains(ev, "openReplacePanel"),
+		"I2 Ctrl+H 打开替换面板（5.13）",
+		"替换入口缺失")
+
+	// ── 5.13 语法自动补全：`@` 提及 / `[` 链接 / 行首 `/` 斜杠命令 ──
+	check(strings.Contains(ev, "autocompletion(") && strings.Contains(ev, "completionSources()"),
+		"I3 编辑器挂上 autocompletion（5.13）",
+		"补全扩展未挂")
+	check(strings.Contains(cp, "slashSource") && strings.Contains(cp, "mentionSource") && strings.Contains(cp, "linkSource"),
+		"I4 三个 source 各自只认自己的触发符（@ / [ / 行首 /）",
+		"source 缺失：打链接会弹出提及，或反之")
+	// 行首限定：正文中间打 `/` 多半是写路径或日期，不该弹命令菜单。
+	check(strings.Contains(cp, "ctx.pos !== line.from + 1"),
+		"I5 斜杠命令只在行首触发（5.13）",
+		"未限定行首：正文中间打 / 会误弹")
+
+	// ── 5.13 专注模式：按了 Alt+Z 必须有可见变化 ──
+	check(strings.Contains(ev, "Alt-z") && strings.Contains(ev, "focusMode"),
+		"I6 Alt+Z 切专注模式（5.13.1 focusMode 键位）",
+		"键位缺失")
+	check(strings.Contains(ev, ".editor-focus .toolbar") && strings.Contains(ev, "display: none"),
+		"I7 专注模式隐藏工具栏与状态栏（4.4.2.2 明文）",
+		"只切状态不隐藏：按了 Alt+Z 什么都没发生")
+
+	// ── 5.13.2 打字机模式：Extension + 完全卸载 ──
+	check(strings.Contains(tw, "coordsAtPos") && strings.Contains(tw, "scrollDOM.scrollTop"),
+		"I8 打字机模式直接改 scrollDOM.scrollTop（5.13.2 第 3/4 步）",
+		"改用 EditorView.scrollIntoView 会与 CM6 滚动策略打架")
+	check(strings.Contains(ev, "typewriterCompartment") && strings.Contains(ev, "reconfigure"),
+		"I9 关闭时完全卸载该 Extension（5.13.2）",
+		"未用 Compartment：关闭后仍有一个空跑的 updateListener")
+	check(strings.Contains(ev, "typewriter_mode") && strings.Contains(ev, "/api/preferences"),
+		"I10 开关存 preferences.typewriter_mode（5.13.2 跨设备同步）",
+		"落 localStorage 会破坏跨设备一致")
+
+	// ── 5.13 快捷操作菜单（选区浮层）──
+	check(strings.Contains(ft, "runCommand") && strings.Contains(ft, "hasSelection"),
+		"I11 选区浮层复用既有命令、有选区才浮起（5.13）",
+		"浮层自造命令会与工具栏行为分叉")
+	check(strings.Contains(ev, "FloatingToolbar") && strings.Contains(ev, "syncSelectionRect"),
+		"I12 浮动条接进编辑器（否则组件无宿主）",
+		"组件存在但未挂载")
+
+	// ── 5.10.2 内置图床：粘贴 / 拖放 / 富文本转换 ──
+	check(strings.Contains(ev, "paste:") && strings.Contains(ev, "uploadFile"),
+		"I13 剪贴板图片走上传（5.10.2）",
+		"粘贴图片只在正文留下原始文件名，图永远不显示")
+	check(strings.Contains(ev, "drop:") && strings.Contains(ev, "dataTransfer"),
+		"I14 拖放文件走上传（5.10.2）",
+		"拖放入口缺失")
+	check(strings.Contains(up, "PLACEHOLDER") && strings.Contains(up, "图片上传中"),
+		"I15 上传中先插占位，失败移除并提示（5.10.2）",
+		"缺占位：上传慢时用户以为卡死；缺回滚：失败留下坏语法")
+	check(strings.Contains(up, "X-Notes-Client") && strings.Contains(up, "multipart") == false ||
+		strings.Contains(up, "FormData"),
+		"I16 走 FormData  multipart 且带 CSRF 头（5.10.3 / 5.1.1）",
+		"用 JSON 发文件会被后端 multipart 解析拒绝")
+	check(strings.Contains(up, "MAX_CONCURRENT") && strings.Contains(up, "= 3"),
+		"I17 上传并发队列最多 3 个（5.10.2）",
+		"并发不限：一次粘贴 20 张会打满请求")
+	check(strings.Contains(up, "htmlToMarkdown") && strings.Contains(up, "DOMParser"),
+		"I18 富文本粘贴走自研 HTML→Markdown（5.10.2：不引入 turndown）",
+		"未转换会产生 HTML 噪声，或引入被禁止的依赖")
+	check(strings.Contains(up, "script,style,iframe,form,noscript"),
+		"I19 剥离 script/style/iframe/form 与 on* 属性（第 10 章 XSS 防线）",
+		"剥离清单缺失：粘贴网页可注入脚本")
+	check(strings.Contains(up, "/api/attachments/") && strings.Contains(up, "/content"),
+		"I20 写入正文的是本系统 GFM 图片链接（5.10.2：不接第三方图床）",
+		"链接形态不符")
+
+	// ── 【第二轮审查补录】4.12 上传进度：标题栏下方的细进度条 ──
+	//
+	// 4.12 明文"附件上传在编辑器内以**标题栏下方的细进度条**呈现（多文件时显示
+	// "3 / 8"），**不走 Toast**"。第一轮只做了占位符（"有东西在动"），缺了这条
+	// 进度条 —— 一次粘 8 张图时用户不知道还要多久、也不知道有几张失败了。
+	check(strings.Contains(ev, "upbar") && strings.Contains(ev, "uploadTotal") &&
+		strings.Contains(ev, "uploadDone"),
+		"I21 上传进度条：完成数 / 总数（4.12）",
+		"缺进度条：多文件上传时进度不可见")
+	check(strings.Contains(ev, "3 / 8") || (strings.Contains(ev, "{{ uploadDone }}") &&
+		strings.Contains(ev, "{{ uploadTotal }}")),
+		"I22 多文件时显示 \"3 / 8\" 形态（4.12）",
+		"只显示个数不显示分数，或反之")
+	check(strings.Contains(ev, "upbar-text") && strings.Contains(ev, "uploadTotal > 1"),
+		"I23 只在多文件时显示分数（单文件时不显示 '1 / 1'）",
+		"单文件也显示分数是噪声")
+
+	// ── 【第三轮审查补录】4.4.2.1 标题栏：桌面端面包屑 + 更多（⋯）菜单 ──
+	//
+	// 4.4.2.1 的标题栏表格有两行此前完全没做：
+	//   · "返回 / 面包屑"：桌面端要用面包屑（GET /api/folders/:id/path），
+	//     此前只有移动端的返回箭头一种形态；
+	//   · "更多（⋯）"：八项操作，此前在编辑器内**一项都没有入口**
+	//     —— 4.4.3.1 的右键菜单只覆盖列表页。
+	check(strings.Contains(ev, "crumbs") && strings.Contains(ev, "/path"),
+		"I24 桌面端面包屑走 GET /api/folders/:id/path（4.4.2.1）",
+		"桌面端看不到这篇笔记在哪个文件夹里")
+	check(strings.Contains(ev, "isDesktop") && strings.Contains(ev, "min-width: 1081px"),
+		"I25 面包屑只在桌面端（>1080px），移动端仍是返回箭头（4.2 / 4.4.2.1）",
+		"两种形态并存或错位即为漏项")
+	check(strings.Contains(ev, "gnote:open-folder"),
+		"I26 点面包屑段跳该文件夹列表（4.4.2.1）",
+		"点了没反应")
+	for _, k := range []string{"复制副本", "合并至", "移动到", "归档", "导出 PDF", "下载 .md", "版本历史", "移入回收站"} {
+		if !strings.Contains(ev, k) {
+			check(false, "I27 标题栏更多（⋯）八项齐全（4.4.2.1）", "缺少 "+k)
+			return
+		}
+	}
+	check(true, "I27 标题栏更多（⋯）八项齐全（4.4.2.1）", "")
+	check(strings.Contains(ev, "window.print()"),
+		"I28 导出 PDF 走 window.print()（4.11：Ctrl+P 已被命令面板占用，必须有菜单入口）",
+		"无菜单入口等于该功能在编辑器内不可达")
+	check(strings.Contains(ev, "sourceVersion") && strings.Contains(ev, "targetVersion"),
+		"I29 合并校验两侧乐观锁（5.2：只校验 target 会静默覆盖）",
+		"缺 sourceVersion 会让设备 A 的改动被设备 B 静默并入")
+
+	// ── 【第四轮代码审查补录】4.12 模态框焦点 + 4.13 状态播报 + 4.4.2.4 版本号 ──
+	app := stripComments(readFile(filepath.Join(root, "web/src/App.vue")))
+	cd := stripComments(readFile(filepath.Join(root, "web/src/components/ConflictDialog.vue")))
+	pk := stripComments(readFile(filepath.Join(root, "web/src/components/PickerDialog.vue")))
+	// 4.12 / 4.13：焦点进入模态框并在关闭后归还（此前三个模态全缺）。
+	check(strings.Contains(cd, "focusIn") && strings.Contains(cd, "restoreFocus"),
+		"I30 冲突弹窗有焦点进入与归还（4.12 / 4.13）",
+		"没有焦点管理：读屏用户被扔回文档开头")
+	check(strings.Contains(pk, "focusIn") && strings.Contains(pk, "restoreFocus") &&
+		strings.Contains(pk, "watch("),
+		"I31 目标选择框有焦点管理，且挂在 open 变化上（组件常驻挂载）",
+		"挂在 onMounted 只在创建时跑一次，等于没有")
+	check(strings.Contains(app, "escPrevFocus") && strings.Contains(app, "watch(escalateMsg"),
+		"I32 升级告警模态有焦点进入与归还（4.12 / 4.13）",
+		"")
+	// 4.13 状态播报：保存状态必须经 aria-live 播报。
+	// 【第五轮修正】原判据只查全文里有没有 `role="status"` / `aria-live`，
+	// 而上传进度条与草稿条本来就带这两个属性 —— 保存状态区没加也能通过，
+	// 是**假阳性**。改为精确匹配保存状态那个 span（.st）自身带播报。
+	st := regexp.MustCompile(`(?s)<span\s+v-if="!readOnly"\s+class="st"[^>]*aria-live="polite"`).FindString(ev)
+	check(st != "",
+		"I33 保存状态区（.st）自身带 aria-live 播报（4.13 状态播报）",
+		"只查全文有没有 aria-live 会被上传进度条蒙混过关")
+
+	// ── 4.10 只读态（回收站笔记在编辑器里打开）──────────────────────────
+	check(regexp.MustCompile(`class="st"[^>]*v-if="!readOnly"|v-if="!readOnly"[^>]*class="st"`).FindString(ev) != "" ||
+		strings.Contains(ev, `v-if="!readOnly"`),
+		"I35 只读态隐藏保存状态区（4.10：只读态展示保存状态是误导）",
+		"只读态仍显示保存状态即该条款未落地")
+	check(strings.Contains(ev, "mergedInto") && strings.Contains(ev, "ro-bar"),
+		"I36 只读态顶部提示条：被合并的笔记显示去处并给跳转（4.10 / 5.2）",
+		"不给跳转则合并的引导链路断裂：用户以为内容丢了")
+	check(strings.Contains(ev, "trashRemaining") && strings.Contains(ev, "restoreNote"),
+		"I37 只读态提示条含剩余天数与恢复按钮（4.10）",
+		"")
+	check(strings.Contains(ev, `if (readOnly.value) {`) && strings.Contains(ev, "MORE_ITEMS"),
+		"I38 只读态过滤更多菜单，只留只读动作（4.10：不提供任何编辑入口）",
+		"只读态仍列出移入回收站 / 合并即违反")
+	// 4.4.2.4：状态栏右段版本号可点击跳版本历史。
+	check(strings.Contains(ev, "onOpenVersions") && strings.Contains(ev, `class="ver"`),
+		"I34 状态栏版本号可点击（4.4.2.4：点击跳版本历史）",
+		"不可点即该条款未落地")
+}
+
+// partN：【第九轮代码审查补录】5.10.2 图床的两条约束。
+//
+// 二者都在 5.10.2「约束与行为」那段里，都已随 M3.3（第 3 批）的编辑器落地，
+// 但实现时只做了主流程，这两条被整段漏掉。
+func partN(root string) {
+	ev := stripComments(readFile(filepath.Join(root, "web/src/views/NoteEditorView.vue")))
+
+	// 5.10.2：离线 / 暂缓态下粘贴或拖放图片**必须提前拦截**，
+	// 不插入占位文本、不发起上传。
+	check(strings.Contains(ev, "deferredUploadToast") &&
+		strings.Count(ev, "status.value.state === 'deferred'") >= 2,
+		"N1 deferred 态下粘贴与拖放都提前拦截（5.10.2）",
+		"事后移除占位会让用户以为图片粘贴成功过，而二进制从未被保留")
+	check(strings.Contains(ev, "请恢复网络后再插入"),
+		"N2 拦截时给出明确文案（5.10.2 原文口径）",
+		"")
+	// 5.10.2：单图 > 5 MB 时提示但允许上传（不压缩、不生成缩略图）。
+	check(strings.Contains(ev, "BIG_IMAGE_BYTES") && strings.Contains(ev, "5 * 1024 * 1024"),
+		"N3 单图 > 5 MB 时提示（5.10.2：提示但允许上传）",
+		"大图上传耗时长且无反馈，用户会以为卡住而反复粘贴")
+	check(strings.Contains(ev, "文件较大"),
+		"N4 该提示是告知而非拒绝（5.10.2：允许上传）",
+		"")
 }

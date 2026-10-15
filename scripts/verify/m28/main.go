@@ -143,6 +143,45 @@ func run() error {
 	return nil
 }
 
+// partH：【第六轮代码审查补录】M3.4 渲染管线里两条"只写了没落地"的前端条款。
+//
+// 二者都由 docs/M2.8_验证步骤.md 第 6 节跟踪（该节登记的是"M3.4 前端项"），
+// 故判据落在本脚本。它们是纯源码形态检查（渲染产物无法用 HTTP 断言）。
+func partH(root string) {
+	anchor := stripComments(readFile(filepath.Join(root, "web/src/markdown/anchor.ts")))
+	att := stripComments(readFile(filepath.Join(root, "web/src/markdown/attachment.ts")))
+	pv := stripComments(readFile(filepath.Join(root, "web/src/components/NotePreview.vue")))
+	ev := stripComments(readFile(filepath.Join(root, "web/src/views/NoteEditorView.vue")))
+
+	// 5.3.1：内部锚点链接 `[文本](#标题id)` 必须由前端拦截并平滑滚动，
+	// **不得交给 Vue Router**（hash 变化会被当成路由变化 → 页面重置 / 404）。
+	check(strings.Contains(anchor, "attachInternalAnchor") && strings.Contains(pv, "attachInternalAnchor"),
+		"H1 内部锚点链接由前端拦截（5.3.1：不得交给 Vue Router）",
+		"不拦截时点击 #id 会被路由当成页面切换")
+	check(strings.Contains(anchor, "scrollIntoView") && strings.Contains(anchor, "preventDefault"),
+		"H2 拦截后平滑滚动到目标 id（5.3.1）",
+		"")
+	// 5.6：锚点滚动与编辑器 ?anchor= 共用同一个实现，不得各写一份。
+	check(strings.Contains(anchor, "export function scrollToAnchor") &&
+		strings.Contains(ev, "markdown/anchor'"),
+		"H3 编辑器 ?anchor= 与预览区内部锚点共用同一个滚动函数（5.6）",
+		"两处各写一份会让点大纲和点正文链接滚到不同位置")
+
+	// 5.10.1：PDF 附件用同源 iframe + sandbox 预览，外加常驻"下载 PDF"按钮。
+	check(strings.Contains(att, "allow-same-origin"),
+		"H4 PDF 预览用 iframe + sandbox=allow-same-origin（5.10.1）",
+		"")
+	check(!strings.Contains(att, "allow-scripts"),
+		"H5 sandbox 不加 allow-scripts（5.10.1：阻止 PDF 内嵌 JS）",
+		"加了 allow-scripts 等于放行 PDF 内嵌脚本")
+	check(strings.Contains(att, "下载 PDF"),
+		"H6 PDF 预览带常驻下载 PDF 保底按钮（5.10.1 / 4.11）",
+		"浏览器无内置查看器时 iframe 空白，没有保底入口就等于看不了")
+	check(!strings.Contains(att, "pdfjs"),
+		"H7 未引入 pdfjs-dist（5.10.1：明确不用，与 9.6 首屏目标冲突）",
+		"")
+}
+
 func serveOn(d *sql.DB, cfg *config.Config, dist fstest.MapFS) (*fixture, func(), error) {
 	engine := routes.New(routes.Deps{DB: d, Secret: cfg.JWTSecret, Cfg: cfg, Dist: dist})
 	srv := httptest.NewServer(engine)

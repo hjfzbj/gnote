@@ -1,0 +1,143 @@
+/* 5.11 / 5.11.1：导出 PDF 的打印样式表。
+ *
+ * 导出 PDF 走 `window.print()`（**不引入 jsPDF / html2canvas / Puppeteer**，
+ * 理由见 5.11：体积大、中文与公式渲染结果不一致、分页控制差）。但浏览器默认
+ * 打印的是**屏幕上的整个界面** —— 不带这张样式表时，打印出来是左侧导航 +
+ * 中间列表 + 工具栏 + 编辑框，那不是用户要的"导出这篇笔记"。
+ *
+ * 【第八轮代码审查补录】此前 `window.print()` 已在"更多"菜单里，但**没有任何
+ * `@media print` 规则** —— 5.3.5 的 M 验收"触发导出 PDF，打印对话框样式正确
+ * （依赖 `print.css`）"因此从未成立。本项目结构 13.1 把 `print.css` 标为
+ * "第 5 批"，与 5.3.5（第 2 批）的验收直接冲突；以验收为准，随导出入口落地。
+ *
+ * 三条硬性要求（5.11）：
+ *   1. 隐藏侧边栏 / 工具栏 / 编辑器，**只保留预览区**；
+ *   2. `@page` 设页边距；
+ *   3. 表格与代码块 `break-inside: avoid`。
+ */
+
+@page {
+  /* 5.11：`@page` 设页边距。15mm 是打印的通行值（A4 常用 15–20mm），
+     不设的话浏览器会用默认边距，各家不一致且通常偏大。 */
+  margin: 15mm;
+}
+
+@media print {
+  /* ── 1. 隐藏外壳：导航 / 列表 / 遮罩 ──────────────────────────────
+     打印的是"这篇笔记"，不是整个应用界面。 */
+  .shell-side,
+  .shell-mid,
+  .shell-mask,
+  .shell-collapse,
+  /* 编辑器页自身的非正文部分 */
+  .titlebar,
+  .toolbar,
+  .statusbar,
+  .cm-host,
+  /* 属性面板 / 信息面板：屏幕上的辅助 UI，不属于笔记内容 */
+  .side-panel,
+  /* 连接条、Toast、遮罩：屏幕态的反馈，打印时毫无意义 */
+  .conn-bar,
+  .toast-layer,
+  .list-overlay {
+    display: none !important;
+  }
+
+  /* ── 2. 外壳去掉布局约束，让预览区独占整页 ──────────────────────
+     `.shell` / `.shell-main` 在屏幕上是 grid / flex 且带高度约束
+     （`height: 100vh` + 分栏），打印时必须还原成普通文档流 —— 否则
+     正文会被容器高度截断成第一页，后续页全白（这是打印 CSS 最常见的坑）。 */
+  html,
+  body,
+  .shell,
+  .shell-main,
+  .editor,
+  .np,
+  .np-body {
+    display: block;
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    /* 打印没有滚动：所有溢出必须展开，否则内容直接丢失。 */
+  }
+
+  /* 预览区自身若被 flex 限高，同样放开。 */
+  .split-pane,
+  .split-wrap {
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+  }
+
+  /* ── 3. 阅读宽度：打印不吃屏幕的 800px 舒适宽度 ─────────────────
+     窄栏居中在纸上会留大片空白；铺满版心才是打印的通行做法。 */
+  .np-body {
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  /* ── 4. 分页控制（5.11 明写）───────────────────────────────────
+     表格与代码块被拦腰截断后两半分居两页，是最难读的排版。 */
+  table,
+  pre,
+  .code-block,
+  .katex-block,
+  figure,
+  img {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  /* 标题不要孤零零落在页尾（排版上的"孤行"控制）。 */
+  h1,
+  h2,
+  h3,
+  h4,
+  h5,
+  h6 {
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+
+  /* 屏幕上的深色 / 浅色令牌在纸上可能变成浅灰字，可读性归零。
+     打印一律用显式黑白，不依赖主题变量。 */
+  body {
+    background: #fff !important;
+    color: #000 !important;
+  }
+
+  .np a {
+    color: #000 !important;
+    text-decoration: underline;
+  }
+
+  /* 代码块在屏幕上常有深色背景，打印时强转成白底黑字。 */
+  pre,
+  pre code,
+  .code-block {
+    background: #fff !important;
+    color: #000 !important;
+  }
+
+  /* 屏幕上用背景色表达的信息（警示块、引用、行内代码）在黑白打印下
+     靠边框保留层级，否则整块糊成一片。 */
+  blockquote,
+  .md-alert,
+  code {
+    border: 1px solid #999 !important;
+  }
+
+  /* 复制按钮是屏幕交互，打印出来是个孤立的图标。 */
+  .code-copy,
+  .code-copy-live {
+    display: none !important;
+  }
+
+  /* lightbox 是屏幕态的查看辅助，打印时必须隐藏 —— 否则它会作为一个
+     黑色全屏遮罩盖在正文上（它是 position: fixed + 深色背景）。 */
+  .lightbox {
+    display: none !important;
+  }
+}

@@ -14,7 +14,9 @@ import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { render, renderWithMath } from '../markdown/pipeline'
 import { enhance } from '../markdown/phase2'
 import { attachCodeCopy } from '../markdown/fence'
-import { attachLightbox } from '../markdown/lightbox'
+import { attachLightbox, closeLightbox } from '../markdown/lightbox'
+import { attachInternalAnchor } from '../markdown/anchor'
+import { applyAttachmentPreview } from '../markdown/attachment'
 
 /** 5.14：图片尺寸档位。键是附件 uid，值是档位名（具体尺寸由 CSS 决定）。 */
 type ImageSize = 'small' | 'medium' | 'full'
@@ -24,6 +26,12 @@ const props = defineProps<{
   imageSizes?: Record<string, ImageSize>
   /** 只读态：任务 checkbox 渲染为 disabled，勾选不改变正文。 */
   disabled?: boolean
+  /**
+   * 5.10.1：uid → MIME，用于把 PDF 附件链接换成内联 iframe 预览。
+   * 由编辑器页从 `GET /api/attachments?noteUid=` 取来后传入 —— 预览区自己不
+   * 发请求（渲染会跑很多次，逐链接发请求在长文里会放大成几十个请求）。
+   */
+  attachmentMimes?: Record<string, string>
   /**
    * 窄栏（阅读舒适宽度，居中，4.6 的 `--content-max-width`）。
    *
@@ -36,6 +44,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'toggle-task', line: number): void
+
   (e: 'rendered'): void
 }>()
 
@@ -45,6 +54,7 @@ const el = ref<HTMLElement | null>(null)
 
 let detachCopy: (() => void) | null = null
 let detachLightbox: (() => void) | null = null
+let detachAnchor: (() => void) | null = null
 let controller: AbortController | null = null
 
 /** 5.3.1：data-line 是 1-based（与后端 taskService 的 LineNo 同一口径）。 */
@@ -118,6 +128,11 @@ watch(html, async () => {
   detachLightbox?.()
   detachLightbox = attachLightbox(root)
   applyTaskState(root)
+  detachAnchor?.()
+  detachAnchor = attachInternalAnchor(root)
+  if (props.attachmentMimes && Object.keys(props.attachmentMimes).length > 0) {
+    applyAttachmentPreview(root, props.attachmentMimes)
+  }
   try {
     await enhance(root, { imageSizes: props.imageSizes, signal: controller?.signal })
   } catch {
@@ -148,6 +163,11 @@ onBeforeUnmount(() => {
   controller?.abort()
   detachCopy?.()
   detachLightbox?.()
+  detachAnchor?.()
+  // 遮罩是**追加到 body** 上的（不在本组件的 DOM 里），卸载组件不会带走它。
+  // 必须显式关闭：否则切走视图 / 切到编辑态 / 路由跳走后，一个
+  // `position: fixed` + z-index 1000 的黑色遮罩会一直盖在新页面上。
+  closeLightbox()
   applyTaskStateOff(el.value)
 })
 
@@ -174,6 +194,11 @@ defineExpose({ rootEl })
     <!--
       v-html 的内容来自渲染管线，管线已设 html:false（第 10 章 XSS 防线），
       原始 HTML 不会被解析。
+    -->
+    <!--
+      5.14：点击图片放大由 `markdown/lightbox.ts` 的 `attachLightbox` 承担
+      （事件委托挂在容器上）。**不得**再在容器上加一层 click 处理 —— 那会让
+      一次点击弹出两个遮罩。
     -->
     <div ref="el" class="np-body markdown-body" :class="{ narrow: narrow }" v-html="html"></div>
   </div>

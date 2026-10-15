@@ -39,15 +39,30 @@ const routes: RouteRecordRaw[] = [
     // 修改密码**必须已登录**（5.1：需要校验旧密码），故归入需认证区。
     component: () => import('../views/ChangePasswordView.vue'),
   },
-  // 【M3.2】列表接管首页。M3.1 的 HomeView 是骨架占位，自本批起由真实列表承载。
-  { path: '/', name: 'home', component: () => import('../views/NoteListView.vue') },
-  // 【M3.3】编辑器接管 /note/:uid。M3.2 的 NoteStubView 是占位，自本批起由
-  // 4.4.2 的四段结构（标题栏 / 工具栏 / 正文 / 状态栏）承载。
-  // 若缺这条，点击卡片会被下面的兜底路由重定向回列表，表现为"点了没反应"。
+  //
+  // 【第 15 章审查补录 · M3.1 第 1 批】4.4.1 三栏布局此前未被 15.4 任何子阶段
+  // 认领，故骨架无处落地。自本批起 `/` 由 **AppShell** 承载：
+  //
+  //   · 中间栏列表**常驻**（不进路由，故切换右侧视图时列表不重建、滚动位置不丢）；
+  //   · 右侧是 4.4.1 的**视图容器**，当前取值 = 编辑器 / 空态，第 5 批（M3.7）
+  //     的任务 / 看板 / 日历 / 图谱接入同一容器。
+  //
+  // 列表页原先直接在 `/` 上，改成 shell 的固定子组件后路由结构变化，但
+  // `/note/:uid` **对外 URL 不变** —— 直接访问、刷新、书签均不受影响。
   {
-    path: '/note/:uid',
-    name: 'note',
-    component: () => import('../views/NoteEditorView.vue'),
+    path: '/',
+    component: () => import('../components/AppShell.vue'),
+    children: [
+      { path: '', name: 'home', component: () => import('../views/EmptyView.vue') },
+      // 【M3.3】编辑器接管 /note/:uid。M3.2 的 NoteStubView 是占位，自本批起由
+      // 4.4.2 的四段结构（标题栏 / 工具栏 / 正文 / 状态栏）承载。
+      // 若缺这条，点击卡片会被下面的兜底路由重定向回列表，表现为"点了没反应"。
+      {
+        path: 'note/:uid',
+        name: 'note',
+        component: () => import('../views/NoteEditorView.vue'),
+      },
+    ],
   },
   // 11.1 SPA 回退：后端已把未知路径回退到 index.html，但前端仍需一条兜底路由，
   // 否则直接访问 /note/<uid>（后续批次）会白屏且控制台无报错。

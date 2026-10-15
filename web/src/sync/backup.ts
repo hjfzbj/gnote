@@ -11,6 +11,13 @@
 export interface BackupPayload {
   title: string
   content: string
+  /**
+   * 笔记 uid —— 5.11：单篇下载 `.md` 的文件名是 **`<uid>.md`**。
+   *
+   * 【第九轮代码审查修正】此前用 `title` 拼文件名，与 5.11 / 5.11.1 明文冲突。
+   * 已按方案书改为 uid，理由见 `downloadMarkdown`。
+   */
+  uid: string
 }
 
 let provider: (() => BackupPayload | null) | null = null
@@ -71,7 +78,20 @@ export async function copyContent(): Promise<boolean> {
 export function downloadMarkdown(): boolean {
   const p = backupPayload()
   if (!p) return false
-  const name = (p.title || 'note').replace(/[\\/:*?"<>|]/g, '_').slice(0, 80) || 'note'
+  //
+  // 5.11 / 5.11.1：文件名是 **`<uid>.md`**，不是"标题.md"。
+  //
+  // 【第九轮代码审查修正】此前按标题取名，与方案书两处明文冲突。经判断
+  // **按方案书改代码**，理由：
+  //   1. **与导出包同源**：5.11.1 的导出包里 md 就是 `notes/<uid>.md`。单篇下载
+  //      与导出包产出的是同一份"内容严格等于 `content`"的原文，两种文件名会让
+  //      同一内容在系统内外叫两个名字，回导时行为也不一致；
+  //   2. uid 稳定且唯一：标题可能为空、可能重复、含非法文件名字符（原来的
+  //      replace 只是把非法字符换成下划线，两条同名笔记下载下来会互相覆盖）；
+  //   3. 这是**保真导出**（正文一个字节不改），不是"另存为" —— 保真导出用稳定
+  //      标识命名是行业通行做法（Joplin 原始导出、Evernote ENEX 同此），
+  //      "另存为"才用标题。
+  const name = p.uid || p.title || 'note'
   try {
     const blob = new Blob([p.content ?? ''], { type: 'text/markdown;charset=utf-8' })
     const url = URL.createObjectURL(blob)

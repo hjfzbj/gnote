@@ -207,6 +207,9 @@ func run() error {
 	partC(root)
 	fmt.Println("\n=== D. 前后端列表字段一致性（12 章）===")
 	partD(root)
+	partE(root)
+	partH(root)
+	partQ(root)
 	return nil
 }
 
@@ -1238,10 +1241,199 @@ func partD(root string) {
 	}
 }
 
+// partE：【第四轮代码审查补录】4.12 通用反馈组件里"写了但没落地"的几条。
+//
+// 4.12 是一张"全局唯一组件"表，此前核对时只逐项确认"组件存在"，没有确认
+// **表里规定的用法**是否真的落地 —— 加载遮罩就是一例：批量操作只把按钮置灰，
+// 没有任何"正在处理"的视觉信号。
+func partE(root string) {
+	lv := stripComments(readFile(filepath.Join(root, "web/src/views/NoteListView.vue")))
+
+	// 4.12：加载遮罩用于"保存、批量操作、导入提交"，且**局部遮罩优先**。
+	check(strings.Contains(lv, "list-mask") && strings.Contains(lv, "acting"),
+		"G1 批量操作有局部加载遮罩（4.12）",
+		"只置灰按钮：批量移动 200 条时界面完全静止，用户以为点击没生效")
+	check(strings.Contains(lv, "position: relative") && strings.Contains(lv, "inset: 0"),
+		"G2 遮罩是**局部**的（相对列表容器定位），不是全屏（4.12：局部优先）",
+		"全屏遮罩会把左栏与筛选一起盖住")
+	check(strings.Contains(lv, "var(--z-sticky, 10)"),
+		"G3 遮罩走 4.6 的吸顶档令牌（10），不写死层级",
+		"写死层级会与模态 / Toast 打架")
+
+	// ── 5.13：三种空态必须分开（第五/六轮修复）──────────────────────────
+	//
+	// 原实现只有"还没有笔记" / "无匹配笔记"两种文案，且 `showWelcome` 只看
+	// `filter === ALL` —— 于是**空文件夹**也会弹欢迎引导（引导文案是"创建
+	// 第一篇笔记"），而用户库里明明有笔记，属事实矛盾。
+	check(strings.Contains(lv, "这个文件夹还没有笔记") && strings.Contains(lv, "这个标签下还没有笔记"),
+		"G4 空文件夹 / 空标签有独立文案（5.13：第三种空态）",
+		"三者共用一句还没有笔记会让人以为整个库是空的")
+	check(strings.Contains(lv, "isScoped") && strings.Contains(lv, "!isScoped.value"),
+		"G5 收窄态下不显示欢迎引导（5.13：引导只用于首次使用）",
+		"空文件夹里弹创建第一篇笔记与事实矛盾")
+	check(strings.Contains(lv, "createNoteInScope") && strings.Contains(lv, "folderId"),
+		"G6 空文件夹 / 空标签提供创建笔记按钮，且新建时带入 folderId（5.13）",
+		"只给清空筛选按钮时，收窄态下 filter 本就是 ALL，点了没反应")
+}
+
+// partH：【第六轮代码审查补录】M3.4 渲染管线两条"只写了没落地"的条款。
+//
+// **批次归属**：M3.4（渲染管线 → 5.3）按 15.4 与 **M3.2 同属第 2 批**
+// （理由是"列表摘要的标记剥离能力正是渲染管线的产物，二者技术上无法分开验收"），
+// 故判据落在本脚本，而不是后端附件脚本 m28。
+//
+// 这两条是**纯浏览器渲染产物**，没有任何 HTTP 端点可以断言 —— 只能在源码层
+// 钉住形态。与 F1 / F3 等脚本的做法一致（同样是源码级判据），不冒充黑盒。
+func partH(root string) {
+	anc := stripComments(readFile(filepath.Join(root, "web/src/markdown/anchor.ts")))
+	att := stripComments(readFile(filepath.Join(root, "web/src/markdown/attachment.ts")))
+	pv := stripComments(readFile(filepath.Join(root, "web/src/components/NotePreview.vue")))
+	ev := stripComments(readFile(filepath.Join(root, "web/src/views/NoteEditorView.vue")))
+
+	// 5.3.1：内部锚点链接 `[文本](#标题id)` 必须前端拦截并平滑滚动，
+	// **不得交给 Vue Router**（hash 变化被当成路由变化 → 页面重置 / 404）。
+	check(strings.Contains(anc, "attachInternalAnchor") && strings.Contains(pv, "attachInternalAnchor"),
+		"H1 内部锚点链接由前端拦截（5.3.1：不得交给 Vue Router）",
+		"不拦截时点击 #id 会被路由当成页面切换")
+	check(strings.Contains(anc, "scrollIntoView") && strings.Contains(anc, "preventDefault"),
+		"H2 拦截后平滑滚动到目标 id（5.3.1）",
+		"")
+	// 5.6：锚点滚动与编辑器 ?anchor= 共用同一实现，不得各写一份。
+	check(strings.Contains(anc, "export function scrollToAnchor") &&
+		strings.Contains(ev, "markdown/anchor'"),
+		"H3 编辑器 ?anchor= 与预览区内部锚点共用同一个滚动函数（5.6）",
+		"两处各写一份会让点大纲和点正文链接滚到不同位置")
+
+	// 5.10.1：PDF 附件用同源 iframe + sandbox 预览 + 常驻"下载 PDF"保底按钮。
+	check(strings.Contains(att, "allow-same-origin"),
+		"H4 PDF 预览用 iframe + sandbox=allow-same-origin（5.10.1）",
+		"")
+	check(!strings.Contains(att, "allow-scripts"),
+		"H5 sandbox 不加 allow-scripts（5.10.1：阻止 PDF 内嵌 JS）",
+		"加了 allow-scripts 等于放行 PDF 内嵌脚本")
+	check(strings.Contains(att, "下载 PDF"),
+		"H6 PDF 预览带常驻下载 PDF 保底按钮（5.10.1 / 4.11）",
+		"浏览器无内置查看器时 iframe 空白，没有保底入口就等于看不了")
+	check(!strings.Contains(att, "pdfjs"),
+		"H7 未引入 pdfjs-dist（5.10.1：明确不用，与 9.6 首屏目标冲突）",
+		"")
+}
+
 func sortStrings(s []string) {
 	for i := 1; i < len(s); i++ {
 		for j := i; j > 0 && s[j] < s[j-1]; j-- {
 			s[j], s[j-1] = s[j-1], s[j]
 		}
 	}
+}
+
+// partQ：【第十一轮代码审查补录】渲染管线创建的 DOM 元素必须有对应 CSS。
+//
+// 这一类缺口是**新形态**：`markdown/*.ts` 用 `document.createElement` 造元素并
+// 赋 class，但样式表在另一个文件里。只查 TS 会看到"元素造出来了"，判定已实现；
+// 而它实际渲染出来是**无样式**的裸元素。lightbox（第 6 轮判为已实现）与
+// PDF 预览（第 6 轮新增）都栽在这里。
+func partQ(root string) {
+	md := stripComments(readFile(filepath.Join(root, "web/src/styles/markdown.css")))
+	pc := stripComments(readFile(filepath.Join(root, "web/src/styles/print.css")))
+
+	// ── 5.14 / 5.3.1：lightbox ────────────────────────────────────────
+	check(strings.Contains(md, ".lightbox {") && strings.Contains(md, "position: fixed"),
+		"Q1 lightbox 遮罩有固定定位样式（否则只是追加到 body 末尾的裸 div）",
+		"JS 造了元素但无 CSS：点击图片放大在视觉上根本不成立")
+	check(strings.Contains(md, ".lightbox-open") && strings.Contains(md, "overflow: hidden"),
+		"Q2 lightbox 打开时锁滚动（4.12；`lightbox-open` 类必须有规则）",
+		"只有加类的动作、没有规则 = 加了等于没加")
+	check(strings.Contains(md, ".lightbox-close"),
+		"Q3 lightbox 关闭按钮有样式", "")
+
+	// ── 5.10.1：PDF 预览 ──────────────────────────────────────────────
+	check(strings.Contains(md, ".pdf-viewer-frame") && strings.Contains(md, "height:"),
+		"Q4 PDF 预览 iframe 有显式高度（否则退化为浏览器默认约 150px）",
+		"预览缩成邮票大小，事实上不成立")
+	check(strings.Contains(md, ".pdf-viewer-bar") && strings.Contains(md, ".pdf-viewer-btn"),
+		"Q5 PDF 保底下载按钮有样式（5.10.1：按钮常驻）", "")
+
+	// ── 5.3.1 / 5.3.5：降级提示与错误标记 ────────────────────────────
+	check(strings.Contains(md, ".mermaid-fallback-tip"),
+		"Q6 渲染失败提示有样式（5.3.1：降级为源码块 + 一行提示）", "")
+	check(strings.Contains(md, ".katex-error"),
+		"Q7 公式错误有红色标记样式（5.3.5：原始表达式 + 红色标记）", "")
+
+	// 打印时 lightbox 必须隐藏：它是黑色全屏遮罩，不隐藏会盖住正文。
+	check(strings.Contains(pc, ".lightbox"),
+		"Q8 打印时隐藏 lightbox（它是 fixed + 深色背景，会盖住正文）", "")
+
+	// ── Q9：通用守卫 ─────────────────────────────────────────────────
+	//
+	// 上面八条是"已经踩过的坑"逐条钉住，但同一个坑还会以别的类名再出现一次。
+	// 这条做**全量扫描**：把所有 TS 里赋给 DOM 的 class 收集起来，逐个确认
+	// 在样式表里有定义。这样下次再有人造元素忘写 CSS，会被这条抓住，
+	// 而不需要等到某一轮人工审查碰巧看到。
+	allCSS := ""
+	for _, f := range []string{
+		"web/src/styles/tokens.css",
+		"web/src/styles/markdown.css",
+		"web/src/styles/print.css",
+	} {
+		allCSS += stripComments(readFile(filepath.Join(root, f)))
+	}
+	for _, f := range []string{
+		"web/src/App.vue",
+		"web/src/components/AppShell.vue",
+		"web/src/components/NoteCard.vue",
+		"web/src/components/NotePreview.vue",
+		"web/src/components/InfoPanel.vue",
+		"web/src/components/PropertyPanel.vue",
+		"web/src/components/SearchPanel.vue",
+		"web/src/components/ContextMenu.vue",
+		"web/src/components/FloatingToolbar.vue",
+		"web/src/components/WelcomeGuide.vue",
+		"web/src/views/NoteEditorView.vue",
+		"web/src/views/NoteListView.vue",
+	} {
+		src := readFile(filepath.Join(root, f))
+		if m := regexp.MustCompile(`(?s)<style[^>]*>(.*?)</style>`).FindStringSubmatch(src); m != nil {
+			allCSS += m[1]
+		}
+	}
+
+	orphans := []string{}
+	classRe := regexp.MustCompile(`\.className\s*=\s*['\"]([^'\"]+)['\"]|classList\.add\(\s*['\"]([^'\"]+)['\"]`)
+	for _, f := range []string{
+		"web/src/markdown/lightbox.ts",
+		"web/src/markdown/attachment.ts",
+		"web/src/markdown/phase2.ts",
+		"web/src/markdown/fence.ts",
+		"web/src/markdown/lines.ts",
+		"web/src/markdown/pipeline.ts",
+	} {
+		src := stripComments(readFile(filepath.Join(root, f)))
+		for _, mm := range classRe.FindAllStringSubmatch(src, -1) {
+			cls := mm[1]
+			if cls == "" {
+				cls = mm[2]
+			}
+			for _, c := range strings.Fields(cls) {
+				if !strings.Contains(allCSS, "."+c) {
+					orphans = append(orphans, f+":"+c)
+				}
+			}
+		}
+	}
+	check(len(orphans) == 0,
+		"Q9 渲染管线赋给 DOM 的 class 全部有对应 CSS（无样式元素清单："+strings.Join(orphans, ", ")+"）",
+		"JS 造元素而样式表缺规则 = 该能力在视觉上不成立")
+
+	// ── Q10：遮罩必须随组件卸载关闭 ──────────────────────────────────
+	//
+	// 遮罩是**追加到 body** 上的，不在组件 DOM 里，Vue 卸载组件不会带走它。
+	// 而 `detachLightbox()` 只摘监听器、不关已打开的遮罩。
+	// 在遮罩有真正的固定定位样式之后（Q1），不关就是一个盖住新页面的黑层 ——
+	// 这条与 Q1 是配套的：只补样式不补关闭，等于把"看不见的缺陷"变成"看得见的"。
+	np := stripComments(readFile(filepath.Join(root, "web/src/components/NotePreview.vue")))
+	st := stripComments(readFile(filepath.Join(root, "web/src/views/NoteStubView.vue")))
+	check(strings.Contains(np, "closeLightbox()") && strings.Contains(st, "closeLightbox()"),
+		"Q10 预览组件卸载时显式关闭 lightbox（遮罩挂在 body 上，不会随组件消失）",
+		"切走视图后黑色遮罩一直盖在新页面上")
 }

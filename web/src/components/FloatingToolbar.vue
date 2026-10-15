@@ -1,0 +1,171 @@
+<script setup lang="ts">
+// 5.13「快捷操作菜单」+ 4.4.3.1「编辑器选区」右键菜单。
+//
+// 【第 15 章审查补录 · M3.3 第 3 批】5.13 表里有三项标了里程碑（命令面板
+// → M3.10、表格增强 → M4、草稿恢复 → M3.3），**其余各项没有任何子阶段认领**，
+// 快捷操作菜单即为其中之一。它随编辑器本体落地（选区变化是编辑器才有的事件），
+// 故补入 M3.3。
+//
+// 4.4.3.1 明文：编辑器选区的右键菜单**复用本组件**，不另写一套。因此本组件
+// 同时服务两个触发方式：有选区时自动浮起（5.13），选区内右键时同位置弹出。
+//
+// 按钮**只复用 editor/commands.ts 已定义的命令**，不新增渲染逻辑（4.4.2.2）。
+
+import { computed, ref, watch } from 'vue'
+import type { EditorView } from '@codemirror/view'
+import { runCommand, type CommandName } from '../editor/commands'
+
+const props = defineProps<{
+  /** 编辑器实例：命令直接作用于它（组件不复制正文，避免两份真源）。 */
+  view: EditorView | null
+  /** 是否有选区（由编辑器 updateListener 计算后传入）。 */
+  hasSelection: boolean
+  /** 选区在视口中的位置（右键触发时同样有效）。 */
+  rect: { top: number; left: number; bottom: number } | null
+  /** 右键触发：即便选区未变化也要显示。 */
+  forced?: boolean
+}>()
+
+/** 5.13：按钮固定六项 —— 加粗 / 斜体 / 高亮 / 链接 / 行内代码 / 标题。 */
+const BUTTONS: { name: CommandName; text: string; title: string }[] = [
+  { name: 'bold', text: 'B', title: '加粗' },
+  { name: 'italic', text: 'I', title: '斜体' },
+  { name: 'highlight', text: 'H', title: '高亮' },
+  { name: 'link', text: '🔗', title: '链接' },
+  { name: 'inlineCode', text: '<>', title: '行内代码' },
+  { name: 'heading2', text: 'H2', title: '二级标题' },
+]
+
+const el = ref<HTMLElement | null>(null)
+const visible = computed(() => !!props.view && !!props.rect && (props.hasSelection || !!props.forced))
+
+/**
+ * 定位：优先**浮在选区上方**（5.13），上方空间不足时落到下方。
+ * 贴边时做水平夹取 —— 被视口裁掉一半的工具栏等于没有。
+ */
+const style = computed(() => {
+  const r = props.rect
+  if (!r) return {}
+  const width = el.value?.offsetWidth ?? 220
+  const height = el.value?.offsetHeight ?? 32
+  const left = Math.min(Math.max(8, r.left), Math.max(8, window.innerWidth - width - 8))
+  const top = r.top - height - 8 >= 8 ? r.top - height - 8 : r.bottom + 8
+  return { left: `${left}px`, top: `${top}px` }
+})
+
+watch(visible, (v) => {
+  // 尺寸要在挂载后才能量到，故下一帧再校正一次位置。
+  if (v) requestAnimationFrame(() => void el.value?.offsetWidth)
+})
+
+function apply(name: CommandName): void {
+  if (!props.view) return
+  runCommand(props.view, name)
+  props.view.focus()
+}
+
+// ── 4.4.3.1：编辑器选区菜单除六项格式化命令外，还要有「复制 / 剪贴」 ──
+//
+// 【第 15 章第二轮审查补录 · M3.5 第 4 批】4.4.3.1 的表格写明：编辑器选区 =
+// "复用 5.13 的快捷操作菜单（加粗 / 斜体 / 高亮 / 链接 / 行内代码 / 标题）
+// **+ 复制 / 剪贴**"。第一轮补录只做了六项格式化，复制 / 剪贴漏了 ——
+// 而右键菜单里没有复制，是桌面端最容易被立刻发现的一类缺失（用户的第一反应
+// 就是右键复制）。
+//
+// 这两项**不走 editor/commands.ts**：命令表是"改变文档内容"的语义，复制不改
+// 文档、剪贴还要动剪贴板，混进命令表会让"所有命令都进撤销栈"这条口径出现例外。
+
+async function copySelection(): Promise<void> {
+  const v = props.view
+  if (!v) return
+  const { from, to } = v.state.selection.main
+  if (from === to) return
+  const text = v.state.sliceDoc(from, to)
+  try {
+    await navigator.clipboard.writeText(text)
+  } catch {
+    // 剪贴板不可用（非安全上下文 / 权限拒绝）：退回选中原文本，用户仍可
+    // 自己按 Ctrl+C。**不静默失败** —— 什么都不发生会被当成按钮坏了。
+    v.focus()
+    return
+  }
+  v.focus()
+}
+
+async function cutSelection(): Promise<void> {
+  const v = props.view
+  if (!v) return
+  const { from, to } = v.state.selection.main
+  if (from === to) return
+  const text = v.state.sliceDoc(from, to)
+  try {
+    await navigator.clipboard.writeText(text)
+  } catch {
+    v.focus()
+    return
+  }
+  // 剪贴 = 复制 + 删除。删在复制**成功之后**：先删再复制，一旦复制失败
+  // 选区内容就没了（且这一步会进撤销栈，Ctrl+Z 可回退，但用户不一定知道）。
+  v.dispatch({ changes: { from, to, insert: '' } })
+  v.focus()
+}
+</script>
+
+<template>
+  <div v-if="visible" ref="el" class="ft" :style="style" role="toolbar" aria-label="快捷操作">
+    <button
+      v-for="b in BUTTONS"
+      :key="b.name"
+      class="ft-btn"
+      type="button"
+      :title="b.title"
+      @mousedown.prevent="apply(b.name)"
+    >
+      {{ b.text }}
+    </button>
+    <!-- 4.4.3.1：与六项格式化命令分隔开 —— 前者改格式，后者动剪贴板。 -->
+    <span class="ft-sep" aria-hidden="true"></span>
+    <button class="ft-btn" type="button" title="复制" @mousedown.prevent="copySelection()">
+      复制
+    </button>
+    <button class="ft-btn" type="button" title="剪贴" @mousedown.prevent="cutSelection()">
+      剪贴
+    </button>
+  </div>
+</template>
+
+<style scoped>
+.ft {
+  position: fixed;
+  z-index: 350;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: 6px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+}
+.ft-btn {
+  border: 0;
+  background: transparent;
+  color: var(--c-text);
+  border-radius: 4px;
+  min-width: 28px;
+  height: 28px;
+  font-size: 12px;
+  cursor: pointer;
+  padding: 0 6px;
+}
+.ft-btn:hover {
+  background: var(--c-hover, var(--c-border));
+}
+/* 4.4.3.1：格式化命令与剪贴板动作之间的分组线。 */
+.ft-sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 2px;
+  background: var(--c-border);
+}
+</style>

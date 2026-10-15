@@ -15,6 +15,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { api } from '../api/client'
 import type { BacklinkRef, OutgoingLink } from '@shared/types'
 import { buildOutline, type OutlineItem } from '../editor/outline'
+import ConfirmDialog from './ConfirmDialog.vue'
 import { loadMarkmap } from '../markdown/lazy'
 
 type Tab = 'outline' | 'outgoing' | 'backlinks' | 'mindmap'
@@ -30,6 +31,14 @@ const props = defineProps<{
   uid: string
   /** 源码正文：大纲与导图都由它现算（预览组件未必挂载）。 */
   content: string
+  /**
+   * 5.6：编辑器可视区顶部的**源码行号**（1-based），由编辑器页滚动时算出并
+   * 节流传入。大纲据此高亮"当前所在章节"。
+   *
+   * 【第七轮代码审查补录】此前没有这个 prop —— 5.6 的"监听编辑器滚动，当前
+   * 滚动位置对应的大纲条目高亮"没有任何载体。
+   */
+  activeLine?: number
 }>()
 
 const emit = defineEmits<{
@@ -48,6 +57,26 @@ const tab = ref<Tab>('outline')
 
 // ── 大纲 ──────────────────────────────────────────────────────────────
 const outline = computed<OutlineItem[]>(() => buildOutline(props.content))
+
+/**
+ * 5.6：当前所在的标题索引 —— **最后一个行号 ≤ activeLine 的标题**。
+ *
+ * 取"最后一个 ≤"而不是"最近的一个"：两个标题之间可能有几十行，用户在中间
+ * 任何位置都应归属**上一个**标题 —— 这是所有编辑器的通行做法（VS Code 大纲、
+ * Typora 目录、Notion 目录同理）。
+ *
+ * activeLine 小于第一个标题行号时返回 -1（标题之前的导言区不高亮任何项）。
+ */
+const activeOutlineIndex = computed<number>(() => {
+  const line = props.activeLine
+  if (!line || line <= 0) return -1
+  let idx = -1
+  for (let i = 0; i < outline.value.length; i++) {
+    if (outline.value[i].line <= line) idx = i
+    else break
+  }
+  return idx
+})
 
 // ── 出链 / 反链：切到该标签时才取数（首屏不为两个面板各发一次请求）──────
 
@@ -107,6 +136,19 @@ const mmHost = ref<HTMLDivElement | null>(null)
 let mm: { destroy: () => void } | null = null
 const mmPending = ref(false)
 const mmBusy = ref(false)
+/** 5.6 / 9.5：> 50 KB 的二次确认载荷（走 4.12 的全局确认对话框）。 */
+const mmConfirm = ref<{ title: string; detail: string; confirmText: string } | null>(null)
+
+function onMindmapConfirmed(): void {
+  mmConfirm.value = null
+  mmPending.value = false
+  void doRenderMindmap()
+}
+
+function onMindmapCancelled(): void {
+  mmConfirm.value = null
+  mmPending.value = false
+}
 
 const contentBytes = computed(() => {
   try {
@@ -130,14 +172,25 @@ function destroyMindmap(): void {
 async function renderMindmap(): Promise<void> {
   if (mm) return
   if (contentBytes.value > MINDMAP_CONFIRM_BYTES && !mmPending.value) {
-    // 二次确认：不 confirm 就直接渲染会把主线程钉住数秒，用户只能强制刷新。
+    // 二次确认：不确认就直接渲染会把主线程钉住数秒，用户只能强制刷新。
+    //
+    // 【第十轮】改用 4.12 的**全局**确认对话框，不再用 `window.confirm`：
+    // 4.12 把确认对话框列为"全局唯一、任何页面不得自造"的反馈组件。原生
+    // confirm 的按钮文案、默认焦点、配色全都不可控，且阻塞主线程（正在跑的
+    // 防抖保存会被一起冻住）。
     mmPending.value = true
-    const ok = window.confirm(
-      `正文 ${(contentBytes.value / 1024).toFixed(0)} KB，思维导图渲染可能较卡。是否继续？`,
-    )
-    mmPending.value = false
-    if (!ok) return
+    mmConfirm.value = {
+      title: '正文较大，渲染可能较卡',
+      detail: `正文 ${(contentBytes.value / 1024).toFixed(0)} KB，思维导图渲染可能持续数秒。是否继续？`,
+      confirmText: '继续渲染',
+    }
+    return
   }
+  void doRenderMindmap()
+}
+
+/** 确认后的实际渲染（从同步流程拆出来，因为对话框是异步的）。 */
+async function doRenderMindmap(): Promise<void> {
   if (!mmHost.value || mmBusy.value) return
   mmBusy.value = true
   try {
@@ -157,6 +210,11 @@ onBeforeUnmount(destroyMindmap)
 
 <template>
   <div class="ip">
+    <ConfirmDialog
+      :payload="mmConfirm"
+      @confirm="onMindmapConfirmed"
+      @close="onMindmapCancelled"
+    />
     <h2 class="ip-title">信息</h2>
 
     <div class="ip-tabs" role="tablist" aria-label="信息面板">
@@ -177,11 +235,13 @@ onBeforeUnmount(destroyMindmap)
     <div class="ip-body">
       <!-- 大纲 -->
       <ul v-if="tab === 'outline'" class="ip-list">
-        <li v-for="o in outline" :key="`${o.line}-${o.text}`" class="ip-item">
+        <li v-for="(o, i) in outline" :key="`${o.line}-${o.text}`" class="ip-item">
           <button
             type="button"
             class="ip-ol"
+            :class="{ 'is-active': i === activeOutlineIndex }"
             :style="{ paddingLeft: `${(o.level - 1) * 12 + 4}px` }"
+            :aria-current="i === activeOutlineIndex ? 'true' : undefined"
             @click="emit('goto-line', o.line)"
           >
             <span class="ip-lv">H{{ o.level }}</span>
@@ -292,6 +352,13 @@ onBeforeUnmount(destroyMindmap)
   padding: var(--sp-1);
   border-radius: var(--radius-sm);
 }
+/* 5.6：当前所在章节高亮（由编辑器的滚动位置驱动，100 ms 节流）。 */
+.ip-ol.is-active {
+  color: var(--c-accent);
+  background: var(--c-surface);
+  font-weight: 600;
+}
+
 .ip-ol:hover,
 .ip-link:hover {
   background: var(--c-bg);

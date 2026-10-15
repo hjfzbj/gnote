@@ -85,6 +85,8 @@ func run() error {
 	partD(root)
 	fmt.Println("\n=== E. 构建产物与 SPA 回退（11.1 / 9.5）===")
 	partE(root)
+	fmt.Println("\n=== F. 三栏布局骨架（4.4.1 / 4.2 / 4.4.4：第 15 章审查补录入 M3.1）===")
+	partF(root)
 	return nil
 }
 
@@ -662,4 +664,208 @@ func spaFallback(dist string) (bool, string, error) {
 		detail += " body=" + body
 	}
 	return ok, detail, nil
+}
+
+// stripComments 去掉 // 与 HTML 注释。
+//
+// 与 m35 同一口径：源码里的注释常完整复述方案（"240px""抽屉"等词都会出现），
+// 未剥离时"存在性"判据会被注释满足 —— 实现改坏照样绿。
+func stripComments(s string) string {
+	s = regexp.MustCompile(`(?s)<!--.*?-->`).ReplaceAllString(s, "")
+	var b strings.Builder
+	for _, ln := range strings.Split(s, "\n") {
+		if i := strings.Index(ln, "//"); i >= 0 {
+			ln = ln[:i]
+		}
+		b.WriteString(ln)
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+// cssBlock 取出某个选择器的规则体（到下一个 `}` 为止）。
+func cssBlock(src, selector string) string {
+	i := strings.Index(src, selector)
+	if i < 0 {
+		return ""
+	}
+	rest := src[i+len(selector):]
+	j := strings.Index(rest, "{")
+	if j < 0 {
+		return ""
+	}
+	rest = rest[j+1:]
+	k := strings.Index(rest, "}")
+	if k < 0 {
+		return rest
+	}
+	return rest[:k]
+}
+
+// partF 三栏布局骨架（4.4.1 / 4.2 / 4.4.4）。
+//
+// 【第 15 章审查补录】这三节此前**未被 15.4 任何子阶段认领**：M3.1 的范围只写了
+// 4.11 / 5.1 / 13 章 / 12 章 / 11.1，于是"左 240 / 中 320 / 右自适应"无处落地，
+// 断点表与侧边栏形态也随之失去载体。现补入 M3.1（第 1 批）：布局骨架与路由守卫
+// 同为"其余页面的地基"。
+//
+// 判据一律钉在**结构与数值**上，不钉文件是否存在 —— 文件在但宽度写错照样是漏项。
+func partF(root string) {
+	shell := stripComments(readFile(filepath.Join(root, "web/src/components/AppShell.vue")))
+	side := stripComments(readFile(filepath.Join(root, "web/src/components/SidebarNav.vue")))
+	rt := stripComments(readFile(filepath.Join(root, "web/src/router/index.ts")))
+	empty := stripComments(readFile(filepath.Join(root, "web/src/views/EmptyView.vue")))
+
+	// ── 4.4.1：三栏宽度 240 / 320 / 自适应 ──
+	sideBlock := cssBlock(shell, ".shell-side")
+	midBlock := cssBlock(shell, ".shell-mid")
+	check(strings.Contains(sideBlock, "240px") && strings.Contains(shell, "56px"),
+		"F1 左侧栏 240px、可折叠为 56px 图标条（4.4.1）",
+		"宽度或折叠态不符 240/56")
+	check(strings.Contains(midBlock, "320px"),
+		"F2 中间栏 320px（4.4.1：由 280 调整为 320）",
+		"中间栏宽度不是 320px")
+	check(strings.Contains(cssBlock(shell, ".shell-main"), "flex: 1 1 auto"),
+		"F3 右侧主区域自适应（flex:1 1 auto，4.4.1）",
+		"右侧未取自适应")
+
+	// ── 4.4.1：右侧是**互斥的视图容器**，不是编辑器专属画布 ──
+	check(strings.Contains(rt, "AppShell.vue") && strings.Contains(rt, "children:"),
+		"F4 路由以 AppShell 为父级、视图为 children（4.4.1 视图容器）",
+		"三栏外壳未进路由：列表与编辑器仍会各自全屏")
+	check(strings.Contains(rt, "path: 'note/:uid'") && strings.Contains(rt, "EmptyView.vue"),
+		"F5 容器两态：空态 + 编辑器，且 /note/:uid URL 不变",
+		"容器取值缺失，或路由被改成顶层 /note（会改变对外 URL）")
+
+	// ── 4.4.1：快速访问六项 + 视图独立分组 ──
+	check(strings.Contains(side, "QUICK") && strings.Contains(side, "VIEWS"),
+		"F6 快速访问与视图分两组（4.4.1：六项固定、视图单列）",
+		"分组缺失")
+	missing := ""
+	for _, k := range []string{"今日笔记", "收件箱", "全部笔记", "收藏", "归档", "回收站"} {
+		if !strings.Contains(side, k) {
+			missing += k + " "
+		}
+	}
+	check(missing == "", "F7 快速访问六项齐全且顺序固定（4.4.1）", "缺少: "+missing)
+	check(strings.Contains(side, "任务") && strings.Contains(side, "看板") &&
+		strings.Contains(side, "日历") && strings.Contains(side, "图谱"),
+		"F8 任务/看板/日历/图谱单列为视图分组（4.4.1：与筛选笔记不同类）",
+		"视图分组缺失")
+
+	// ── 4.2 / 4.4.4：断点 1080 / 840 ──
+	check(strings.Contains(shell, "max-width: 1080px") && strings.Contains(shell, "max-width: 840px"),
+		"F9 断点只有 1080 与 840 两档（4.2 分界）",
+		"断点缺失：不同形态会被当成同一种")
+	check(strings.Contains(shell, "shell-mask") && strings.Contains(shell, "translateX(-100%)"),
+		"F10 抽屉形态：覆盖内容区 + 半透明遮罩（4.4.4）",
+		"抽屉或遮罩缺失")
+	check(strings.Contains(shell, "ui:sidebar-collapsed") && strings.Contains(shell, "ui:sidebar-pinned"),
+		"F11 折叠态与固定选择存 localStorage（4.4.4 / 5.16）",
+		"本地 UI 状态未落 localStorage（或误进 preferences 白名单）")
+
+	// ── 4.4.4：≤ 840px 只有抽屉，"固定"失效 ──
+	block840 := ""
+	if i := strings.Index(shell, "max-width: 840px"); i >= 0 {
+		rest := shell[i:]
+		if j := strings.Index(rest, "\n}\n"); j >= 0 {
+			block840 = rest[:j]
+		}
+	}
+	check(block840 != "" && strings.Contains(block840, "position: absolute") &&
+		strings.Contains(block840, "translateX(-100%)"),
+		"F12 小于等于 840px 恒为抽屉：pinned 也不再占位（4.4.4）",
+		"窄屏下侧边栏仍占栏：内容区会被挤没")
+
+	// ── 4.2：≤ 840px 编辑/预览二选一，不分屏 ──
+	check(strings.Contains(block840, "shell-editor"),
+		"F13 窄屏按路由二选一显示中间栏或右侧（4.2：不分屏）",
+		"两栏同屏会挤成两条窄缝")
+
+	// ── 4.12：空态必须"一句说明 + 一个主操作" ──
+	check(strings.Contains(empty, "选择一篇笔记") && strings.Contains(empty, "新建笔记"),
+		"F14 容器空态含说明与主操作按钮（4.12）",
+		"空容器会被当成页面坏了")
+
+	// ── 4.4.1：左栏四段齐全（① 快速访问 ② 文件夹树 ③ 标签 ④ 底部固定）──
+	//
+	// 只做①不做②③，等于"骨架搭好了但导航半残"：用户点不到文件夹与标签，
+	// 而这两项是 5.15.1 / 5.15.2 已交付后端能力的唯一前端入口。
+	check(strings.Contains(side, "/api/folders/tree") && strings.Contains(side, "/api/tags"),
+		"F15 左栏②文件夹树与③标签接上真实端点（5.15.1 / 5.15.2）",
+		"未接端点：左栏只有静态占位")
+	check(strings.Contains(side, "noteCount"),
+		"F16 树与标签都显示笔记数（4.4.1 / 5.15.2）",
+		"缺 noteCount")
+	check(strings.Contains(side, "side-foot") && strings.Contains(side, "写作热图"),
+		"F17 ④底部固定段：写作热图迷你 + 设置（4.4.1）",
+		"底部段缺失")
+
+	// ── 选中文件夹 / 标签必须真的收窄列表 ──
+	lv := stripComments(readFile(filepath.Join(root, "web/src/views/NoteListView.vue")))
+	sh := stripComments(readFile(filepath.Join(root, "web/src/components/AppShell.vue")))
+	ev := stripComments(readFile(filepath.Join(root, "web/src/views/NoteEditorView.vue")))
+	check(strings.Contains(lv, "folderId") && strings.Contains(lv, "tagId") &&
+		strings.Contains(lv, "p.set('folderId'"),
+		"F18 列表按 folderId / tagId 收窄（服务端过滤，6.2）",
+		"不传参数：点了文件夹列表纹丝不动")
+	check(strings.Contains(lv, "setScope") && strings.Contains(sh, "setScope"),
+		"F19 左栏选中经 AppShell 转发到列表（4.4.1）",
+		"事件未接通")
+	check(strings.Contains(lv, "setListContext"),
+		"F20 收窄时同步 listContext（4.10：Ctrl+K 的 chip 默认值）",
+		"不同步会导致搜索范围与列表不一致")
+
+	// ── 【第二轮审查补录】4.4.1 中间栏顶部第②行：排序下拉 ──
+	//
+	// 后端 sort / order 白名单早已就绪（6.2），缺的是前端入口 —— 没有入口，
+	// "创建时间""标题"两种排法在界面上无处可点。
+	for _, k := range []string{"updated", "created", "title"} {
+		if !strings.Contains(lv, k) {
+			check(false, "F21 排序三键齐全（4.4.1：修改时间 / 创建时间 / 标题）", "缺少 "+k)
+			return
+		}
+	}
+	check(true, "F21 排序三键齐全（4.4.1：修改时间 / 创建时间 / 标题）", "")
+	check(strings.Contains(lv, "sortOrder") && strings.Contains(lv, "'asc'"),
+		"F22 升降序可切（4.4.1：每项支持升序 / 降序）",
+		"只能降序：order 参数永远发不出去")
+	check(strings.Contains(lv, "order") && strings.Contains(lv, "sortKey"),
+		"F23 排序真的作为参数发出（6.2 的 sort / order）",
+		"状态有了但没进请求：切了排序列表纹丝不动")
+
+	// ── 【第二轮审查补录】4.4.4 验收 C①：切换视图时编辑器保持挂载 ──
+	check(strings.Contains(sh, "KeepAlive"),
+		"F24 右侧容器用 KeepAlive 保持视图挂载（4.4.4 C①）",
+		"不用 KeepAlive：切一次视图草稿与光标全丢")
+	check(strings.Contains(ev, "onDeactivated") && strings.Contains(ev, "flushOnLeave"),
+		"F25 停用时同样 flush 保存（KeepAlive 下 onBeforeUnmount 不触发）",
+		"加了 KeepAlive 却漏了 deactivated 的 flush：切走时改动不进服务端")
+
+	// ── 【第四轮代码审查补录】4.6 z-index 分档：内容 0 / 吸顶 10 / 抽屉 100 / 模态 1000 / Toast 1100 ──
+	//
+	// 原实现把 Toast 写在 200、冲突弹窗写在 100、升级告警写在 300 —— 结果是
+	// **Toast 被模态与右键菜单盖住**（4.12 的全局反馈看不见），冲突弹窗与抽屉
+	// 同档（100），胜负取决于 DOM 顺序。这是"写了但写错档"的典型。
+	app := stripComments(readFile(filepath.Join(root, "web/src/App.vue")))
+	cd := stripComments(readFile(filepath.Join(root, "web/src/components/ConflictDialog.vue")))
+	pk := stripComments(readFile(filepath.Join(root, "web/src/components/PickerDialog.vue")))
+	check(strings.Contains(app, "z-index: var(--z-toast, 1100)"),
+		"F26 Toast 在 1100 档（4.6：Toast 必须是最上层）",
+		"Toast 被盖住等于 4.12 的全局反馈失效")
+	check(strings.Contains(cd, "z-index: var(--z-modal, 1000)"),
+		"F27 冲突弹窗在 1000 档（4.6：模态 1000）",
+		"弹窗被抽屉 / 浮层盖住时用户看不到 409")
+	check(strings.Contains(app, "z-index: var(--z-modal, 1000)"),
+		"F28 升级告警模态在 1000 档（4.6）",
+		"")
+	check(strings.Contains(pk, "z-index: var(--z-modal, 1000)"),
+		"F29 目标选择对话框在 1000 档（4.6）",
+		"")
+	// 顺带钉住：档位令牌本身必须存在，否则上面的 var() 会全部回落。
+	tk := stripComments(readFile(filepath.Join(root, "web/src/styles/tokens.css")))
+	check(strings.Contains(tk, "--z-sticky: 10") && strings.Contains(tk, "--z-drawer: 100") &&
+		strings.Contains(tk, "--z-modal: 1000") && strings.Contains(tk, "--z-toast: 1100"),
+		"F30 4.6 的四级 z-index 令牌齐全（吸顶 10 / 抽屉 100 / 模态 1000 / Toast 1100）",
+		"令牌缺失会让所有 var() 静默回落到默认值")
 }

@@ -1,0 +1,201 @@
+<script setup lang="ts">
+// 4.12 通用反馈组件：**确认对话框**（全局唯一，任何页面不得自造）。
+//
+// 用途：破坏性操作（彻底删除、版本回滚、立即清理附件）。规范要求：
+//   1. 必须说明后果；
+//   2. 主按钮为**危险色**；
+//   3. **默认焦点落在"取消"**；
+//   4. 模态框通用行为：打开时锁滚动、`Esc` 关闭、点击遮罩关闭、
+//      焦点进入模态框并在关闭后归还（4.12 / 4.13）。
+//
+// 为什么**不用 `window.confirm`**：
+//   1. 按钮文案不可控（原生只有"确定 / 取消"，无法写"彻底删除"这种明确后果的
+//      文案，用户点下去才知道自己在做什么）；
+//   2. 默认焦点不可控 —— 4.12 明写"默认焦点落在取消"，原生对话框做不到；
+//   3. 样式不可控 —— "主按钮为危险色"无法表达；
+//   4. 它是**阻塞式**的，会冻结整个主线程（含正在跑的防抖保存）。
+//
+// 【第十轮】此前项目没有这个组件。4.12 把它列为全局唯一的反馈组件之一，
+// 而"彻底删除必须二次确认"又明写在 4.12 与 4.3.2 两处 —— 组件缺位时，
+// 这两条要求没有任何载体可以实现。
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+
+const props = defineProps<{
+  /** 为 null 时不渲染（与 ConflictDialog 同形态：由调用方持有载荷）。 */
+  payload: {
+    title: string
+    /** 后果说明。4.12：必须说明后果。 */
+    detail: string
+    /** 主按钮文案（危险动作本身的名字，如"彻底删除"）。 */
+    confirmText: string
+  } | null
+}>()
+
+const emit = defineEmits<{
+  (e: 'confirm'): void
+  (e: 'close'): void
+}>()
+
+const dialogEl = ref<HTMLElement | null>(null)
+const cancelEl = ref<HTMLButtonElement | null>(null)
+
+// ── 4.12：打开时锁滚动 ────────────────────────────────────────────────
+let prevOverflow = ''
+let prevFocus: HTMLElement | null = null
+
+function lockScroll(): void {
+  prevOverflow = document.body.style.overflow
+  document.body.style.overflow = 'hidden'
+}
+function unlockScroll(): void {
+  document.body.style.overflow = prevOverflow
+}
+
+// ── 4.12 + 4.13：焦点进入模态框并在关闭后归还 ──────────────────────────
+//
+// **默认焦点落在"取消"** —— 4.12 明文。对破坏性操作而言这是唯一安全的默认值：
+// 用户按回车时不应该执行一个不可撤销的动作。
+function onOpen(): void {
+  prevFocus = document.activeElement as HTMLElement | null
+  lockScroll()
+  document.addEventListener('keydown', onKeydown, true)
+  // 等一帧：打开与挂载在同一拍时，按钮尚未进入 DOM。
+  window.requestAnimationFrame(() => cancelEl.value?.focus())
+}
+
+function onClose(): void {
+  document.removeEventListener('keydown', onKeydown, true)
+  unlockScroll()
+  // 归还焦点：不归还的话读屏用户会被扔回文档开头。
+  if (prevFocus && document.contains(prevFocus)) prevFocus.focus()
+  prevFocus = null
+}
+
+watch(
+  () => props.payload,
+  (p) => {
+    if (p) onOpen()
+    else onClose()
+  },
+  { immediate: true },
+)
+
+onBeforeUnmount(() => {
+  if (props.payload) onClose()
+})
+
+function onKeydown(e: KeyboardEvent): void {
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    e.stopPropagation()
+    emit('close')
+    return
+  }
+  // 焦点陷阱：Tab 只在框内循环（4.13：模态框焦点不逃逸）。
+  if (e.key === 'Tab' && dialogEl.value) {
+    const items = dialogEl.value.querySelectorAll<HTMLElement>(
+      'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
+    )
+    if (items.length === 0) return
+    const first = items[0]
+    const last = items[items.length - 1]
+    if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault()
+      first.focus()
+    } else if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault()
+      last.focus()
+    }
+  }
+}
+
+const open = computed(() => props.payload !== null)
+</script>
+
+<template>
+  <div v-if="open" class="cd-mask" @click="emit('close')">
+    <div
+      ref="dialogEl"
+      class="cd-box"
+      role="alertdialog"
+      aria-modal="true"
+      :aria-label="payload?.title ?? '确认'"
+      @click.stop
+    >
+      <h2 class="cd-title">{{ payload?.title }}</h2>
+      <!-- 4.12：必须说明后果。 -->
+      <p class="cd-detail">{{ payload?.detail }}</p>
+      <div class="cd-actions">
+        <button ref="cancelEl" type="button" class="cd-btn" @click="emit('close')">取消</button>
+        <!-- 4.12：主按钮为危险色。 -->
+        <button type="button" class="cd-btn is-danger" @click="emit('confirm')">
+          {{ payload?.confirmText }}
+        </button>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+/* z-index 走 4.6 的模态档令牌（1000），不写死 —— 第 4 轮的教训：
+   写死的值会与 Toast（1100）、右键菜单（400）打架。 */
+.cd-mask {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal, 1000);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.45);
+  padding: 16px;
+}
+
+.cd-box {
+  width: min(420px, 100%);
+  background: var(--c-bg);
+  border: 1px solid var(--c-border);
+  border-radius: 10px;
+  padding: 20px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+}
+
+.cd-title {
+  margin: 0 0 8px;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--c-text);
+}
+
+.cd-detail {
+  margin: 0 0 20px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--c-muted);
+  white-space: pre-line;
+}
+
+.cd-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.cd-btn {
+  min-height: 36px;
+  padding: 0 16px;
+  border: 1px solid var(--c-border);
+  border-radius: 6px;
+  background: var(--c-surface);
+  color: var(--c-text);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.cd-btn.is-danger {
+  background: var(--c-danger);
+  border-color: var(--c-danger);
+  color: #fff;
+}
+
+/* 4.13：按钮等非文本控件走全局 :focus-visible 的强调色环（由 tokens.css 统一）。 */
+</style>

@@ -33,6 +33,31 @@ const status = ref<SyncStatus>({ state: 'synced', reason: null, pending: 0, atte
 const conflict = ref<ConflictPayload | null>(null)
 const toasts = ref<ToastItem[]>([])
 const escalateMsg = ref('')
+
+// ── 4.12 + 4.13：升级告警模态的焦点进入与归还 ──────────────────────────
+//
+// 【第四轮代码审查补录】5.17.7 的这条告警是**模态**（4.12 规范），此前只有
+// `Esc` 与点遮罩关闭，没有焦点管理：打开后键盘用户 Tab 不到"我知道了"，
+// 关闭后焦点丢失。4.13 明写"模态框焦点不逃逸（`Esc` 关闭并归还焦点）"。
+//
+// 焦点默认落在"我知道了"（.esc-btn 第一项）而不是"复制正文"：这条告警的
+// 目的是"告知"，不是催促备份 —— 直接把焦点放在备份按钮上会诱导用户每次
+// 都做一次无谓的导出。备份两个按钮留在可见位置，需要时再 Tab 过去。
+const escBox = ref<HTMLElement | null>(null)
+let escPrevFocus: HTMLElement | null = null
+
+watch(escalateMsg, (v) => {
+  if (v) {
+    escPrevFocus = document.activeElement as HTMLElement | null
+    requestAnimationFrame(() => {
+      const first = escBox.value?.querySelector<HTMLElement>('.esc-btn')
+      ;(first ?? escBox.value)?.focus()
+    })
+  } else if (escPrevFocus) {
+    escPrevFocus.focus?.()
+    escPrevFocus = null
+  }
+})
 /**
  * 4.10：`Ctrl+K` 搜索面板。
  *
@@ -159,7 +184,7 @@ function onEscalateDownload(): void {
       aria-modal="true"
       @click.self="escalateMsg = ''"
     >
-      <div class="esc-dialog">
+      <div ref="escBox" class="esc-dialog" tabindex="-1">
         <p class="esc-text">
           {{ escalateMsg }}建议立即【复制正文】或【下载 .md】作为备份。
         </p>
@@ -231,7 +256,8 @@ function onEscalateDownload(): void {
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 300;
+  /* 4.6 z-index 分档：模态 1000。原写 300，会被任何抽屉 / 浮层盖住。 */
+  z-index: var(--z-modal, 1000);
 }
 .esc-dialog {
   background: var(--c-surface);
@@ -267,7 +293,8 @@ function onEscalateDownload(): void {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  z-index: 200;
+  /* 4.6 z-index 分档：Toast 1100（最上层）。原写 200，会被模态与右键菜单盖住。 */
+  z-index: var(--z-toast, 1100);
 }
 .toast {
   display: flex;

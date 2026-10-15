@@ -93,6 +93,25 @@
   border-radius: var(--radius-sm);
 }
 
+/*
+ * 5.14 图片尺寸控制：三档由 `metadata.imageSizes[attachmentUid]` 驱动，
+ * 渲染管线（markdown/phase2.ts）只负责追加 class，**具体尺寸一律由 CSS 决定**
+ * —— 与 5.14 的"不引入图像处理库、不写像素值进 metadata"同一口径。
+ *
+ * 【第 15 章审查补录 · M3.5 第 4 批】class 此前无人消费：管线会追加
+ * `img-small` / `img-medium` / `img-full`，但样式表里没有对应规则，
+ * 于是"右键改尺寸"在界面上毫无变化。此处补齐三条规则。
+ */
+.markdown-body img.img-small {
+  max-width: 320px;
+}
+.markdown-body img.img-medium {
+  max-width: 640px;
+}
+.markdown-body img.img-full {
+  max-width: 100%;
+}
+
 .markdown-body table {
   margin: var(--sp-3) 0;
   border-collapse: collapse;
@@ -284,4 +303,151 @@
   padding: var(--sp-3);
   border-radius: var(--radius-sm);
   overflow-x: auto;
+}
+
+/* ── 5.3.1 预览区图片放大（lightbox）────────────────────────────────
+ *
+ * `markdown/lightbox.ts` 创建的是 `.lightbox` / `.lightbox-close` 两个裸元素
+ * （不引入 lightbox 库，约 50 行自研），**本文件是它的样式**。
+ *
+ * 【第十一轮】此前这段 CSS **完全不存在** —— JS 创建元素、加 `lightbox-open`
+ * 类，但全项目没有任何 `.lightbox` 规则。后果是遮罩就是一个追加到 `body` 末尾
+ * 的无样式 div：不固定定位、无背景、无层级、不居中，"点击图片放大"在视觉上
+ * 根本不成立（图片以原始尺寸出现在页面最下方，且页面背景仍可滚动）。
+ * 这属于"JS 已落地、样式没落地"，代码搜索只查 JS 会误判为已实现。
+ */
+
+.lightbox {
+  position: fixed;
+  inset: 0;
+  /* 4.6 的模态档令牌：不写死（写死会与 Toast 1100 / 抽屉 100 打架）。 */
+  z-index: var(--z-modal);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.85);
+  cursor: zoom-out;
+}
+
+.lightbox img {
+  max-width: 100%;
+  max-height: 100%;
+  /* object-fit: contain —— 大图缩放到可视区内，小图不被拉伸（5.14 的 small 档
+     图片点开后不应变成模糊的大图）。 */
+  object-fit: contain;
+  /* 图片本身不触发关闭（只有遮罩与关闭按钮会），光标保持默认。 */
+  cursor: default;
+}
+
+.lightbox-close {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  width: 40px;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.45);
+  color: #fff;
+  font-size: 24px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.lightbox-close:hover {
+  background: rgba(0, 0, 0, 0.7);
+}
+
+/* 4.12：模态框打开时**锁滚动**。由 `lightbox.ts` 加在 `<html>` 上。
+   此前只有加类的动作、没有这条规则 —— 加了等于没加。 */
+.lightbox-open,
+.lightbox-open body {
+  overflow: hidden;
+}
+
+/* 4.6：prefers-reduced-motion 下关闭位移与缩放动画（本元素无动画，
+   这里只是确保不要被别处继承来的过渡影响显隐）。 */
+@media (prefers-reduced-motion: reduce) {
+  .lightbox,
+  .lightbox img {
+    animation: none;
+    transition: none;
+  }
+}
+
+/* ── 5.10.1 PDF 附件预览（同源 iframe + 保底按钮）─────────────────────
+ *
+ * 【第十一轮】同 lightbox：JS（`markdown/attachment.ts`）创建了
+ * `.pdf-viewer` / `-frame` / `-bar` / `-btn` 四个元素，但**全项目没有任何对应
+ * 规则**。iframe 没有显式尺寸时会落到浏览器默认的约 300×150 —— PDF 查看器
+ * 缩成邮票大小，"预览"事实上不成立；保底按钮也没有任何样式。
+ */
+
+.pdf-viewer {
+  margin: 16px 0;
+  border: 1px solid var(--c-border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--c-surface);
+}
+
+.pdf-viewer-frame {
+  display: block;
+  width: 100%;
+  /* 固定高度而不是百分比：父容器高度由内容撑开，百分比会解析成 auto，
+     在多数浏览器下退化为 150px。给一个可读的视口高度（约一屏半）。 */
+  height: 70vh;
+  min-height: 420px;
+  border: 0;
+}
+
+/* 保底按钮常驻在 iframe **上方**（5.10.1：不做特性探测）。 */
+.pdf-viewer-bar {
+  display: flex;
+  justify-content: flex-end;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--c-border);
+  background: var(--c-bg);
+}
+
+.pdf-viewer-btn {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--c-border);
+  border-radius: 6px;
+  color: var(--c-text);
+  font-size: var(--fs-14);
+  text-decoration: none;
+}
+
+.pdf-viewer-btn:hover {
+  border-color: var(--c-accent);
+  color: var(--c-accent);
+}
+
+/* ── 5.3.1 渲染失败降级提示 ─────────────────────────────────────────
+ * 5.3.1 的硬要求：Mermaid / KaTeX / Shiki 任一失败**不得整页白屏**，
+ * 降级为原始源码块 + 一行提示。此前提示元素与错误标记都没有样式，
+ * "一行提示"在视觉上与正文无异、红色标记也不存在。
+ */
+
+.mermaid-fallback-tip {
+  margin: 8px 0;
+  padding: 6px 10px;
+  border-left: 3px solid var(--c-warning);
+  background: var(--c-surface);
+  color: var(--c-muted);
+  font-size: var(--fs-12);
+}
+
+/* 5.3.5：公式语法错误显示原始表达式 + **红色标记**。 */
+.katex-error {
+  color: var(--c-danger);
+  font-family: var(--font-mono, monospace);
 }

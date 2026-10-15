@@ -4,6 +4,8 @@ import { router } from './router'
 import './styles/tokens.css'
 // 5.3 渲染产物的排版（代码块 / 行号 / 复制按钮）。缺它时 Shiki 的 .line 会首尾相接。
 import './styles/markdown.css'
+// 5.11：导出 PDF 依赖的打印样式（window.print + @media print）。
+import './styles/print.css'
 
 // M3.1：真实入口（M0 的占位入口到此结束）。
 //

@@ -47,7 +47,40 @@ defineEmits<{
   (e: 'toggle-select', uid: string): void
   (e: 'restore', uid: string): void
   (e: 'purge', uid: string): void
+  /**
+   * 【第 15 章审查补录 · 4.4.3.1】桌面端右键菜单的挂载点。
+   *
+   * 卡片本身**不含任何菜单逻辑**（不知道有哪些操作、也不知道怎么执行）：
+   * 只把事件上抛给列表页。理由是 4.4.3.1 的菜单表还要被文件夹树、标签、
+   * 预览区图片复用，菜单内容必须由各自的宿主给，卡片只提供"被右键了"这一事实。
+   */
+  (e: 'contextmenu', ev: MouseEvent): void
+  /**
+   * 【第 15 章第二轮审查补录 · 4.4.3.1】桌面端多选的两种键鼠组合。
+   *
+   * `toggle` = Ctrl/Cmd + 点击（逐个增减）；`range` = Shift + 点击（区间选择）。
+   * 之所以分成两个事件而不是一个带 mode 参数的：区间选择需要列表页持有
+   * **上次点击的锚点**与**当前渲染顺序**，这两样都在列表页，卡片给不出来。
+   */
+  (e: 'multi-select', uid: string, mode: 'toggle' | 'range'): void
 }>()
+
+/**
+ * 4.4.3.1：桌面端多选。
+ *
+ * 只在**带修饰键**时才拦截 —— 裸点击必须照常跳进笔记（那条路径是列表的主用途，
+ * 不能为了多选牺牲它）。
+ *
+ * `preventDefault` 兼两件事：① 阻止 `router-link` 把页面跳走；② 阻止浏览器
+ * 把 Ctrl+点击 解释为"在新标签页打开"。
+ */
+function onCardClick(e: MouseEvent): void {
+  const mod = e.ctrlKey || e.metaKey
+  if (!mod && !e.shiftKey) return
+  e.preventDefault()
+  e.stopPropagation()
+  emit('multi-select', props.note.uid, mod ? 'toggle' : 'range')
+}
 
 /** 4.3.2：标签最多显示 3 个，超出显示 +N。 */
 const MAX_TAGS = 3
@@ -89,10 +122,27 @@ const title = computed(() => props.note.title || '未命名')
 </script>
 
 <template>
-  <article class="card" :class="[`card-${mode}`]" :data-uid="note.uid" :data-mode="mode">
+  <!--
+    4.4.3.1 桌面端多选：`Ctrl/Cmd + 点击` 逐个选择、`Shift + 点击` 区间选择。
+
+    【第 15 章第二轮审查补录 · M3.5 第 4 批】此前多选只能先点"选择"按钮进入
+    多选模式（4.3.2 的移动端路径），桌面端那两种键鼠组合**完全没有实现** ——
+    桌面用户在列表上按 Ctrl 点卡片，得到的是"打开笔记"。
+
+    关键取舍：**只在带修饰键时拦截 click**，裸点击照常走 `router-link` 跳转。
+    不能为了多选把整张卡片变成按钮 —— 那会牺牲"点标题进笔记"这条主路径。
+  -->
+  <article
+    class="card"
+    :class="[`card-${mode}`]"
+    :data-uid="note.uid"
+    :data-mode="mode"
+    @click="onCardClick"
+    @contextmenu="$emit('contextmenu', $event)"
+  >
     <img v-if="showCover" class="card-cover" :src="coverUrl" alt="" loading="lazy" />
 
-    <div class="card-main">
+    <div class="card-main" @click="onCardClick">
       <label v-if="selectable" class="card-check">
         <input
           type="checkbox"

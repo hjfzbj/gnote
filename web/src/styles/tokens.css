@@ -74,7 +74,16 @@
   --c-danger: #cf222e;
   --c-border: #d0d7de;
   --c-surface: #ffffff;
+  /* 次级表面：介于 --c-surface 与 --c-bg 之间，用于"浮起一层"的容器。 */
+  --c-surface-2: #f0f3f6;
   --c-bg: #f6f8fa;
+  /*
+   * 悬停底色：**不能复用 --c-border**。
+   * border 色是为 1px 描边调的，用作菜单项 / 列表项的整块悬停底色会明显偏重
+   * （浅色主题下是实打实的一条中灰），观感接近"被选中"而不是"鼠标在这里"。
+   * 悬停应是贴近背景的一层浅色，只比底色略深一点。
+   */
+  --c-hover: #eaeef2;
   /*
    * 骨架屏填充色：**不能复用 --c-border**。
    * border 色是为 1px 描边调的，用作大面积填充块时会明显偏重，脉动时整片
@@ -96,7 +105,9 @@
   --c-danger: #f85149;
   --c-border: #30363d;
   --c-surface: #161b22;
+  --c-surface-2: #1c2128;
   --c-bg: #0d1117;
+  --c-hover: #262c36;
   --c-skeleton: #21262d;
   --c-skeleton-hi: #30363d;
 }
@@ -114,7 +125,9 @@
     --c-danger: #f85149;
     --c-border: #30363d;
     --c-surface: #161b22;
+    --c-surface-2: #1c2128;
     --c-bg: #0d1117;
+    --c-hover: #262c36;
     --c-skeleton: #21262d;
     --c-skeleton-hi: #30363d;
   }

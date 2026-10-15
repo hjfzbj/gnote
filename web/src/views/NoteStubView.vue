@@ -25,7 +25,7 @@ import { api } from '../api/client'
 import { render, renderWithMath } from '../markdown/pipeline'
 import { enhance } from '../markdown/phase2'
 import { attachCodeCopy } from '../markdown/fence'
-import { attachLightbox } from '../markdown/lightbox'
+import { attachLightbox, closeLightbox } from '../markdown/lightbox'
 
 /**
  * 5.14：图片尺寸档位。`metadata.imageSizes` 的键是附件 uid。
@@ -140,6 +140,7 @@ onBeforeUnmount(() => {
   controller?.abort()
   detachCopy?.()
   detachLightbox?.()
+  closeLightbox()
 })
 
 void load()

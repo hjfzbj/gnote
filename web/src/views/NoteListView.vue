@@ -7,12 +7,17 @@
 // 三处容易写错、且写错了不会报错的地方，已在下方各常量处注明理由。
 
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { api, ApiRequestError } from '../api/client'
 import { ListFilter, ListViewMode, type ApiResponse, type NoteListItem } from '@shared/types'
 import NoteCard from '../components/NoteCard.vue'
+import ConfirmDialog from '../components/ConfirmDialog.vue'
 import WelcomeGuide from '../components/WelcomeGuide.vue'
 import FilterChip from '../components/FilterChip.vue'
-import { clearListContext } from '../state/listContext'
+import ContextMenu from '../components/ContextMenu.vue'
+import PickerDialog from '../components/PickerDialog.vue'
+import { pushToast } from '../ui/toast'
+import { clearListContext, setListContext } from '../state/listContext'
 
 /** 4.10 / 9.5：无限滚动到 2000 条停止加载并提示使用搜索。 */
 const MAX_ITEMS = 2000
@@ -58,6 +63,17 @@ const loadedOnce = ref(false)
 const atCap = ref(false)
 
 const filter = ref<ListFilter>(ListFilter.ALL)
+/**
+ * 【第 15 章审查补录 · M3.1 第 1 批】4.4.1 左栏的文件夹树 / 标签落地后，列表
+ * 必须能按它们收窄 —— 否则"点了文件夹没反应"。
+ *
+ * 二者**互斥**（folderId / tagId 不能同时下传，6.4 同一口径），故用一个
+ * `scope` 承载，切换时整体替换。
+ */
+const scope = ref<{ folderId: number | null; tagId: number | null }>({
+  folderId: null,
+  tagId: null,
+})
 /** 用户偏好值，跨设备同步（4.3.2）。窄列降级不改这个值。 */
 const viewMode = ref<ListViewMode>(ListViewMode.CARD)
 /** 渲染层按容器宽度的自动降级结果，与 viewMode 无关。 */
@@ -162,6 +178,28 @@ async function loadBatchTargets(): Promise<void> {
   }
 }
 
+// ── 4.12：确认对话框（全局唯一组件）───────────────────────────────────
+const confirmPayload = ref<{ title: string; detail: string; confirmText: string } | null>(null)
+const confirmAction = ref<(() => Promise<void>) | null>(null)
+/** 确认后重跑 batch 时不再二次确认（否则会无限弹）。 */
+const skipConfirm = ref(false)
+
+async function onConfirmed(): Promise<void> {
+  const fn = confirmAction.value
+  confirmPayload.value = null
+  confirmAction.value = null
+  if (!fn) return
+  skipConfirm.value = true
+  await fn()
+  skipConfirm.value = false
+}
+
+function onConfirmClosed(): void {
+  confirmPayload.value = null
+  confirmAction.value = null
+  skipConfirm.value = false
+}
+
 async function batch(action: string, extra?: Record<string, unknown>): Promise<void> {
   const uids = Array.from(selected.value)
   if (uids.length === 0) {
@@ -171,9 +209,19 @@ async function batch(action: string, extra?: Record<string, unknown>): Promise<v
     return
   }
   // 批量删除影响面大且可撤销（进回收站），但仍需一次确认 —— 4.12 的确认规范。
-  if (action === 'trash' && !window.confirm(`将 ${uids.length} 篇笔记移入回收站，确定继续？`)) {
+  //
+  // 【第十轮】改用 4.12 的**全局**确认对话框：C 项明写"页面不得各写一套"，
+  // 而原生 confirm 的按钮文案、默认焦点、危险色均不可控，且阻塞主线程。
+  if (action === 'trash' && !skipConfirm.value) {
+    confirmPayload.value = {
+      title: '移入回收站',
+      detail: `将 ${uids.length} 篇笔记移入回收站。\n可在回收站中恢复。`,
+      confirmText: '移入回收站',
+    }
+    confirmAction.value = () => batch('trash', extra)
     return
   }
+  skipConfirm.value = false
   acting.value = true
   errorText.value = ''
   try {
@@ -213,6 +261,12 @@ function query(): string {
   const p = new URLSearchParams({ limit: String(PAGE_SIZE) })
   // "全部"不传 filter（后端恒带 is_archived=0 AND deleted_at IS NULL）。
   if (filter.value !== ListFilter.ALL) p.set('filter', filter.value)
+  // 4.4.1：中间栏顶部第②行的排序（服务端白名单，见 6.2）。
+  if (sortKey.value !== 'updated') p.set('sort', sortKey.value)
+  if (sortOrder.value !== 'desc') p.set('order', sortOrder.value)
+  // 4.4.1：左栏文件夹树 / 标签的收窄（服务端过滤，见 6.2）。
+  if (scope.value.folderId !== null) p.set('folderId', String(scope.value.folderId))
+  if (scope.value.tagId !== null) p.set('tagId', String(scope.value.tagId))
   if (cursor.value) p.set('cursor', cursor.value)
   return `/api/notes?${p.toString()}`
 }
@@ -255,6 +309,7 @@ function reload(): void {
 }
 
 watch(filter, reload)
+watch(scope, reload, { deep: true })
 
 function setFilter(f: ListFilter): void {
   if (filter.value === f) return
@@ -272,6 +327,55 @@ function toggleSelect(uid: string): void {
   // 达上限时静默忽略会让用户以为点击失效，故给出提示。
   else errorText.value = `最多选择 ${MAX_SELECT} 篇`
   selected.value = s
+}
+
+// ── 4.4.3.1 桌面端多选：Ctrl/Cmd + 点击 / Shift + 点击 ───────────────────
+//
+// 【第 15 章第二轮审查补录 · M3.5 第 4 批】此前多选只有 4.3.2 的"先点选择按钮"
+// 一条路径（移动端形态），桌面端那两种键鼠组合没有实现。
+//
+// 区间选择需要两个列表页才有的东西：**上次点击的锚点**与**当前渲染顺序**，
+// 故放在这里而不是卡片里。
+
+/** 区间选择的锚点：上一次 Ctrl/Cmd 点击（或上一次 Shift 点击）的 uid。 */
+const anchorUid = ref<string | null>(null)
+
+/** Shift + 点击：取锚点到当前项之间的**全部**项（含两端）。 */
+function rangeTo(uid: string): string[] {
+  const uids = items.value.map((n) => n.uid)
+  const from = anchorUid.value ? uids.indexOf(anchorUid.value) : -1
+  const to = uids.indexOf(uid)
+  if (from < 0 || to < 0) return [uid]
+  const lo = from <= to ? from : to
+  const hi = from <= to ? to : from
+  return uids.slice(lo, hi + 1)
+}
+
+function onMultiSelect(uid: string, mode: 'toggle' | 'range'): void {
+  // 桌面端键鼠多选**隐含进入多选模式**：否则选完了却看不到批量操作条，
+  // 用户不知道下一步能干什么（4.12：任何操作都要有可见的下一步）。
+  if (!selectMode.value) selectMode.value = true
+
+  const s = new Set(selected.value)
+  if (mode === 'toggle') {
+    if (s.has(uid)) s.delete(uid)
+    else if (s.size < MAX_SELECT) s.add(uid)
+    else {
+      errorText.value = `最多选择 ${MAX_SELECT} 篇`
+      return
+    }
+  } else {
+    const picked = rangeTo(uid)
+    // 区间一次性加入时同样受 200 上限约束；截断要提示，不能静默。
+    const room = MAX_SELECT - s.size
+    if (picked.length > room) {
+      errorText.value = `最多选择 ${MAX_SELECT} 篇，本次区间已截断`
+      picked.length = Math.max(0, room)
+    }
+    for (const u of picked) s.add(u)
+  }
+  selected.value = s
+  anchorUid.value = uid
 }
 
 function selectAll(): void {
@@ -304,27 +408,64 @@ const emptyText = computed(() => {
   if (!loadedOnce.value) return ''
   if (errorText.value) return ''
   if (items.value.length > 0) return ''
+  // 5.13：空文件夹 / 空标签是**第三种**空态，既不是"首次使用"也不是
+  // "筛选无结果" —— 用户库里明明有笔记，只是这个文件夹 / 标签下没有。
+  // 此前三者共用一句"还没有笔记"，于是在空文件夹里也会弹欢迎引导
+  // （引导文案是"创建第一篇笔记"），与事实矛盾。
+  if (scope.value.folderId !== null) return '这个文件夹还没有笔记'
+  if (scope.value.tagId !== null) return '这个标签下还没有笔记'
   // 4.10：筛选无结果 ≠ 首次使用，两者文案不同。
   return filter.value === ListFilter.ALL
     ? '还没有笔记'
     : '无匹配笔记，试试清空筛选'
 })
 
+/** 当前是否处于文件夹 / 标签收窄态（4.10 的"中间栏按文件夹筛选"）。 */
+const isScoped = computed(
+  () => scope.value.folderId !== null || scope.value.tagId !== null,
+)
+
 /**
  * 5.13 / 15.4「第 3 批补充」：首次使用（全部筛选下确认为零篇）显示欢迎引导，
- * 而不是一行占位文案。筛选无结果不是"首次使用"，不显示引导。
+ * 而不是一行占位文案。
+ *
+ * 【第六轮代码审查补录】**收窄态下不得显示欢迎引导**：用户库里有笔记，
+ * 只是这个文件夹 / 标签是空的，此时弹"创建第一篇笔记"是错的。
  */
 const showWelcome = computed(
-  () => emptyText.value !== '' && filter.value === ListFilter.ALL,
+  () => emptyText.value !== '' && filter.value === ListFilter.ALL && !isScoped.value,
 )
+
+// ── 5.13：空文件夹 / 空标签的"创建笔记"按钮 ─────────────────────────────
+//
+// 【第六轮代码审查补录】5.13 明写"空文件夹 / 空标签显示'创建笔记'按钮"。
+// 此前空态只有一个"清空筛选"按钮，而收窄态下 filter 本就是 ALL —— 按钮
+// 点了等于什么都没做，用户既建不了笔记也退不回收窄前。
+//
+// 在文件夹收窄态下新建的笔记**直接归入该文件夹**（POST /api/notes 带
+// `folderId`）：用户此刻的意图就是"在这个文件夹里写一篇"，建完再手动移动一次
+// 是多余的。
+async function createNoteInScope(): Promise<void> {
+  try {
+    const body: Record<string, unknown> = { title: '', content: '' }
+    if (scope.value.folderId !== null) body.folderId = scope.value.folderId
+    const r = await api.post<{ uid: string }>('/api/notes', body)
+    if (r?.uid) {
+      pushToast('已创建笔记', 'info')
+      void router.push({ path: `/note/${r.uid}` })
+      return
+    }
+    reload()
+  } catch (e) {
+    pushToast(e instanceof ApiRequestError ? e.message || '新建失败' : '新建失败', 'error')
+  }
+}
 
 onMounted(async () => {
   // 4.10：搜索面板的收窄 chip 默认值取自"当前列表所处的文件夹 / 标签"。
-  // 列表当前只有 全部/收藏/置顶/归档 四个 chip（文件夹 / 标签筛选入口在
-  // 侧边栏，4.4.4，尚未落地），所以**每次进入列表都显式清空上下文**：
-  // 不写的话模块级 ref 会带着上一次会话的值漂到这里，搜索面板的两枚 chip
-  // 会带着一个列表根本不存在的筛选条件亮起来。侧边栏落地后，此处由
-  // setListContext 接管（同一对函数，见 state/listContext.ts）。
+  // 【第 15 章审查补录】左栏文件夹树 / 标签已随 4.4.1 落地，上下文改由
+  // `setScope` → `setListContext` 写入；此处仍先清一次，避免模块级 ref 带着
+  // 上一次会话的值漂进来（见 state/listContext.ts）。
   clearListContext()
 
   // 4.3.2：视图模式取自 preferences，默认 card。
@@ -366,11 +507,241 @@ onBeforeUnmount(() => {
   resizeObserver?.disconnect()
   sentinelObserver?.disconnect()
 })
+
+// ── 4.4.3.1 桌面端右键菜单（笔记列表项） ────────────────────────────────
+//
+// 【第 15 章审查补录 · M3.5 第 4 批】4.4.3.1「桌面端右键菜单（必须有）」此前
+// 未被 15.4 任何子阶段认领 —— 4.4.3.2 信息面板归了 M3.5，与它同属 4.4.3 的
+// 右键菜单却整节落空，桌面端因此**没有任何入口**能触达复制副本 / 合并 / 移动
+// / 版本历史这些"只存在于菜单里"的操作。现随本批补上。
+//
+// 菜单项与 4.4.3.1 表格逐条对齐（顺序一致）：
+// 打开 / 复制副本 / 合并至… / 移动到… / 置顶 / 收藏 / 归档 / 移入回收站 / 版本历史。
+//
+// 其中"合并至…"与"移动到…"需要**先选目标**，不能由菜单一步完成，故走模态选择
+// （PickerDialog）：右键菜单里的子菜单有"移动鼠标跨过兄弟项即关闭"的老问题。
+
+const router = useRouter()
+
+interface MenuItem {
+  key: string
+  text: string
+  hint?: string
+  danger?: boolean
+}
+interface PickOption {
+  key: string
+  text: string
+}
+
+const menuOpen = ref(false)
+const menuX = ref(0)
+const menuY = ref(0)
+const menuUid = ref('')
+
+const pickerOpen = ref(false)
+const pickerTitle = ref('')
+const pickerOptions = ref<PickOption[]>([])
+/** 模态确认后走哪条分支：move 改 folder_id，merge 走合并端点。 */
+const pickerKind = ref<'move' | 'merge'>('move')
+
+/** 置顶 / 收藏 / 归档三项按**当前态**给出反向文案，避免出现两个"取消置顶"。 */
+const menuItems = computed<MenuItem[]>(() => {
+  const n = items.value.find((x) => x.uid === menuUid.value)
+  return [
+    { key: 'open', text: '打开' },
+    { key: 'duplicate', text: '复制副本' },
+    { key: 'merge', text: '合并至…' },
+    { key: 'move', text: '移动到…' },
+    { key: 'pin', text: n?.isPinned ? '取消置顶' : '置顶' },
+    { key: 'favorite', text: n?.isFavorite ? '取消收藏' : '收藏' },
+    { key: 'archive', text: n?.isArchived ? '取消归档' : '归档' },
+    { key: 'trash', text: '移入回收站', danger: true },
+    { key: 'versions', text: '版本历史', hint: '版本历史页随第 5 批（M3.8）落地' },
+  ]
+})
+
+function onCardContextMenu(ev: MouseEvent, n: NoteListItem): void {
+  ev.preventDefault()
+  menuUid.value = n.uid
+  menuX.value = ev.clientX
+  menuY.value = ev.clientY
+  menuOpen.value = true
+}
+
+function errText(e: unknown, fallback: string): string {
+  return e instanceof ApiRequestError ? e.message || fallback : fallback
+}
+
+function openPicker(kind: 'move' | 'merge', title: string, options: PickOption[]): void {
+  pickerKind.value = kind
+  pickerTitle.value = title
+  pickerOptions.value = options
+  pickerOpen.value = true
+}
+
+async function onMenuSelect(key: string): Promise<void> {
+  menuOpen.value = false
+  const uid = menuUid.value
+  if (!uid) return
+  const current = items.value.find((x) => x.uid === uid)
+  try {
+    switch (key) {
+      case 'open':
+        void router.push({ path: `/note/${uid}` })
+        return
+      case 'duplicate': {
+        const r = await api.post<{ uid: string }>(`/api/notes/${uid}/duplicate`)
+        notify('已创建副本')
+        // 打开副本而不是停在列表：复制的下一步几乎总是改名 / 改内容。
+        if (r?.uid) void router.push({ path: `/note/${r.uid}` })
+        else reload()
+        return
+      }
+      case 'merge':
+        openPicker(
+          'merge',
+          '合并至…（源笔记并入目标，源进入回收站）',
+          items.value
+            .filter((n) => n.uid !== uid)
+            .map((n) => ({ key: n.uid, text: n.title || '（无标题）' })),
+        )
+        return
+      case 'move':
+        openPicker(
+          'move',
+          '移动到…',
+          folders.value.map((f) => ({ key: String(f.id), text: f.name })),
+        )
+        return
+      case 'pin':
+        // 5.2：置顶 / 收藏不带 version（不存在"基于旧版本修改"语义），
+        // body 为空即取反。
+        await api.put(`/api/notes/${uid}/pin`, {})
+        notify(current?.isPinned ? '已取消置顶' : '已置顶')
+        reload()
+        return
+      case 'favorite':
+        await api.put(`/api/notes/${uid}/favorite`, {})
+        notify(current?.isFavorite ? '已取消收藏' : '已收藏')
+        reload()
+        return
+      case 'archive':
+        await api.post('/api/notes/batch', {
+          uids: [uid],
+          action: current?.isArchived ? 'unarchive' : 'archive',
+        })
+        notify(current?.isArchived ? '已取消归档' : '已归档')
+        reload()
+        return
+      case 'trash':
+        await api.post('/api/notes/batch', { uids: [uid], action: 'trash' })
+        notify('已移入回收站')
+        reload()
+        return
+      case 'versions':
+        pushToast('版本历史页随第 5 批（M3.8）落地', 'info')
+        return
+    }
+  } catch (e) {
+    notify(errText(e, '操作失败'))
+  }
+}
+
+async function onPick(key: string): Promise<void> {
+  const uid = menuUid.value
+  if (!uid) return
+  try {
+    if (pickerKind.value === 'move') {
+      await api.put(`/api/notes/${uid}/move`, { folderId: Number(key) })
+      notify('已移动')
+    } else {
+      const src = items.value.find((n) => n.uid === uid)
+      const dst = items.value.find((n) => n.uid === key)
+      if (!src || !dst) return
+      // 5.2：合并两端都带 version —— 任一侧版本落后即 409（3.1）。
+      await api.post('/api/notes/merge', {
+        sourceUid: src.uid,
+        sourceVersion: src.version,
+        targetUid: dst.uid,
+        targetVersion: dst.version,
+      })
+      notify('已合并')
+    }
+    reload()
+  } catch (e) {
+    notify(errText(e, '操作失败'))
+  }
+}
+
+/**
+ * 4.4.1：左栏选中文件夹 / 标签 → 收窄列表。
+ *
+ * 同时写 `listContext`（4.10）—— 搜索面板的收窄 chip 默认值取自"当前列表所处的
+ * 文件夹 / 标签上下文"。不写的话用户在"工作"文件夹里按 `Ctrl+K`，chip 默认不
+ * 收窄，搜索范围就与列表不一致。
+ *
+ * 传 null 表示回到"全部"（清收窄）。
+ */
+function setScope(next: { folderId?: number | null; tagId?: number | null }): void {
+  scope.value = { folderId: next.folderId ?? null, tagId: next.tagId ?? null }
+  setListContext({
+    folderId: scope.value.folderId,
+    tagId: scope.value.tagId,
+    folderName: '',
+    tagName: '',
+  })
+}
+
+// ── 4.4.1 中间栏顶部第②行：排序下拉 ────────────────────────────────────
+//
+// 【第 15 章第二轮审查补录 · M3.1 第 1 批】4.4.1 的中间栏规定顶部**两行**：
+// ① 筛选 chip；② 排序下拉（修改时间 / 创建时间 / 标题 + 升降序）。
+// 后端 `sort` / `order` 白名单早已就绪（6.2），前端却**完全没有排序入口** ——
+// 用户只能按默认（修改时间倒序）看列表，"创建时间""标题"两种排法无处可点。
+//
+// 取值严格对齐服务端白名单（`services.ParseSort` / `ParseOrder`）：
+// sort ∈ {updated, created, title}；order ∈ {desc, asc}（缺省 desc）。
+type SortKey = 'updated' | 'created' | 'title'
+type SortOrder = 'desc' | 'asc'
+
+const sortKey = ref<SortKey>('updated')
+const sortOrder = ref<SortOrder>('desc')
+
+const SORT_LABELS: Record<SortKey, string> = {
+  updated: '修改时间',
+  created: '创建时间',
+  title: '标题',
+}
+
+/** 排序改了必须回到第一页：游标是按当前排序键编码的，换键后旧游标无意义。 */
+function setSort(k: SortKey): void {
+  if (sortKey.value === k) return
+  sortKey.value = k
+  reload()
+}
+
+function toggleOrder(): void {
+  sortOrder.value = sortOrder.value === 'desc' ? 'asc' : 'desc'
+  reload()
+}
+
+/**
+ * 【第 15 章审查补录 · M3.1 第 1 批】4.4.1 三栏布局补入后，列表页成为左栏
+ * "快速访问"的下游：点"全部笔记 / 收藏 / 归档"要切的是**本页的筛选态**，
+ * 而不是跳路由。
+ *
+ * 只暴露这一个方法（而不是把 `filter` 提上去）：筛选态的所有权仍在列表页，
+ * 左栏拿不到可变引用就不会与 chip 互相踩 —— 与 5.16 的客户端状态归属一致。
+ */
+defineExpose({ setFilter, setScope })
 </script>
 
 <template>
+  <ConfirmDialog :payload="confirmPayload" @confirm="onConfirmed" @close="onConfirmClosed" />
   <main class="list">
     <header class="list-bar">
+      <div class="list-bar-row">
       <!--
         4.10：筛选 chip 与搜索面板顶部的收窄 chip **复用同一个组件**
         （FilterChip），样式 / 交互 / 选中态只有一份。此前是本视图 scoped 的
@@ -390,6 +761,42 @@ onBeforeUnmount(() => {
         />
       </div>
 
+      </div>
+
+      <!--
+        4.4.1 中间栏顶部第②行：排序下拉（修改时间 / 创建时间 / 标题 + 升降序）。
+
+        【第二轮审查补录】此前只有第①行（筛选 chip），第②行整行缺失。
+
+        用原生 `<select>` 而不是自绘下拉：这里只有三个选项、没有图标也没有
+        分组，自绘要额外处理浮层定位、键盘导航与 aria，收益为零（1.2 复杂度禁令）。
+        升降序单独做成按钮——它是对同一字段的正反切换，塞进 select 会变成
+        六个冗长选项（"修改时间（新→旧）"…），反而更难选。
+      -->
+      <div class="list-sort">
+        <label class="sort-label" for="list-sort-key">排序</label>
+        <select
+          id="list-sort-key"
+          class="sort-select"
+          :value="sortKey"
+          @change="setSort(($event.target as HTMLSelectElement).value as SortKey)"
+        >
+          <option v-for="k in (['updated', 'created', 'title'] as SortKey[])" :key="k" :value="k">
+            {{ SORT_LABELS[k] }}
+          </option>
+        </select>
+        <button
+          class="sort-dir"
+          type="button"
+          :aria-label="sortOrder === 'desc' ? '当前降序，点击切升序' : '当前升序，点击切降序'"
+          :title="sortOrder === 'desc' ? '降序（点击切升序）' : '升序（点击切降序）'"
+          @click="toggleOrder"
+        >
+          {{ sortOrder === 'desc' ? '↓ 降序' : '↑ 升序' }}
+        </button>
+      </div>
+
+      <div class="list-bar-row">
       <!-- 4.3.2：切换入口在中间栏右上角。 -->
       <div class="list-modes">
         <button
@@ -429,7 +836,23 @@ onBeforeUnmount(() => {
           {{ selectMode ? '退出选择' : '选择' }}
         </button>
       </div>
+      </div>
     </header>
+
+    <!--
+      4.12 加载遮罩：批量操作期间盖一层**局部**遮罩。
+
+      【第四轮代码审查补录】此前只把按钮置灰（`acting`），没有任何"正在处理"
+      的视觉信号 —— 批量移动 200 条时界面完全静止，用户会以为点击没生效而连点
+      （按钮虽已 disabled，但"没反应"的观感是一样的）。4.12 明列"加载遮罩"
+      用于"保存、批量操作、导入提交"，且要求**局部遮罩优先**。
+
+      为什么盖在列表上而不是全屏：批量操作的作用范围就是这张列表，全屏遮罩
+      会把左栏与标题一起盖住，用户连自己在哪个筛选下都看不见。
+    -->
+    <div v-if="acting" class="list-mask" role="status" aria-live="polite">
+      <span class="list-mask-text">正在处理 {{ selectedCount }} 篇…</span>
+    </div>
 
     <!--
       【审查修正 M3.2-R30】"选择"按钮原本放在 `.list-selectbar` **内部**，
@@ -551,6 +974,8 @@ onBeforeUnmount(() => {
         :selectable="selectMode"
         :selected="selected.has(n.uid)"
         @toggle-select="toggleSelect"
+        @multi-select="onMultiSelect"
+        @contextmenu="onCardContextMenu($event, n)"
       />
 
       <WelcomeGuide v-if="showWelcome" />
@@ -561,11 +986,20 @@ onBeforeUnmount(() => {
       -->
       <div v-else-if="emptyText" class="list-empty">
         <p class="list-empty-text">{{ emptyText }}</p>
+        <!--
+          5.13：空文件夹 / 空标签 → "创建笔记"；筛选无结果 → "清空筛选"。
+          两种空态的主操作**不同**，不能只给一个按钮：收窄态下 filter 本就是
+          ALL，"清空筛选"点了没反应。
+        -->
         <button
+          v-if="isScoped"
           class="list-empty-btn"
           type="button"
-          @click="setFilter(ListFilter.ALL)"
+          @click="createNoteInScope"
         >
+          创建笔记
+        </button>
+        <button v-else class="list-empty-btn" type="button" @click="setFilter(ListFilter.ALL)">
           清空筛选
         </button>
       </div>
@@ -581,6 +1015,27 @@ onBeforeUnmount(() => {
       <!-- 仅"到底了"时不提示——否则笔记不足 2000 条也会看到指向不存在结果的文案。 -->
       <p v-if="atCap" class="list-cap">已加载 {{ items.length }} 条，更多结果请使用搜索</p>
     </div>
+
+    <!--
+      4.4.3.1 右键菜单与目标选择：二者都挂在列表页根下，不进卡片。
+      菜单是 fixed 定位（不受列表滚动影响），但它的**状态**属于列表页 ——
+      卡片只上报"被右键了"，不知道有哪些操作。
+    -->
+    <ContextMenu
+      :open="menuOpen"
+      :x="menuX"
+      :y="menuY"
+      :items="menuItems"
+      @select="onMenuSelect"
+      @close="menuOpen = false"
+    />
+    <PickerDialog
+      :open="pickerOpen"
+      :title="pickerTitle"
+      :options="pickerOptions"
+      @pick="onPick"
+      @close="pickerOpen = false"
+    />
   </main>
 </template>
 
@@ -590,21 +1045,94 @@ onBeforeUnmount(() => {
   flex-direction: column;
   height: 100%;
   min-height: 0;
+  /* 4.12：局部加载遮罩用 absolute 定位，需要本容器作为包含块。 */
+  position: relative;
+}
+
+/**
+ * 4.4.1：中间栏顶部是**两行** —— ① 筛选 chip；② 排序下拉。
+ *
+ * 【第二轮审查补录】此前是单行 flex，第②行无处安放。改为两行后，
+ * 第一行维持"chip 靠左、视图切换靠右"（4.3.2：切换入口在右上角），
+ * 第二行放排序。
+ */
+/*
+ * 4.12：批量操作的局部加载遮罩。
+ *
+ * 用半透明底 + 居中文字，不做旋转指示器 —— 批量操作通常在 1 s 内完成，
+ * 转圈还没转满一圈就消失了，反而像闪了一下。
+ */
+.list-mask {
+  position: absolute;
+  inset: 0;
+  z-index: var(--z-sticky, 10);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--c-bg) 60%, transparent);
+  backdrop-filter: blur(1px);
+}
+.list-mask-text {
+  padding: 8px 16px;
+  /* 4.6 字号阶梯无 13px 档，取相邻的 14px。 */
+  font-size: var(--fs-14);
+  color: var(--c-text);
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-lg, 12px);
+  box-shadow: var(--shadow-2);
 }
 
 .list-bar {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-3);
+  flex-direction: column;
+  gap: var(--sp-2);
   padding: var(--sp-3);
   border-bottom: 1px solid var(--c-border);
 }
 
-.list-chips,
-.list-modes {
+.list-bar-row {
   display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+}
+
+.list-chips,
+.list-modes,
+.list-sort {
+  display: flex;
+  align-items: center;
   gap: var(--sp-2);
+}
+
+/* 4.4.1 第②行：排序下拉 + 升降序切换。 */
+.sort-label {
+  font-size: var(--fs-12);
+  color: var(--c-muted);
+}
+.sort-select {
+  padding: var(--sp-1) var(--sp-2);
+  font-size: var(--fs-12);
+  color: var(--c-text);
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  min-height: 28px;
+}
+.sort-dir {
+  padding: var(--sp-1) var(--sp-2);
+  font-size: var(--fs-12);
+  color: var(--c-muted);
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  min-height: 28px;
+  cursor: pointer;
+}
+.sort-dir:hover {
+  color: var(--c-text);
+  border-color: var(--c-accent);
 }
 
 /*

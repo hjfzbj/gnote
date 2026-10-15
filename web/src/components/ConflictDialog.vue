@@ -47,13 +47,63 @@ function onKeydown(e: KeyboardEvent): void {
   }
 }
 
-onMounted(() => window.addEventListener('keydown', onKeydown))
-onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
+// ── 4.12 + 4.13：焦点进入模态框并在关闭后归还 ──────────────────────────
+//
+// 【第四轮代码审查补录】此前本弹窗只有 `Esc` 关闭，**没有做焦点管理**：
+// 打开后焦点仍留在被遮住的背景上，键盘用户要 Tab 遍整个页面才能摸到按钮；
+// 关闭后焦点不归还，读屏用户被扔回文档开头。4.13 明写"模态框焦点不逃逸
+// （`Esc` 关闭并归还焦点）"。
+//
+// 焦点默认落在"保留我的修改"（3.1 的主出口）：它是唯一不丢数据的一项，
+// 与 4.12「默认焦点落在取消」**不同** —— 那条针对的是**破坏性操作**的确认框
+// （彻底删除 / 回滚），本弹窗的主出口才是安全项，照搬会诱导用户误点危险项。
+const dialogEl = ref<HTMLElement | null>(null)
+let prevFocus: HTMLElement | null = null
+
+function focusIn(): void {
+  prevFocus = document.activeElement as HTMLElement | null
+  requestAnimationFrame(() => {
+    const first = dialogEl.value?.querySelector<HTMLElement>('.btn.primary')
+    ;(first ?? dialogEl.value)?.focus()
+  })
+}
+
+function restoreFocus(): void {
+  prevFocus?.focus?.()
+  prevFocus = null
+}
+
+// 4.12：模态框打开时**锁滚动**。
+//
+// 【第十轮】此前本弹窗做了焦点管理但没有锁滚动 —— 4.12 的模态框通用要求里
+// "打开时锁滚动"是四条之一。冲突弹窗弹出时背景仍可滚动，用户滚走后弹窗与
+// 背景错位，还可能在不知情的情况下把正文滚出视野。
+let prevBodyOverflow = ''
+
+function lockScroll(): void {
+  prevBodyOverflow = document.body.style.overflow
+  document.body.style.overflow = 'hidden'
+}
+
+function unlockScroll(): void {
+  document.body.style.overflow = prevBodyOverflow
+}
+
+onMounted(() => {
+  lockScroll()
+  window.addEventListener('keydown', onKeydown)
+  focusIn()
+})
+onBeforeUnmount(() => {
+  unlockScroll()
+  window.removeEventListener('keydown', onKeydown)
+  restoreFocus()
+})
 </script>
 
 <template>
   <div v-if="payload" class="mask" role="dialog" aria-modal="true">
-    <div class="dialog">
+    <div ref="dialogEl" class="dialog" tabindex="-1">
       <h3 class="title">笔记已在其他设备被修改</h3>
       <p class="hint">服务端版本 v{{ payload.serverVersion }}，你的修改尚未保存。</p>
 
@@ -97,7 +147,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 100;
+  /* 4.6：模态 1000。原写 100，与抽屉同档，胜负取决于 DOM 顺序。 */
+  z-index: var(--z-modal, 1000);
 }
 .dialog {
   background: var(--c-surface);

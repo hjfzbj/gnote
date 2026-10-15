@@ -44,6 +44,79 @@ var (
 	failed int
 )
 
+// partL：【第七轮代码审查补录】5.6 大纲的第三项要求。
+//
+// 5.6 的大纲面板是三件事：① 从渲染结果提取 h1–h6；② 点击条目平滑滚动；
+// ③ **监听编辑器滚动，当前滚动位置对应的大纲条目高亮（100 ms 节流）**。
+// 前两件已落地，第三件完全没有 —— 编辑器没有把"现在看到第几行"告诉面板。
+func partL(root string) {
+	ev := stripComments(readFile(filepath.Join(root, "web/src/views/NoteEditorView.vue")))
+	ip := stripComments(readFile(filepath.Join(root, "web/src/components/InfoPanel.vue")))
+
+	check(strings.Contains(ev, "onEditorScroll") && strings.Contains(ev, "addEventListener('scroll'"),
+		"J29 编辑器监听滚动以驱动大纲高亮（5.6）",
+		"不监听则大纲永远不知道当前在哪一章")
+	check(strings.Contains(ev, "ACTIVE_LINE_THROTTLE_MS = 100"),
+		"J30 滚动事件 **100 ms 节流**（5.6 明文）",
+		"不节流会在每个 scroll 事件里做坐标换算")
+	check(strings.Contains(ev, ":active-line=") && strings.Contains(ev, "activeLine") && strings.Contains(ip, "activeLine"),
+		"J31 当前行号传给信息面板，面板据此高亮（5.6）",
+		"没有载体则高亮无从实现")
+	check(strings.Contains(ip, "activeOutlineIndex") && strings.Contains(ip, "is-active"),
+		"J32 大纲当前项有高亮样式（5.6）",
+		"")
+	check(strings.Contains(ip, "aria-current"),
+		"J33 大纲当前项带 aria-current（4.13 可达性）",
+		"读屏用户无法得知当前在哪一章")
+}
+
+// partM：【第八轮代码审查补录】5.11 导出 PDF 依赖的打印样式表。
+//
+// 5.11 明写导出 PDF 是 `window.print()` **+ `@media print` 样式表**：隐藏侧边栏 /
+// 工具栏 / 编辑器，只保留预览区；`@page` 设页边距；表格与代码块 `break-inside: avoid`。
+// 此前 `window.print()` 已在"更多"菜单里，但**全项目没有任何 @media print 规则** ——
+// 5.3.5 的 M 验收"打印对话框样式正确（依赖 print.css）"从未成立。
+func partM(root string) {
+	pc := stripComments(readFile(filepath.Join(root, "web/src/styles/print.css")))
+	mt := stripComments(readFile(filepath.Join(root, "web/src/main.ts")))
+	ev := stripComments(readFile(filepath.Join(root, "web/src/views/NoteEditorView.vue")))
+
+	check(strings.Contains(mt, "styles/print.css"),
+		"M1 print.css 已被引入（5.11：导出 PDF 依赖它）",
+		"不引入则打印出来是整个应用界面")
+	check(strings.Contains(pc, "@media print") && strings.Contains(pc, "@page"),
+		"M2 有 @media print 与 @page 页边距（5.11）",
+		"")
+	check(strings.Contains(pc, ".shell-side") && strings.Contains(pc, ".toolbar") && strings.Contains(pc, ".cm-host"),
+		"M3 打印时隐藏侧边栏 / 工具栏 / 编辑器（5.11：只保留预览区）",
+		"")
+	check(strings.Contains(pc, "break-inside: avoid"),
+		"M4 表格与代码块 break-inside: avoid（5.11 明文）",
+		"被拦腰截断分居两页是最难读的排版")
+	// 编辑态下预览组件未渲染，直接 print 会得到一页空白。
+	check(strings.Contains(ev, "mode.value !== 'preview'") || strings.Contains(ev, `mode.value != "preview"`),
+		"M5 导出 PDF 前确保处于预览态（否则打印出空白页）",
+		"print.css 只保留预览区，编辑态没有预览 DOM")
+	// 判据查 package.json 而不是 print.css 的文本：注释里提到这些库的名字是
+	// 正常的（要说明为什么不用），按文本匹配会被自己的注释判失败。
+	pkg := stripComments(readFile(filepath.Join(root, "web/package.json")))
+	check(!strings.Contains(pkg, "jspdf") && !strings.Contains(pkg, "html2canvas") && !strings.Contains(pkg, "puppeteer"),
+		"M6 未引入 jsPDF / html2canvas / Puppeteer（5.11 明确排除）",
+		"")
+
+	// ── 5.11：单篇下载 .md 的文件名必须是 <uid>.md ──────────────────────
+	//
+	// 【第九轮代码审查修正】此前按**标题**拼文件名，与 5.11 / 5.11.1 两处明文
+	// 冲突。决策：改代码（理由见 sync/backup.ts 的注释）。
+	bk := stripComments(readFile(filepath.Join(root, "web/src/sync/backup.ts")))
+	check(strings.Contains(bk, "uid: string") && strings.Contains(bk, "p.uid"),
+		"M7 单篇下载 .md 的文件名用 <uid>（5.11 / 5.11.1）",
+		"与导出包的 notes/<uid>.md 同名，回导行为才一致")
+	check(!strings.Contains(bk, `replace(/[\\/:*?"<>|]/g, '_')`),
+		"M8 不再按标题拼文件名（5.11：标题可能为空 / 重复 / 含非法字符）",
+		"两条同名笔记下载下来会互相覆盖")
+}
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Println("运行失败:", err)
@@ -328,6 +401,12 @@ func run() error {
 	partA(f)
 	partB(f)
 	partJ(root)
+	fmt.Println("\n=== K. 右键菜单与图片尺寸（4.4.3.1 / 5.14：第 15 章审查补录入 M3.5）===")
+	partK(root)
+	partL(root)
+	partM(root)
+	partP(root)
+	partR(root)
 	return nil
 }
 
@@ -934,4 +1013,315 @@ func partJ(root string) {
 		!strings.Contains(ipCode, "position: absolute") && !strings.Contains(ppCode, "position: absolute"),
 		"J14b neither panel writes its own layout: one shared .panel rule (4.4.3.2)",
 		"a panel duplicated its own overlay/squeeze rules")
+}
+
+// partK 桌面端右键菜单（4.4.3.1）与预览区图片尺寸（5.14）。
+//
+// 【第 15 章审查补录】4.4.3.1 明文"桌面端**必须有**等价入口，否则复制、合并、
+// 移动、彻底删除、版本历史这些只有菜单里才有的操作在桌面端无路可走"，但它
+// **此前未被 15.4 任何子阶段认领** —— 与之同属 4.4.3 的信息面板归了 M3.5，
+// 右键菜单却整节落空。现随同批补入。
+//
+// 5.14 同理：尺寸是**前端渲染类**（`metadata.imageSizes[attachmentUid]` → 追加
+// `img-*` class），管线早就会追加 class，但样式表没有对应规则、也没有写入入口，
+// 于是"改尺寸"在界面上毫无变化。
+func partK(root string) {
+	ev := stripComments(readFile(filepath.Join(root, "web/src/views/NoteEditorView.vue")))
+	lv := stripComments(readFile(filepath.Join(root, "web/src/views/NoteListView.vue")))
+	ctx := stripComments(readFile(filepath.Join(root, "web/src/components/ContextMenu.vue")))
+	pk := stripComments(readFile(filepath.Join(root, "web/src/components/PickerDialog.vue")))
+	md := stripComments(readFile(filepath.Join(root, "web/src/styles/markdown.css")))
+
+	// ── 4.4.3.1：菜单九项，与方案书表格逐条对齐 ──
+	for _, k := range []string{"打开", "复制副本", "合并至", "移动到", "置顶", "收藏", "归档", "移入回收站", "版本历史"} {
+		if !strings.Contains(ev, k) && !strings.Contains(lv, k) {
+			check(false, "K1 笔记列表项右键菜单九项齐全（4.4.3.1）", "缺少 "+k)
+			return
+		}
+	}
+	check(true, "K1 笔记列表项右键菜单九项齐全（4.4.3.1）", "")
+
+	// ── 菜单不得含业务分支：内容由宿主给，组件只回抛 key ──
+	check(strings.Contains(lv, "ContextMenu") && strings.Contains(lv, "menuItems") &&
+		strings.Contains(lv, "onMenuSelect"),
+		"K2 菜单内容由列表页提供、组件只回抛 key（4.4.3.1 复用同一组件）",
+		"菜单写死在某个组件里：文件夹树/标签/图片三处挂载点无法复用")
+
+	// ── "合并至…"与"移动到…"必须能选目标，不能点了没反应 ──
+	check(strings.Contains(lv, "PickerDialog") && strings.Contains(lv, "pickerKind"),
+		"K3 需要选目标的动作走模态选择（4.4.3.1）",
+		"右键子菜单有'移动鼠标跨过兄弟项即关闭'的老问题，且无法承载长列表")
+	check(strings.Contains(lv, "/api/notes/merge") && strings.Contains(lv, "sourceVersion") &&
+		strings.Contains(lv, "targetVersion"),
+		"K4 合并两端都带 version（5.2：任一侧落后即 409）",
+		"不带 version 的合并会静默覆盖")
+	check(strings.Contains(lv, "/api/notes/${uid}/move") && strings.Contains(lv, "folderId"),
+		"K5 移动走 PUT /notes/:uid/move（4.4.2.5：不带 version）",
+		"移动塞进正文 PUT 会与乐观锁冲突")
+
+	// ── 置顶/收藏是取反语义，body 为空 ──
+	check(strings.Contains(lv, "/pin") && strings.Contains(lv, "/favorite") && strings.Contains(lv, "{}"),
+		"K6 置顶/收藏不带 version、空 body 即取反（5.2）",
+		"带 version 会制造无意义的 409")
+
+	// ── 4.4.3.1：编辑器选区复用 5.13 的快捷操作菜单，不另写一套 ──
+	check(strings.Contains(ev, "contextmenu:") && strings.Contains(ev, "selForced"),
+		"K7 编辑器选区右键复用选区浮层（4.4.3.1）",
+		"另写一套菜单会让两处按钮行为分叉")
+
+	// ── 5.14：预览区图片右键 → 三档尺寸 ──
+	check(strings.Contains(ev, "onPreviewContextMenu") && strings.Contains(ev, "IMG_SIZE_ITEMS"),
+		"K8 预览区图片右键给出三档尺寸（4.4.3.1 末行 + 5.14）",
+		"入口缺失：imageSizes 永远写不进去")
+	check(strings.Contains(ev, "imageSizes") && strings.Contains(ev, "metadataObj.value"),
+		"K9 尺寸写入 metadata 的唯一本地真源（4.4.2.5：随正文同一把锁）",
+		"另发 PUT 会与自动保存争用 version，必然 409")
+	check(strings.Contains(md, "img-small") && strings.Contains(md, "img-medium") &&
+		strings.Contains(md, "img-full"),
+		"K10 三档 class 有对应 CSS 规则（5.14：尺寸由 CSS 决定）",
+		"class 无人消费：改了尺寸界面毫无变化")
+
+	// ── 组件自律：贴边翻转 + Esc 关闭 ──
+	check(strings.Contains(ctx, "window.innerWidth") && strings.Contains(ctx, "offsetWidth"),
+		"K11 菜单贴边翻转，不被视口裁掉（4.4.3.1）",
+		"贴边弹出看不全，等于没有")
+	check(strings.Contains(ctx, "Escape") && strings.Contains(ctx, "mousedown"),
+		"K12 Esc 与点击外部都能关闭（4.12 模态框规范）",
+		"关不掉会挡住后续操作")
+	check(strings.Contains(pk, "pick-btn") || strings.Contains(pk, "取消"),
+		"K13 目标选择必须有取消出口（4.12：合并不可逆）",
+		"没有出口的对话框等于把用户锁死在一次误操作里")
+
+	// ── 4.4.3.1 另两行：文件夹树节点 / 标签的右键菜单 ──
+	//
+	// 这两行的菜单表与"笔记列表项"在同一张表里，此前同样无人认领；它们的
+	// 挂载点（左栏文件夹树与标签）随 4.4.1 补入 M3.1，菜单本身随本批补入。
+	side := stripComments(readFile(filepath.Join(root, "web/src/components/SidebarNav.vue")))
+	for _, k := range []string{"新建子文件夹", "重命名", "移动到", "上移", "下移", "删除"} {
+		if !strings.Contains(side, k) {
+			check(false, "K14 文件夹树节点右键菜单六项齐全（4.4.3.1）", "缺少 "+k)
+			return
+		}
+	}
+	check(true, "K14 文件夹树节点右键菜单六项齐全（4.4.3.1）", "")
+	check(strings.Contains(side, "改色"),
+		"K15 标签右键菜单：重命名 / 改色 / 删除（4.4.3.1）",
+		"改色缺失")
+	// 删除必须说明影响面（4.12），且系统文件夹拒绝删改（5.15.1）。
+	//
+	// 【第十轮修正】原判据钉的是 `window.confirm` 这一**实现手段**，改用 4.12 的
+	// 全局确认对话框后它自然失败 —— 但语义（"删除前确认且说明去向"）仍成立。
+	// 判据必须钉**语义**而非实现细节，否则每次重构确认框都要改判据，
+	// 而真正的回归（确认被整个删掉）反而没人盯。
+	check(strings.Contains(side, "移入回收站") && strings.Contains(side, "confirmPayload"),
+		"K16 删除前确认框说明影响面（4.12 / 4.11：其中笔记移入回收站）",
+		"无确认或文案未说明去向：静默删除属于数据事故")
+	check(strings.Contains(side, "isSystem") && strings.Contains(side, "系统文件夹不可"),
+		"K17 系统文件夹拒绝重命名 / 移动 / 删除（5.15.1）",
+		"未拦系统文件夹")
+	// 移动到…不能成环（5.15.1 递归 CTE 检测）。
+	check(strings.Contains(side, "descendantsOf") && strings.Contains(side, "自身子树"),
+		"K18 移动到…排除自身子树（5.15.1：不能移动到自身子树）",
+		"不排除会把整个子树挂到自己下面")
+	check(strings.Contains(side, "beforeId") && strings.Contains(side, "afterId"),
+		"K19 上移 / 下移走 reorder 的 beforeId / afterId（5.15.1）",
+		"重排语义不符")
+
+	// ── 【第二轮审查补录】5.14 预览区图片放大（lightbox）──
+	//
+	// 5.14 的验收 M 是"预览区点击图片能放大看原图"，4.12 也把它列进全局模态框
+	// 清单。第一轮只做了右键改尺寸，lightbox 漏了 —— 而"点击图片放大"是图片
+	// 最直觉的交互，缺它用户会以为看不了全貌。
+	// 【第三轮修正】lightbox 的真源是 `markdown/lightbox.ts`（5.3.1 就已交付），
+	// 第二轮误判为缺失并另加了一个 Vue 组件，结果是**一次点击弹两个遮罩**。
+	// 现改为钉住真源，并反向钉住"不得再挂第二份"。
+	lb := stripComments(readFile(filepath.Join(root, "web/src/markdown/lightbox.ts")))
+	pv := stripComments(readFile(filepath.Join(root, "web/src/components/NotePreview.vue")))
+	check(strings.Contains(pv, "attachLightbox") && strings.Contains(lb, "export function attachLightbox"),
+		"K20 lightbox 由 markdown/lightbox.ts 提供并挂到预览容器（5.3.1 / 5.14）",
+		"未挂 attachLightbox：点图片没反应")
+	check(strings.Contains(lb, "addEventListener('click'") && strings.Contains(lb, "IMG"),
+		"K21 用事件委托命中图片（v-html 内容不受 Vue 管理，逐图绑定会失效）",
+		"")
+	check(strings.Contains(lb, "Escape") && strings.Contains(lb, "trigger.focus"),
+		"K22 Esc 关闭 + 焦点归还触发元素（4.12 模态框规范）",
+		"缺焦点归还：键盘用户被扔回文档开头")
+	check(strings.Contains(lb, "e.target === overlay"),
+		"K23 点遮罩关闭、点图片本身不关闭（5.14）",
+		"点图片也关会让放大毫无意义")
+	check(!strings.Contains(pv, "open-image"),
+		"K23b 预览容器**不得**再挂第二份 click 处理（防一次点击弹两个遮罩）",
+		"重复挂载：第二轮曾误加过一层，点一次弹两层")
+
+	// ── 【第二轮审查补录】4.4.3.1 编辑器选区的「复制 / 剪贴」──
+	check(strings.Contains(ft, "copySelection") && strings.Contains(ft, "cutSelection"),
+		"K24 编辑器选区菜单含复制 / 剪贴（4.4.3.1）",
+		"右键菜单里没有复制，是桌面端最容易被立刻发现的缺失")
+	check(strings.Contains(ft, "clipboard.writeText") && strings.Contains(ft, "sliceDoc"),
+		"K25 复制走剪贴板 API、取的是选区文本（4.4.3.1）",
+		"取全文或复制失败会误伤正文")
+
+	// ── 【第二轮审查补录】4.4.3.1 桌面端多选 ──
+	nc := stripComments(readFile(filepath.Join(root, "web/src/components/NoteCard.vue")))
+	check(strings.Contains(nc, "ctrlKey") && strings.Contains(nc, "metaKey") &&
+		strings.Contains(nc, "shiftKey"),
+		"K26 桌面端 Ctrl/Cmd + 点击、Shift + 点击（4.4.3.1）",
+		"只支持'先点选择按钮'：桌面端键鼠多选无路可走")
+	check(strings.Contains(lv, "onMultiSelect") && strings.Contains(lv, "anchorUid"),
+		"K27 Shift 区间选择：锚点与渲染顺序都在列表页（4.4.3.1）",
+		"无锚点则区间选择无从计算")
+	check(strings.Contains(lv, "MAX_SELECT"),
+		"K28 多选受 200 上限约束且截断要提示（5.2 批量接口）",
+		"不设上限会被服务端 400 拒绝")
+}
+
+// partP：【第十轮代码审查补录】4.12 确认对话框 + 4.10 只读态的"彻底删除"。
+//
+// 4.12 把确认对话框列为**全局唯一**的反馈组件（"以下组件是全局唯一的，任何
+// 页面不得自造"），C 项又明写"页面不得各写一套"。此前项目没有这个组件，
+// 破坏性操作只能用原生 `window.confirm` —— 而 4.12 的三条要求（说明后果、
+// 主按钮危险色、默认焦点落在取消）原生 confirm **一条都做不到**。
+//
+// 同时 4.10 明写回收站只读态"操作区只保留**恢复**与**彻底删除**两个按钮"，
+// 此前只有"恢复"一个。
+func partP(root string) {
+	cd := stripComments(readFile(filepath.Join(root, "web/src/components/ConfirmDialog.vue")))
+	ev := stripComments(readFile(filepath.Join(root, "web/src/views/NoteEditorView.vue")))
+
+	check(strings.Contains(cd, "alertdialog") && strings.Contains(cd, "aria-modal"),
+		"P1 确认对话框是语义化的 alertdialog（4.12 / 4.13）",
+		"")
+	check(strings.Contains(cd, "is-danger"),
+		"P2 主按钮为危险色（4.12 明文）",
+		"原生 confirm 无法表达危险色")
+	// 4.12：默认焦点落在"取消"。
+	check(strings.Contains(cd, "cancelEl") && strings.Contains(cd, "cancelEl.value?.focus()"),
+		"P3 默认焦点落在取消（4.12 明文：破坏性操作）",
+		"默认焦点落在危险按钮上，回车即不可撤销")
+	check(strings.Contains(cd, "document.body.style.overflow = 'hidden'"),
+		"P4 打开时锁滚动（4.12 模态框通用要求）",
+		"")
+	check(strings.Contains(cd, "prevFocus.focus()") || strings.Contains(cd, "prevFocus?.focus()"),
+		"P5 关闭后归还焦点（4.13：模态框焦点不逃逸）",
+		"")
+
+	// 4.10：只读态操作区必须有两个按钮（恢复 + 彻底删除）。
+	check(strings.Contains(ev, "restoreNote") && strings.Contains(ev, "askPurge"),
+		"P6 只读态操作区含恢复**与**彻底删除两个按钮（4.10）",
+		"只读态下无法永久删除，只能回列表页找入口")
+	check(strings.Contains(ev, "/permanent") && strings.Contains(ev, "此操作不可恢复"),
+		"P7 彻底删除走 /permanent 且二次确认写明不可恢复（4.12 / 4.3.2）",
+		"")
+
+	// 4.12 C：全局统一，页面不得各写一套。
+	for _, f := range []string{
+		"web/src/components/SidebarNav.vue",
+		"web/src/components/InfoPanel.vue",
+		"web/src/views/NoteListView.vue",
+		"web/src/views/NoteEditorView.vue",
+	} {
+		src := stripComments(readFile(filepath.Join(root, f)))
+		check(strings.Contains(src, "ConfirmDialog"),
+			"P8 确认对话框全局复用："+f+"（4.12 C：页面不得各写一套）",
+			"")
+	}
+	// 原生 confirm 不得再出现在业务调用处（注释里提到它是正常的）。
+	sn := stripComments(readFile(filepath.Join(root, "web/src/components/SidebarNav.vue")))
+	nl := stripComments(readFile(filepath.Join(root, "web/src/views/NoteListView.vue")))
+	ip := stripComments(readFile(filepath.Join(root, "web/src/components/InfoPanel.vue")))
+	check(!strings.Contains(sn, "window.confirm") && !strings.Contains(nl, "window.confirm") && !strings.Contains(ip, "window.confirm"),
+		"P9 业务调用处不再使用原生 confirm（4.12：全局统一）",
+		"原生 confirm 阻塞主线程且文案/焦点/配色不可控")
+
+	// 4.12：模态框"打开时锁滚动"是四条通用要求之一。此前只有搜索面板做了，
+	// 冲突弹窗与目标选择框都只有焦点管理、没有锁滚动。
+	for _, f := range []string{
+		"web/src/components/ConflictDialog.vue",
+		"web/src/components/PickerDialog.vue",
+		"web/src/components/SearchPanel.vue",
+		"web/src/components/ConfirmDialog.vue",
+	} {
+		src := stripComments(readFile(filepath.Join(root, f)))
+		check(strings.Contains(src, "document.body.style.overflow"),
+			"P10 模态框打开时锁滚动："+f+"（4.12）",
+			"背景仍可滚动会让弹窗与背景错位")
+	}
+}
+
+// partR：【第十二轮代码审查补录】端点路径 / 设计令牌 / 入口落点。
+//
+// 前十一轮查的是"某个功能有没有做"，本轮查的是"**它连的对不对**"——
+// 功能在、代码在，但接到了错误的地方。这三类都不会让功能"消失"，只会让它
+// 悄悄做错事或做不出来，是最难被正向用例发现的一类。
+func partR(root string) {
+	shell := stripComments(readFile(filepath.Join(root, "web/src/components/AppShell.vue")))
+	side := stripComments(readFile(filepath.Join(root, "web/src/components/SidebarNav.vue")))
+	tk := stripComments(readFile(filepath.Join(root, "web/src/styles/tokens.css")))
+
+	// ── 6.3 / 4.10：每日笔记端点 —— 它**不在 /api/notes 组下** ──────────
+	check(strings.Contains(shell, "'/api/daily-notes/today'"),
+		"R1 今日笔记走 /api/daily-notes/today（6.3 / 4.10 明文）",
+		"写成 /api/notes/daily-notes/today 会 404：daily 是与 notes 平级的路由组")
+	check(!strings.Contains(shell, "/api/notes/daily-notes"),
+		"R2 不再有 /api/notes/daily-notes/… 的错写路径",
+		"")
+
+	// ── 4.4.1 ④：底部"设置"不得默默执行别的动作 ────────────────────────
+	check(strings.Contains(side, "'settings'"),
+		"R3 底部设置项发 settings 而不是 all（4.4.1 ④）",
+		"此前点设置实际是把列表筛选重置为全部，用户以为进设置页")
+	check(strings.Contains(shell, "settings") && strings.Contains(shell, "设置页"),
+		"R4 设置页未落地前给出明确去向提示", "")
+
+	// ── 4.6：设计令牌必须**先定义后引用**（不得靠 var() 兜底值蒙混）────────
+	check(strings.Contains(tk, "--c-hover:") && strings.Contains(tk, "--c-surface-2:"),
+		"R5 --c-hover 与 --c-surface-2 已在令牌里定义（4.6）",
+		"未定义时 var() 落到 --c-border：悬停变成一条实打实的中灰，观感像被选中")
+	// 三处主题块都要有（浅色 / 深色 / 跟随系统），否则跟随系统下又变成兜底值。
+	check(strings.Count(tk, "--c-hover:") >= 3 && strings.Count(tk, "--c-surface-2:") >= 3,
+		"R6 两个新令牌在三个主题块里都有值（浅色 / 深色 / 跟随系统）",
+		"只补一个主题块会让跟随系统模式回落到兜底值")
+
+	// ── 4.6 字号阶梯：12 / 14 / 16 / 18 / 20 / 24，没有 13px ────────────
+	ev := stripComments(readFile(filepath.Join(root, "web/src/views/NoteEditorView.vue")))
+	nl := stripComments(readFile(filepath.Join(root, "web/src/views/NoteListView.vue")))
+	check(!strings.Contains(ev, "--fs-13") && !strings.Contains(nl, "--fs-13"),
+		"R7 不再引用字号阶梯外的 --fs-13（4.6：阶梯为 12/14/16/18/20/24）",
+		"")
+
+	// ── 通用守卫：所有 var(--x) 引用的令牌都必须有定义 ──────────────────
+	//
+	// R5/R6 是逐条钉住已踩的坑，这条做**全量扫描**，与 Q9（类名 → CSS）
+	// 同一思路：下次再引用一个不存在的令牌，跑脚本就过不去。
+	defined := map[string]bool{}
+	for _, m := range regexp.MustCompile(`(?m)^\s*(--[\w-]+)\s*:`).FindAllStringSubmatch(tk, -1) {
+		defined[m[1]] = true
+	}
+	orphans := []string{}
+	for _, f := range []string{
+		"web/src/App.vue",
+		"web/src/components/AppShell.vue",
+		"web/src/components/SidebarNav.vue",
+		"web/src/components/ContextMenu.vue",
+		"web/src/components/FloatingToolbar.vue",
+		"web/src/components/PickerDialog.vue",
+		"web/src/components/InfoPanel.vue",
+		"web/src/components/PropertyPanel.vue",
+		"web/src/components/SearchPanel.vue",
+		"web/src/components/NoteCard.vue",
+		"web/src/views/NoteEditorView.vue",
+		"web/src/views/NoteListView.vue",
+	} {
+		src := readFile(filepath.Join(root, f))
+		for _, m := range regexp.MustCompile(`(?s)<style[^>]*>(.*?)</style>`).FindAllStringSubmatch(src, -1) {
+			for _, v := range regexp.MustCompile(`var\((--[\w-]+)`).FindAllStringSubmatch(m[1], -1) {
+				if !defined[v[1]] {
+					orphans = append(orphans, f+":"+v[1])
+				}
+			}
+		}
+	}
+	check(len(orphans) == 0,
+		"R8 引用的设计令牌全部已定义（未定义清单："+strings.Join(orphans, ", ")+"）",
+		"未定义的 var() 会落到兜底值或直接失效，4.6 要求令牌单一事实来源")
 }

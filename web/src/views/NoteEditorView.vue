@@ -3,9 +3,17 @@
 // 缺任何一段都会导致某项能力无处安放。
 //
 // 保存状态机的六种取值（4.4.2.4）+ 5.17 的离线保护。
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onDeactivated,
+  onMounted,
+  ref,
+  watch,
+} from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { EditorState } from '@codemirror/state'
+import { Compartment, EditorState } from '@codemirror/state'
 import { EditorView, keymap } from '@codemirror/view'
 import { history, historyKeymap, defaultKeymap } from '@codemirror/commands'
 import { markdown } from '@codemirror/lang-markdown'
@@ -25,9 +33,11 @@ import { pushToast } from '../ui/toast'
 import { runCommand, type CommandName } from '../editor/commands'
 import { toggleTaskLine } from '../editor/taskline'
 import ConflictDialog from '../components/ConflictDialog.vue'
+import ConfirmDialog from '../components/ConfirmDialog.vue'
 import NotePreview from '../components/NotePreview.vue'
 import PropertyPanel from '../components/PropertyPanel.vue'
 import InfoPanel from '../components/InfoPanel.vue'
+import PickerDialog from '../components/PickerDialog.vue'
 // 面板宽度（320px）与挤压分界（1440px）写在 CSS 里（见 .panel 的媒体查询），
 // 常量本身留在 state/panel.ts 作为**规格真源**，由 m35 的判据比对二者一致。
 import { readPanelState, togglePanel, writePanelState, type PanelKind } from '../state/panel'
@@ -36,7 +46,24 @@ import {
   normalizeMetadata,
   type Metadata as RawMetadata,
 } from '../metadata/custom'
-import { SearchQuery, findNext, search as cmSearch, setSearchQuery } from '@codemirror/search'
+import {
+  SearchQuery,
+  findNext,
+  openReplacePanel,
+  openSearchPanel,
+  search as cmSearch,
+  setSearchQuery,
+} from '@codemirror/search'
+import { autocompletion } from '@codemirror/autocomplete'
+// 【第 15 章审查补录 · M3.3】5.13 的打字机模式、自动补全（` @ ` / `[` / 斜杠命令）
+// 与笔记内查找替换（Ctrl+F / Ctrl+H）此前无子阶段认领，随编辑器本体一并落地。
+import { typewriterEnabled, typewriterMode } from '../editor/typewriter'
+import { completionSources, invalidateTitles } from '../editor/completion'
+// 5.6：锚点滚动与预览区内部锚点链接**共用**这一个实现。
+import { scrollToAnchor } from '../markdown/anchor'
+import { htmlToMarkdown, markupFor, PLACEHOLDER, remoteImages, uploadFile } from '../composables/useImageUpload'
+import FloatingToolbar from '../components/FloatingToolbar.vue'
+import ContextMenu from '../components/ContextMenu.vue'
 import {
   Bold,
   Italic,
@@ -129,6 +156,7 @@ interface NoteDTO {
   deletedAt: string | null
   isPinned?: boolean
   isFavorite?: boolean
+  isArchived?: boolean
   /** 后端是 json.RawMessage：可能是任意对象，也可能是 null。 */
   metadata?: RawMetadata | null
   folderId?: number | null
@@ -747,6 +775,168 @@ function destroyEditor(): void {
   view = null
 }
 
+// ── 5.13 编辑器增强（第 15 章审查补录 · M3.3） ──────────────────────────
+//
+// 三项此前**无子阶段认领**、且只有装上编辑器才可能存在的能力，随本批落地：
+//
+//   1. **笔记内查找 / 替换**（`Ctrl+F` / `Ctrl+H`）：`@codemirror/search` 已随
+//      `cmSearch()` 挂上，缺的只是**触发入口** —— 没有键位就等于没实现；
+//   2. **专注模式**（`Alt+Z`）：CSS 状态切换，隐藏工具栏与状态栏；
+//   3. **打字机模式**（`Alt+Z` 之外的独立开关）：`preferences` 持久化，见下方。
+//
+// 多光标是 CM6 **原生**能力（`Alt+Click`），无需代码，故此处不留实现。
+
+const focusMode = ref(false)
+const typewriterOn = ref(false)
+/** 打字机模式的装载位：便于按 5.13.2「关闭时完全卸载」做 reconfigure。 */
+const typewriterCompartment = new Compartment()
+
+/** 选区浮层（5.13 快捷操作菜单 / 4.4.3.1 编辑器选区右键菜单）的状态。 */
+const selRect = ref<{ top: number; left: number; bottom: number } | null>(null)
+const hasSelection = ref(false)
+/** 右键触发：即便选区未变化也要显示浮层。 */
+const selForced = ref(false)
+
+function toggleFocusMode(): void {
+  focusMode.value = !focusMode.value
+}
+
+function toggleTypewriter(): void {
+  typewriterOn.value = !typewriterOn.value
+  // 写回 preferences（5.13.2：跨设备同步）。失败只提示，不回滚本地开关 ——
+  // 回滚会让"点了没反应"，而本地状态本身是自洽的。
+  void api
+    .put('/api/preferences', { typewriter_mode: typewriterOn.value })
+    .catch(() => pushToast('打字机模式未能同步到服务端，仅本设备生效', 'info'))
+}
+
+// ── 4.4.3.1 预览区图片右键菜单 + 5.14 图片尺寸控制 ────────────────────────
+//
+// 【第 15 章审查补录 · M3.5 第 4 批】4.4.3.1 的表格最后一行「预览区图片 →
+// 显示尺寸：小 / 中 / 原图」此前无人认领：5.14 只归了 M2.8（后端），而尺寸是
+// **前端渲染类**（`metadata.imageSizes[attachmentUid]` → 追加 `img-*` class），
+// 没有入口就永远写不进去。现随同属 4.4.3 的右键菜单一并补入。
+
+const imgMenuOpen = ref(false)
+const imgMenuX = ref(0)
+const imgMenuY = ref(0)
+/** 被右键的那张图对应的 attachment uid。 */
+const imgMenuUid = ref('')
+
+const IMG_SIZE_ITEMS = [
+  { key: 'small', text: '显示尺寸：小' },
+  { key: 'medium', text: '显示尺寸：中' },
+  { key: 'full', text: '显示尺寸：原图' },
+]
+
+function onPreviewContextMenu(e: MouseEvent): void {
+  const t = e.target as HTMLElement | null
+  // 只对图片生效：正文里右键应当交回浏览器默认菜单（复制 / 检查等仍在用）。
+  if (!t || t.tagName !== 'IMG') return
+  const src = t.getAttribute('src') ?? ''
+  const m = /\/api\/attachments\/([^/]+)\/content/.exec(src)
+  if (!m) return
+  e.preventDefault()
+  imgMenuUid.value = m[1]
+  imgMenuX.value = e.clientX
+  imgMenuY.value = e.clientY
+  imgMenuOpen.value = true
+}
+
+function onImageSize(key: string): void {
+  imgMenuOpen.value = false
+  const auid = imgMenuUid.value
+  if (!auid || readOnly.value) return
+  const size = key === 'small' || key === 'medium' ? key : 'full'
+  const next = { ...imageSizes.value, [auid]: size }
+  // 走 metadata 的唯一本地真源 + 既有保存链路（与属性面板同一条路，
+  // 不与自动保存争用 version）。只读态下文已挡在前面。
+  metadataObj.value = { ...metadataObj.value, imageSizes: next }
+  if (note.value) {
+    note.value = {
+      ...note.value,
+      metadata: { ...(note.value.metadata ?? {}), imageSizes: next } as RawMetadata,
+    }
+  }
+  dirty.value = true
+  markDirty()
+  if (autoPaused) return
+  armTimer()
+}
+
+/**
+ * 5.10.2：粘贴 / 拖放上传。
+ *
+ * 插入瞬间先写占位 `![图片上传中…]()`，成功后原地替换 —— 上传中用户能看到
+ * "有东西在动"，失败则移除占位并 toast。**绝不静默丢内容**。
+ */
+// ── 4.12 上传进度：标题栏下方的细进度条 ──────────────────────────────────
+//
+// 【第 15 章第二轮审查补录 · M3.3 第 3 批】4.12 明文：附件上传在编辑器内以
+// **标题栏下方的细进度条**呈现（多文件时显示"3 / 8"），**不走 Toast** ——
+// 上传是持续性过程，Toast 会反复刷新干扰阅读。
+// 第一轮补录做了占位符（"有东西在动"），但缺了这条进度条：一次粘 8 张图时
+// 用户只能看到占位符一个个被替换，不知道还要多久、也不知道有几张失败了。
+const uploadTotal = ref(0)
+const uploadDone = ref(0)
+
+/**
+ * 5.10.2：deferred 态下粘贴 / 拖放图片的拦截提示文案。
+ *
+ * 带 `attempt` 时补一句"第 N 次重试"，与 4.4.2.4 的 deferred 文案同一口径 ——
+ * 用户此刻最想知道的是"系统在重试，不是彻底没救"。
+ */
+function deferredUploadToast(): string {
+  const n = status.value.attempt
+  return n > 0
+    ? `当前离线，图片无法上传（第 ${n} 次重试），请恢复网络后再插入`
+    : '当前离线，图片无法上传，请恢复网络后再插入'
+}
+
+/** 5.10.2：单图 > 5 MB 时提示（但**不阻止**上传）。 */
+const BIG_IMAGE_BYTES = 5 * 1024 * 1024
+
+async function insertUploads(files: File[], atPos: number): Promise<void> {
+  if (!view || readOnly.value) return
+  // 同一批内累计：连续两次粘贴时，批号与已完成数都从当前值继续，
+  // 归零在**全部完成之后**（见下方 finally）。
+  uploadTotal.value += files.length
+  for (const file of files) {
+    // 5.10.2：单图 > 5 MB 时**提示但允许上传**（不生成缩略图 / 不压缩，
+    // 显示尺寸由 5.14 的 CSS 类控制）。此前完全没有这条提示 —— 大图上传
+    // 耗时长又没有任何反馈，用户会以为卡住了而反复粘贴（重复上传同一张）。
+    if (file.size > BIG_IMAGE_BYTES) {
+      pushToast(`《${file.name}》${(file.size / 1024 / 1024).toFixed(1)} MB，文件较大，上传可能需要一些时间`, 'info')
+    }
+    const insertAt = view.state.doc.length >= atPos ? atPos : view.state.doc.length
+    view.dispatch({ changes: { from: insertAt, insert: `${PLACEHOLDER}\n` } })
+    const from = insertAt
+    const to = from + PLACEHOLDER.length
+    atPos = to + 1
+    try {
+      const a = await uploadFile(file, uid.value)
+      uploadDone.value += 1
+      // 占位可能已被后续插入移动过，用当前 doc 长度夹取，避免越界。
+      const end = Math.min(to, view.state.doc.length)
+      if (end > from) {
+        view.dispatch({ changes: { from, to: end, insert: markupFor(a, file.name) } })
+      }
+      // 新增了笔记标题候选（本笔记自身），下次 @ 应能看到。
+      invalidateTitles()
+    } catch (e) {
+      // 失败也计入"已完成"：进度条关心的是**这批有没有处理完**，
+      // 失败本身由 Toast 提示（4.12：失败态常驻 5 s 并带重试按钮）。
+      uploadDone.value += 1
+      const end = Math.min(to, view.state.doc.length)
+      if (end > from) view.dispatch({ changes: { from, to: end, insert: '' } })
+      pushToast(`《${file.name}》上传失败：${e instanceof Error ? e.message : '未知错误'}`, 'error')
+    }
+  }
+  // 一批结束即归零：进度条是"当前有没有上传在跑"的指示，常驻会变成噪声。
+  uploadTotal.value = 0
+  uploadDone.value = 0
+}
+
 function buildEditor(): void {
   if (view || !host.value) return
   view = new EditorView({
@@ -755,7 +945,20 @@ function buildEditor(): void {
       doc: docText || (note.value?.content ?? ''),
       extensions: [
         history(),
-        keymap.of([...defaultKeymap, ...historyKeymap]),
+        keymap.of([
+          ...defaultKeymap,
+          ...historyKeymap,
+          // 5.13.1：`Ctrl+F` 查找、`Ctrl+H` 替换。
+          { key: 'Mod-f', run: (v) => { openSearchPanel(v); return true } },
+          { key: 'Mod-h', run: (v) => { openReplacePanel(v); return true } },
+          // 5.13.1：`focusMode` = `Alt+Z`（`F11` 是浏览器保留键，不可用）。
+          { key: 'Alt-z', run: () => { toggleFocusMode(); return true } },
+          // 5.13.2：打字机模式。`Alt+Shift+Z` —— 5.13.1 原表未列该动作的键位
+          // （表中只有 `focusMode`），故在 5.13.1 补一行，使 4.7 的 C 判据
+          // "键位表与 5.13 逐条一致"仍然成立。设置页的图形化开关随 M3.10（4.9）
+          // 落地时调用同一个 `toggleTypewriter`。
+          { key: 'Alt-Shift-z', run: () => { toggleTypewriter(); return true } },
+        ]),
         /*
          * 5.4「跳转后关键词高亮」依赖它：`setSearchQuery` 是 `search()` 扩展
          * 里的 StateEffect，没有这个扩展就没人处理它 —— 从搜索结果跳进来
@@ -764,13 +967,24 @@ function buildEditor(): void {
          */
         cmSearch(),
         markdown(),
+        // 5.13：语法自动补全（`@` 提及 / `[` 链接 / 行首 `/` 斜杠命令）。
+        autocompletion({ override: completionSources() }),
+        // 5.13.2：打字机模式。用 Compartment 装载 —— 关闭时**完全卸载**
+        // 该扩展（reconfigure 见下方 watch），而不是留一个空跑的监听器。
+        typewriterCompartment.of(
+          typewriterOn.value ? typewriterMode(typewriterEnabled) : [],
+        ),
         EditorView.editable.of(!readOnly.value),
         EditorView.lineWrapping,
         // 形参显式标注：沙箱与部分环境拿不到 @codemirror/view 的类型声明，
         // 隐式 any 在 strict 下会直接编译失败（TS7006）。
-        EditorView.updateListener.of((u: { docChanged: boolean }) => {
-          if (u.docChanged) scheduleSave()
-        }),
+        EditorView.updateListener.of(
+          (u: { docChanged: boolean; state: EditorState; view: EditorView }) => {
+            if (u.docChanged) scheduleSave()
+            // 5.13 快捷操作菜单：选区位置随选区变化刷新。
+            syncSelectionRect()
+          },
+        ),
         // 失焦即保存：只有 Ctrl+S 与 1.5 s 防抖时，用户点向别处（或直接关页面）
         // 那一刻的改动会丢。返回 false 表示不拦截事件。
         EditorView.domEventHandlers({
@@ -778,11 +992,124 @@ function buildEditor(): void {
             if (dirty.value && !readOnly.value) void doSave(false)
             return false
           },
+          // 5.10.2：剪贴板图片 → 上传 → 光标处插入 GFM 图片语法。
+          paste: (_e, v) => {
+            const e = _e as ClipboardEvent
+            if (readOnly.value) return false
+            const items = e.clipboardData?.items
+            const files: File[] = []
+            if (items) {
+              for (const it of Array.from(items)) {
+                if (it.kind === 'file' && it.type.startsWith('image/')) {
+                  const f = it.getAsFile()
+                  if (f) files.push(f)
+                }
+              }
+            }
+            if (files.length > 0) {
+              // 5.10.2：**离线 / 暂缓态必须提前拦截，而不是事后移除**。
+              // 处于 `deferred` 时粘贴图片立即提示，**不插入占位文本、不发起上传**。
+              // 理由（方案书原文）：事后移除占位会让用户以为"刚才粘贴成功过"，
+              // 而实际上图片二进制从未被任何地方保留 —— 提前拦截至少让"丢失"
+              // 发生在用户动手之前。
+              e.preventDefault()
+              if (status.value.state === 'deferred') {
+                pushToast(deferredUploadToast(), 'error')
+                return true
+              }
+              void insertUploads(files, v.state.selection.main.head)
+              return true
+            }
+            // 富文本粘贴：HTML → Markdown 最小转换（5.10.2）。
+            const html = e.clipboardData?.getData('text/html') ?? ''
+            if (html) {
+              const md = htmlToMarkdown(html)
+              if (md) {
+                e.preventDefault()
+                const pos = v.state.selection.main.head
+                v.dispatch({ changes: { from: pos, insert: md } })
+                // 外链图片：提示走导入流程转本地附件（5.10.2 明文路径）。
+                if (remoteImages(html).length > 0) {
+                  pushToast('粘贴内容含外链图片，建议在导入导出页用导入转成本地附件', 'info')
+                }
+                return true
+              }
+              // 转换失败 → 不拦截，按 text/plain 原样插入（**不得静默丢内容**）。
+              pushToast('富文本转换失败，已按纯文本粘贴', 'info')
+            }
+            return false
+          },
+          // 5.10.2：拖放文件 → 图片插 `![]()`，PDF / 文本插 `[]()`。
+          drop: (_e, v) => {
+            const e = _e as DragEvent
+            if (readOnly.value) return false
+            const files = Array.from(e.dataTransfer?.files ?? [])
+            if (files.length === 0) return false
+            e.preventDefault()
+            // 同 paste：5.10.2 要求 deferred 态提前拦截（不插入占位、不发起上传）。
+            if (status.value.state === 'deferred') {
+              pushToast(deferredUploadToast(), 'error')
+              return true
+            }
+            const pos = v.posAtCoords({ x: e.clientX, y: e.clientY }) ?? v.state.selection.main.head
+            void insertUploads(files, pos)
+            return true
+          },
+          // 4.4.3.1：编辑器选区右键菜单 —— 复用 5.13 的快捷操作菜单本体。
+          contextmenu: (_e, v) => {
+            const e = _e as MouseEvent
+            const { from, to } = v.state.selection.main
+            if (from === to) return false
+            e.preventDefault()
+            const pos = v.posAtCoords({ x: e.clientX, y: e.clientY }) ?? to
+            const r = v.coordsAtPos(pos)
+            if (r) selRect.value = { top: r.top, left: r.left, bottom: r.bottom }
+            selForced.value = true
+            return true
+          },
         }),
       ],
     }),
   })
+  // 5.6：大纲高亮靠"编辑器滚动 → 当前顶部行号"。必须在**实例建好后**挂，
+  // 且用 passive —— 滚动回调里只做一次节流后的坐标换算，不调 preventDefault。
+  //
+  // **与 attachSync 的 editorScrolled 不是重复实现**：那个是分屏同步滚动
+  // （把编辑器的滚动位置映射到预览区），只在 `mode === 'split'` 时挂；
+  // 这个是大纲高亮（把滚动位置映射成行号给信息面板），编辑 / 分屏都要。
+  // 两者都读 posAtCoords 只是为了拿行号，目的不同，故不合并 —— 合并后
+  // 分屏态下"关掉同步"就要连带关掉大纲高亮，是错误的耦合。
+  view.scrollDOM.addEventListener('scroll', onEditorScroll, { passive: true })
+  refreshActiveLine()
 }
+
+/**
+ * 选区矩形：有选区时浮层才有落点。
+ *
+ * 用 `coordsAtPos(to)` 取**选区末尾**而不是行首 —— 选区跨行时行首坐标在屏幕外，
+ * 浮层会被定位到看不见的地方。
+ */
+function syncSelectionRect(): void {
+  if (!view) return
+  const { from, to } = view.state.selection.main
+  if (from === to) {
+    hasSelection.value = false
+    selForced.value = false
+    return
+  }
+  hasSelection.value = true
+  const r = view.coordsAtPos(to)
+  if (r) selRect.value = { top: r.top, left: r.left, bottom: r.bottom }
+}
+
+watch(typewriterOn, (on) => {
+  if (!view) return
+  view.dispatch({
+    effects: typewriterCompartment.reconfigure(
+      on ? typewriterMode(typewriterEnabled) : [],
+    ),
+  })
+})
 
 // ── 4.4.2.2 工具栏 ────────────────────────────────────────────────────
 //
@@ -1093,6 +1420,17 @@ let prevHandlers: save.SaveHandlers | null = null
 let unsetBackup: (() => void) | null = null
 
 onMounted(async () => {
+  // 5.13.2：打字机模式开关存 `preferences.typewriter_mode`（跨设备同步）。
+  // 取不到就按默认关闭，不阻断编辑器渲染 —— 与列表页取 `list_view_mode` 同一口径。
+  void (async () => {
+    try {
+      const res = await api.get<{ typewriter_mode?: boolean }>('/api/preferences')
+      if (res?.typewriter_mode === true) typewriterOn.value = true
+    } catch {
+      // 偏好取不到 → 关闭。
+    }
+  })()
+
   unsub = subscribe((s) => {
     status.value = s
     // 每次状态广播都尝试同步基准——flush 成功后连接层只会 setState('synced')，
@@ -1113,10 +1451,14 @@ onMounted(async () => {
   })
   // 5.17.4 / 4.12：quota 与 disk_full 时的两个备份出口需要当前正文，
   // 而连接状态条拿不到它，故在此登记提供方，卸载时注销。
-  unsetBackup = setBackupProvider(() => ({ title: title.value, content: currentText() }))
+  unsetBackup = setBackupProvider(() => ({ title: title.value, content: currentText(), uid: uid.value }))
 
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('resize', onResize)
+  syncDesktop()
+  window.addEventListener('resize', syncDesktop)
+  // 下面三个都要等 `note` 就绪（onMounted 里 load() 可能还没回来），
+  // 故统一由下面的 watch(note) 驱动，此处不再直接调。
 
   await load()
   docText = note.value?.content ?? ''
@@ -1151,15 +1493,30 @@ watch(mode, async (m) => {
   }
 })
 
-onBeforeUnmount(() => {
-  // 切换笔记 / 离开编辑器：**立即 flush 这一拍**，不得 clearTimeout 了事
-  // （1153 明确"切换笔记时立即 flush"）。草稿虽已落盘，但 flush 能让内容
-  // 当场进服务端，避免"明明保存了却要等下次打开才恢复"的困惑。
+// 4.4.1 / 4.4.4：容器切走时编辑器**保持挂载不销毁**（KeepAlive），因此走的是
+// `deactivated` 而不是 `unmounted`。
+//
+// 【第二轮审查补录】加了 KeepAlive 之后，从编辑器切到空态（或将来切到任务 /
+// 看板 / 日历 / 图谱）时 `onBeforeUnmount` **不会触发**，卸载时的那次 flush
+// 也就不会发生。而 5.2 规定"切换笔记时立即 flush"—— 少这一拍就会出现
+// "切走了、改动还在本地没进服务端"。
+//
+// 故这里把 flush 独立成一个函数，两个时机都调。
+function flushOnLeave(): void {
   if (timer !== null) {
     clearTimeout(timer)
     timer = null
     if (dirty.value && !readOnly.value) void doSave(false)
   }
+}
+
+onDeactivated(flushOnLeave)
+
+onBeforeUnmount(() => {
+  // 切换笔记 / 离开编辑器：**立即 flush 这一拍**，不得 clearTimeout 了事
+  // （1153 明确"切换笔记时立即 flush"）。草稿虽已落盘，但 flush 能让内容
+  // 当场进服务端，避免"明明保存了却要等下次打开才恢复"的困惑。
+  flushOnLeave()
   unsub?.()
   if (prevHandlers) {
     save.setSaveHandlers(prevHandlers)
@@ -1168,6 +1525,7 @@ onBeforeUnmount(() => {
   unsetBackup?.()
   unsetBackup = null
   window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('resize', syncDesktop)
   window.removeEventListener('resize', onResize)
   // 拖动中被卸载时也要摘掉（正常路径由 onDividerUp 摘）。
   window.removeEventListener('pointermove', onDividerMove)
@@ -1175,6 +1533,11 @@ onBeforeUnmount(() => {
   detachSync()
   stopStats()
   // doSave 依赖 view.state 取值，必须在 destroy 之前完成派发。
+  if (activeLineTimer !== null) {
+    window.clearTimeout(activeLineTimer)
+    activeLineTimer = null
+  }
+  view?.scrollDOM?.removeEventListener('scroll', onEditorScroll)
   view?.destroy()
   view = null
 })
@@ -1257,6 +1620,346 @@ function onDownloadBody(): void {
 const imageSizes = computed(() => imageSizesOf(note.value?.metadata))
 
 // ─────────────────────────────────────────────────────────────────────────
+// ── 4.4.2.1 桌面端面包屑 ──────────────────────────────────────────────
+//
+// 【第 15 章第三轮审查补录 · M3.3 第 3 批】4.4.2.1 的标题栏表格第一行是
+// "返回 / 面包屑"，并写明：**桌面端**用面包屑 `笔记本 / 文件夹 / …`
+// （`GET /api/folders/:id/path`），点击任一段跳该文件夹列表；**移动端**才是
+// 返回箭头。此前只实现了返回箭头一种形态 —— 桌面端看不到"这篇笔记在哪个
+// 文件夹里"。
+const crumbs = ref<{ id: number; name: string }[]>([])
+/** > 1080px 视为桌面端（4.2 断点），与 4.4.4 的侧边栏形态判定同一口径。 */
+const isDesktop = ref(true)
+
+function syncDesktop(): void {
+  isDesktop.value = window.matchMedia('(min-width: 1081px)').matches
+}
+
+async function loadCrumbs(): Promise<void> {
+  const fid = note.value?.folderId
+  if (!fid) {
+    crumbs.value = []
+    return
+  }
+  try {
+    crumbs.value = (await api.get<{ id: number; name: string }[]>(`/api/folders/${fid}/path`)) ?? []
+  } catch {
+    crumbs.value = []
+  }
+}
+
+/** 点任一段跳该文件夹列表：列表的收窄状态在 AppShell 持有的列表组件里，
+ * 编辑器拿不到引用，故用一次自定义事件通知外壳。 */
+function openFolderOf(id: number): void {
+  window.dispatchEvent(new CustomEvent('gnote:open-folder', { detail: { id } }))
+  void router.push('/')
+}
+
+// ── 4.4.2.1 标题栏「更多（⋯）」菜单 ─────────────────────────────────────
+//
+// 【第 15 章第三轮审查补录 · M3.3 第 3 批】4.4.2.1 表格明文列出"更多（⋯）"
+// 八项：复制副本 / 合并至… / 移动到… / 归档 / 导出 PDF / 下载 .md / 版本历史 /
+// 移入回收站。此前标题栏只有收藏 / 置顶 / 属性 / 信息四个按钮，这八项在编辑器
+// 内**一项都没有入口** —— 4.4.3.1 的右键菜单只覆盖列表页，编辑器里无从触达。
+const moreOpen = ref(false)
+const moreX = ref(0)
+const moreY = ref(0)
+
+const MORE_ITEMS = computed<{ key: string; text: string; hint?: string; danger?: boolean }[]>(() => {
+  // 4.10：只读态（回收站）"不提供任何编辑入口"。写操作**整项移除**而不是置灰 ——
+  // 置灰仍会让人去找"为什么不能点"，而回收站笔记根本不该出现这些动作。
+  // 保留的三项都是**只读**：导出 PDF、下载 .md、版本历史。
+  if (readOnly.value) {
+    return [
+      { key: 'pdf', text: '导出 PDF' },
+      { key: 'md', text: '下载 .md' },
+      { key: 'versions', text: '版本历史', hint: '版本历史页随第 5 批（M3.8）落地' },
+    ]
+  }
+  return [
+    { key: 'duplicate', text: '复制副本' },
+    { key: 'merge', text: '合并至…' },
+    { key: 'move', text: '移动到…' },
+    { key: 'archive', text: note.value?.isArchived ? '取消归档' : '归档' },
+    { key: 'pdf', text: '导出 PDF' },
+    { key: 'md', text: '下载 .md' },
+    { key: 'versions', text: '版本历史', hint: '版本历史页随第 5 批（M3.8）落地' },
+    { key: 'trash', text: '移入回收站', danger: true },
+  ]
+})
+
+// ── 4.10 / 5.2：只读态（回收站）顶部提示条 ───────────────────────────────
+//
+// 【第五轮代码审查补录】此前只读态只在标题栏写一行小字"只读（回收站）"，
+// 4.10 要求的是**提示条**：
+//   · 被合并进别的笔记 → 显示去处 + 跳转按钮（5.2 的引导链路）；
+//   · 否则 → "此笔记在回收站中 · 剩余 N 天自动清理" + 恢复。
+//
+// 合并提示优先：用户点进一篇被合并的笔记时，最想知道的是"内容去哪了"，
+// 而不是"它什么时候被清理"。
+const mergedInto = computed(() => {
+  const v = normalizeMetadata(note.value?.metadata)['mergedInto']
+  return typeof v === 'string' && v ? v : ''
+})
+const mergedTitle = ref('')
+
+/** 剩余天数需要 `trash_retain_days`（5.2.2 的公式），取不到就只说"已删除"。 */
+const trashRetainDays = ref(0)
+
+const trashRemaining = computed<number | null>(() => {
+  const at = note.value?.deletedAt
+  if (!at || trashRetainDays.value <= 0) return null
+  const t = Date.parse(at)
+  if (Number.isNaN(t)) return null
+  const days = Math.floor((Date.now() - t) / 86400000)
+  return Math.max(0, trashRetainDays.value - days)
+})
+
+async function loadMergedTitle(): Promise<void> {
+  const uid = mergedInto.value
+  if (!uid) {
+    mergedTitle.value = ''
+    return
+  }
+  try {
+    const n = await api.get<{ title?: string }>(`/api/notes/${uid}`)
+    mergedTitle.value = n?.title?.trim() || '（无标题）'
+  } catch {
+    // 目标也取不到时仍留一个可点的入口，只是没有标题。
+    mergedTitle.value = '（无标题）'
+  }
+}
+
+async function loadTrashRetainDays(): Promise<void> {
+  if (!note.value?.deletedAt) return
+  try {
+    const p = await api.get<{ trash_retain_days?: number }>('/api/preferences')
+    const n = Number(p?.trash_retain_days)
+    trashRetainDays.value = Number.isFinite(n) && n > 0 ? n : 0
+  } catch {
+    trashRetainDays.value = 0
+  }
+}
+
+// ── 4.10 / 4.12：只读态操作区的第二个按钮「彻底删除」─────────────────────
+//
+// 【第十轮】4.10 明写"操作区只保留**恢复**与**彻底删除**两个按钮"，此前只有
+// "恢复"一个 —— 用户在只读态下无法永久删除，只能回列表页再找入口。
+//
+// 4.12 + 4.3.2：彻底删除**必须二次确认**，且确认框必须写明"此操作不可恢复"。
+// 它不进 Toast 撤销链（4.3.2 的滑动删除撤销只覆盖"移入回收站"）。
+const purgePayload = ref<{ title: string; detail: string; confirmText: string } | null>(null)
+
+function askPurge(): void {
+  purgePayload.value = {
+    title: '彻底删除这篇笔记？',
+    detail: '此操作不可恢复：笔记及其版本历史将被永久删除，不进回收站。',
+    confirmText: '彻底删除',
+  }
+}
+
+async function onPurgeConfirmed(): Promise<void> {
+  purgePayload.value = null
+  try {
+    await api.del(`/api/notes/${uid.value}/permanent`)
+    pushToast('已彻底删除', 'info')
+    await router.push('/')
+  } catch (e) {
+    pushToast(`彻底删除失败：${e instanceof Error ? e.message : '未知错误'}`, 'error')
+  }
+}
+
+async function restoreNote(): Promise<void> {
+  const uid = route.params.uid as string
+  if (!uid) return
+  try {
+    await api.post('/api/notes/batch', { uids: [uid], action: 'restore' })
+    pushToast('已恢复', 'info')
+    // 恢复后 deletedAt 变空，readOnly 随之转假 —— 重新拉一次即可。
+    await load()
+    await loadCrumbs()
+  } catch (e) {
+    pushToast(e instanceof Error ? e.message : '恢复失败', 'error')
+  }
+}
+
+const edPickerOpen = ref(false)
+const edPickerTitle = ref('')
+const edPickerOptions = ref<{ key: string; text: string }[]>([])
+const edPickerKind = ref<'move' | 'merge'>('move')
+
+function openMore(e: MouseEvent): void {
+  e.preventDefault()
+  moreX.value = e.clientX
+  moreY.value = e.clientY
+  moreOpen.value = true
+}
+
+async function onMoreSelect(key: string): Promise<void> {
+  moreOpen.value = false
+  const uid = route.params.uid as string
+  if (!uid) return
+  try {
+    switch (key) {
+      case 'duplicate': {
+        const r = await api.post<{ uid: string }>(`/api/notes/${uid}/duplicate`)
+        pushToast('已创建副本', 'info')
+        if (r?.uid) void router.push({ path: `/note/${r.uid}` })
+        return
+      }
+      case 'merge': {
+        const r = await api.get<{ items: { uid: string; title: string }[] }>('/api/notes?limit=20')
+        const list = (r?.items ?? []).filter((n) => n.uid !== uid)
+        if (list.length === 0) {
+          pushToast('没有其他笔记可合并至', 'info')
+          return
+        }
+        edPickerKind.value = 'merge'
+        edPickerTitle.value = '合并至…（本篇并入目标，本篇进入回收站）'
+        edPickerOptions.value = list.map((n) => ({ key: n.uid, text: n.title || '（无标题）' }))
+        edPickerOpen.value = true
+        return
+      }
+      case 'move': {
+        const tree = (await api.get<{ id: number; name: string; children?: unknown[] }[]>(
+          '/api/folders/tree',
+        )) ?? []
+        const flat: { id: number; name: string }[] = []
+        const walk = (ns: { id: number; name: string; children?: unknown[] }[]): void => {
+          for (const n of ns) {
+            flat.push({ id: n.id, name: n.name })
+            if (Array.isArray(n.children)) walk(n.children as never)
+          }
+        }
+        walk(tree)
+        if (flat.length === 0) {
+          pushToast('还没有文件夹', 'info')
+          return
+        }
+        edPickerKind.value = 'move'
+        edPickerTitle.value = '移动到…'
+        edPickerOptions.value = flat.map((f) => ({ key: String(f.id), text: f.name }))
+        edPickerOpen.value = true
+        return
+      }
+      case 'archive':
+        await api.post('/api/notes/batch', {
+          uids: [uid],
+          action: note.value?.isArchived ? 'unarchive' : 'archive',
+        })
+        pushToast(note.value?.isArchived ? '已取消归档' : '已归档', 'info')
+        await load()
+        return
+      case 'pdf':
+        // 4.11：导出 PDF 走 window.print()；Ctrl+P 已被命令面板占用，故必须有菜单入口。
+        //
+        // 【第八轮代码审查补录】print.css 只保留**预览区**，而编辑态下预览组件
+        // 根本没渲染 —— 直接 print 会得到一页空白。故导出前先确保处于预览态：
+        // 用户要的是"这篇笔记的 PDF"，切到预览正是它的呈现形态（且打印前后
+        // 界面一致，不会让用户以为点了没反应）。
+        if (mode.value !== 'preview') {
+          setMode('preview')
+          // 预览是防抖渲染的（与字数统计同一拍），立刻 print 会打到上一帧。
+          // 等一帧 + 一拍防抖再打印，代价远小于打出空白页。
+          await new Promise<void>((r) => window.setTimeout(r, 260))
+        }
+        window.print()
+        return
+      case 'md':
+        await onDownloadBody()
+        return
+      case 'versions':
+        pushToast('版本历史页随第 5 批（M3.8）落地', 'info')
+        return
+      case 'trash':
+        await api.post('/api/notes/batch', { uids: [uid], action: 'trash' })
+        pushToast('已移入回收站', 'info')
+        void router.push('/')
+        return
+    }
+  } catch (e) {
+    pushToast(e instanceof Error ? e.message : '操作失败', 'error')
+  }
+}
+
+async function onEdPick(key: string): Promise<void> {
+  edPickerOpen.value = false
+  const uid = route.params.uid as string
+  if (!uid) return
+  try {
+    if (edPickerKind.value === 'move') {
+      await api.put(`/api/notes/${uid}/move`, { folderId: Number(key) })
+      pushToast('已移动', 'info')
+      await load()
+      await loadCrumbs()
+      return
+    }
+    // 5.2：合并必须**校验两侧乐观锁**，缺 targetVersion 会被服务端拒绝。
+    const t = await api.get<{ version: number }>(`/api/notes/${key}`)
+    await api.post('/api/notes/merge', {
+      sourceUid: uid,
+      sourceVersion: note.value?.version ?? 0,
+      targetUid: key,
+      targetVersion: t?.version ?? 0,
+    })
+    pushToast('已合并，本篇已进入回收站', 'info')
+    void router.push({ path: `/note/${key}` })
+  } catch (e) {
+    pushToast(e instanceof Error ? e.message : '操作失败', 'error')
+  }
+}
+
+/**
+ * 只读提示条 / 面包屑的三个依赖都要等 `note` 就绪。
+ *
+ * 挂在 `note` 上而不是 onMounted 里直接调：onMounted 时 `load()` 可能还没回来，
+ * `note.value` 仍是 null，取不到 `deletedAt` / `folderId` / `metadata`。
+ * 换 uid（路由复用同一组件）时也要跟着重取。
+ */
+watch(
+  () => note.value?.uid,
+  () => {
+    void loadCrumbs()
+    void loadTrashRetainDays()
+    void loadMergedTitle()
+    void loadAttachmentMimes()
+  },
+)
+
+/** 4.4.2.4：状态栏版本号点一下跳版本历史（页面随 M3.8 落地）。 */
+function onOpenVersions(): void {
+  pushToast('版本历史页随第 5 批（M3.8）落地', 'info')
+}
+
+// ── 5.10.1：PDF 附件内联预览所需的 uid → MIME 映射 ─────────────────────
+//
+// 【第六轮代码审查补录】预览区要把 PDF 附件链接换成 `<iframe sandbox>`，前提是
+// 知道哪个 uid 是 PDF。由本页一次性取 `GET /api/attachments?noteUid=` 建好映射
+// 再传给预览组件 —— 预览区每次渲染都会跑一遍替换，让它自己去取会放大成
+// 几十个请求。
+const attachmentMimes = ref<Record<string, string>>({})
+
+async function loadAttachmentMimes(): Promise<void> {
+  const uid = note.value?.uid
+  if (!uid) {
+    attachmentMimes.value = {}
+    return
+  }
+  try {
+    const r = await api.get<{ items?: { uid?: string; mimeType?: string }[] }>(
+      `/api/attachments?noteUid=${encodeURIComponent(uid)}`,
+    )
+    const map: Record<string, string> = {}
+    for (const it of r?.items ?? []) {
+      if (it?.uid && it.mimeType) map[it.uid] = it.mimeType
+    }
+    attachmentMimes.value = map
+  } catch {
+    // 取不到就全走"普通链接"的降级形态，不影响正文本身。
+    attachmentMimes.value = {}
+  }
+}
+
 // 4.4.2.5 属性面板 + 4.4.3.2 信息面板
 //
 // 两个面板**共用一个状态变量**（state/panel.ts 的 `togglePanel`），互斥由类型
@@ -1375,23 +2078,84 @@ function applySearchNav(): void {
   }
 }
 
+// ── 5.6：可视区顶部行号 → 大纲条目高亮 ─────────────────────────────────
+//
+// 【第七轮代码审查补录】5.6 的大纲面板要求三件事：① 从渲染结果提取 h1–h6；
+// ② 点击条目平滑滚动；③ **监听编辑器滚动，当前滚动位置对应的大纲条目高亮
+// （滚动事件 100 ms 节流）**。前两件已落地，第三件完全没有 —— 编辑器没有把
+// "现在看到第几行"告诉面板，面板也就无从高亮。
+const activeLine = ref(1)
+
+/** 100 ms 节流计时器（5.6 明文：滚动事件 100 ms 节流）。 */
+let activeLineTimer: number | null = null
+const ACTIVE_LINE_THROTTLE_MS = 100
+
+function computeActiveLine(): void {
+  if (!view) return
+  try {
+    const scroller = view.scrollDOM
+    const box = scroller.getBoundingClientRect()
+    // 取可视区顶部往下 8px 处的文档位置：直接取 top 会命中被上一行半遮挡的边界，
+    // 8px 的偏移让"刚滚过标题"就立刻切换到该标题，符合观感。
+    const pos = view.posAtCoords({ x: box.left + 8, y: box.top + 8 })
+    if (pos === null) return
+    const ln = view.state.doc.lineAt(pos).number
+    if (ln > 0) activeLine.value = ln
+  } catch {
+    // 取坐标失败（编辑器尚未布局完成）时保持上一次的值，不影响其它功能。
+  }
+}
+
+function onEditorScroll(): void {
+  if (activeLineTimer !== null) return
+  activeLineTimer = window.setTimeout(() => {
+    activeLineTimer = null
+    computeActiveLine()
+  }, ACTIVE_LINE_THROTTLE_MS)
+}
+
+/** 面板打开 / 切到编辑态时立刻算一次，否则要等第一次滚动才有高亮。 */
+function refreshActiveLine(): void {
+  activeLine.value = 1
+  computeActiveLine()
+}
+
 // ── 5.6 跳转协议：`/note/:uid?line=<行号>` ──────────────────────────────
 
 /**
- * 落地 5.6「跳转协议（全局统一）」的 **line 半边**。
+ * 落地 5.6「跳转协议（全局统一）」—— `/note/:uid?line=<行号>&anchor=<标题锚点 id>`。
  *
- * 协议原文：有 `anchor` 则滚动到该 id 对应的标题；无 `anchor` 有 `line` 则滚动到
- * 该行；两者都无则打开到顶部。本批只消费 `line` —— 唯一的生产者是信息面板的
- * **反向链接上下文**（backlinks 返回的 contexts[].line 就在被打开的那篇里）。
- * `anchor` 半边的消费方是 5.3.1 的内部锚点链接，随渲染管线收口，未在此实现。
+ * 协议原文的消费顺序是**有 `anchor` 优先**：滚动到该 id 对应的标题；无 `anchor`
+ * 有 `line` 则滚动到该行；两者都无则打开到顶部。
+ *
+ * 【第六轮代码审查补录】此前只消费了 `line`，`anchor` 半边缺失 —— 5.6 明写
+ * "编辑器消费顺序：有 `anchor` 则滚动到该 `id` 对应的标题"，而 5.3.1 的内部锚点
+ * 链接与大纲跳转都走这一套。生产者（图谱节点 / 任务条目）虽在后续批次，
+ * 但消费方是路由参数，属本批的编辑器职责，且成本极低。
+ *
+ * 与 5.3.1 的内部锚点链接**共用同一个滚动函数**（`scrollToAnchor`）：
+ * 5.6 明文要求"复用同一套滚动函数，不得交给 Vue Router"。
  */
 function applyLineJump(): void {
+  const anchor = typeof route.query.anchor === 'string' ? route.query.anchor : ''
+  if (anchor) {
+    // 渲染是异步的（分屏态还要等 CM6 就绪），首帧可能还没有这个 id。
+    // 只重试有限次：无限等会让"跳转到不存在的锚点"永远卡住。
+    let tries = 0
+    const tick = (): void => {
+      if (scrollToAnchor(anchor)) return
+      if (++tries < 20) window.setTimeout(tick, 50)
+    }
+    tick()
+    return
+  }
   const raw = route.query.line
   if (raw === undefined || raw === null) return
   const n = Number(raw)
   if (!Number.isFinite(n) || n < 1) return
   gotoLine(Math.floor(n))
 }
+
 
 // ── 换篇：同一条路由记录下的 uid 变化 ──────────────────────────────────
 
@@ -1429,12 +2193,31 @@ watch(
 </script>
 
 <template>
-  <div class="editor">
+  <div class="editor" :class="{ 'editor-focus': focusMode }">
     <!-- 4.4.2.1 标题栏 -->
     <header class="titlebar">
-      <button class="back" type="button" aria-label="返回首页" title="返回首页" @click="router.push('/')">
+      <!-- 4.4.2.1：移动端返回箭头；桌面端面包屑（同一行的两种形态）。 -->
+      <button
+        v-if="!isDesktop"
+        class="back"
+        type="button"
+        aria-label="返回首页"
+        title="返回首页"
+        @click="router.push('/')"
+      >
         <ArrowLeft :size="20" />
       </button>
+      <nav v-else-if="crumbs.length > 0" class="crumbs" aria-label="文件夹路径">
+        <button
+          v-for="(c, i) in crumbs"
+          :key="c.id"
+          class="crumb"
+          type="button"
+          @click="openFolderOf(c.id)"
+        >
+          {{ c.name }}<span v-if="i < crumbs.length - 1" class="crumb-sep" aria-hidden="true">/</span>
+        </button>
+      </nav>
       <!--
         标题：**预览态不是编辑上下文**（与"预览态正文编辑区不出现"同一口径，
         Obsidian / Notion / Bear 的阅读视图标题均为静态文本）。
@@ -1452,8 +2235,12 @@ watch(
         @input="scheduleSave"
       />
       <h1 v-else class="title-text">{{ title || '无标题' }}</h1>
-      <span v-if="readOnly" class="ro">只读（回收站）</span>
-      <span v-else-if="mode === 'preview'" class="ro">预览中（只读）</span>
+      <!--
+        只读（回收站）的提示已由下方 4.10 的**提示条**承担，此处不再重复一行小字
+        —— 同一信息出现两遍，用户会以为是两个不同的东西（与版本号只显示一处的
+        口径一致）。
+      -->
+      <span v-if="!readOnly && mode === 'preview'" class="ro">预览中（只读）</span>
       <span class="grow" />
       <!-- 4.4.2.1：收藏 / 置顶两个图标开关，当前态高亮 -->
       <button
@@ -1507,10 +2294,55 @@ watch(
         <Info :size="20" />
       </button>
       <!--
+        4.4.2.1：更多（⋯）—— 八项里那些"只在编辑器里才想得起来做"的操作。
+        与工具栏的"更多"同名但不同物：那个是格式命令的下拉（4.4.2.2）。
+      -->
+      <button
+        class="flag"
+        type="button"
+        aria-label="更多"
+        aria-haspopup="true"
+        :aria-expanded="moreOpen"
+        title="更多"
+        @click="openMore"
+      >
+        <Ellipsis :size="20" />
+      </button>
+      <!--
         版本号只在状态栏显示一处（4.4.2.4：状态栏右段版本号）。标题栏曾也放
         一个，同一信息出现两遍，用户会以为是两个不同的东西。
       -->
     </header>
+
+    <!--
+      4.10 / 5.2：只读态（回收站）顶部提示条。
+      合并提示优先：此时用户最关心"内容去哪了"，而不是"什么时候被清理"。
+    -->
+    <div v-if="readOnly && mergedInto" class="ro-bar" role="status">
+      <span>本笔记已合并至《{{ mergedTitle }}》</span>
+      <button class="ro-btn" type="button" @click="router.push(`/note/${mergedInto}`)">
+        打开目标笔记
+      </button>
+    </div>
+    <div v-else-if="readOnly" class="ro-bar" role="status">
+      <span>
+        此笔记在回收站中{{
+          trashRemaining === null ? '' : ` · 剩余 ${trashRemaining} 天自动清理`
+        }}
+      </span>
+      <button class="ro-btn primary" type="button" @click="restoreNote">恢复</button>
+      <!-- 4.10：操作区只保留恢复与彻底删除两个；4.12：彻底删除必须二次确认。 -->
+      <button class="ro-btn danger" type="button" @click="askPurge">彻底删除</button>
+    </div>
+
+    <!--
+      4.12：附件上传的进度条 —— **标题栏下方的细条**，不走 Toast。
+      多文件时显示"3 / 8"（上传是持续性过程，Toast 会反复刷新干扰阅读）。
+    -->
+    <div v-if="uploadTotal > 0" class="upbar" role="status" aria-live="polite">
+      <div class="upbar-fill" :style="{ width: `${(uploadDone / uploadTotal) * 100}%` }"></div>
+      <span v-if="uploadTotal > 1" class="upbar-text">{{ uploadDone }} / {{ uploadTotal }}</span>
+    </div>
 
     <!-- 4.4.2.2 工具栏 -->
     <div class="toolbar">
@@ -1689,7 +2521,9 @@ watch(
           :image-sizes="imageSizes"
           :disabled="readOnly"
           :narrow="previewNarrow"
+          :attachment-mimes="attachmentMimes"
           @toggle-task="onToggleTask"
+          @contextmenu="onPreviewContextMenu"
         />
         <template v-else-if="mode === 'split'">
         <!--
@@ -1724,8 +2558,10 @@ watch(
               :content="contentRef"
               :image-sizes="imageSizes"
               :disabled="readOnly"
+              :attachment-mimes="attachmentMimes"
               @toggle-task="onToggleTask"
               @rendered="attachSync"
+              @contextmenu="onPreviewContextMenu"
             />
           </div>
         </div>
@@ -1776,6 +2612,7 @@ watch(
           v-else
           :uid="uid"
           :content="panelContent"
+          :active-line="activeLine"
           @goto-line="gotoLine"
           @open-note="openNote"
           @error="onPanelError"
@@ -1786,8 +2623,20 @@ watch(
     <!-- 4.4.2.4 状态栏 -->
     <footer class="statusbar">
       <span>{{ stats.chars }} 字符 · {{ stats.words }} 词</span>
+      <!--
+        4.13 状态播报：保存状态变化必须经 `aria-live="polite"` 播报，否则读屏
+        用户完全无感知。`role="status"` 自带 polite，显式再写一次是为了让
+        "必须播报"在代码里可见 —— 只靠 role 的隐含语义，下次容易被顺手删掉。
+
+        4.10：只读态下**整体隐藏** —— 没有可保存的内容，展示"已保存"是误导。
+        前提是本篇自身没有待落库改动（只读笔记改不了，必成立）；其他笔记的
+        待落库改动由 4.12 的全局连接状态条承担，不受此处隐藏影响。
+      -->
       <span
+        v-if="!readOnly"
         class="st"
+        role="status"
+        aria-live="polite"
         :class="[status.state, { dim: stDim, clickable: status.state === 'conflict' }]"
         @click="status.state === 'conflict' ? openConflict() : null"
       >
@@ -1813,7 +2662,52 @@ watch(
       <button class="dbtn" type="button" @click="discardDraft">丢弃草稿</button>
     </div>
 
+    <!-- 4.12：确认对话框（全局唯一组件，彻底删除 / 版本回滚 / 立即清理附件共用）。 -->
+    <ConfirmDialog :payload="purgePayload" @confirm="onPurgeConfirmed" @close="purgePayload = null" />
     <ConflictDialog :payload="conflict" @resolve="onConflictAction" @close="onConflictDismiss" />
+
+    <!--
+      5.13 快捷操作菜单 / 4.4.3.1 编辑器选区右键菜单。
+
+      同一个组件服务两个触发方式：有选区时自动浮起（5.13），选区内右键时同位置
+      弹出（4.4.3.1 明文"复用 5.13 的快捷操作菜单"，不另写一套）。
+    -->
+    <FloatingToolbar
+      :view="view"
+      :has-selection="hasSelection"
+      :rect="selRect"
+      :forced="selForced"
+    />
+
+    <!--
+      4.4.3.1 预览区图片右键菜单（5.14 图片尺寸控制）。
+      菜单项 显示尺寸：小 / 中 / 原图 → 写入 `metadata.imageSizes[attachmentUid]`。
+    -->
+    <ContextMenu
+      :open="imgMenuOpen"
+      :x="imgMenuX"
+      :y="imgMenuY"
+      :items="IMG_SIZE_ITEMS"
+      @select="onImageSize"
+      @close="imgMenuOpen = false"
+    />
+
+    <!-- 4.4.2.1 标题栏「更多（⋯）」菜单及其目标选择。 -->
+    <ContextMenu
+      :open="moreOpen"
+      :x="moreX"
+      :y="moreY"
+      :items="MORE_ITEMS"
+      @select="onMoreSelect"
+      @close="moreOpen = false"
+    />
+    <PickerDialog
+      :open="edPickerOpen"
+      :title="edPickerTitle"
+      :options="edPickerOptions"
+      @pick="onEdPick"
+      @close="edPickerOpen = false"
+    />
   </div>
 </template>
 
@@ -1926,6 +2820,124 @@ watch(
   opacity: 0.5;
   cursor: not-allowed;
 }
+/*
+ * 4.12：上传进度条 —— 标题栏下方的细条（2px），多文件时右侧显示"3 / 8"。
+ *
+ * 做成 2px 细条是刻意的：它只在上传期间出现，粗进度条会挤动下方工具栏与正文，
+ * 造成"输入时界面抖一下"。
+ */
+.upbar {
+  position: relative;
+  height: 2px;
+  background: var(--c-border);
+  overflow: visible;
+}
+.upbar-fill {
+  height: 100%;
+  background: var(--c-accent);
+  transition: width 0.2s ease-out;
+}
+.upbar-text {
+  position: absolute;
+  right: var(--sp-3, 12px);
+  top: 4px;
+  font-size: var(--fs-12, 12px);
+  color: var(--c-muted);
+}
+
+/*
+ * 5.13 专注模式：开启时**自动隐藏**工具栏与状态栏（4.4.2.2 明文）。
+ * 【第 15 章审查补录 · M3.3】此前只有状态切换的语义，没有对应样式 ——
+ * 表现为"按了 Alt+Z 什么都没发生"。
+ */
+/*
+ * 4.4.2.1：桌面端面包屑。移动端用返回箭头（同一行的两种形态）。
+ * 段名过长时省略号截断 —— 面包屑挤爆标题栏会把标题输入框压没。
+ */
+.crumbs {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
+  padding-left: var(--sp-2, 8px);
+}
+.crumb {
+  border: 0;
+  background: transparent;
+  color: var(--c-muted);
+  font-size: var(--fs-12, 12px);
+  padding: 0;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 160px;
+}
+.crumb:hover {
+  color: var(--c-text);
+  text-decoration: underline;
+}
+.crumb-sep {
+  margin: 0 4px;
+  color: var(--c-border);
+}
+
+/* 4.10：只读态提示条（合并引导 / 回收站剩余天数）。 */
+.ro-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 16px;
+  /* 4.6 字号阶梯为 12 / 14 / 16 / 18 / 20 / 24，没有 13px 这一档。
+     本条是紧贴工具栏的细条，与 4.4.2.4 的状态栏同一角色，取 12px。 */
+  font-size: var(--fs-12);
+  color: var(--c-text);
+  background: var(--c-surface);
+  border-bottom: 1px solid var(--c-border);
+}
+.ro-bar .ro-btn {
+  border: 1px solid var(--c-border);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  padding: 2px 10px;
+  border-radius: var(--radius-sm, 8px);
+  cursor: pointer;
+}
+.ro-bar .ro-btn.danger {
+  /* 4.12：破坏性操作的主按钮为危险色。 */
+  background: transparent;
+  border-color: var(--c-danger);
+  color: var(--c-danger);
+}
+
+.ro-bar .ro-btn.primary {
+  border-color: var(--c-accent);
+  color: var(--c-accent);
+}
+.ro-bar .ro-btn:hover {
+  background: var(--c-bg);
+}
+
+/* 4.4.2.4：版本号改成可点按钮后需重置 UA 外观（原来是个 span）。 */
+.ver {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  padding: 0;
+  cursor: pointer;
+}
+.ver:hover {
+  color: var(--c-accent);
+  text-decoration: underline;
+}
+
+.editor-focus .toolbar,
+.editor-focus .statusbar {
+  display: none;
+}
+
 .toolbar {
   height: 40px;
   display: flex;
