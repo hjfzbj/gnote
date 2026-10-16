@@ -1094,12 +1094,40 @@ watch(tree, (t) => {
  * 折叠它没有意义）。移动优先下"隐藏"是基础态、由大屏断点**追加**显示 ——
  * 与 4.2 的 Tablet Portrait（600–840px）"只有抽屉"同一口径。
  */
+/*
+ * ── ≥ 840px（Tablet Landscape）：仅在用户"固定"侧边栏时可折叠 ──────────
+ *
+ * 4.4.4：840–1080px 侧边栏**可固定或折叠**（偏好存 localStorage）。这一档里
+ * 侧边栏默认是抽屉 —— 抽屉不占栏位，折叠它没有可见效果，故只在 `pinned` 为真
+ * （侧边栏已占位）时才给折叠入口。
+ */
+@media (min-width: 840px) {
+  .side-pinned .side-collapse {
+    display: inline-flex;
+  }
+}
+
+/*
+ * ── ≥ 1081px（Desktop）：**无条件**可折叠 ────────────────────────────
+ *
+ * 【M3 第 4 批 · 响应式 · 第四轮】原选择器是 `.side:not(.side-pinned)
+ * .side-collapse`，即"未固定才显示"。
+ *
+ * 而 `pinned` 是**跨档持久化的**（localStorage `ui:sidebar-pinned`），它的语义
+ * 按 props 注释只覆盖 ≤ 1080px。于是：用户在平板上勾了"固定"，换到桌面打开时
+ * `pinned` 仍为 true —— 而桌面的侧边栏**本来就是常驻占位的**，此时
+ * `:not(.side-pinned)` 不成立，折叠按钮**消失**，桌面用户再也收不起侧边栏。
+ *
+ * 修正：Desktop 档侧边栏恒为占位态，折叠入口与 `pinned` 无关，无条件显示。
+ * 两条规则的书写顺序即覆盖顺序（都是 min-width，后者源序在后）：
+ *   840–1080 + pinned     → 上一条命中 → 显示
+ *   840–1080 + 未 pinned  → 都不命中   → 隐藏（基础态）
+ *   ≥ 1081                → 本条命中   → 显示（无论 pinned）
+ * 这里**不用 `max-width`** 收上界 —— 4.2 明令禁止，且上面的分档靠"两条 min-width
+ * 叠加"就能表达，不需要上界。
+ */
 @media (min-width: 1081px) {
-  /*
-   * 【M3 第 4 批 · 审查修正】1081 而非 1080：折叠按钮只对"侧边栏常驻"的
-   * Desktop（> 1080px）有意义；1080px 本身仍是 Tablet Landscape 的抽屉形态。
-   */
-  .side:not(.side-pinned) .side-collapse {
+  .side-collapse {
     display: inline-flex;
   }
 }

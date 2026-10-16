@@ -140,7 +140,12 @@ function confirm(): void {
   border: 1px solid var(--c-border);
   border-radius: 8px;
   width: min(420px, 92vw);
+  /*
+   * 【第五轮】`70dvh`：移动端地址栏 / 软键盘会改变可视高度，`vh` 按大视口取值，
+   * 抽屉会伸到可视区之外。先写 vh 作旧浏览器回退。
+   */
   max-height: 70vh;
+  max-height: 70dvh;
   display: flex;
   flex-direction: column;
   padding: 16px;

@@ -167,6 +167,20 @@ const open = computed(() => props.payload !== null)
 
 .cd-box {
   width: min(420px, 100%);
+  /*
+   * 【M3 第 4 批 · 响应式 · 第五轮】补**高度上限 + 内部滚动**。
+   *
+   * 遮罩是 `position: fixed; inset: 0` + `align-items: center`。内容一旦高于视口
+   * （详情文案长、或手机横屏 844×390 这种矮视口），盒子会**同时向上和向下溢出**，
+   * 而遮罩没有滚动能力 —— 溢出部分是**点不到的**。确认按钮正好在最下面，
+   * 于是用户看得到"确定"却点不到，只能杀掉页面。
+   *
+   * 用 `dvh` 而不是 `vh`：移动端地址栏收放 / 软键盘弹出时 `vh` 取值偏大，
+   * 正是"底部一截点不到"的成因（与右键菜单同一处教训）。扣掉遮罩 16px 内边距。
+   */
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   background: var(--c-bg);
   border: 1px solid var(--c-border);
   border-radius: 10px;

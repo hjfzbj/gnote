@@ -23,6 +23,20 @@
 }
 
 @media print {
+  /* ── 0. 还原被 `content-visibility: auto` 跳过的正文块 ──────────────
+   *
+   * 【M3 第 4 批 · 性能 · 第五轮】屏幕态为省"宽度变化时全文重排"的开销，
+   * 给 `.markdown-body > *` 加了 `content-visibility: auto`（见 markdown.css）。
+   * 而打印要的是**完整正文** —— 被跳过渲染的块在打印输出里是空白页/空白段，
+   * 且分页高度按占位值算，整份 PDF 的页码与断页都会错。
+   *
+   * 必须在打印上下文里还原成 `visible`。这一条不写，导出 PDF 会直接坏掉。
+   */
+  .markdown-body > * {
+    content-visibility: visible !important;
+    contain-intrinsic-size: auto none !important;
+  }
+
   /* ── 1. 隐藏外壳：导航 / 列表 / 遮罩 ──────────────────────────────
      打印的是"这篇笔记"，不是整个应用界面。 */
   .shell-side,
@@ -139,5 +153,16 @@
      黑色全屏遮罩盖在正文上（它是 position: fixed + 深色背景）。 */
   .lightbox {
     display: none !important;
+  }
+}
+
+/*
+ * 4.14.4：三栏平移只为屏幕服务。打印时第三栏必须回到未平移状态 ——
+ * 否则 `translateX` 与 `padding-right` 会把正文推出纸张可视范围。
+ * 用 `!important` 是因为位移量是**行内样式**写在 `.shell` 上的。
+ */
+@media print {
+  .shell {
+    --rail-shift: 0px !important;
   }
 }

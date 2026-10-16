@@ -24,6 +24,8 @@ const props = defineProps<{
   rect: { top: number; left: number; bottom: number } | null
   /** 右键触发：即便选区未变化也要显示。 */
   forced?: boolean
+  /** 只读（回收站）：拆分是写操作，不给入口（4.10：只读态不提供任何编辑入口）。 */
+  readOnly?: boolean
 }>()
 
 /** 5.13：按钮固定六项 —— 加粗 / 斜体 / 高亮 / 链接 / 行内代码 / 标题。 */
@@ -48,8 +50,30 @@ const style = computed(() => {
   if (!r) return {}
   const width = el.value?.offsetWidth ?? 220
   const height = el.value?.offsetHeight ?? 32
+  /*
+   * 水平夹取：贴边时不能把工具栏推出视口 —— 被裁掉一半的工具栏等于没有。
+   */
   const left = Math.min(Math.max(8, r.left), Math.max(8, window.innerWidth - width - 8))
-  const top = r.top - height - 8 >= 8 ? r.top - height - 8 : r.bottom + 8
+  /*
+   * 【M3 第 4 批 · 响应式 · 第五轮】补**垂直夹取**。
+   *
+   * 原逻辑只判"上方放得下就放上方，否则放下方"，但**没有判下方放不放得下**。
+   * 在长文末尾选中文字时 `r.bottom` 已经接近视口底部，`r.bottom + 8` 会把
+   * 工具栏推到屏幕外 —— 用户选中文字后**看不到任何工具栏**，只会以为这个功能
+   * 没做（且它不像"按钮变灰"那样有可见线索，属于静默失效）。
+   * 手机上更容易触发：可视高度小、软键盘又占掉一截。
+   *
+   * 下方放不下时回落到上方（此时上方必然放得下 —— 若两边都放不下，说明视口
+   * 比工具栏还高，取 8px 顶边至少保证它可见）。
+   */
+  const above = r.top - height - 8
+  const below = r.bottom + 8
+  const top =
+    above >= 8
+      ? above
+      : below + height + 8 <= window.innerHeight
+        ? below
+        : Math.max(8, window.innerHeight - height - 8)
   return { left: `${left}px`, top: `${top}px` }
 })
 
@@ -57,6 +81,20 @@ watch(visible, (v) => {
   // 尺寸要在挂载后才能量到，故下一帧再校正一次位置。
   if (v) requestAnimationFrame(() => void el.value?.offsetWidth)
 })
+
+/*
+ * 【第 15 章第六轮审查补录 · 5.2「笔记重组（拆分）」】
+ *
+ * 5.2 表格：拆分 = 前端取编辑器选区 → `POST /api/notes`（新笔记 content = 选区
+ * 文本）→ `PUT /api/notes/:uid`（原笔记移除该段）。**不新增后端端点**。
+ *
+ * 入口放在**选区菜单**而不是标题栏「⋯」：拆分的前提就是"有一段选区"，
+ * 放在别处要么禁用态常显、要么用户找不到为什么点不动。
+ *
+ * 本组件**不直接调 API**：它只负责"用户点了拆分 + 当前有选区"这个信号，
+ * 真正的两次保存与失败分支由编辑器页处理（组件不持有 uid / version / 路由）。
+ */
+const emit = defineEmits<{ (e: 'split'): void }>()
 
 function apply(name: CommandName): void {
   if (!props.view) return
@@ -131,6 +169,16 @@ async function cutSelection(): Promise<void> {
     <button class="ft-btn" type="button" title="剪贴" @mousedown.prevent="cutSelection()">
       剪贴
     </button>
+    <!--
+      与剪贴隔开：前两组改的是格式与剪贴板，拆分是**笔记级**写操作。
+      只读态整项移除（置灰仍会让人去找"为什么不能点"，4.10 同口径）。
+    -->
+    <template v-if="!readOnly">
+      <span class="ft-sep" aria-hidden="true"></span>
+      <button class="ft-btn" type="button" title="将选中段落拆分为新笔记" @mousedown.prevent="emit('split')">
+        拆分
+      </button>
+    </template>
   </div>
 </template>
 

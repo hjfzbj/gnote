@@ -202,6 +202,19 @@ const status = ref<SyncStatus>({ state: 'synced', reason: null, pending: 0, atte
 let unsub: (() => void) | null = null
 
 let view: EditorView | null = null
+
+/*
+ * 【M3 第 4 批 · 二次审查】编辑器实例的**响应式版本号**。
+ *
+ * `view` 是普通变量（非 ref），`watch(() => view, ...)` 在 Vue 里**建立不起依赖** ——
+ * 它对一个非响应式值求值时拿不到 dep，于是回调**永远不会在 view 变化时触发**。
+ * 后果是换笔记重建编辑器后，大纲的滚动监听仍挂在**已销毁的 scrollDOM** 上
+ * （或被摘掉后再也不补），表现为"切到第二篇笔记后大纲高亮不动了"。
+ *
+ * 把 view 整体改成 ref 要动几十处引用、风险过大；这里用一个计数器表达
+ * "实例换过了"，只改实例创建/销毁的三处写入点。
+ */
+const viewSeq = ref(0)
 const host = ref<HTMLDivElement | null>(null)
 const bodyEl = ref<HTMLElement | null>(null)
 const previewRef = ref<{ rootEl: () => HTMLElement | null } | null>(null)
@@ -380,6 +393,68 @@ async function load(): Promise<void> {
 function armTimer(): void {
   if (timer !== null) clearTimeout(timer)
   timer = window.setTimeout(() => void doSave(false), AUTOSAVE_MS)
+}
+
+/**
+ * 拆分第 ② 步失败时的常驻提示（5.2 要求给出新笔记链接）。
+ * 非空时渲染顶部提示条，由用户显式关闭 —— 不用 Toast，见 onSplitSelection 处说明。
+ */
+const splitNotice = ref<{ uid: string; title: string } | null>(null)
+
+// ── 5.2「笔记重组（拆分）」 ──────────────────────────────────────────────
+//
+// 【第 15 章第六轮审查补录】5.2 表格末段与 1.2 复杂度禁令表都要求拆分，
+// 但**前端从未实现、15.4 也未给归属**。它挂在编辑器选区上，随 M3.3 的编辑器
+// 落地（第 3 批），属第 4 批补充**之前**的欠账，故本批补齐。
+//
+// 做法严格按 5.2 原文（**不新增后端端点**）：
+//   ① `POST /api/notes`  新笔记 content = 选区文本；
+//   ② 原笔记移除该段，走**普通保存**（乐观锁）。
+//
+// **失败分支必须明确**（5.2 明文要求）：第 ② 步失败时提示"新笔记已创建，
+// 请手动删除原笔记中的该段"并给出新笔记链接，**绝不回滚第 ① 步** —— 回滚会
+// 让用户选中的那段两头都丢（新笔记没了、原笔记也没删）。
+async function onSplitSelection(): Promise<void> {
+  if (readOnly.value || !view || !note.value) return
+  const { from, to } = view.state.selection.main
+  if (from === to) return
+  const sel = view.state.sliceDoc(from, to)
+  if (!sel.trim()) {
+    pushToast('选中的是空白，无法拆分', 'info')
+    return
+  }
+  // 新笔记标题：取选区首个非空行，剥掉行首的 # 与 - 等标记，太长则截断。
+  const firstLine = sel.split('\n').find((l) => l.trim()) ?? ''
+  const raw = firstLine.replace(/^\s*#{1,6}\s*/, '').replace(/^\s*[-*+]\s+/, '').trim()
+  const newTitle = (raw || '未命名').slice(0, 80)
+
+  let newUid = ''
+  try {
+    newUid = generateUid()
+    await api.post('/api/notes', { uid: newUid, title: newTitle, content: sel })
+  } catch (e) {
+    pushToast('拆分失败：新笔记创建未成功', 'error')
+    void e
+    return
+  }
+
+  // 第 ② 步：从原笔记移除该段。改编辑器文档 → 走普通保存（自动防抖会接手，
+  // 这里立即 flush，让用户马上看到结果而不是等 1.5 s）。
+  view.dispatch({ changes: { from, to, insert: '' } })
+  try {
+    await doSave(true)
+    pushToast(`已拆分：新笔记《${newTitle}》已创建`, 'info')
+  } catch {
+    /*
+     * 5.2 明文：第二次失败**不回滚**第一次 —— 回滚会让选中的那段两头都丢。
+     *
+     * 此时状态是"新笔记已存在、原笔记里的那段没删掉"，必须把两件事都告诉
+     * 用户，并**给出新笔记的链接**（5.2 原文要求）。链接不能塞进 Toast：
+     * Toast 3–5 s 就消失，而这个信息用户需要点进去处理，故用**常驻提示条**
+     * （与本页既有的 `degrade` 同构），由用户显式关闭。
+     */
+    splitNotice.value = { uid: newUid, title: newTitle }
+  }
 }
 
 function scheduleSave(): void {
@@ -782,8 +857,11 @@ function destroyEditor(): void {
   if (!view) return
   docText = view.state.doc.toString()
   contentRef.value = docText
+  // 先摘监听再销毁：scrollDOM 随实例一起销毁，留着监听只是挂着已失效的节点。
+  detachOutlineTracking()
   view.destroy()
   view = null
+  viewSeq.value++
 }
 
 // ── 5.13 编辑器增强（第 15 章审查补录 · M3.3） ──────────────────────────
@@ -804,6 +882,9 @@ const typewriterCompartment = new Compartment()
 
 /** 选区浮层（5.13 快捷操作菜单 / 4.4.3.1 编辑器选区右键菜单）的状态。 */
 const selRect = ref<{ top: number; left: number; bottom: number } | null>(null)
+/** 选区矩形的 rAF 句柄与"上次已测量的选区"，用于合并与早退（见 syncSelectionRect）。 */
+let selRaf = 0
+let lastSelKey = '' 
 const hasSelection = ref(false)
 /** 右键触发：即便选区未变化也要显示浮层。 */
 const selForced = ref(false)
@@ -1130,6 +1211,7 @@ function buildEditor(): void {
   outlineListening = false
   if (outlineVisible.value) attachOutlineTracking()
   else refreshActiveLine()
+  viewSeq.value++
 }
 
 /**
@@ -1142,13 +1224,44 @@ function syncSelectionRect(): void {
   if (!view) return
   const { from, to } = view.state.selection.main
   if (from === to) {
+    // 空选区：直接收起，**不测量**（测量是这里的全部开销）。
+    if (selRaf !== 0) {
+      cancelAnimationFrame(selRaf)
+      selRaf = 0
+    }
+    lastSelKey = ''
     hasSelection.value = false
     selForced.value = false
     return
   }
   hasSelection.value = true
-  const r = view.coordsAtPos(to)
-  if (r) selRect.value = { top: r.top, left: r.left, bottom: r.bottom }
+  /*
+   * 【M3 第 4 批 · 性能】两条闸门，缺一不可：
+   *
+   * ① **选区未变则早退**。本函数挂在 `updateListener` 上，**每次击键都会触发**
+   *    （docChanged 与 selection 变化走同一个回调）。而 `coordsAtPos` 要读
+   *    CM6 的行块坐标 —— 那是一次强制布局。等于"每敲一个字就量一次屏幕"，
+   *    与"选区动了没有"完全无关。
+   *
+   * ② **rAF 合并**。拖拽选区时 selection 每帧变好几次，逐次测量会把多次强制
+   *    布局堆在同一帧里。合并后每帧至多量一次（4.14 的"每帧至多算一次"）。
+   *
+   * 之所以**不删掉这个浮层**：它不是工具栏的重复品 —— 4.4.3.1 明文规定
+   * "编辑器选区"的右键菜单复用它，而右键菜单是桌面端触达这些命令的等价入口
+   * （4.13 要求每项手势都有菜单等价入口）。删了浮层等于连右键菜单一起删。
+   */
+  const key = `${from}:${to}`
+  if (key === lastSelKey) return
+  lastSelKey = key
+  if (selRaf !== 0) return
+  selRaf = requestAnimationFrame(() => {
+    selRaf = 0
+    if (!view) return
+    const cur = view.state.selection.main
+    if (cur.from === cur.to) return
+    const r = view.coordsAtPos(cur.to)
+    if (r) selRect.value = { top: r.top, left: r.left, bottom: r.bottom }
+  })
 }
 
 watch(typewriterOn, (on) => {
@@ -1221,11 +1334,11 @@ const MAIN_BUTTONS: ToolButton[] = [
   { kind: 'cmd', name: 'bold', label: '加粗', icon: Bold, keep: true, keepCore: true },
   { kind: 'cmd', name: 'italic', label: '斜体', icon: Italic, keep: true, keepCore: true },
   { kind: 'cmd', name: 'strike', label: '删除线', icon: Strikethrough },
-  { kind: 'cmd', name: 'highlight', label: '高亮', icon: Highlighter },
+  { kind: 'cmd', name: 'highlight', label: '高亮', icon: Highlighter, keepCore: true },
   { kind: 'drop', menu: 'heading', label: '标题级别', icon: Heading },
   { kind: 'cmd', name: 'bullet', label: '无序列表', icon: List, keep: true, keepCore: true },
   { kind: 'cmd', name: 'ordered', label: '有序列表', icon: ListOrdered },
-  { kind: 'cmd', name: 'task', label: '任务列表', icon: ListChecks, keep: true },
+  { kind: 'cmd', name: 'task', label: '任务列表', icon: ListChecks, keep: true, keepCore: true },
   { kind: 'cmd', name: 'quote', label: '引用', icon: Quote },
   { kind: 'cmd', name: 'inlineCode', label: '行内代码', icon: Code },
   { kind: 'cmd', name: 'codeBlock', label: '代码块', icon: SquareCode },
@@ -1403,6 +1516,18 @@ const widthToggleTitle = computed(() => {
 /** 4.4.2.3：分屏只在 ≥ 1440px 可用。 */
 const splitAvailable = computed(() => viewportWidth.value >= SPLIT_MIN_VIEWPORT_PX)
 
+/*
+ * 【M3 第 4 批 · 响应式 · 第五轮】**列表列是否已同屏可见**。
+ *
+ * 4.2 / 4.4.4：双栏自 **600px** 起（Tablet Portrait），三栏自 1081px 起。
+ * 只要列表那一列在屏幕上，"返回"就是多余的 —— 用户看得见列表，点一下就回去了。
+ *
+ * 判定必须用**视口宽度**而不是 `contentWidth`（容器宽度）：列表列是否显示由
+ * 视口断点决定，与本栏被挤到多窄无关。用容器宽度会在"双栏但本栏很窄"时
+ * 误判成单栏，把返回箭头又加回来。
+ */
+const listColumnVisible = computed(() => viewportWidth.value >= 600)
+
 function setMode(m: Mode): void {
   if (m === 'split' && !splitAvailable.value) {
     // 自动降级必须**对用户可见**（4.4.2.3 明文）：1080–1440px 是最常见的桌面
@@ -1430,7 +1555,24 @@ function checkSplitWidth(): void {
   }
 }
 
+/*
+ * 【M3 第 4 批 · 二次审查】resize 用 `requestAnimationFrame` 合并。
+ *
+ * 拖拽窗口时 resize 每帧都来，而回调里写 `viewportWidth`（ref）会触发一次响应式
+ * 更新链（`splitAvailable` 重算、模板重渲染）。一帧内来多次时，除最后一次外的
+ * 更新全是白做的。rAF 合并后每帧至多算一次，与 4.14 的"每帧至多算一次"同口径。
+ */
+let resizeRaf = 0
+
 function onResize(): void {
+  if (resizeRaf !== 0) return
+  resizeRaf = window.requestAnimationFrame(() => {
+    resizeRaf = 0
+    doResize()
+  })
+}
+
+function doResize(): void {
   viewportWidth.value = window.innerWidth
   if (mode.value === 'split' && !splitAvailable.value) {
     degradeNotice.value = `当前窗口宽度 ${viewportWidth.value}px 不足，已切换为单栏；≥ ${SPLIT_MIN_VIEWPORT_PX}px 可使用分屏`
@@ -1444,6 +1586,9 @@ function onDividerDown(e: PointerEvent): void {
   dragging.value = true
   const el = e.currentTarget as HTMLElement | null
   el?.setPointerCapture?.(e.pointerId)
+  // 见 onDividerMove 处的说明：容器矩形在这里量一次，拖动期间复用。
+  const r = bodyEl.value?.getBoundingClientRect()
+  dragRect = r && r.width > 0 ? { left: r.left, width: r.width } : null
   //
   // 【第七轮性能】pointermove / pointerup 只在**拖动期间**挂：挂成全局常驻时，
   // 鼠标在页面上每移动一个像素都会进一次回调（哪怕用户只是在读文档），而
@@ -1453,18 +1598,48 @@ function onDividerDown(e: PointerEvent): void {
   window.addEventListener('pointerup', onDividerUp)
 }
 
+/*
+ * 【M3 第 4 批 · 性能 · 第四轮】拖拽期间的两处开销，一并去掉。
+ *
+ * **① 布局抖动（layout thrash）**：原实现每次 pointermove 都
+ * `bodyEl.getBoundingClientRect()`。而上一帧刚写过 `splitRatio`（改了分栏的
+ * flex-basis），样式是脏的 —— 于是这次读会**强制浏览器同步完成一次布局**。
+ * 指针事件的触发频率高于帧率（高刷屏可达 120–240 Hz），等于每帧做多次
+ * 强制布局，这正是拖拽"发涩"的成因。
+ *
+ * 改法：**矩形在 pointerdown 时量一次**。拖动过程中分栏容器的位置与尺寸
+ * 是固定的（变的是内部两栏的比例），缓存完全安全。
+ *
+ * **② 每事件一次响应式更新**：`splitRatio.value = ...` 是 ref 写入，会触发
+ * 重渲染。一帧内来 3 个 pointermove 就渲染 3 次，其中 2 次是白做的。
+ * 用 rAF 合并，每帧至多更新一次（与 resize 的处理同口径）。
+ */
+let dragRect: { left: number; width: number } | null = null
+let dragRaf = 0
+let dragRatio = 0
+
 function onDividerMove(e: PointerEvent): void {
-  if (!dragging.value || !bodyEl.value) return
-  const r = bodyEl.value.getBoundingClientRect()
-  if (r.width === 0) return
-  const ratio = (e.clientX - r.left) / r.width
-  splitRatio.value = Math.min(SPLIT_MAX_RATIO, Math.max(SPLIT_MIN_RATIO, ratio))
+  if (!dragging.value || !dragRect || dragRect.width === 0) return
+  const ratio = (e.clientX - dragRect.left) / dragRect.width
+  dragRatio = Math.min(SPLIT_MAX_RATIO, Math.max(SPLIT_MIN_RATIO, ratio))
+  if (dragRaf !== 0) return
+  dragRaf = window.requestAnimationFrame(() => {
+    dragRaf = 0
+    splitRatio.value = dragRatio
+  })
 }
 
 function onDividerUp(): void {
   dragging.value = false
   window.removeEventListener('pointermove', onDividerMove)
   window.removeEventListener('pointerup', onDividerUp)
+  // 收尾：把最后一次 rAF 里还没落下去的比例补写，否则松手瞬间会回跳一帧。
+  if (dragRaf !== 0) {
+    window.cancelAnimationFrame(dragRaf)
+    dragRaf = 0
+    splitRatio.value = dragRatio
+  }
+  dragRect = null
 }
 
 // ── 分屏同步滚动（5.6 / 4.4.2.3）──────────────────────────────────────
@@ -1486,9 +1661,56 @@ let syncEls: { editor: HTMLElement; preview: HTMLElement } | null = null
  */
 let lineNodes: HTMLElement[] = []
 
+/*
+ * 【M3 第 4 批 · 性能 · 第三轮】同步滚动的**连续性游标**。
+ *
+ * 两个滚动回调都在 `lineNodes` 里线性扫描定位（带 break，最坏 O(n)）。
+ * 长文（几千个 `data-line` 节点）滚到末尾时，一次 scroll 就要扫几千个节点
+ * 的 `getBoundingClientRect()` —— 而这发生在**每一帧**。
+ *
+ * 改用"上次命中位置附近起搜"：滚动是连续的，相邻两次的目标位置几乎总是
+ * 相邻或只差几行，从 `lastLineIdx` 向前后线性走，平均 O(1)。
+ *
+ * 之所以**不改成二分查找**：二分要求节点 top 严格单调，而 markdown 正文里
+ * 脚注、图注、`position` 类内联样式都可能破坏单调性，届时二分会静默定位到
+ * 错误的行（比慢更糟 —— 错是用户能感知的）。线性 + 游标不引入任何正确性假设，
+ * 最坏情况退化为全扫，与修复前等价，不会更差。
+ */
+let lastLineIdx = 0
+
 function snapshotLineNodes(): void {
   const pv = syncEls?.preview
   lineNodes = pv ? Array.from(pv.querySelectorAll<HTMLElement>('[data-line]')) : []
+  lastLineIdx = 0
+}
+
+/**
+ * 从 `lastLineIdx` 起搜索，返回**最后一个**满足 `pred` 的节点下标；
+ * 完全没命中返回 -1（调用方按各自语义回落）。
+ *
+ * 先向后推进（`start` 本身满足时，命中段就在它后面），再向前退
+ * （`start` 本身不满足时，目标在它前面）。两段都在第一个不满足处停，
+ * 与修复前"遇到第一个不满足就 break"的语义一致。
+ */
+function scanLineNodes(pred: (node: HTMLElement) => boolean): number {
+  const n = lineNodes.length
+  if (n === 0) return -1
+  const start = Math.min(Math.max(lastLineIdx, 0), n - 1)
+  let hit = -1
+  for (let i = start; i < n; i++) {
+    if (!pred(lineNodes[i]!)) break
+    hit = i
+  }
+  if (hit === -1) {
+    for (let i = start - 1; i >= 0; i--) {
+      if (pred(lineNodes[i]!)) {
+        hit = i
+        break
+      }
+    }
+  }
+  if (hit !== -1) lastLineIdx = hit
+  return hit
 }
 
 function editorScrolled(): void {
@@ -1501,13 +1723,11 @@ function editorScrolled(): void {
   const line = view.state.doc.lineAt(pos).number
   const nodes = lineNodes
   if (nodes.length === 0) return
-  let target: HTMLElement | null = null
-  for (let i = 0; i < nodes.length; i++) {
-    const ln = Number(nodes[i].getAttribute('data-line'))
-    if (Number.isFinite(ln) && ln <= line) target = nodes[i]
-    else break
-  }
-  target = target ?? (nodes[0] as HTMLElement)
+  const idx = scanLineNodes((el) => {
+    const ln = Number(el.getAttribute('data-line'))
+    return Number.isFinite(ln) && ln <= line
+  })
+  const target = (idx === -1 ? nodes[0] : nodes[idx]) as HTMLElement
   syncLock = true
   const pr = pv.getBoundingClientRect()
   const tr = target.getBoundingClientRect()
@@ -1522,12 +1742,9 @@ function previewScrolled(): void {
   const pv = syncEls.preview
   const pr = pv.getBoundingClientRect()
   const nodes = lineNodes
-  let best: HTMLElement | null = null
-  for (let i = 0; i < nodes.length; i++) {
-    if (nodes[i].getBoundingClientRect().top <= pr.top + 8) best = nodes[i]
-    else break
-  }
-  if (!best) return
+  const idx = scanLineNodes((el) => el.getBoundingClientRect().top <= pr.top + 8)
+  if (idx === -1) return
+  const best = nodes[idx] as HTMLElement
   const ln = Number(best.getAttribute('data-line'))
   if (!Number.isFinite(ln)) return
   const doc = view.state.doc
@@ -1712,6 +1929,10 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('resize', syncDesktop)
   window.removeEventListener('resize', onResize)
+  if (resizeRaf !== 0) {
+    window.cancelAnimationFrame(resizeRaf)
+    resizeRaf = 0
+  }
   // 观察器挂在 DOM 元素上，不随组件卸载消失 —— 不断开会泄漏整棵子树。
   widthObserver?.disconnect()
   widthObserver = null
@@ -1725,9 +1946,11 @@ onBeforeUnmount(() => {
     window.clearTimeout(activeLineTimer)
     activeLineTimer = null
   }
+  detachOutlineTracking()
   view?.scrollDOM?.removeEventListener('scroll', onEditorScroll)
   view?.destroy()
   view = null
+  viewSeq.value++
 })
 
 watch(readOnly, (ro) => {
@@ -2353,26 +2576,35 @@ function computeActiveLine(): void {
   lastOutlineScrollTop = top
 
   /*
-   * 【M3 第 4 批 · 性能 · 第二轮】**用 `view.viewport` 取代 `posAtCoords`**。
+   * 【M3 第 4 批 · 性能 · 第五轮·修正】`view.viewport.from` **是错的**，已改回几何定位。
    *
-   * 原实现是 `getBoundingClientRect()` + `posAtCoords({x,y})`：
-   *   ① `getBoundingClientRect()` 读几何属性 —— 若此前有未提交的样式变更，
-   *      它会**强制浏览器同步完成一次布局**（forced synchronous layout）；
-   *   ② `posAtCoords()` 内部还要遍历可视区的行块做坐标→位置映射，
-   *      是 CM6 里相当昂贵的一次调用。
-   * 两者叠加，等于**每帧至少一次强制布局 + 一次行块遍历**。
+   * 第四轮之前用 `view.viewport.from` 取"可视区顶部行号"，理由是它不读几何属性。
+   * 但 `view.viewport` 是 CM6 的**渲染范围**，它在可视区之外**还包了一圈
+   * `VP.Margin = 1000` 像素的渲染余量**（@codemirror/view 的 viewstate.ts），
+   * 且这 1000px 按滚动方向 bias 分配：
+   *     静止（bias≈0） → 上方约 500px、下方约 500px
+   *     向上滚（bias<0）→ 上方最多 1000px、下方 0
+   * 于是 `viewport.from` 报的是"可视区顶部再往上 500–1000px 处"的行。
    *
-   * `view.viewport` 是 CM6 为虚拟滚动自己维护的"当前渲染范围"，读它只是取
-   * 一个已算好的值 —— **不读任何几何属性、不触发任何布局**。CM6 在滚动后
-   * 的 measure 阶段会更新它，精度是"渲染区顶部"，对**章节级**的大纲高亮
-   * 完全够用（所有编辑器的大纲高亮都是章节级精度，没有行级精度的必要）。
+   * 后果是**大纲高亮系统性滞后**：正文行高约 20–24px，500px ≈ 21–25 行、
+   * 1000px ≈ 42–50 行 —— 恰好是整整一到两个章节。表现为"滚过下一个标题了，
+   * 高亮还停在上一个标题上"，向上滚时更明显（滞后一屏）。
+   * 这是拿**正确性**换了一次几乎可忽略的加速：读一次 rect 是 O(1)，
+   * 而滚动回调本来就有"scrollTop 没变就早退"这道闸，每帧至多一次。
    *
-   * 代价从"每帧一次强制布局"降到"一次内存读取 + `doc.lineAt` 的二分查找"。
+   * 改回**几何定位**，但用 CM6 作者推荐的 `lineBlockAtHeight` 而不是
+   * `posAtCoords`：前者是在高度树上做一次二分（O(log n)），后者要经 DOM
+   * 坐标映射，贵一个量级。
+   *
+   * `lineBlockAtHeight` 接受的是**文档相对高度**（不是屏幕坐标），
+   * 故传 `rect.top - view.documentTop`（marijn 的原话："Pass rect.top -
+   * editor.documentTop"）。可视区顶部的行块必然已渲染，取到的是实测值。
    */
   try {
-    const vpFrom = view.viewport.from
-    if (vpFrom < 0) return
-    const ln = view.state.doc.lineAt(vpFrom).number
+    const scroller = view.scrollDOM
+    const rect = scroller.getBoundingClientRect()
+    const block = view.lineBlockAtHeight(rect.top - view.documentTop)
+    const ln = view.state.doc.lineAt(block.from).number
     if (ln > 0) activeLine.value = ln
   } catch {
     // 编辑器尚未布局完成 / 文档为空时保持上一次的值，不影响其它功能。
@@ -2440,14 +2672,16 @@ watch(
   { flush: 'post' },
 )
 
-// 编辑器实例重建（换笔记）后要重新挂：旧的 scrollDOM 已被销毁。
-watch(
-  () => view,
-  () => {
-    outlineListening = false
-    if (outlineVisible.value) attachOutlineTracking()
-  },
-)
+/*
+ * 实例重建后补挂 —— **必须 watch 响应式的 `viewSeq`，不能 watch `view`**：
+ * `view` 是普通变量（非 ref），`watch(() => view, ...)` 建立不起依赖、回调永不触发，
+ * 是个静默失效的空 watch。`buildEditor` 结尾已同步补挂一次，这里兜住其余重建路径。
+ */
+watch(viewSeq, () => {
+  if (!outlineVisible.value) return
+  outlineListening = false
+  attachOutlineTracking()
+})
 
 onBeforeUnmount(() => {
   detachOutlineTracking()
@@ -2468,12 +2702,30 @@ let previewObserver: IntersectionObserver | null = null
 /** 当前相交的标题（按文档序取第一个）。 */
 const visibleHeads = new Set<HTMLElement>()
 
+/*
+ * 【M3 第 4 批 · 性能 · 第四轮】标题 → 文档序下标的映射。
+ *
+ * 原实现在每个 IO 回调里做两件 O(n) 的事：
+ *   ① `for (const h of heads)` 从头扫到"第一个可见的标题"；
+ *   ② `heads.indexOf(picked)` 再扫一遍。
+ *
+ * `heads` 是全文所有标题，长文可达数百个。而 IO 的判定带（`rootMargin` 收窄到
+ * 顶部 15%）里同时可见的标题通常只有 **1–3 个** —— 也就是说，滚到第 400 个
+ * 章节时，为了找出"这 1–3 个里最靠前的那个"，回调每次都要扫 400 个节点。
+ * 快速滚动时 IO 回调是每帧级别的，O(n) 的就变成了每帧几百次比较。
+ *
+ * 改为**遍历可见集合**（1–3 个）而不是遍历全部标题：下标由本 Map 直接给出，
+ * 于是每次回调是 O(可见数) 而不是 O(标题数)。
+ */
+let headIndex: Map<HTMLElement, number> = new Map()
+
 function disconnectPreviewOutline(): void {
   if (previewObserver) {
     previewObserver.disconnect()
     previewObserver = null
   }
   visibleHeads.clear()
+  headIndex.clear()
 }
 
 /*
@@ -2516,6 +2768,7 @@ function connectPreviewOutline(): void {
     root.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6'),
   )
   if (heads.length === 0) return
+  headIndex = new Map(heads.map((h, i) => [h, i]))
 
   previewObserver = new IntersectionObserver(
     (entries) => {
@@ -2524,18 +2777,26 @@ function connectPreviewOutline(): void {
         if (e.isIntersecting) visibleHeads.add(el)
         else visibleHeads.delete(el)
       }
-      // 取文档序最靠前的那个可见标题 = 当前所在章节。
+      /*
+       * 取文档序最靠前的那个可见标题 = 当前所在章节。
+       *
+       * 遍历 `visibleHeads`（通常 1–3 个）而不是 `heads`（全文标题数），
+       * 下标由 `headIndex` 直接给出 —— 见 `headIndex` 处的说明。
+       * `visibleHeads` 为空（停在两个标题之间）时**保持上一个值**：
+       * 归零会让高亮在滚动中反复闪没，比不动更糟。
+       */
       let picked: HTMLElement | null = null
-      for (const h of heads) {
-        if (visibleHeads.has(h)) {
+      let pickedIdx = -1
+      for (const h of visibleHeads) {
+        const i = headIndex.get(h)
+        if (i === undefined) continue
+        if (pickedIdx === -1 || i < pickedIdx) {
           picked = h
-          break
+          pickedIdx = i
         }
       }
-      // 没有任何标题落在判定带里（例如停在两个标题之间）时**保持上一个值**：
-      // 归零会让高亮在滚动中反复闪没，比不动更糟。
       if (!picked) return
-      const ln = headingToLine(picked, heads.indexOf(picked), heads.length)
+      const ln = headingToLine(picked, pickedIdx, heads.length)
       if (ln !== null) activeLine.value = ln
     },
     {
@@ -2619,6 +2880,8 @@ watch(
   async ([n, ln], [o, ol]) => {
     if (n === o && ln === ol) return
     if (n !== o) {
+      // 拆分提示是**针对某一篇**的：换篇后它还挂着会指向一篇用户已经离开的笔记。
+      splitNotice.value = null
       // 与 onBeforeUnmount 同一口径：先把旧篇这一拍 flush 掉再换篇。
       if (timer !== null) {
         clearTimeout(timer)
@@ -2652,9 +2915,15 @@ watch(
       >
         <PanelLeft :size="20" />
       </button>
-      <!-- 4.4.2.1：移动端返回箭头；桌面端面包屑（同一行的两种形态）。 -->
+      <!--
+        4.4.2.1：移动端返回箭头；桌面端面包屑（同一行的两种形态）。
+        【第五轮】返回箭头的条件是"**列表列不可见**"而不是"非桌面"：
+        600–1080px 是双栏，列表就在旁边，再给一个"返回首页"箭头是重复入口，
+        而且它是移动端语汇，放在平板横屏上会让用户以为点了会退出当前布局。
+        那一档改为**两者都不显示**，把宽度让给标题（1081px 起才上桌面面包屑）。
+      -->
       <button
-        v-if="!isDesktop"
+        v-if="!listColumnVisible"
         class="back"
         type="button"
         aria-label="返回首页"
@@ -2663,7 +2932,7 @@ watch(
       >
         <ArrowLeft :size="20" />
       </button>
-      <nav v-else-if="crumbs.length > 0" class="crumbs" aria-label="文件夹路径">
+      <nav v-else-if="isDesktop && crumbs.length > 0" class="crumbs" aria-label="文件夹路径">
         <button
           v-for="(c, i) in crumbs"
           :key="c.id"
@@ -2973,6 +3242,18 @@ watch(
 
     <p v-if="degradeNotice" class="degrade" role="status">{{ degradeNotice }}</p>
 
+    <!--
+      5.2 拆分第 ② 步失败：新笔记已创建但原笔记的段没删掉。**常驻**，带去新笔记
+      的链接（5.2 原文要求"给出新笔记链接"），由用户显式关闭。
+    -->
+    <div v-if="splitNotice" class="split-bar" role="status">
+      <span>新笔记《{{ splitNotice.title }}》已创建，但原笔记中的该段未能删除，请手动删除</span>
+      <button class="sbtn" type="button" @click="router.push(`/note/${splitNotice.uid}`)">
+        打开新笔记
+      </button>
+      <button class="sbtn" type="button" @click="splitNotice = null">知道了</button>
+    </div>
+
     <!-- 4.4.2.3 正文区 -->
     <div ref="bodyEl" class="body" :class="{ 'body-with-panel': panel !== null }">
       <!--
@@ -3191,6 +3472,8 @@ watch(
       :has-selection="hasSelection"
       :rect="selRect"
       :forced="selForced"
+      :read-only="readOnly"
+      @split="onSplitSelection"
     />
 
     <!--
@@ -3623,6 +3906,38 @@ watch(
   background: var(--c-surface);
   border-bottom: 1px solid var(--c-border);
 }
+
+/*
+ * 拆分第 ② 步失败的常驻提示条（5.2）。
+ * 与 `.ro-bar` 同构：贴顶、带两个动作按钮；用 `--c-warning` 底色 ——
+ * 它不是错误（新笔记已成功创建），而是"需要用户补一步"的提醒。
+ */
+.split-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-4);
+  font-size: var(--fs-12);
+  color: var(--c-text);
+  /*
+   * 底色用 `--c-surface-2`（浅灰）而不是 `--c-warning`：4.6 定下"彩色配额 = 一处
+   * （danger）"，而这条提示**不是错误** —— 新笔记已成功创建，只是需要用户补一步。
+   * 用黄底会与连接状态条的 deferred 黄条撞色，用户会以为保存挂了。
+   */
+  background: var(--c-surface-2);
+  border-bottom: 1px solid var(--c-border);
+}
+.sbtn {
+  min-height: 28px;
+  padding: 0 var(--sp-2);
+  font-size: var(--fs-12);
+  color: var(--c-text);
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
 /*
  * 正文区。
  *
@@ -3674,12 +3989,16 @@ watch(
   z-index: var(--z-drawer);
   display: flex;
   align-items: stretch;
-  /* 未展开时只有停靠条那么宽，且不吃掉正文的点击（4.14：浮层不挤压）。 */
-  width: 28px;
+  /*
+   * 【M3 第 4 批 · 二次审查】基础态（移动端）宽度为 **0**。
+   *
+   * 移动端面板是底部抽屉（fixed 全宽），停靠区里唯一占位的是 `.dock`；而移动端
+   * **没有 hover**，停靠条的"悬停预览"语义不成立，它只剩下一根 28px 的竖条白占
+   * 横向空间并压住正文右缘 —— 375px 的屏上这是 7.5% 的宽度。
+   * 移动端打开抽屉走**工具栏按钮**（已有 property / info 两个入口），不依赖停靠条。
+   */
+  width: 0;
   pointer-events: none;
-}
-.panel-zone.zone-open {
-  width: 348px;
 }
 .panel-zone > * {
   pointer-events: auto;
@@ -3689,8 +4008,10 @@ watch(
  * 停靠条：默认态的唯一可见物 —— 一小竖条 + 两个图标（大纲 / 属性）。
  */
 .dock {
+  /* 【二次审查】基础态（移动端）**隐藏**：移动端无 hover，停靠条失去"悬停预览"语义，
+   * 且会白占横向空间；打开抽屉走工具栏按钮。≥ 841px 才由断点显示。 */
+  display: none;
   flex: 0 0 28px;
-  display: flex;
   flex-direction: column;
   align-items: center;
   gap: var(--sp-2);
@@ -3744,7 +4065,24 @@ watch(
   right: 0;
   bottom: 0;
   width: auto;
+  /*
+   * 【M3 第 4 批 · 响应式 · 第四轮】`72dvh` 而不是 `72vh`。
+   *
+   * 属性面板里有 5 个输入控件。移动端键盘弹出后可视高度可能只剩一半，而
+   * `vh` 按**大视口**取值（不随键盘变化），于是 `max-height: 72vh` 的抽屉
+   * 会一直顶到布局视口底部 —— 正好被键盘盖住，用户点输入框后**看不到自己
+   * 在输入什么**。
+   *
+   * `dvh` 是动态视口单位，随键盘 / 地址栏实时变化。先写 vh 作旧浏览器回退
+   * （不支持 dvh 的浏览器忽略第二条，仍是原行为）。
+   *
+   * **已知残留**：`position: fixed` + `bottom: 0` 的锚点是布局视口，个别浏览器
+   * 键盘弹出时不缩放布局视口，抽屉整体上移不到可视区内。彻底修要监听
+   * `visualViewport` 的 resize 并动态设 bottom —— 属 4.3.1 移动端形态适配
+   * （**M3.9，第 6 批**），本批只做 CSS 层的缓解。
+   */
   max-height: 72vh;
+  max-height: 72dvh;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -3770,6 +4108,40 @@ watch(
 .panel-zone.zone-open .panel {
   transform: translateY(0);
 }
+
+/*
+ * ── ≥ 1440px：固定态面板由覆盖改为**挤压** ──────────────────────────
+ */
+@media (min-width: 1440px) {
+  /*
+   * 【M3 第 4 批 · 响应式 · 第五轮】≥ 1440px：**固定（点击）态改为挤压式**。
+   *
+   * 模板里一直有 `body-with-panel`（`panel !== null` 时挂上），注释也写明
+   * "≥ 1440px 时改为挤压式" —— 但**全项目没有任何一条 `.body-with-panel` 的
+   * CSS 规则**，这个类名是死的，挤压式从未落地。于是面板在任何宽度下都是
+   * 覆盖式，正文被压在下面。
+   *
+   * 覆盖式在**悬停预览**时是对的（临时看一眼，不该让正文重排）；但**点击固定**
+   * 意味着面板要长期停留，此时盖住正文就是"界面遮挡" —— 1081px 下正文区只有
+   * 521px，面板 348px 盖掉三分之二，正文只剩 173px 可读。
+   *
+   * 行业口径（VS Code / Obsidian / Notion / Bear 一致）：**临时浮层用覆盖，
+   * 常驻面板用挤压**。故这里只把 `panel !== null`（固定）在 ≥ 1440px 时改为流内；
+   * `peekPanel`（悬停 / 聚焦预览）仍走上面的覆盖式，不触发任何重排。
+   *
+   * 代价只有 **1 次重排**（固定 / 取消固定的那一帧），面板滑入本身仍是 transform。
+   */
+    .body-with-panel .panel-zone {
+      position: relative;
+      top: auto;
+      right: auto;
+      bottom: auto;
+      flex: 0 0 348px;
+      width: 348px;
+      pointer-events: auto;
+    }
+}
+
 /*
  * 直接子节点（.pp / .ip）参与 flex 分配：容器被 max-height 夹住时它们随之收缩
  * （min-height: 0 允许缩到内容以下），各自的 overflow-y: auto 接管滚动。
@@ -3806,6 +4178,22 @@ watch(
  * 整数宽度上完全等价（前者含 840 ⟺ 后者从 841 起），4.2 表格不必改。
  */
 @media (min-width: 841px) {
+  /* 桌面端恢复停靠条与 28px 停靠区宽度（移动端已隐藏，见各自的基础态注释）。 */
+  .panel-zone {
+    width: 28px;
+  }
+  /*
+   * 展开态宽度 = 停靠条 + 面板。
+   * **必须放在本断点内**：它是 `.panel-zone` 的更高特异性覆写（0,2,0 > 0,1,0），
+   * 若留在基础态（移动端）规则里，移动端打开抽屉也会把它撑成 348px。
+   */
+  .panel-zone.zone-open {
+    width: 348px;
+  }
+  .dock {
+    display: flex;
+  }
+
   .panel {
     position: relative;
     top: auto;

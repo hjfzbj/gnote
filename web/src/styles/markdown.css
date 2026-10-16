@@ -17,6 +17,37 @@
   word-wrap: break-word;
 }
 
+/*
+ * 【M3 第 4 批 · 性能 · 第五轮】预览区**长文跳过屏幕外块**的布局与绘制。
+ *
+ * 这是本批第三栏最大的一处开销，且此前完全没有处理：
+ *
+ * 预览态把整篇笔记渲染成**完整 DOM**（不是虚拟滚动 —— 编辑态有 CM6 的
+ * viewport 机制，预览态没有）。一篇几千字的笔记是几百到上千个块级节点。
+ * 于是只要**第三栏宽度一变**，整篇正文就要重新折行 —— 浏览器要为全部节点
+ * 重算行盒。这正是"折叠侧边栏时整个笔记区大面积重排重绘"的来源：
+ * 折叠动作本身只改一个 flex-basis（1 次布局），真正贵的是它连带触发的
+ * **正文全文重排**，量级是 O(全文字数)，且与笔记长度成正比。
+ *
+ * `content-visibility: auto` 让浏览器跳过屏幕外子树的布局与绘制，只保留盒子
+ * 占位 —— 宽度变化时，屏幕外的块不参与重排，代价从 O(全文字数) 降到
+ * O(屏幕内块数)。与长列表（NoteListView）同一套写法，4.14 明令不引虚拟滚动库。
+ *
+ * 两个必须配套的点：
+ *   · `contain-intrinsic-size: auto <估值>` —— 不给占位高度，屏幕外元素高度为 0，
+ *     滚动条会在滚动中反复伸缩；`auto` 关键字让浏览器记住该块首次渲染后的
+ *     真实高度，之后用真实值，伸缩只在首次出现，量级远小于不设。
+ *   · **打印时必须还原**（见 print.css）—— 导出 PDF 要的是完整正文，
+ *     跳过渲染的块在打印里会是空白。
+ *
+ * 只作用于 `.markdown-body > *`（顶层块），不向下递归：块内部仍需完整布局，
+ * 递归会让占位高度估计误差层层放大。
+ */
+.markdown-body > * {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 88px;
+}
+
 .markdown-body > *:first-child {
   margin-top: 0;
 }
@@ -117,6 +148,28 @@
   border-collapse: collapse;
   width: 100%;
   font-size: var(--fs-14);
+  /*
+   * 【M3 第 4 批 · 响应式 · 第四轮】表格**自身可横向滚动**。
+   *
+   * 移动端真机问题：表格只有 `width: 100%`，但表格的真实最小宽度是它的
+   * **min-content**（由列数 × 每列单元格不可断行的内容决定）—— 列一多，
+   * min-content 就大于容器宽（375px 屏上正文区约 343px，5 列以上的表格必然超出）。
+   * 而 `width: 100%` 压不下去（表格不接受被压缩到 min-content 以下），超出的
+   * 部分会被外层 `overflow: hidden` **裁掉**，用户看不到右边几列、也没有任何
+   * 提示说明那里还有内容 —— 比"布局难看"严重，是**信息丢失**。
+   *
+   * 采用 GitHub / GitLab / Notion 同一套写法（三属性必须同时给）：
+   *   · `display: block`     —— 让**表格自己**成为滚动容器（table 元素的 overflow 无效）
+   *   · `width: max-content` —— 按内容自然宽度排版，不再强撑 100%
+   *   · `max-width: 100%`    —— 窄表格仍不超过容器，避免小表格被撑成整宽后错位
+   * 缺 `max-width` 会让 2 列的小表格也按 max-content 撑开（视觉上飘在左边、与正文不齐）。
+   */
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
+  /* 滚动条常驻：移动端没有常驻滚动条，不给提示用户就不知道能横滑。 */
+  overscroll-behavior-x: contain;
 }
 .markdown-body th,
 .markdown-body td {

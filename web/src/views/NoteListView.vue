@@ -31,11 +31,18 @@ const MAX_SELECT = 200
  * 渲染出来的都是同一个降级态 —— 这就是"卡片和列表样式完全一致"的根因。
  * 它不是样式写错，而是这条规则让两个偏好值永远落不到自己的分支上。
  *
- * 阈值必须**低于中间栏的默认宽度**（320px），否则等于把用户偏好废掉。
- * 取 300：桌面 320px 中间栏不降级（卡片能正常显示卡片）；≤ 1080px 时中间栏
- * 收到 280px（4.4.1 可调范围下限），此时降为列表是合理的响应式行为。
+ * 【二次修正】真正的判据是**列表容器（`.list-body`）的内容宽**，不是中间栏宽度：
+ * 容器宽 = 中间栏宽 − 左右各 16px 内边距 = 中间栏宽 − 32px。
+ *   桌面（≥ 1081px）中间栏 320px → 容器 **288px**
+ *   平板（840–1080px）中间栏 280px → 容器 **248px**
+ * 上一轮取 300 仍然**大于 288**，于是桌面上降级依旧恒成立 —— 卡片视图还是显示不出来
+ * （同一个 bug 没修干净）。阈值必须低于**最窄那一档的容器宽 248px**。
+ *
+ * 取 **220**：两档都不降级，用户偏好真正生效；它只作为兜底保留 —— 若将来中间栏
+ * 允许调到 280px 以下，容器窄于 220px 时卡片（竖排三行 + 封面横幅）确实放不下，
+ * 此时自动降为列表是合理的响应式行为。
  */
-const NARROW_PX = 300
+const NARROW_PX = 220
 /**
  * 4.12：骨架屏条目数。
  *
@@ -1478,6 +1485,23 @@ defineExpose({ setFilter, setScope })
 
 
 /*
+ * 【M3 第 4 批 · 响应式 · 第四轮】汉堡按钮的**隐藏规则此前根本不存在**。
+ *
+ * 改成移动优先（基础态可见）时，只把基础态从 `display:none` 翻成 `inline-flex`，
+ * 却**忘了补上"≥ 1081px 隐藏"这一半** —— 原来那半藏在 `max-width:1080px` 的
+ * 块里，随整块一起删掉了。于是汉堡在**所有宽度**下都显示，包括桌面三栏。
+ *
+ * 后果正是上面那段注释警告的那件事：桌面上侧边栏是常驻的，旁边再摆一个
+ * "打开侧边栏"的按钮，用户会以为侧边栏是个可以收起的浮层。而且它白占
+ * 标题栏 28px（三栏下标题本来就被两个按钮挤着）。
+ */
+@media (min-width: 1081px) {
+  .list-burger {
+    display: none;
+  }
+}
+
+/*
  * 【M3 第 4 批 · UI 修复】中间栏顶部：一行，不换行。
  *
  * 原顶部是 chip 组 + 排序行 + 视图按钮行三段，每段都允许 `flex-wrap`
@@ -1669,6 +1693,19 @@ defineExpose({ setFilter, setScope })
   min-width: 0;
   padding: var(--sp-2) var(--sp-1);
   font-size: var(--fs-14);
+  /*
+   * 【M3 第 4 批 · 响应式审查】`nowrap` 必须配 `overflow:hidden` + `ellipsis`。
+   *
+   * 四个按钮 `flex:1 1 0` 等分：中间栏最窄 280px（4.4.1），扣掉 actbar 左右各
+   * 16px 内边距与 3 × 8px 间距，每格只有约 **56px**。而按钮文案有 3 字的
+   * （"加标签" ≈ 42px + 左右各 4px padding = 50px）—— 余量不足 6px，换了字体
+   * 或加了第五个按钮就会**溢出按钮边界、叠到相邻按钮上**（nowrap 不允许折行，
+   * 又没有 overflow 兜住，文字只能画到框外）。
+   * 加 ellipsis 后最坏情况是截断成"加标…"，而不是破坏布局。
+   */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--c-text);
   background: var(--c-surface);
   border: 1px solid var(--c-border);
@@ -1738,6 +1775,9 @@ defineExpose({ setFilter, setScope })
   gap: var(--sp-2);
   flex-wrap: nowrap;
   min-width: 0;
+  /* 【响应式审查】nowrap 容器的兜底：子项自身应有 ellipsis，容器这里再挡一层，
+   * 避免任一子项忘了加 min-width:0 时把整行撑破。 */
+  overflow: hidden;
 }
 
 /* 成功反馈：与错误同等重要（R32），不能只做错误不做成功。 */
@@ -1899,16 +1939,16 @@ defineExpose({ setFilter, setScope })
 .sk-line {
   height: 12px;
   border-radius: var(--radius-sm);
-  background-color: var(--c-skeleton);
-  background-image: linear-gradient(
-    90deg,
-    var(--c-skeleton) 0%,
-    var(--c-skeleton-hi) 50%,
-    var(--c-skeleton) 100%
-  );
-  background-repeat: no-repeat;
-  background-size: 400% 100%;
-  animation: sk-shimmer 1.4s ease-in-out infinite;
+  background: var(--c-skeleton);
+  /*
+   * 【M3 第 4 批 · 性能 · 第三轮】shimmer 由 `background-position` 改为 **`opacity`**。
+   *
+   * `background-position` 是**重绘**属性：15 个骨架块（5 条 × 3 行）在加载期间
+   * 每帧各重绘一次自己，且它与首屏的数据请求、markdown 渲染抢同一帧。
+   * `opacity` 走**合成层**，由 GPU 处理、不重绘 —— 骨架屏要的是"在动"这个
+   * 信号，不是精确的扫光位置，用 opacity 脉冲视觉等价、代价低一个量级。
+   */
+  animation: sk-pulse 1.4s ease-in-out infinite;
 }
 
 /* 竖排（卡片态）：标题 / 摘要 / 元信息各占一行。 */
@@ -1953,12 +1993,13 @@ defineExpose({ setFilter, setScope })
   height: 14px;
 }
 
-@keyframes sk-shimmer {
-  0% {
-    background-position: 100% 50%;
-  }
+@keyframes sk-pulse {
+  0%,
   100% {
-    background-position: 0 50%;
+    opacity: 0.5;
+  }
+  50% {
+    opacity: 1;
   }
 }
 

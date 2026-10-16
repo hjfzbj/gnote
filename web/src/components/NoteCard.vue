@@ -283,7 +283,19 @@ const title = computed(() => props.note.title || '未命名')
 /* 元信息推到行尾 —— 列表行的通行排布，也是"横排"最直观的证据。 */
 .card-list .card-meta {
   margin-left: auto;
-  flex: none;
+  /*
+   * 【M3 第 4 批 · 响应式审查】由 `flex: none` 改为**可收缩**。
+   *
+   * 列表态是横排单行（标题 / 摘要 / 时间·徽标·标签）。`flex: none` 意味着 meta
+   * 按 max-content 定宽、拒绝收缩 —— 在 840–1080px 的双栏下中间栏只有 280px，
+   * 容器宽 248px，而 meta 可能含"时间 + 2 个徽标 + 3 个标签"（约 200px）；
+   * 剩下 48px 要塞标题与摘要，标题被挤成两三个字、摘要直接消失。
+   * 改为 `0 1 auto` + `overflow:hidden` 后，meta 让位于标题与摘要，
+   * 极端情况下自身截断 —— 主信息（标题）优先，这是列表态的通则。
+   */
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
 }
 
 /* ── 多选选中态 ──────────────────────────────────────────────────────────

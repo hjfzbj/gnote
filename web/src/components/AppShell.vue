@@ -111,6 +111,19 @@ function toggleZen(): void {
     pushToast('先打开一篇笔记，再进入沉浸模式', 'info')
     return
   }
+  /*
+   * 【M3 第 4 批 · 响应式 · 第四轮】进入沉浸模式**必须同时关掉抽屉**。
+   *
+   * 移动端走的是抽屉形态（`.shell-side` 为 `position: absolute`），沉浸模式的入口
+   * 就在抽屉里。而沉浸模式把 `.shell-side` 设成 `display: none` —— 抽屉本体消失了，
+   * 但 `drawerOpen` 仍是 true，于是 `.shell-mask`（`v-if="drawerOpen"`）**继续盖在
+   * 屏幕上**：用户点完"沉浸模式"看到的是一层半透明黑，且此时侧边栏已经不可见、
+   * 无从再点一次关掉它，只能盲点遮罩（遮罩的点击目标是"关抽屉"，但用户不知道
+   * 自己正处在"抽屉已隐藏"的状态）。
+   *
+   * 桌面端抽屉恒为关闭态，这行是 no-op，不影响。
+   */
+  if (!zenMode.value) drawerOpen.value = false
   zenMode.value = !zenMode.value
 }
 
@@ -180,6 +193,25 @@ async function onSelectTag(id: number | null, name: string): Promise<void> {
  * 已落地的项直接生效；**尚未落地的项给出明确去向**（toast 说明批次），
  * 不做"点了没反应"的假入口 —— 静默无响应会被当成 bug 而不是"未实现"。
  */
+/**
+ * 4.14.4：桌面端三栏「宽度定死 + 折叠即平移」的位移量。
+ *
+ * 右主区（第三栏）的宽度在首次渲染后就**定死**为最大可见宽 `100vw - 24px`
+ * （24px 是沉浸模式恢复竖条的宽度，即侧栏全部收起时的最小轨道）。折叠左栏 /
+ * 中间栏**不再改变它的宽度**，只把它整体向左平移，让被折叠腾出的空间露出来。
+ *
+ *   rail    = 当前轨道宽（左栏宽 + 中间栏宽，沉浸模式为 24）
+ *   shift   = rail - 24   ← 主区需要右移的量，使其左边缘正好落在 rail 上
+ *
+ * 平移量只走 `transform`（合成层，零重排）；内容列的居中补偿同理（见下方 CSS）。
+ */
+const railShiftPx = computed<string>(() => {
+  // 沉浸模式：两栏一并收起，只有左缘 24px 竖条，主区无需位移。
+  if (zenMode.value && editorOpen.value) return '0px'
+  // 桌面端中间栏常驻 320px；左栏展开 240 / 折叠 56。
+  return `${(collapsed.value ? 56 : 240) + 320 - 24}px`
+})
+
 async function onNavigate(key: NavKey): Promise<void> {
   closeDrawer()
   switch (key) {
@@ -251,6 +283,7 @@ onBeforeUnmount(() => {
 <template>
   <div
     class="shell"
+    :style="{ '--rail-shift': railShiftPx }"
     :class="{
       'shell-collapsed': collapsed,
       'shell-pinned': pinned,
@@ -481,14 +514,30 @@ onBeforeUnmount(() => {
   color: var(--c-accent);
 }
 
-/* ── ≥ 840px：Tablet Portrait / Landscape —— 双栏（列表 + 编辑器）─────── */
-@media (min-width: 840px) {
+/*
+ * ── ≥ 600px：Tablet Portrait —— **双栏（列表 + 编辑器）** ──────────────
+ *
+ * 【M3 第 4 批 · 响应式 · 第四轮】这一档此前**缺失**，是方案书 4.2 的实打实违例。
+ *
+ * 4.2 断点表写得明确：
+ *   Phone          400–600px  → 单列全屏
+ *   Tablet Portrait 600–840px → **双栏（列表 + 编辑器）**，侧边栏仍是抽屉
+ *   Tablet Landscape 840–1080px → 双栏，侧边栏可固定
+ * 而实现里"双栏"是跟着 `min-width: 840px` 一起给的 —— 于是 600–839px 这一整档
+ * （iPad 竖屏 768px、iPad mini 744px、手机横屏 844×390 全部落在里面）被当成
+ * 手机处理，只剩单列。用户拿到 iPad 竖屏看到的是"点开一篇笔记，列表就没了"，
+ * 与 4.2 的 Tablet Portrait 行不符，也与 iPad 上 Apple Notes / Notion 的双栏不符。
+ *
+ * 侧边栏形态**不在这一档变**：4.2 与 4.4.4 都写明 Tablet Portrait 的侧边栏仍是
+ * **抽屉**（"可固定"自 840px 起，见下一个断点块）。故这里只动两栏的显示与宽度。
+ */
+@media (min-width: 600px) {
   .shell-mid {
     display: flex;
     /*
-     * 4.4.1：中间栏可调范围 280–420px。
-     * 桌面取 320；840–1080px 时右栏也要能读，取范围下限 280 给它让位，
-     * 否则 900px 的窗口里中栏占掉三分之一，正文只剩 620px。
+     * 4.4.1 的中间栏可调范围是 280–420px，取**下限 280**：600px 是这一档的下界，
+     * 中栏再宽正文就不到 320px（连工具栏的紧凑档都放不下）。到 1081px 的三栏
+     * 才放宽到 320（见下方 Desktop 块）。
      */
     flex: 0 0 280px;
     border-right: 1px solid var(--c-border);
@@ -496,9 +545,16 @@ onBeforeUnmount(() => {
   .shell-main {
     display: flex;
   }
+}
+
+/* ── ≥ 840px：Tablet Landscape —— 双栏 + 侧边栏可固定 ────────────────── */
+@media (min-width: 840px) {
   /*
-   * 用户选择"固定"（4.4.4：840–1080px 侧边栏**可固定或折叠**，偏好存
-   * localStorage）：抽屉变回占位栏，不覆盖内容区，宽度交回 flex。
+   * 双栏与 280px 中栏已由上面的 600px 断点给出（600–1080px 全程沿用 280，
+   * 到 Desktop 才放宽到 320），**这里不再重复**。
+   *
+   * 本档只加 840px 特有的"侧边栏可固定"（4.4.4：840–1080px 侧边栏**可固定或
+   * 折叠**，偏好存 localStorage）：抽屉变回占位栏，不覆盖内容区，宽度交回 flex。
    */
   .shell-pinned .shell-side {
     position: relative;
@@ -542,6 +598,141 @@ onBeforeUnmount(() => {
     flex-basis: 320px;
   }
 }
+/* ============================================================================
+ * 4.14.4【M3 第 4 批 · 性能】桌面端三栏：宽度定死 + 折叠即平移
+ *
+ * 背景：折叠左栏 / 中间栏原本会改变第三栏（含 CM6 编辑区）的宽度 —— 而第三栏
+ * 是**最贵**的一栏：正文要重新折行，CM6 要重新测量行块。长文下这一次重排是
+ * 用户能感知的卡顿。
+ *
+ * 做法（仅 ≥ 1440px 且非分屏时启用）：
+ *   ① 左栏 / 中间栏改为**绝对定位浮层**、宽度写死（240 / 320），不再参与流；
+ *   ② 第三栏宽度写死为 `100vw - 24px`（= 全部折叠时的最大可见宽），**永不改变**；
+ *   ③ 折叠 = 第三栏 `translateX(shift)` 向左平移，把腾出的空间露出来；
+ *   ④ 内容列居中补偿 `translateX(-shift / 2)`（内容列在更宽的盒子里居中，
+ *      不补偿会偏向可见区右侧；补偿量恒为 shift 的一半，与内容列宽度无关）；
+ *   ⑤ 标题栏 / 工具栏 / 状态栏有**右对齐**元素，靠 `padding-right: shift`
+ *      把它们的可用宽收回到可见宽（这几处不含 CM6，代价可忽略）。
+ *
+ * 全部只动 `transform` 与一个内边距，**第三栏自身宽度一次都不变**。
+ *
+ * 门槛为什么是 1440px：内容列上限 800px + 两侧内边距共 864px。三栏全展开时
+ * 可见宽 = 视口 − 560，要让内容列在任何折叠态下都恒为 800px（不随折叠变化
+ * 宽度 → 零重排），必须 视口 − 560 ≥ 864，即 **视口 ≥ 1424**。取 1440 与既有
+ * 断点对齐。低于该宽度时内容列宽度确实会随折叠变化，重排不可避免，故沿用
+ * 原行为，不做半吊子改造。
+ * ========================================================================== */
+@media (min-width: 1440px) {
+  .shell {
+    --rail-shift: 0px;
+  }
+
+  /* ① 左栏：绝对定位浮层，宽 240 恒定；折叠用 clip-path 裁成 56px 图标条。
+     clip-path 不影响布局、可合成，且被裁掉的区域不接收指针事件 —— 比改 width
+     好：改 width 会让整行重新布局，而这里布局一次都不发生。 */
+  .shell-side {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 240px;
+    flex: 0 0 240px;
+    transform: none;
+    transition: none;
+  }
+  .shell-collapsed .shell-side {
+    clip-path: inset(0 184px 0 0);
+  }
+  .shell-zen .shell-side {
+    transform: translateX(-100%);
+    clip-path: none;
+  }
+
+  /* 中间栏：绝对定位浮层，宽 320 恒定；折叠 = 平移出屏（纯合成层）。 */
+  .shell-mid {
+    position: absolute;
+    left: 240px;
+    top: 0;
+    bottom: 0;
+    width: 320px;
+    flex: 0 0 320px;
+    transform: translateX(0);
+  }
+  .shell-collapsed .shell-mid {
+    transform: translateX(-184px);
+  }
+  .shell-zen .shell-mid {
+    transform: translateX(-100%);
+  }
+
+  /*
+   * ② 第三栏：宽度定死，只平移。基准 left 24px + shift ⇒ 左边缘落在 rail。
+   *
+   * 宽度用 **100%（不是 100vw）**：`.shell` 是 `position: relative`，百分比
+   * 按它的 padding box 解析，等价于"当前窗口宽 − 24px"，**随屏幕自动推算**；
+   * 而 `100vw` 含滚动条宽度，在显示纵向滚动条的浏览器上会横向溢出。
+   *
+   * `--note-visible`：**分配给笔记区域的最大（可见）宽度**，= 盒子宽 − 位移。
+   * 全屏预览的"铺满"必须按它来，而不是按盒子宽 —— 盒子有 shift 那么宽的一段
+   * 在折叠栏底下，按盒子铺满会让正文右侧一块看不见。
+   */
+  .shell-main {
+    --note-visible: calc(100% - var(--rail-shift, 0px));
+    position: absolute;
+    left: 24px;
+    top: 0;
+    bottom: 0;
+    width: calc(100% - 24px);
+    flex: none;
+    transform: translateX(var(--rail-shift, 0px));
+  }
+
+  /* ⑤ 有右对齐元素的条：把可用宽收回可见宽。 */
+  .shell-main :deep(.titlebar),
+  .shell-main :deep(.toolbar),
+  .shell-main :deep(.statusbar) {
+    padding-right: var(--rail-shift, 0px);
+  }
+
+  /*
+   * ④ 内容列居中补偿。恒为 -shift/2，与内容列实际宽度无关
+   * （推导：盒子中心比可见区中心偏右 shift/2）。
+   *
+   * **只给"居中窄栏"用**：全屏态没有居中这回事，给它加位移会整体推歪。
+   */
+  .shell-main :deep(.cm-host),
+  .shell-main :deep(.np-body.narrow) {
+    transform: translateX(calc(var(--rail-shift, 0px) * -0.5));
+  }
+
+  /*
+   * 全屏预览：**铺满的是"分配给笔记区域的最大（可见）宽度"**，不是盒子宽。
+   *
+   * 用 `max-width` 而不是改 padding：后者会让左右内边距不对称（右侧凭空多出
+   * shift），而正文的侧向留白本该两侧相等。盒子左边缘已经在 rail 上，故
+   * max-width 收敛后正好覆盖可见区，内边距保持 32/32 对称。
+   */
+  .shell-main :deep(.np-body:not(.narrow)) {
+    max-width: var(--note-visible);
+  }
+
+  /*
+   * 分屏是**例外**：两栏按比例瓜分容器，不存在"居中"，补偿会把它推歪；
+   * 两栏总宽必须等于可见宽，故这里退回"padding-right 收回可用宽"。
+   * 分屏下折叠确实会重排一次（两个 CM6 / 预览都要重新测量），这是不可避免的。
+   */
+  .shell-main:has(.split-pane) :deep(.body-main) {
+    padding-right: var(--rail-shift, 0px);
+  }
+  .shell-main:has(.split-pane) :deep(.cm-host),
+  .shell-main:has(.split-pane) :deep(.np-body) {
+    transform: none;
+  }
+  .shell-main:has(.split-pane) :deep(.np-body:not(.narrow)) {
+    max-width: none;
+  }
+}
+
 </style>
 
 <!--

@@ -360,12 +360,25 @@ const showEmptyState = computed(() => searched.value && items.value.length === 0
   display: flex;
   align-items: flex-start;
   justify-content: center;
-  padding-top: 8vh;
+  /*
+   * 【M3 第 4 批 · 响应式 · 第三轮】基础态（移动端）用**固定 16px** 而不是 `8vh`。
+   *
+   * 搜索面板一打开就要输入，键盘必然弹出。而 `vh` 是**大视口**单位 —— 移动端
+   * 键盘弹出时可视高度可能只剩一半，`vh` 仍按完整高度取值，于是
+   * `padding-top: 8vh` + `max-height: 76vh` 的面板会**伸到键盘底下**，
+   * 下半部分（正是结果列表的尾部）被键盘盖住。
+   *
+   * `dvh` 是动态视口单位，随键盘/地址栏实时变化；先写 vh 作旧浏览器回退，
+   * 再用 dvh 覆盖（不支持 dvh 的浏览器忽略第二条，仍是原来的行为）。
+   */
+  padding-top: var(--sp-4);
+  padding-top: max(var(--sp-4), 4dvh);
   z-index: var(--z-modal);
 }
 .sp {
   width: min(640px, 92vw);
   max-height: 76vh;
+  max-height: 76dvh;
   display: flex;
   flex-direction: column;
   background: var(--c-surface);

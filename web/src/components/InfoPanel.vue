@@ -433,7 +433,16 @@ onBeforeUnmount(destroyMindmap)
 }
 .ip-mm-host {
   width: 100%;
-  height: 320px;
+  /*
+   * 【M3 第 4 批 · 响应式 · 第四轮】补**高度上限**。
+   *
+   * 移动端面板是底部抽屉（`max-height: 72dvh`）。小屏手机（如 568px 高的 SE）
+   * 上 72dvh ≈ 409px，扣掉抽屉头与标签条约 76px，只剩约 330px —— 而导图固定
+   * 占 320px，加上它上方的段落几乎必然溢出，且溢出部分在 `overflow:hidden`
+   * 的抽屉里**看不到也滚不到**（导图是唯一的 children，不进滚动流）。
+   * 用 `min(320px, 50dvh)`：大屏维持 320px 的既定观感，小屏自动让位。
+   */
+  height: min(320px, 50dvh);
 }
 .ip-mm-host :deep(svg) {
   width: 100%;

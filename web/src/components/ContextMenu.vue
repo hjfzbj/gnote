@@ -116,6 +116,21 @@ function pick(item: MenuItem): void {
   position: fixed;
   z-index: 400;
   min-width: 168px;
+  /*
+   * 【M3 第 4 批 · 响应式 · 第三轮】补**高度上限 + 滚动**。
+   *
+   * 上面的翻转逻辑只在"菜单超出视口时把 left/top 翻到另一侧"，但翻到 top=0 之后
+   * 若菜单**本身比视口还高**，它仍然溢出屏幕底部 —— 项目多了（如笔记右键菜单
+   * 有十余项）在手机竖屏上必然发生，且溢出部分是**点不到的**（fixed 定位 + 屏幕外）。
+   *
+   * 用 `100dvh` 而不是 `100vh`：移动端浏览器地址栏收放会让 vh 与实际可视高度
+   * 不一致，`dvh` 才是当前真实可视高度（`vh` 在 iOS Safari 上取值偏大，正是
+   * "菜单底部一截点不到"的典型成因）。
+   * 减 16px 留上下各 8px 边距，与翻转逻辑的 `Math.max(0, ...)` 不冲突。
+   */
+  max-height: calc(100dvh - 16px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 4px;
   background: var(--c-surface);
   border: 1px solid var(--c-border);
@@ -137,6 +152,9 @@ function pick(item: MenuItem): void {
   min-height: 32px;
   cursor: pointer;
   white-space: nowrap;
+  /* 【响应式审查】菜单项文字过长时截断，不撑破菜单宽度。 */
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .ctx-item:hover {
   background: var(--c-hover, var(--c-border));
