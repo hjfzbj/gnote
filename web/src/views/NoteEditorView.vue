@@ -49,7 +49,6 @@ import {
 import {
   SearchQuery,
   findNext,
-  openReplacePanel,
   openSearchPanel,
   search as cmSearch,
   setSearchQuery,
@@ -95,6 +94,7 @@ import {
   Minimize2,
   SlidersHorizontal,
   Info,
+  PanelLeft,
   X,
 } from '@lucide/vue'
 
@@ -937,6 +937,33 @@ async function insertUploads(files: File[], atPos: number): Promise<void> {
   uploadDone.value = 0
 }
 
+/**
+ * 把焦点送进搜索面板的**替换输入框**（5.13.1 的 `Ctrl+H`）。
+ *
+ * `@codemirror/search` 6.x **没有** `openReplacePanel` 这个导出（6.7.2 的导出清单
+ * 已逐一核对），引入它 `tsc` 查不出来——`tsc --noEmit` 不检查 `.vue`——要到
+ * `npm run build` 才爆 `MISSING_EXPORT`。而 6.x 的 `SearchPanel` 在**非只读**时
+ * 总是渲染替换行，所以 `Ctrl+H` 的正确实现是"打开同一个面板 + 把焦点挪到替换框"
+ * （`openSearchPanel` 自身会把焦点给第一个输入框，即查找框）。
+ *
+ * 只读态下替换行压根不渲染，取不到元素就什么都不做（不报错）。
+ */
+function focusReplaceField(v: EditorView): void {
+  const sel = '.cm-search input[name="replace"]'
+  const found = v.dom.querySelector<HTMLInputElement>(sel)
+  if (found !== null) {
+    found.focus()
+    found.select()
+    return
+  }
+  // 面板 DOM 若尚未挂载（首次按下时搜索扩展是 append 上去的），下一帧再取一次。
+  requestAnimationFrame(() => {
+    const el = v.dom.querySelector<HTMLInputElement>(sel)
+    el?.focus()
+    el?.select()
+  })
+}
+
 function buildEditor(): void {
   if (view || !host.value) return
   view = new EditorView({
@@ -949,8 +976,11 @@ function buildEditor(): void {
           ...defaultKeymap,
           ...historyKeymap,
           // 5.13.1：`Ctrl+F` 查找、`Ctrl+H` 替换。
+          // 【CM6 6.x 无独立替换面板】`SearchPanel` 在**非只读**状态下始终渲染替换行
+          // （replace 输入框 + replace / replace all 两个按钮），`openSearchPanel`
+          // 打开的就是这一个面板 —— 两个快捷键的差别只在**焦点落在哪个输入框**。
           { key: 'Mod-f', run: (v) => { openSearchPanel(v); return true } },
-          { key: 'Mod-h', run: (v) => { openReplacePanel(v); return true } },
+          { key: 'Mod-h', run: (v) => { openSearchPanel(v); focusReplaceField(v); return true } },
           // 5.13.1：`focusMode` = `Alt+Z`（`F11` 是浏览器保留键，不可用）。
           { key: 'Alt-z', run: () => { toggleFocusMode(); return true } },
           // 5.13.2：打字机模式。`Alt+Shift+Z` —— 5.13.1 原表未列该动作的键位
@@ -1121,6 +1151,25 @@ interface CmdButton {
   name: CommandName
   label: string
   icon: unknown
+  /**
+   * 窄容器下**仍然常驻**的按钮（见 `toolbarCompact`）。
+   *
+   * 常驻 12 个是按 4.4.2.2 给的桌面口径；第三列窄到装不下时不能简单把右侧
+   * 一排推出屏幕（那是"被截断"的另一种形态），也不能把入口直接删掉（用户会
+   * 以为功能没了）。故挑出使用频率最高的六个常驻，其余**收进"更多"下拉** ——
+   * 与 Google Docs / Notion 移动端的处理一致：按钮变少，功能一个不少。
+   */
+  keep?: boolean
+  /**
+   * 【响应式修正】**极窄**容器（手机单列）下仍然常驻的按钮，是 `keep` 的子集。
+   *
+   * 560px 那一档是按"双栏下第三列 440px"算的，没算过手机：390px 的视口里
+   * 12 个按钮（6 常驻 + 标题 + 更多 + 保存 + 三个模式 + 宽度）需要 408px，
+   * 比容器本身还宽 18px —— 精简判据生效了，但精简后的集合对手机仍然太宽。
+   * 于是再加一档：手机下只留加粗 / 斜体 / 标题 / 列表 / 链接五个（任务列表
+   * 使用频率明显低于无序列表，且"更多"里点两下就到），其余一律进下拉。
+   */
+  keepCore?: boolean
 }
 
 /** 下拉触发器：自己不执行命令，展开后才给出真正的命令项。 */
@@ -1150,18 +1199,18 @@ const HEADING_BUTTONS: CmdButton[] = [
 ]
 
 const MAIN_BUTTONS: ToolButton[] = [
-  { kind: 'cmd', name: 'bold', label: '加粗', icon: Bold },
-  { kind: 'cmd', name: 'italic', label: '斜体', icon: Italic },
+  { kind: 'cmd', name: 'bold', label: '加粗', icon: Bold, keep: true, keepCore: true },
+  { kind: 'cmd', name: 'italic', label: '斜体', icon: Italic, keep: true, keepCore: true },
   { kind: 'cmd', name: 'strike', label: '删除线', icon: Strikethrough },
   { kind: 'cmd', name: 'highlight', label: '高亮', icon: Highlighter },
   { kind: 'drop', menu: 'heading', label: '标题级别', icon: Heading },
-  { kind: 'cmd', name: 'bullet', label: '无序列表', icon: List },
+  { kind: 'cmd', name: 'bullet', label: '无序列表', icon: List, keep: true, keepCore: true },
   { kind: 'cmd', name: 'ordered', label: '有序列表', icon: ListOrdered },
-  { kind: 'cmd', name: 'task', label: '任务列表', icon: ListChecks },
+  { kind: 'cmd', name: 'task', label: '任务列表', icon: ListChecks, keep: true },
   { kind: 'cmd', name: 'quote', label: '引用', icon: Quote },
   { kind: 'cmd', name: 'inlineCode', label: '行内代码', icon: Code },
   { kind: 'cmd', name: 'codeBlock', label: '代码块', icon: SquareCode },
-  { kind: 'cmd', name: 'link', label: '链接', icon: LinkIcon },
+  { kind: 'cmd', name: 'link', label: '链接', icon: LinkIcon, keep: true, keepCore: true },
 ]
 
 /** 4.4.2.2：进"更多"下拉的两项（使用频率显著低于前 12 个）。 */
@@ -1169,6 +1218,7 @@ const MORE_BUTTONS: CmdButton[] = [
   { kind: 'cmd', name: 'image', label: '图片', icon: ImageIcon },
   { kind: 'cmd', name: 'table', label: '表格', icon: TableIcon },
 ]
+
 
 /**
  * 当前展开的下拉（互斥）。
@@ -1204,19 +1254,119 @@ const degradeNotice = ref('')
 const dragging = ref(false)
 
 /**
+ * 正文容器的实测宽度（`.body-main`，面板挤压后已经不含面板占位）。
+ *
+ * 【响应式修正】阅读宽度此前拿 **视口宽度** 判定，而第三列的实际宽度是
+ * "视口 − 侧边栏 240 − 列表 320"（桌面），两者相差 560px。于是 1200px
+ * 的窗口里第三列只有 640px，开关却按 1200 > 800 判成"窄栏" —— `.np-body`
+ * 的 `max-width: 800px` 对 640px 的容器不产生任何约束，窄栏与铺满长得一模
+ * 一样，按下去**没有任何可见变化**，这就是用户说的"展开为最大宽度、收缩为
+ * 窄宽彻底乱套"。
+ *
+ * 判定必须基于**容器**：三栏里只有容器宽度才是正文真正能用的宽度，视口宽度
+ * 是布局的输入、不是结果。容器宽度会随侧边栏折叠、面板开合、窗口缩放变化，
+ * 故用 ResizeObserver 观察容器本身（观察容器 = 自动覆盖上述所有来源，
+ * 不必为每个来源各挂一个监听）。
+ *
+ * 为什么是 ResizeObserver 而不是 `window.resize`：后者会在拖动窗口时每帧
+ * 强制同步布局；前者只在目标元素尺寸真的变了时才回调，且自带批量合并。
+ * 这是观察"某个元素尺寸"的唯一正确工具。
+ */
+const mainEl = ref<HTMLElement | null>(null)
+const contentWidth = ref(0)
+let widthObserver: ResizeObserver | null = null
+
+/**
+ * 常量：容器窄到这个宽度以下时，工具栏改用精简排布。
+ *
+ * 560px 是这么来的：精简后常驻 6 个按钮（6×28 + 5×4 = 188px）+ 右侧四个
+ * 模式 / 宽度按钮（4×28 = 112px）+ 分隔间距与两侧内边距，合计约 340px；
+ * 留到 560px 才精简，是让 840–1080px 双栏下只有 440px 宽的第三列也能把
+ * "六个常驻 + 右侧四个"排在一行里而不互相挤压。
+ */
+const TOOLBAR_COMPACT_PX = 560
+
+/**
+ * 【响应式修正】工具栏是否精简。
+ *
+ * 依据是**容器宽度**，不是视口宽度：第三列的实际宽度是"视口 − 侧边栏 − 列表"，
+ * 840–1080px 双栏下它只有 280–520px；而 ≤ 840px 单列时编辑器反而占满整屏
+ * （工具栏宽得很）。按视口判定会出现"窗口越窄、工具栏越宽"的荒唐结果 ——
+ * 因为 ≤ 840px 时容器就等于视口。
+ */
+const toolbarCompact = computed(
+  () => contentWidth.value > 0 && contentWidth.value < TOOLBAR_COMPACT_PX,
+)
+
+/**
+ * 常量：容器窄到这个宽度以下时，工具栏改用**极简**排布（手机单列）。
+ *
+ * 480px 的来历是一次实测：390px 视口里"精简后"的 12 个按钮需要 408px，
+ * 仍比容器宽 18px（见 `keepCore` 处的说明）。留到 480 才进入本档，是为了
+ * 让 480–560px 这一小段仍走普通精简档 —— 那一档多留一个"任务列表"按钮，
+ * 在 500px 上放得下（11 个按钮约 376px）。
+ */
+const TOOLBAR_PHONE_PX = 480
+
+/** 极简档：容器窄于 480px（手机单列，或双栏下第三列被压到极窄）。 */
+const toolbarPhone = computed(
+  () => contentWidth.value > 0 && contentWidth.value < TOOLBAR_PHONE_PX,
+)
+
+/**
+ * 某个命令按钮在当前容器宽度下是否常驻可见。
+ *
+ * 下拉触发器（标题 / 更多）不在此列 —— 它们各只占一个按钮位，且"更多"是
+ * 所有被收起功能的唯一入口，任何一档下都不能消失。
+ */
+function cmdVisible(b: ToolButton): boolean {
+  if (b.kind !== 'cmd') return true
+  if (toolbarPhone.value) return b.keepCore === true
+  if (toolbarCompact.value) return b.keep === true
+  return true
+}
+
+/**
+ * "更多"下拉的内容：精简态下把收起来的按钮**放进下拉**，而不是删掉。
+ *
+ * 收起按钮不等于删功能 —— 进了下拉，功能与快捷键一样不少，只是多点一下。
+ * 顺序保持 4.4.2.2 的原始顺序（先被收起的六项，再原来的两项）。
+ */
+const moreItems = computed<CmdButton[]>(() => {
+  if (toolbarPhone.value) {
+    const folded = MAIN_BUTTONS.filter(
+      (b): b is CmdButton => b.kind === 'cmd' && b.keepCore !== true,
+    )
+    return [...folded, ...MORE_BUTTONS]
+  }
+  if (toolbarCompact.value) {
+    const folded = MAIN_BUTTONS.filter(
+      (b): b is CmdButton => b.kind === 'cmd' && b.keep !== true,
+    )
+    return [...folded, ...MORE_BUTTONS]
+  }
+  return MORE_BUTTONS
+})
+
+/**
  * 预览区是否走舒适宽度窄栏（4.4.2.3 / 4.6）。
  *
  * 三个"铺满"条件，任一成立即放弃窄栏：
- *   · **分屏态**：每栏已经比窄栏还窄，再套 720px 上限只会更挤，还会与分隔条
+ *   · **分屏态**：每栏已经比窄栏还窄，再套 800px 上限只会更挤，还会与分隔条
  *     拖动互相打架（方案书 782 行：分屏取消该上限）；
  *   · **用户显式选了全屏**；
- *   · **视口 ≤ 舒适宽度**：窄栏没有意义，自动全屏（见 PREVIEW_COMFORT_PX）。
+ *   · **容器 ≤ 舒适宽度**：窄栏没有意义，自动全屏（见 PREVIEW_COMFORT_PX）。
+ *
+ * 最后一条按容器实测宽度判定（理由见 `contentWidth` 处）。
  */
 const previewNarrow = computed(() => {
   if (mode.value === 'split') return false
   if (previewWide.value) return false
-  return viewportWidth.value > PREVIEW_COMFORT_PX
+  return contentWidth.value > PREVIEW_COMFORT_PX
 })
+
+/** 窄栏当前是否"有意义"：容器必须宽于舒适宽度，否则窄栏 = 铺满。 */
+const narrowAvailable = computed(() => contentWidth.value > PREVIEW_COMFORT_PX)
 
 /** 全屏态是否生效（仅预览态可见效，供按钮高亮）。 */
 const previewFullOn = computed(() => mode.value === 'preview' && !previewNarrow.value)
@@ -1225,6 +1375,9 @@ const previewFullOn = computed(() => mode.value === 'preview' && !previewNarrow.
 const widthToggleTitle = computed(() => {
   if (mode.value === 'split') return '双栏模式下预览按栏宽铺满，无需切换'
   if (mode.value === 'edit') return '仅预览模式可切换阅读宽度'
+  if (!narrowAvailable.value) {
+    return `当前可阅读宽度 ${Math.round(contentWidth.value)}px，未超过舒适宽度 ${PREVIEW_COMFORT_PX}px，已是铺满显示`
+  }
   return previewNarrow.value ? '切换为全屏预览' : '切换为舒适宽度预览'
 })
 
@@ -1457,6 +1610,19 @@ onMounted(async () => {
   window.addEventListener('resize', onResize)
   syncDesktop()
   window.addEventListener('resize', syncDesktop)
+  //
+  // 容器宽度：观察会**立即回调一次**当前尺寸，故不必等第一次 resize 才有值
+  // （否则首屏预览会先铺满、下一帧才收成窄栏，看起来像闪了一下）。
+  // 回调里丢掉 0（组件被 KeepAlive 缓存时容器会退出布局、报告 0宽）——
+  // 否则切走一次再回来，预览宽度会先塌成 0 再弹回。
+  if (mainEl.value) {
+    contentWidth.value = mainEl.value.clientWidth
+    widthObserver = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width ?? 0
+      if (w > 0) contentWidth.value = w
+    })
+    widthObserver.observe(mainEl.value)
+  }
   // 下面三个都要等 `note` 就绪（onMounted 里 load() 可能还没回来），
   // 故统一由下面的 watch(note) 驱动，此处不再直接调。
 
@@ -1527,6 +1693,9 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('resize', syncDesktop)
   window.removeEventListener('resize', onResize)
+  // 观察器挂在 DOM 元素上，不随组件卸载消失 —— 不断开会泄漏整棵子树。
+  widthObserver?.disconnect()
+  widthObserver = null
   // 拖动中被卸载时也要摘掉（正常路径由 onDividerUp 摘）。
   window.removeEventListener('pointermove', onDividerMove)
   window.removeEventListener('pointerup', onDividerUp)
@@ -1653,6 +1822,16 @@ async function loadCrumbs(): Promise<void> {
 function openFolderOf(id: number): void {
   window.dispatchEvent(new CustomEvent('gnote:open-folder', { detail: { id } }))
   void router.push('/')
+}
+
+/**
+ * 4.2 / 4.4.4：≤ 1080px 时左栏退化为抽屉，这是它的**打开入口**。
+ *
+ * 与列表页那一枚同源同义：抽屉此前没有任何入口，窄屏下导航整体不可达。
+ * 显隐由纯 CSS 媒体查询控制，不引入额外的断点状态。
+ */
+function openSidebar(): void {
+  window.dispatchEvent(new CustomEvent('gnote:open-sidebar'))
 }
 
 // ── 4.4.2.1 标题栏「更多（⋯）」菜单 ─────────────────────────────────────
@@ -2196,6 +2375,20 @@ watch(
   <div class="editor" :class="{ 'editor-focus': focusMode }">
     <!-- 4.4.2.1 标题栏 -->
     <header class="titlebar">
+      <!--
+        4.4.4：抽屉入口（汉堡）。**只在 ≤ 1080px 出现**（见下方媒体查询）。
+        与列表页那一枚是同一个入口的两个实例：≤ 1080px 时两栏同屏，各自都要
+        能唤出侧边栏；≥ 840px 时两栏都在，两枚按钮同时可见是**正确**的。
+      -->
+      <button
+        class="ed-burger"
+        type="button"
+        aria-label="打开侧边栏"
+        title="侧边栏"
+        @click="openSidebar"
+      >
+        <PanelLeft :size="20" />
+      </button>
       <!-- 4.4.2.1：移动端返回箭头；桌面端面包屑（同一行的两种形态）。 -->
       <button
         v-if="!isDesktop"
@@ -2345,7 +2538,7 @@ watch(
     </div>
 
     <!-- 4.4.2.2 工具栏 -->
-    <div class="toolbar">
+    <div class="toolbar" :class="{ 'toolbar-phone': toolbarPhone }">
       <!--
         @mousedown.prevent 是手动 10a 的修复关键之一（DOM 侧）：mousedown 的默认
         动作是把焦点移到按钮上，编辑器随即失焦；失焦后 CM6 不再同步 DOM 选区，
@@ -2356,9 +2549,15 @@ watch(
         （见 editor/commands.ts 的 applyLineEdits），否则光标在行首时会被 CM6 的
         默认映射留在插入内容之前，屏幕上照样看不出光标跟着走。
       -->
+      <!--
+        【响应式修正】窄容器下只留 `keep` 标记的六个常驻按钮，其余收进"更多"
+        （见 script 里的 `toolbarCompact` / `moreItems`）。
+        此前 12 个按钮 + 右侧 4 个是**固定宽度**的一排，容器一窄就整排溢出到
+        屏幕外被裁掉 —— 用户看到的"右侧被屏幕截断"有一半来自这里。
+      -->
       <template v-for="b in MAIN_BUTTONS" :key="b.kind === 'drop' ? b.menu : b.name">
         <button
-          v-if="b.kind === 'cmd'"
+          v-if="b.kind === 'cmd' && cmdVisible(b)"
           class="tb"
           type="button"
           :disabled="toolbarDisabled"
@@ -2426,7 +2625,7 @@ watch(
         </button>
         <div v-if="openMenu === 'more' && !toolbarDisabled" class="tb-menu">
           <button
-            v-for="b in MORE_BUTTONS"
+            v-for="b in moreItems"
             :key="b.name"
             class="tb-menu-item"
             type="button"
@@ -2487,11 +2686,16 @@ watch(
         当前是窄栏 → 显示放大（去全屏）；当前全屏 → 显示缩小（回窄栏）。
         编辑态看不到预览、双栏态预览本就铺满，故这两种态禁用并说明原因。
       -->
+      <!--
+        容器不够宽时窄栏与铺满长得一样，按钮按下去**没有任何可见变化**
+        —— 那比没有按钮更糟（用户会以为没点上）。故此时禁用，并在 title
+        里写明实际宽度与阈值（4.12：不可用要给出原因，不是一个灰按钮）。
+      -->
       <button
         class="tb"
         type="button"
         :class="{ active: previewFullOn }"
-        :disabled="mode !== 'preview'"
+        :disabled="mode !== 'preview' || !narrowAvailable"
         :aria-label="previewNarrow ? '全屏预览' : '舒适宽度预览'"
         :title="widthToggleTitle"
         @click="previewWide = !previewWide"
@@ -2512,7 +2716,12 @@ watch(
         容器 —— 4.4.3.2 明文"不得各写一套，否则同一位置会出现两种不同的动画与
         布局行为"。判定用**纯 CSS 媒体查询**，不引入 resize 监听（性能优先）。
       -->
-      <div class="body-main">
+      <!--
+        `mainEl`：正文容器的宽度是"阅读宽度"判定的唯一依据
+        （理由见 script 里的 `contentWidth`）。它不含右侧面板 —— 面板在
+        ≥ 1440px 时是流内的 flex 项，容器宽度自己就被面板压掉了。
+      -->
+      <div ref="mainEl" class="body-main">
         <div v-if="loading" class="ph">加载中…</div>
         <div v-else-if="loadErr" class="ph err">加载失败：{{ loadErr }}</div>
         <NotePreview
@@ -2717,13 +2926,50 @@ watch(
   flex-direction: column;
   height: 100%;
 }
+/*
+ * 【响应式修正】标题栏**必须能让内容收缩**。
+ *
+ * 此前它是 `display: flex` + 若干固定宽按钮，唯一的 `min-width: 0` 在标题输入
+ * 框上；容器一窄，按钮们按 `flex-shrink: 0`（inline-flex 的默认表现）拒绝收缩，
+ * 整排溢出到父容器外面，而外壳有 `overflow: hidden` —— 右侧按钮就此被裁掉。
+ * 真正的解法有两条，都要：① 让可收缩的元素能收缩（标题框已有 min-width:0）；
+ * ② 窄容器下减少固定宽元素的数量（见 `.toolbar` 的精简与下方 `.flag-opt`）。
+ */
 .titlebar {
   height: 56px;
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   border-bottom: 1px solid var(--c-border);
   padding: 0 12px;
+}
+/*
+ * 4.4.4：抽屉入口（汉堡）。桌面（> 1080px）侧边栏常驻，按钮隐藏 ——
+ * 显隐是纯表现的事，交给 CSS 就不需要把视口宽度搬进 JS 并监听 resize。
+ */
+.ed-burger {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--c-muted);
+  border-radius: 4px;
+  cursor: pointer;
+  padding: 0;
+}
+.ed-burger:hover {
+  color: var(--c-text);
+  border-color: var(--c-border);
+}
+@media (max-width: 1080px) {
+  .ed-burger {
+    display: inline-flex;
+  }
 }
 /*
  * 标题输入框：**必须有一条可见边框**（UI-1）。
@@ -2887,6 +3133,13 @@ watch(
   display: flex;
   align-items: center;
   gap: 12px;
+  /*
+   * 【响应式修正】提示语 + 两个按钮是固定宽度的一排，窄容器下会把按钮挤出
+   * 屏幕边缘（与工具栏同一类问题）。这里允许换行：提示条是**内容**，高度
+   * 让位给内容是移动端的通行取舍（短文本换行后仍可读）。
+   */
+  flex-wrap: wrap;
+  min-width: 0;
   padding: 8px 16px;
   /* 4.6 字号阶梯为 12 / 14 / 16 / 18 / 20 / 24，没有 13px 这一档。
      本条是紧贴工具栏的细条，与 4.4.2.4 的状态栏同一角色，取 12px。 */
@@ -2947,6 +3200,18 @@ watch(
   padding: 0 12px;
   position: relative;
 }
+/*
+ * 【响应式修正】极简档（容器 < 480px）把间距也收一档。
+ *
+ * 只减集合不够：390px 视口里 11 个按钮按 4px 间距要 372px，加上 24px 内边距
+ * 已经贴近 390px 的上限，任何一档按钮尺寸变动都会重新溢出。间距 4→2、
+ * 内边距 12→8 之后同样的按钮只占 344px，留出 46px 余量。
+ * 按钮**不缩小**（仍是 28px）：触控目标再小就够不着了，宁可让间距让步。
+ */
+.toolbar-phone {
+  gap: 2px;
+  padding: 0 8px;
+}
 .tb {
   display: inline-flex;
   align-items: center;
@@ -3001,6 +3266,13 @@ watch(
   border-radius: 4px;
   padding: 4px;
   min-width: 140px;
+  /*
+   * 【响应式修正】菜单在窄容器下会收进全部六个格式命令（见 `moreItems`），
+   * 项数从 2 涨到 8；不设上限时它能长过视口高度，末尾几项在屏幕外点不到。
+   * 60vh 是浮层的常规上限（Ant Design / Radix 同量级）。
+   */
+  max-height: 60vh;
+  overflow-y: auto;
 }
 .tb-menu-item {
   display: flex;
@@ -3075,6 +3347,44 @@ watch(
   .panel {
     position: static;
     box-shadow: none;
+  }
+}
+/*
+ * ≤ 840px（4.2 断点表的 Phone / Tablet Portrait）：面板改为**底部抽屉** ——
+ * 4.4.2.5 形态行原文"移动端为底部抽屉"。
+ *
+ * 为什么不是把 320px 按比例缩小：390px 手机上右侧覆盖层会盖掉正文的 82%，
+ * 只剩 70px 缝；底部抽屉是移动端的行业标准形态（iOS sheet / Android
+ * bottom sheet 同款），也与侧边栏在窄屏的抽屉形态一致（4.4.4）。
+ *
+ * position: fixed 的包含块是视口：.body 只有 overflow: hidden、没有
+ * transform，抽屉既不会被裁剪，也不会被 transform 祖先篡夺包含块
+ * （≤1080px 时对话框被定位到屏幕外的那个坑，见三个 Teleport 浮层）。
+ */
+@media (max-width: 840px) {
+  .panel {
+    position: fixed;
+    top: auto;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: auto;
+    max-height: 72vh;
+    display: flex;
+    flex-direction: column;
+    border-left: none;
+    border-top: 1px solid var(--c-border);
+    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  }
+  /*
+   * 直接子节点（.pp / .ip）参与 flex 分配：容器被 max-height 夹住时它们
+   * 随之收缩（min-height: 0 允许缩到内容以下），各自的 overflow-y: auto
+   * 接管滚动。不这么做的话 .pp 的 height: 100% 在 auto 高度的父级上解析成
+   * auto，长内容会顶破 max-height 后被 .panel 的 overflow: hidden 裁掉。
+   */
+  .panel > * {
+    flex: 1 1 auto;
+    min-height: 0;
   }
 }
 .panel-close {
@@ -3184,10 +3494,20 @@ watch(
   display: flex;
   align-items: center;
   justify-content: space-between;
+  /*
+   * 【响应式修正】状态栏是固定高度的一行（`height: 28px`），窄容器下内容只能
+   * 横向溢出 —— 而它下面没有滚动容器，溢出的部分直接被外壳裁掉。
+   * `min-width: 0` 让文字段可以被压缩（否则 `min-width: auto` 会把整行撑破），
+   * `gap` 保证三段即使挤在一起也有间隔。
+   */
+  min-width: 0;
+  gap: var(--sp-2);
   border-top: 1px solid var(--c-border);
   padding: 0 12px;
   font-size: 12px;
   color: var(--c-muted);
+  overflow: hidden;
+  white-space: nowrap;
 }
 .st-right {
   display: inline-flex;
@@ -3207,6 +3527,9 @@ watch(
   display: flex;
   align-items: center;
   gap: 12px;
+  /* 同 .ro-bar：窄容器下允许换行，别把按钮挤出屏幕（响应式修正）。 */
+  flex-wrap: wrap;
+  min-width: 0;
   padding: 8px 12px;
   background: var(--c-warning);
   color: #1a1a1a;

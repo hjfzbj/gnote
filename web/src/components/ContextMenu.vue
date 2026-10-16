@@ -81,26 +81,34 @@ function pick(item: MenuItem): void {
 </script>
 
 <template>
-  <div
-    v-if="open"
-    ref="el"
-    class="ctx"
-    role="menu"
-    :style="{ left: `${pos.left}px`, top: `${pos.top}px` }"
-  >
-    <button
-      v-for="it in items"
-      :key="it.key"
-      class="ctx-item"
-      :class="{ 'ctx-danger': it.danger }"
-      type="button"
-      role="menuitem"
-      :title="it.hint ?? it.text"
-      @click="pick(it)"
+  <!--
+    Teleport 到 body：菜单挂在 SidebarNav / NoteListView 里，而侧边栏在 ≤1080px
+    是 `transform: translateX(-100%)` 的抽屉。变换后的祖先会篡夺 `position: fixed`
+    的包含块，菜单会被定位到屏幕外（与 ConfirmDialog 同源，见那里的说明）。
+    菜单的 left/top 取自 `clientX/clientY`（视口坐标），Teleport 后语义正好对上。
+  -->
+  <Teleport to="body">
+    <div
+      v-if="open"
+      ref="el"
+      class="ctx"
+      role="menu"
+      :style="{ left: `${pos.left}px`, top: `${pos.top}px` }"
     >
-      {{ it.text }}
-    </button>
-  </div>
+      <button
+        v-for="it in items"
+        :key="it.key"
+        class="ctx-item"
+        :class="{ 'ctx-danger': it.danger }"
+        type="button"
+        role="menuitem"
+        :title="it.hint ?? it.text"
+        @click="pick(it)"
+      >
+        {{ it.text }}
+      </button>
+    </div>
+  </Teleport>
 </template>
 
 <style scoped>

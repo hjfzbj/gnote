@@ -544,7 +544,11 @@ func run() error {
 	})
 
 	// ---------- 单篇保存 P95（5 KB 正文） ----------
-	// 完整保存路径还含提及扫描（M2.4）与版本历史（M2.3），故不判 pass。
+	// 【阶段复核】M2.3 版本历史（internal/services/versionService.go）与 M2.4 提及扫描
+	// （internal/services/mentionService.go 的 scanMentions）**都已落地**，旧注释写的
+	// "当前不存在"已过期。本项仍是 skipped，但真实原因变了：本基准是 **DB 层直连**，
+	// 只插 notes 表，不经过 service 层的保存链路（乐观锁 + 版本历史 + 提及扫描 + outbox），
+	// 测到的不是产品里真正跑的那条路径。按"不得虚假 pass"，仍标 skipped，但写明真实缺口。
 	var saveSamples []time.Duration
 	// 【审查修正 M1.3-F3】按**字节**构造 5 KB 正文，不能按字符数。
 	//
@@ -574,8 +578,8 @@ func run() error {
 		Section:   "9.6",
 		Threshold: "< 120 ms",
 		Status:    "skipped",
-		Reason:    "完整保存路径还含提及扫描（M2.4 mentionService）与版本历史（M2.3），当前不存在；DB 层已实测（见 observed），但不足以判定整项",
-		Stage:     "M2.3 / M2.4 落地后补测",
+		Reason:    "M2.3 版本历史与 M2.4 提及扫描已落地（internal/services/{versionService,mentionService}.go），但本基准是 DB 层直连、只插 notes 表，不经过 service 层的完整保存链路（乐观锁 + 版本历史 + 提及扫描 + outbox），故仍不足以判定整项；DB 层实测见 observed",
+		Stage:     "M4.1（全量基准）：需先把基准改为走 services 的完整保存链路才能判定。注意 DB 层实测在 synchronous=FULL 下已接近甚至超过 120 ms 阈值，改判实测前须先在 Linux 复核（15.5 的 B 级验收）",
 		Observed:  &observed{Value: saveP95, Unit: "ms", Scope: fmt.Sprintf("DB 层单篇 INSERT（%d 字节正文，含 FTS 触发器与 synchronous=FULL），不含提及扫描与版本历史", len(body))},
 	})
 

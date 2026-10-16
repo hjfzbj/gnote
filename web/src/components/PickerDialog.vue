@@ -90,31 +90,38 @@ function confirm(): void {
 </script>
 
 <template>
-  <div v-if="open" class="pick-mask" @click.self="emit('close')">
-    <div ref="boxEl" class="pick" role="dialog" aria-modal="true" :aria-label="title" tabindex="-1">
-      <p class="pick-title">{{ title }}</p>
-      <ul class="pick-list">
-        <li v-for="o in options" :key="o.key">
-          <label class="pick-item">
-            <input v-model="picked" type="radio" :value="o.key" />
-            <span class="pick-text">{{ o.text }}</span>
-          </label>
-        </li>
-      </ul>
-      <div v-if="options.length === 0" class="pick-empty">暂无可选目标</div>
-      <div class="pick-acts">
-        <button class="pick-btn" type="button" @click="emit('close')">取消</button>
-        <button
-          class="pick-btn pick-primary"
-          type="button"
+  <!--
+    Teleport 到 body：本组件挂在 SidebarNav 里，而侧边栏在 ≤1080px 是
+    `transform: translateX(-100%)` 的抽屉 —— 变换后的祖先会篡夺 `position: fixed`
+    的包含块，让整个遮罩层被定位到屏幕外（与 ConfirmDialog 同源，见那里的说明）。
+  -->
+  <Teleport to="body">
+    <div v-if="open" class="pick-mask" @click.self="emit('close')">
+      <div ref="boxEl" class="pick" role="dialog" aria-modal="true" :aria-label="title" tabindex="-1">
+        <p class="pick-title">{{ title }}</p>
+        <ul class="pick-list">
+          <li v-for="o in options" :key="o.key">
+            <label class="pick-item">
+              <input v-model="picked" type="radio" :value="o.key" />
+              <span class="pick-text">{{ o.text }}</span>
+            </label>
+          </li>
+        </ul>
+        <div v-if="options.length === 0" class="pick-empty">暂无可选目标</div>
+        <div class="pick-acts">
+          <button class="pick-btn" type="button" @click="emit('close')">取消</button>
+          <button
+            class="pick-btn pick-primary"
+            type="button"
           :disabled="!picked"
           @click="confirm"
         >
           {{ confirmText ?? '确定' }}
         </button>
+        </div>
       </div>
     </div>
-  </div>
+  </Teleport>
 </template>
 
 <style scoped>

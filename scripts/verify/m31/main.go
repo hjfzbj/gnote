@@ -888,6 +888,89 @@ func partF(root string) {
 		strings.Contains(tk, "--z-modal: 1000") && strings.Contains(tk, "--z-toast: 1100"),
 		"F30 4.6 的四级 z-index 令牌齐全（吸顶 10 / 抽屉 100 / 模态 1000 / Toast 1100）",
 		"令牌缺失会让所有 var() 静默回落到默认值")
+
+	// ── 【第八轮实机测试补录】用户报的三项 UI 问题（折叠按钮 / 第三列宽度控制 / 整体响应式）──
+	//
+	// 本轮三个现象各有独立根因，且都不是"样式没写"而是"写错了位置 / 判错了依据"。
+	// 实测证据在 scripts/ui/probe.mjs（CDP + setDeviceMetricsOverride 七档视口
+	// 盒模型探针），下面每条钉住的是**实现手段**——换一种写法蒙混不过去。
+
+	// F31：窄屏抽屉必须有打开入口。
+	//
+	// 原实现抽屉做得齐全（遮罩 + translateX(-100%) + pinned 记忆），却**没有
+	// 任何打开入口**：≤1080px 时侧边栏 translated 到屏外，用户点不到导航，
+	// 整体不可用。抽屉不是"有就行的"，要有呼出它的把手。
+	//
+	// 钉 `class="list-burger"`（带引号的属性）而不是裸类名：CSS 里也有
+	// `.list-burger` 规则，只删模板按钮、留样式，裸类名判据会假绿
+	//（第六轮教训：判据要钉到元素本身）。
+	check(strings.Contains(lv, `class="list-burger"`) && strings.Contains(lv, "gnote:open-sidebar") &&
+		strings.Contains(lv, `@click="openSidebar"`),
+		"F31 窄屏抽屉有打开入口：列表栏汉堡按钮派发 gnote:open-sidebar（4.4.4）",
+		"抽屉做好了却没有入口：≤1080px 时导航整体失效")
+
+	// F32：抽屉要能 Esc 关。
+	//
+	// 4.13「键盘可达」：模态 / 抽屉类浮层必须能用键盘关闭。原实现只能点
+	// 遮罩或再点汉堡，键盘用户打开后没有出路。
+	check(strings.Contains(shell, "addEventListener('gnote:open-sidebar', onOpenSidebar)") &&
+		strings.Contains(shell, "if (e.key === 'Escape' && drawerOpen.value)"),
+		"F32 抽屉可 Esc 关闭（AppShell 监听 keydown，4.13 键盘可达）",
+		"打开后只能点鼠标：键盘用户没有关抽屉的出路")
+
+	// F33：三个 position:fixed 浮层必须 Teleport 到 body。
+	//
+	// 本轮实测的真 bug：≤1080px 时 .shell-side 有 transform: translateX(-100%)，
+	// 变换祖先**篡夺**了后代 fixed 元素的包含块 —— 900px 视口下删除对话框
+	// 实测 left = -264（整个跑到屏幕外），而构建 / 类型检查 / 单元测试全绿。
+	// 浮层逃逸变换与滚动祖先的标准解法就是 Teleport to="body"。
+	cf := stripComments(readFile(filepath.Join(root, "web/src/components/ConfirmDialog.vue")))
+	cm := stripComments(readFile(filepath.Join(root, "web/src/components/ContextMenu.vue")))
+	check(strings.Contains(cf, "<Teleport to=\"body\">") &&
+		strings.Contains(cm, "<Teleport to=\"body\">") &&
+		strings.Contains(pk, "<Teleport to=\"body\">"),
+		"F33 三个 fixed 浮层 Teleport 到 body（变换祖先不篡夺包含块）",
+		"浮层留在 .shell-side 内会被 translateX 篡夺包含块，定位到屏幕外")
+
+	// F34：折叠按钮归位到侧边栏自己的标题行。
+	//
+	// 原实现把按钮 position:absolute 挂在 .shell-side **外沿**
+	//（right:-1px + translateX(100%)）：展开态按钮与侧边栏之间留下 17px
+	// 空白，还遮挡第二列 19px。按钮是侧边栏自己的控件，就该在它的标题行里。
+	//
+	// 同 F31：钉带引号的 class 属性（模板）而非裸类名（CSS 里也有）。
+	check(strings.Contains(side, `class="side-collapse"`) && strings.Contains(side, "emit('toggle-collapse')") &&
+		strings.Contains(side, "side-head"),
+		"F34 折叠按钮在侧边栏标题行内（side-head + side-collapse）",
+		"按钮挂到栏外沿：与侧边栏留空白、遮挡第二列")
+
+	// F35：SidebarNav 必须真的 import ConfirmDialog。
+	//
+	// 本轮实测的真 bug：模板里用了 <ConfirmDialog> 却从未 import —— Vue
+	// 生产构建把它当**原生自定义元素**渲染（<confirmdialog> 空元素），
+	// 不报错、构建通过、typecheck 全绿，但删除文件夹 / 标签的确认对话框
+	// **完全不弹**。这类"静默降级"只有钉住 import 本身才防得住。
+	check(strings.Contains(side, "import ConfirmDialog from './ConfirmDialog.vue'"),
+		"F35 SidebarNav import 了 ConfirmDialog（防生产构建静默降级）",
+		"未 import 的组件被渲染成原生自定义元素，功能全失且无任何报错")
+
+	// F36：≤840px 右侧面板为底部抽屉（4.4.2.5 形态行原文"移动端为底部抽屉"）。
+	//
+	// 原实现窄屏下仍是右侧覆盖层：390px 手机上 320px 面板盖掉正文 82%，
+	// 只剩 70px 缝。方案书对移动端面板形态写的是底部抽屉（iOS sheet /
+	// Android bottom sheet 同款），与侧边栏窄屏抽屉形态一致（4.4.4）。
+	drawer840 := ""
+	if i := strings.Index(ev, "@media (max-width: 840px)"); i >= 0 {
+		rest := ev[i:]
+		if j := strings.Index(rest, "\n}\n"); j >= 0 {
+			drawer840 = rest[:j]
+		}
+	}
+	check(drawer840 != "" && strings.Contains(drawer840, ".panel") &&
+		strings.Contains(drawer840, "position: fixed") &&
+		strings.Contains(drawer840, "bottom: 0"),
+		"F36 ≤840px 右侧面板改底部抽屉（4.4.2.5：移动端为底部抽屉）",
+		"窄屏右侧覆盖层会盖掉正文 82%，底部抽屉才是方案书规格")
 }
 
 // partT：【第十四轮代码审查补录】SFC 块结构守卫 + 图标按钮语义。

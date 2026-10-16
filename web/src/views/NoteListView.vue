@@ -8,6 +8,7 @@
 
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { PanelLeft } from '@lucide/vue'
 import { api, ApiRequestError } from '../api/client'
 import { ListFilter, ListViewMode, type ApiResponse, type NoteListItem } from '@shared/types'
 import NoteCard from '../components/NoteCard.vue'
@@ -693,6 +694,20 @@ function setScope(next: { folderId?: number | null; tagId?: number | null }): vo
   })
 }
 
+/**
+ * 4.2 / 4.4.4：≤ 1080px 时左栏退化为抽屉，这是**打开抽屉的入口**。
+ *
+ * 抽屉此前没有任何入口（AppShell 里 `drawerOpen` 只会被关闭、从未被打开），
+ * 于是窄屏下文件夹 / 标签 / 快速访问全部点不到 —— 形态做了、入口没做。
+ *
+ * 按钮放在本视图标题栏的 flex 流里（而不是由外壳挂一个 absolute 悬浮按钮）：
+ * 位置由容器决定，不会盖住内容，也不需要外壳与视图互相泄漏样式。
+ * 显隐由纯 CSS 媒体查询控制（≤ 1080px 才出现），不引入 resize 监听。
+ */
+function openSidebar(): void {
+  window.dispatchEvent(new CustomEvent('gnote:open-sidebar'))
+}
+
 // ── 4.4.1 中间栏顶部第②行：排序下拉 ────────────────────────────────────
 //
 // 【第 15 章第二轮审查补录 · M3.1 第 1 批】4.4.1 的中间栏规定顶部**两行**：
@@ -742,6 +757,20 @@ defineExpose({ setFilter, setScope })
   <main class="list">
     <header class="list-bar">
       <div class="list-bar-row">
+      <!--
+        4.4.4：抽屉入口（汉堡）。**只在 ≤ 1080px 出现**（见下方媒体查询）——
+        桌面三栏里侧边栏常驻，再放一个打开侧边栏的按钮会让用户以为侧边栏
+        是"可以收起来的浮层"，与它常驻的事实矛盾。
+      -->
+      <button
+        class="list-burger"
+        type="button"
+        aria-label="打开侧边栏"
+        title="侧边栏"
+        @click="openSidebar"
+      >
+        <PanelLeft :size="20" />
+      </button>
       <!--
         4.10：筛选 chip 与搜索面板顶部的收窄 chip **复用同一个组件**
         （FilterChip），样式 / 交互 / 选中态只有一份。此前是本视图 scoped 的
@@ -1083,11 +1112,51 @@ defineExpose({ setFilter, setScope })
   box-shadow: var(--shadow-2);
 }
 
+/*
+ * 【响应式修正】抽屉入口按钮：桌面（> 1080px）侧边栏常驻，按钮隐藏。
+ *
+ * 用 `display: none` 而不是 `v-if` + JS 断点：显隐是**纯表现**的事，交给
+ * CSS 就不需要把"当前视口宽度"搬进 JS —— 搬进去就必须监听 resize，而
+ * resize 回调里读 `offsetWidth` 会强制同步布局，拖动窗口时每帧都触发一次。
+ */
+.list-burger {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--c-muted);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  padding: 0;
+}
+.list-burger:hover {
+  color: var(--c-text);
+  border-color: var(--c-border);
+}
+@media (max-width: 1080px) {
+  .list-burger {
+    display: inline-flex;
+  }
+}
+
+/*
+ * 【布局修正】中间栏的左右内边距 **12px → 16px**。
+ *
+ * 12px 在 320px 的窄栏里贴着两侧 1px 竖线，卡片与边框几乎相接，视觉上就像
+ * "内容没有内边距" —— 用户报的"第二列内容左边贴边"有一半来自这里
+ * （另一半是折叠按钮悬在中间列上方，把原本 12px 的内边距遮掉了）。
+ * 侧向留白与行高同属阅读体感的组成部分：贴边的卡片会让竖线看起来是卡片的
+ * 一部分。16px 与编辑器正文的 32px 形成"窄容器小边距、宽容器大边距"的梯度。
+ */
 .list-bar {
   display: flex;
   flex-direction: column;
   gap: var(--sp-2);
-  padding: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
   border-bottom: 1px solid var(--c-border);
 }
 
@@ -1098,12 +1167,27 @@ defineExpose({ setFilter, setScope })
   gap: var(--sp-3);
 }
 
+/*
+ * 筛选 chip 组：**允许换行**，且允许收缩到内容宽以下。
+ *
+ * 中间栏在 ≤ 1080px 时是 280px（4.4.1 的可调范围下限），减掉两侧 16px 内边距
+ * 只剩 248px；而"汉堡 28 + 四枚 chip + 间距"需要 280px。chip 自身
+ * `white-space: nowrap`（chip 文字不该折行），所以只能让**这一组**换行 ——
+ * 不换行的那一版会把 `.list-bar-row` 撑到 280px，进而把 `.list` / `.shell-mid`
+ * 一起撑破（实测 296 > 279），多出来的 17px 被外壳的 `overflow: hidden` 裁掉，
+ * 表现就是"排序下拉少一截 / 右侧被切"。
+ *
+ * `min-width: 0` 同样必需：flex item 的自动最小尺寸是 min-content，不给 0
+ * 时这一组拒绝收缩，`flex-wrap` 根本没有发挥机会。
+ */
 .list-chips,
 .list-modes,
 .list-sort {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
+  flex-wrap: wrap;
+  min-width: 0;
 }
 
 /* 4.4.1 第②行：排序下拉 + 升降序切换。 */
@@ -1162,7 +1246,8 @@ defineExpose({ setFilter, setScope })
   display: none;
   gap: var(--sp-2);
   align-items: center;
-  padding: var(--sp-2) var(--sp-3);
+  /* 侧向与 .list-bar / .list-body 同一梯度（16px）。 */
+  padding: var(--sp-2) var(--sp-4);
   font-size: var(--fs-14);
 }
 
@@ -1249,7 +1334,8 @@ defineExpose({ setFilter, setScope })
   display: flex;
   flex-direction: column;
   gap: var(--sp-3);
-  padding: var(--sp-3);
+  /* 与 .list-bar 同一梯度：侧向 16px（见 .list-bar 处说明）。 */
+  padding: var(--sp-3) var(--sp-4);
 }
 
 /*

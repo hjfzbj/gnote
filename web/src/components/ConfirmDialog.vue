@@ -113,27 +113,42 @@ const open = computed(() => props.payload !== null)
 </script>
 
 <template>
-  <div v-if="open" class="cd-mask" @click="emit('close')">
-    <div
-      ref="dialogEl"
-      class="cd-box"
-      role="alertdialog"
-      aria-modal="true"
-      :aria-label="payload?.title ?? '确认'"
-      @click.stop
-    >
-      <h2 class="cd-title">{{ payload?.title }}</h2>
-      <!-- 4.12：必须说明后果。 -->
-      <p class="cd-detail">{{ payload?.detail }}</p>
-      <div class="cd-actions">
-        <button ref="cancelEl" type="button" class="cd-btn" @click="emit('close')">取消</button>
-        <!-- 4.12：主按钮为危险色。 -->
-        <button type="button" class="cd-btn is-danger" @click="emit('confirm')">
-          {{ payload?.confirmText }}
-        </button>
+  <!--
+    【布局修正】模态框必须 Teleport 到 body。
+
+    `position: fixed` 的包含块会被**有 transform / filter / will-change 的祖先**
+    篡夺：侧边栏在 ≤1080px 是 `transform: translateX(-100%)` 的抽屉，而本组件
+    正是挂在 SidebarNav 里的。实测在 900px 视口下对话框被定位到 left=-264、
+    right=-16 —— 整块在屏幕外，用户点"删除文件夹"后看不到任何确认框，
+    也点不到"取消"，只能按 Esc。
+
+    Teleport 到 body 之后，fixed 重新以视口为包含块，与祖先怎么变换无关。
+    这是模态框的标准做法（Element Plus / Naive / Radix 的 Dialog 全都这么做），
+    也顺带覆盖了将来任何"给某个祖先加动画"的改动。
+  -->
+  <Teleport to="body">
+    <div v-if="open" class="cd-mask" @click="emit('close')">
+      <div
+        ref="dialogEl"
+        class="cd-box"
+        role="alertdialog"
+        aria-modal="true"
+        :aria-label="payload?.title ?? '确认'"
+        @click.stop
+      >
+        <h2 class="cd-title">{{ payload?.title }}</h2>
+        <!-- 4.12：必须说明后果。 -->
+        <p class="cd-detail">{{ payload?.detail }}</p>
+        <div class="cd-actions">
+          <button ref="cancelEl" type="button" class="cd-btn" @click="emit('close')">取消</button>
+          <!-- 4.12：主按钮为危险色。 -->
+          <button type="button" class="cd-btn is-danger" @click="emit('confirm')">
+            {{ payload?.confirmText }}
+          </button>
+        </div>
       </div>
     </div>
-  </div>
+  </Teleport>
 </template>
 
 <style scoped>

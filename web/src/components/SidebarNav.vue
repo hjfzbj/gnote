@@ -31,6 +31,7 @@
 
 import { computed, onMounted, ref, watch } from 'vue'
 import { api, ApiRequestError } from '../api/client'
+import ConfirmDialog from './ConfirmDialog.vue'
 import ContextMenu from './ContextMenu.vue'
 import PickerDialog from './PickerDialog.vue'
 import { pushToast } from '../ui/toast'
@@ -45,9 +46,26 @@ const emit = defineEmits<{
   /** 选中文件夹 / 标签 → 收窄列表。传 null 表示回到"全部"。 */
   (e: 'select-folder', id: number | null, name: string): void
   (e: 'select-tag', id: number | null, name: string): void
+  /**
+   * 折叠 / 展开。**状态仍由 AppShell 持有**（4.4.4：折叠是外壳的形态，不是
+   * 导航的内容），导航只上报"用户点了"，避免两处各存一份 collapsed 而后漂移。
+   */
+  (e: 'toggle-collapse'): void
 }>()
 
-const props = withDefaults(defineProps<{ collapsed?: boolean }>(), { collapsed: false })
+const props = withDefaults(
+  defineProps<{
+    collapsed?: boolean
+    /**
+     * ≤ 1080px 时用户选择"固定"（侧边栏占位而非浮层）。
+     *
+     * 只有它为真时折叠按钮才有意义：抽屉态下侧边栏根本不占栏位，
+     * 折叠它没有任何可见效果（抽屉本就靠遮罩关闭）。
+     */
+    pinned?: boolean
+  }>(),
+  { collapsed: false, pinned: false },
+)
 
 interface Entry {
   key: QuickKey | ViewKey
@@ -436,7 +454,35 @@ watch(tree, (t) => {
 
 <template>
   <ConfirmDialog :payload="confirmPayload" @confirm="onConfirmed" @close="onConfirmClosed" />
-  <nav class="side" aria-label="主导航">
+  <nav class="side" :class="{ 'side-collapsed': collapsed, 'side-pinned': pinned }" aria-label="主导航">
+    <!--
+      4.4.4：折叠 / 展开按钮**独占一行标题行**。
+
+      【布局修正】此前这个按钮由 AppShell `position: absolute` 挂在侧边栏外面
+      （`right: -1px` + `translateX(100%)`），于是：
+        · 按钮与侧边栏之间凭空多出 17px 空白（用户报的"有一段空白宽度"）；
+        · 按钮悬在中间列上方，把列表左侧 19px 连同它的内边距一起遮住
+          （用户报的"第二列内容左边贴边、缺少左内边距"）。
+      根因是它脱离了任何 flex 流，位置靠手算偏移维持 —— 手算的偏移在宽度一变
+      （折叠 56px / 抽屉形态）就会漂。
+
+      改法不是"换个偏移值"，而是**让它回到布局里**：按钮是标题行的 flex 项，
+      位置由容器决定，展开态右对齐、折叠态居中，都不可能偏出侧边栏，
+      也不可能盖住相邻列。这也是 Notion / 语雀 等把折叠入口放在侧边栏
+      自身头部（而不是悬在内容区边缘）的原因。
+    -->
+    <div class="side-head">
+      <button
+        class="side-collapse"
+        type="button"
+        :aria-label="collapsed ? '展开侧边栏' : '折叠侧边栏'"
+        :aria-expanded="!collapsed"
+        :title="collapsed ? '展开侧边栏' : '折叠侧边栏'"
+        @click="emit('toggle-collapse')"
+      >
+        {{ collapsed ? '»' : '«' }}
+      </button>
+    </div>
     <div class="side-scroll">
       <!-- 4.4.1 ① 快速访问：六项，顺序固定，不随使用频率变化。 -->
       <p v-if="showLabels" class="side-title">快速访问</p>
@@ -591,8 +637,61 @@ watch(tree, (t) => {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  min-width: 0;
   background: var(--c-surface-2, var(--c-surface));
   border-right: 1px solid var(--c-border);
+}
+/*
+ * 侧边栏自己的标题行：折叠按钮的容器。
+ *
+ * 高度 40px 与中间列表页的标题栏（.list-bar）对齐，三栏顶部才有同一条基线。
+ * 按钮**右对齐**：快速访问的标题从下一行开始，按钮不与任何条目重叠。
+ */
+.side-head {
+  flex: 0 0 auto;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 0 var(--sp-2);
+  border-bottom: 1px solid var(--c-border);
+}
+/*
+ * 折叠态（56px 图标条）：侧边栏窄到装不下"右对齐 + 内边距"的那种排布，
+ * 按钮改为**居中** —— 图标条的惯例是内容居中，右对齐会在左侧留一块死区。
+ */
+.side-collapsed .side-head {
+  justify-content: center;
+  padding: 0;
+}
+.side-collapse {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--c-muted);
+  border-radius: var(--radius-sm, 4px);
+  font-size: 13px;
+  cursor: pointer;
+  padding: 0;
+}
+.side-collapse:hover {
+  color: var(--c-text);
+  border-color: var(--c-border);
+}
+/*
+ * 4.2 / 4.4.4：≤ 1080px 且**未固定**时侧边栏是抽屉，此时它不占栏位，
+ * 折叠按钮点了没有任何可见效果（抽屉本来就靠遮罩 / Esc 关闭）。
+ * 留一个点了没反应的按钮，比没有这个按钮更糟 —— 用户会以为功能坏了。
+ */
+@media (max-width: 1080px) {
+  .side:not(.side-pinned) .side-collapse {
+    display: none;
+  }
 }
 .side-scroll {
   flex: 1 1 auto;

@@ -270,4 +270,19 @@ defineExpose({ rootEl })
   margin: 0 auto;
   padding: var(--sp-6) var(--sp-4);
 }
+/*
+ * 【响应式修正】手机上（≤ 600px）铺满态的 32px 侧向内边距太多。
+ *
+ * 32px 是按桌面 800px 列宽配的：那时两侧留白是"正文之外的余量"。而 375px
+ * 的屏上它直接吃掉 17% 的宽度，正文只剩 311px —— 边距的舒适价值远小于
+ * 被挤掉的可读宽度。降到 16px 与窄栏档一致（16px 也是移动端正文边距的
+ * 通行值，iOS HIG / Material 均在 16 上下）。
+ *
+ * 纵向保持 24px：上下留白不与侧向争宽度，缩小它只会让首行贴着工具栏。
+ */
+@media (max-width: 600px) {
+  .np-body {
+    padding: var(--sp-6) var(--sp-4);
+  }
+}
 </style>

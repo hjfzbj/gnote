@@ -21,6 +21,9 @@
 // D 组：删除 / 孤儿队列 / 恢复 / 清理（5.2.2 / 5.10）
 // E 组：孤儿清理任务语义（5.10）
 // F 组：复制时的附件链接与 imageSizes 重写（5.2 / 5.14）
+// H 组：M3.4 渲染管线里两条"只写了没落地"的**前端**条款（纯源码形态检查，
+//
+//	由 docs/M2.8_验证步骤.md 第 6 节跟踪，故判据落在本脚本）
 //
 // 退出码 0 = 全部通过；非 0 = 有不符合期望的项（会打印 ✗ 行）。
 package main
@@ -39,6 +42,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing/fstest"
 	"time"
@@ -140,7 +144,61 @@ func run() error {
 	partF(f)
 	fmt.Println("\n=== G. 待清理队列的分页上限（9.3 第 3 条）—— 夹具直接插库 ===")
 	partG(f)
+
+	// H 组不依赖 HTTP 夹具：它是**源码形态**检查（渲染产物无法用 HTTP 断言），
+	// 只需要仓库根目录。
+	root, err := repoRoot()
+	if err != nil {
+		return err
+	}
+	fmt.Println("\n=== H. M3.4 渲染管线的前端条款（5.3.1 / 5.10.1）—— 源码判据 ===")
+	partH(root)
 	return nil
+}
+
+// ── 源码读取辅助（H 组用；语义与 m35 / m33 的同名助手一致）─────────────
+
+func repoRoot() (string, error) {
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	for i := 0; i < 6; i++ {
+		if _, err := os.Stat(filepath.Join(wd, "go.mod")); err == nil {
+			return wd, nil
+		}
+		wd = filepath.Dir(wd)
+	}
+	return "", fmt.Errorf("未找到仓库根目录")
+}
+
+func readFile(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// stripComments 去掉 // 与 HTML 注释。
+//
+// 注释里常完整复述修复方案（"下载 PDF""allow-scripts" 等字样都会出现在注释里），
+// 未剥离时"存在性"判据会被注释满足 —— 实现改坏照样绿。
+//
+// **刻意不剥 `/* */`**：m33 曾踩过 —— `.vue` 模板里的 `accept="image/*"` 含 `/*`，
+// 非贪婪的 `(?s)/\*.*?\*/` 会从它一路吃到下一个 `*/`，把中间一大段真实模板
+// 误判为注释（判据假红）。
+func stripComments(s string) string {
+	s = regexp.MustCompile(`(?s)<!--.*?-->`).ReplaceAllString(s, "")
+	var b strings.Builder
+	for _, ln := range strings.Split(s, "\n") {
+		if i := strings.Index(ln, "//"); i >= 0 {
+			ln = ln[:i]
+		}
+		b.WriteString(ln)
+		b.WriteString("\n")
+	}
+	return b.String()
 }
 
 // partH：【第六轮代码审查补录】M3.4 渲染管线里两条"只写了没落地"的前端条款。

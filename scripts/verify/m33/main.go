@@ -1170,10 +1170,26 @@ func partF(root string) {
 		strings.Contains(pv, ".np-body.narrow"),
 		"F9 预览默认舒适宽度居中（4.6：编辑与预览共用同一上限）",
 		"贴边铺满会让长行串行率显著上升")
+	// 【判据随实现手段更新：视口 → 容器宽度】
+	//
+	// 原判据钉 `viewportWidth.value > PREVIEW_COMFORT_PX`。三栏布局下阅读
+	// 容器（.body-main）远窄于视口：1200px 视口实测容器仅 640px。按视口判定
+	// 会永远落在"窄栏可用"区间，而容器本来就不足 800px、max-width 恒不生效
+	// —— 用户点"全屏 / 舒适宽度"切换毫无变化（用户报的"第三列宽度控制彻底
+	// 乱套"）。按容器判定才落在方案书原文的理由上："窄栏此时没有意义"——
+	// 容器 ≤ 舒适宽度时窄栏确实没有意义，自动全屏。
+	//
+	// 实现手段是 ResizeObserver 观察 .body-main（contentWidth ref）：不是
+	// window.resize（拖动窗口每帧回调），也不是一次性 clientWidth（拉窗口
+	// 不更新）。分屏可用性仍按视口判定（splitAvailable，方案书 4.4.2.3
+	// "反推视口需 ≥ 1440px"），与阅读宽度各走各的口径。
+	//
+	// 钉带 `return` 的比较串而不是裸串：裸串在 narrowAvailable 里还有一份，
+	// 只删 previewNarrow 里的会假绿（判据必须钉到元素本身）。
 	check(strings.Contains(ev, "PREVIEW_COMFORT_PX =") &&
-		strings.Contains(ev, "viewportWidth.value > PREVIEW_COMFORT_PX") &&
+		strings.Contains(ev, "return contentWidth.value > PREVIEW_COMFORT_PX") &&
 		strings.Contains(ev, `:narrow="previewNarrow"`),
-		"F9b 视口不足时自动全屏，否则按用户选择传窄栏（UI-3）",
+		"F9b 容器宽度不足时自动全屏，否则按用户选择传窄栏（UI-3）",
 		"具体阈值见 G3b：必须与 tokens.css 的令牌同值")
 	check(strings.Contains(ev, "<Maximize2") && strings.Contains(ev, "<Minimize2") &&
 		strings.Contains(ev, "previewWide = !previewWide"),
@@ -1461,9 +1477,22 @@ func partI(root string) {
 	check(strings.Contains(ev, "Mod-f") && strings.Contains(ev, "openSearchPanel"),
 		"I1 Ctrl+F 打开笔记内查找面板（5.13）",
 		"缺键位或面板入口：按 Ctrl+F 会走浏览器查找")
-	check(strings.Contains(ev, "Mod-h") && strings.Contains(ev, "openReplacePanel"),
-		"I2 Ctrl+H 打开替换面板（5.13）",
-		"替换入口缺失")
+	//
+	// 【实现口径修正】`@codemirror/search` 6.x **没有** `openReplacePanel` 这个导出
+	// （6.7.2 的导出清单已逐一核对；6.7.2 是最新版，无升级路径）。旧判据按
+	// "存在 openReplacePanel" 断言，实现只能照抄一个不存在的名字 —— 结果
+	// `tsc --noEmit` 查不出来（它不检查 .vue），要到 `npm run build` 才爆
+	// `MISSING_EXPORT`，构建直接失败。
+	//
+	// 6.x 的 `SearchPanel` 在**非只读**状态下**始终渲染替换行**（replace 输入框 +
+	// replace / replace all 两个按钮），`openSearchPanel` 打开的就是这一个面板，
+	// 故 `Ctrl+H` 的正确实现 = 开同一面板 + 把焦点挪到替换输入框。
+	// 判据因此钉三件事：`Mod-h` 有键位、`openSearchPanel` 被复用、焦点确实落到
+	// 替换框；并反向禁止再引不存在的 `openReplacePanel`。
+	check(strings.Contains(ev, "Mod-h") && strings.Contains(ev, "openSearchPanel") &&
+		strings.Contains(ev, `input[name="replace"]`) && !strings.Contains(ev, "openReplacePanel"),
+		"I2 Ctrl+H 打开搜索面板并聚焦替换框（5.13；CM6 6.x 无独立替换面板）",
+		"替换入口缺失，或又引入了不存在的 openReplacePanel（会让 npm run build 爆 MISSING_EXPORT）")
 
 	// ── 5.13 语法自动补全：`@` 提及 / `[` 链接 / 行首 `/` 斜杠命令 ──
 	check(strings.Contains(ev, "autocompletion(") && strings.Contains(ev, "completionSources()"),
@@ -1514,10 +1543,19 @@ func partI(root string) {
 	check(strings.Contains(up, "PLACEHOLDER") && strings.Contains(up, "图片上传中"),
 		"I15 上传中先插占位，失败移除并提示（5.10.2）",
 		"缺占位：上传慢时用户以为卡死；缺回滚：失败留下坏语法")
-	check(strings.Contains(up, "X-Notes-Client") && strings.Contains(up, "multipart") == false ||
-		strings.Contains(up, "FormData"),
-		"I16 走 FormData  multipart 且带 CSRF 头（5.10.3 / 5.1.1）",
-		"用 JSON 发文件会被后端 multipart 解析拒绝")
+	//
+	// 【判据修正】原式是 `(A && B) || C` —— `&&` 优先于 `||`，于是只要源码里出现
+	// `FormData`（必然出现）整条恒真，CSRF 头那条**根本没被检查**（经典假绿）。
+	// 改为三项合取：
+	//   ① 走 `FormData`（后端是 MultipartReader，用 JSON 发文件会被拒）；
+	//   ② 手工带 `X-Notes-Client`（5.1.1 CSRF，fetch 不会自动带）；
+	//   ③ **不得**手工写 `Content-Type: multipart/form-data` —— 那样会丢掉浏览器
+	//      自动生成的 boundary，后端 MultipartReader 解析失败（行业通用坑）。
+	//      判据形态是"剥离注释后源码里不出现 multipart 字面量"。
+	check(strings.Contains(up, "FormData") && strings.Contains(up, "X-Notes-Client") &&
+		!strings.Contains(up, "multipart"),
+		"I16 走 FormData（boundary 交给浏览器）+ 带 CSRF 头（5.10.3 / 5.1.1）",
+		"用 JSON 发文件会被后端 multipart 解析拒绝；手工写 Content-Type 会丢 boundary")
 	check(strings.Contains(up, "MAX_CONCURRENT") && strings.Contains(up, "= 3"),
 		"I17 上传并发队列最多 3 个（5.10.2）",
 		"并发不限：一次粘贴 20 张会打满请求")

@@ -575,7 +575,8 @@ func partB(f *fixture) {
 	}
 	nd := dataOf(nr.Body)
 	uid, _ := nd["uid"].(string)
-	ver := int(numOf(nd["version"]))
+	// 注意：此处**不要**缓存 version —— 乐观锁的 version 必须在 PUT 之前**重新读**，
+	// 中间任何一次写（如 B11 的 PUT）都会把它推高，用旧值必然 409。见下方 B8 的 `ver =`。
 
 	// 5.5.3：内部链接是标准 Markdown 形态 `[文字](/note/<uid>)`，不是 `[[标题]]`。
 	sr2, err := fpost(f, "/api/notes", fmt.Sprintf(
@@ -647,7 +648,8 @@ func partB(f *fixture) {
 	}
 
 	// 4.4.2.5：metadata 走 PUT /api/notes/:uid + 乐观锁。
-	ver = int(numOf(dataOf(mustGet(f, "/api/notes/"+uid))["version"]))
+	// version 在此**现读**（不能复用建笔记时的值）：B7 的 restore 已经把它推高了。
+	ver := int(numOf(dataOf(mustGet(f, "/api/notes/"+uid))["version"]))
 	meta := `{"icon":"note-emoji","cover":"/api/attachments/x/content","aliases":["weekly"],"status":"doing"}`
 	mr, err := fput(f, "/api/notes/"+uid, fmt.Sprintf(
 		`{"title":"m35-target","content":"line one\nline two","metadata":%s,"version":%d}`, meta, ver))
@@ -1154,6 +1156,10 @@ func partK(root string) {
 		"重复挂载：第二轮曾误加过一层，点一次弹两层")
 
 	// ── 【第二轮审查补录】4.4.3.1 编辑器选区的「复制 / 剪贴」──
+	//
+	// 真源是选区浮层 `FloatingToolbar.vue`（5.13 快捷操作菜单），不是编辑器视图：
+	// 取选区文本要 `state.sliceDoc`，只有浮层持有 view 引用。
+	ft := stripComments(readFile(filepath.Join(root, "web/src/components/FloatingToolbar.vue")))
 	check(strings.Contains(ft, "copySelection") && strings.Contains(ft, "cutSelection"),
 		"K24 编辑器选区菜单含复制 / 剪贴（4.4.3.1）",
 		"右键菜单里没有复制，是桌面端最容易被立刻发现的缺失")

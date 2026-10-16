@@ -56,8 +56,10 @@ const extraItems = [
     section: '9.6',
     threshold: '< 2000 ms',
     status: 'skipped',
-    reason: 'LCP 必须在真实浏览器里度量；当前仓库无 playwright / lighthouse 依赖，且前端产物要 M3.1 才成型',
-    stage: 'M3.1（前端首屏）/ M4.1（全量基准）',
+    // 【阶段复核】前端产物已由 M3.1 产出（web/dist 且过首屏闸门），旧的"要 M3.1 才成型"
+    // 已过期；真实缺口只剩**浏览器测量环境**。
+    reason: 'LCP 必须在真实浏览器里度量；当前仓库无 playwright / lighthouse 依赖（前端产物已由 M3.1 产出，缺口仅在浏览器测量环境）',
+    stage: 'M4.1（全量基准，需引入浏览器测量）',
   },
   {
     id: 'https_download',
@@ -74,8 +76,11 @@ const extraItems = [
     section: '9.6',
     threshold: '全部通过，无静默丢失',
     status: 'skipped',
-    reason: '连接状态机 / 探活退避 / 待落库队列 / 草稿落盘属 5.17，按 15.4 排在 M3.3，且需浏览器环境',
-    stage: 'M3.3 / M4.1',
+    // 【阶段复核】M3.3 已落地并由 scripts/verify/m33 做源码 / 接口级覆盖，旧的"按 15.4
+    // 排在 M3.3"已过期；真实缺口是 5.17 验收 B 的 6 项必须在**浏览器**里跑断网 / 恢复场景，
+    // 本基准无浏览器环境，不能在脚本里重复计为 pass。
+    reason: '连接状态机 / 探活退避 / 待落库队列 / 草稿落盘属 5.17；M3.3 已落地并由 scripts/verify/m33 做源码 / 接口级覆盖，但 5.17 验收 B 的 6 项必须在浏览器里跑断网 / 恢复场景，本基准无浏览器环境，不重复计为 pass',
+    stage: 'M4.1（全量基准）+ 手工项（浏览器断网验收）',
   },
 ]
 
