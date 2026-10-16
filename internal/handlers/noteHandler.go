@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -66,6 +67,11 @@ func (h *NoteHandler) List(c *gin.Context) {
 			return
 		}
 		p.TagID = &id
+	}
+	// 【M3 第 4 批 · UI 修复】层级标签的子树命中（5.15.2）。
+	// 传的是标签**完整名**（如 `工作/会议`），命中它及其全部子标签。
+	if v := strings.TrimSpace(c.Query("tagPrefix")); v != "" {
+		p.TagPrefix = v
 	}
 	items, cursor, err := services.ListNotes(c.Request.Context(), h.db, p)
 	if err != nil {

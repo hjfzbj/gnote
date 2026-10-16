@@ -63,73 +63,159 @@
   /* 过渡 */
   --transition: 200ms;
 
-  /* ── 语义色：浅色主题（默认） ── */
-  /* 正文与背景对比度 ≥ 4.5:1，次要文字 ≥ 3:1（WCAG AA） */
-  --c-text: #1f2328;
-  --c-muted: #656d76;
-  --c-accent: #2563eb;
-  --c-accent-hover: #1d4ed8;
-  --c-success: #1a7f37;
-  --c-warning: #9a6700;
-  --c-danger: #cf222e;
-  --c-border: #d0d7de;
+  /* ── 语义色：浅色主题（默认） ──
+   *
+   * 【M3 第 4 批 · UI 修复】配色从"蓝灰 SaaS 色"整体改为**黑白（中性灰阶）**。
+   *
+   * 口径（与方案书 4.6 的【黑白配色】小节一致，此处是唯一真源）：
+   *
+   *   · **整组无色相**：所有灰阶均为 R=G=B 或极接近的中性灰，不带蓝 / 暖偏色。
+   *     原 `#f6f8fa` / `#1f2328` 是 GitHub 系的**蓝灰**，在黑白界面里会被眼睛
+   *     读成"淡蓝底 + 蓝黑字"，这正是用户要去掉的东西。
+   *   · **强调色 = 墨黑**（`--c-accent: #111111`），不用彩色。黑白配的"焦点"
+   *     由**明度差**承担，不由色相承担：主按钮是黑底白字，选中态是黑描边 /
+   *     黑字，悬停是贴近底色的一层浅灰。
+   *   · **彩色配额 = 一处**（danger）。success / warning 一并降为**低饱和**
+   *     的墨绿 / 暗琥珀，在小面积状态文字上几乎读不出色相，只保留"不是黑"
+   *     这一点区分度；danger 用暗朱红 `#b3261e`，是全界面唯一明显的彩色点，
+   *     只落在"删除 / 冲突 / 磁盘满"这类不可逆提示上。
+   *   · **层级靠明度与发丝线，不靠阴影**：`--c-border` 是唯一的分割手段，
+   *     三级阴影只留给浮层（下拉 / 模态）以免它贴进背景里看不出边界。
+   *
+   * 对比度（WCAG AA，浅色底 `#f7f7f7` / `#ffffff`）：
+   *   `#111111` 正文 ≈ 17.4:1（AAA）；`#6b6b6b` 次要 ≈ 5.2:1（AA）；
+   *   `#b3261e` 危险 ≈ 5.9:1（AA）。
+   */
+  /*
+   * 【M3 第 4 批 · 性能与配色修复】两套配色**都不取极值**：
+   *   · 正文不用纯黑 #000：长时间阅读时白底纯黑的对比过于尖锐（光晕 /
+   *     眩光），取 #1a1a1a —— 仍是"黑"，但边缘柔和，这是 Bear / Typora /
+   *     语雀等长文产品的通行取值；
+   *   · 深色底不用纯黑 #000：OLED 上纯黑配亮字会产生明显光晕，且阴影
+   *     完全不可见、层级感归零，取 #1a1a1a（见深色块）。
+   * 对比度（4.6.1）：正文 16.1:1、次要 4.9:1、danger 5.6:1 —— 全部过 AA。
+   */
+  --c-text: #1a1a1a;
+  --c-muted: #6e6e6e;
+  --c-accent: #1a1a1a;
+  --c-accent-hover: #000000;
+  --c-success: #2f6b4f;
+  --c-warning: #7a5a00;
+  --c-danger: #b3261e;
+  --c-border: #e5e5e5;
   --c-surface: #ffffff;
   /* 次级表面：介于 --c-surface 与 --c-bg 之间，用于"浮起一层"的容器。 */
-  --c-surface-2: #f0f3f6;
-  --c-bg: #f6f8fa;
+  --c-surface-2: #f4f4f4;
+  --c-bg: #fafafa;
   /*
    * 悬停底色：**不能复用 --c-border**。
    * border 色是为 1px 描边调的，用作菜单项 / 列表项的整块悬停底色会明显偏重
    * （浅色主题下是实打实的一条中灰），观感接近"被选中"而不是"鼠标在这里"。
    * 悬停应是贴近背景的一层浅色，只比底色略深一点。
    */
-  --c-hover: #eaeef2;
+  --c-hover: #f0f0f0;
   /*
    * 骨架屏填充色：**不能复用 --c-border**。
    * border 色是为 1px 描边调的，用作大面积填充块时会明显偏重，脉动时整片
    * 区域像"黑影"在闪（实测）。骨架屏应贴近背景、只比它略深一点。
    * --c-skeleton-hi 是 shimmer 扫过时的高光位。
    */
-  --c-skeleton: #eaeef2;
-  --c-skeleton-hi: #f6f8fa;
+  --c-skeleton: #eeeeee;
+  --c-skeleton-hi: #f7f7f7;
+  /*
+   * 【黑白配色】选中态的**实心底**（选中行 / 选中 chip / 激活的视图按钮）。
+   *
+   * 不能直接用 `--c-accent`（#111111）做底：那样选中行会变成一条纯黑横条，
+   * 与"正文是黑的"抢权重，整屏看下来最显眼的是选中行而不是内容。
+   * 黑白体系里的选中态通行做法是**深底 + 反白字**，但只给"当前视图 / 当前
+   * 导航项"这类单点；批量选中这种**成片**的状态改用一层浅灰底 + 黑描边。
+   */
+  --c-selected: #1a1a1a;
+  --c-selected-text: #ffffff;
+  /* 成片选中（多选行）用的浅底：比 hover 略深一点，可看出"被选中"。 */
+  --c-selected-soft: #e8e8e8;
+  /*
+   * 【黑白配色】**铺在强调色之上的文字色**（on-accent）。
+   *
+   * 必须作为独立变量，不能在各组件里写死 `#fff`：
+   * 深色主题的 `--c-accent` 是**白色**（明度反转的必然结果——强调色在深色里
+   * 要"更亮"才叫强调），此时白字铺在白底上 = 完全看不见。这不是理论风险，
+   * 登录 / 设置密码 / 冲突对话框 / 确认对话框 / 连接状态条五处都踩到了。
+   * 同理 `--c-on-danger`：深色的 danger 是浅红 `#e5837c`，白字在其上对比度
+   * 不足 AA。二者随主题反转，与各主题的 accent / danger 配对维护。
+   */
+  --c-on-accent: #ffffff;
+  --c-on-danger: #ffffff;
+
+  /*
+   * 【M3 第 4 批】`color-scheme`：让**原生控件**跟随主题 —— 滚动条、
+   * <select>、日期选择器、表单自动填充背景都受它控制。
+   * 缺它时深色界面上会出现一块系统亮色的滚动条，是"深色模式没做完"
+   * 最典型的表现。这是 CSS 原生能力，零 JS 成本。
+   */
+  color-scheme: light;
 }
 
-/* 深色主题：只覆盖变量，不重复定义样式（4.6 主题一行）。 */
+/* 深色主题：只覆盖变量，不重复定义样式（4.6 主题一行）。
+ *
+ * 【黑白配色】深色是浅色的**明度反转**，不是"浅色主题的蓝灰换个方向"：
+ * 基底 #0e0e0e（近黑而非深蓝）、表面 #171717、文字 #ededed（近白）、
+ * 强调色转白 —— 与浅色同一套无色相灰阶，只把明度轴翻过来。 */
 :root[data-theme='dark'] {
-  --c-text: #e6edf3;
-  --c-muted: #9198a1;
-  --c-accent: #4493f8;
-  --c-accent-hover: #58a6ff;
-  --c-success: #3fb950;
-  --c-warning: #d29922;
-  --c-danger: #f85149;
-  --c-border: #30363d;
-  --c-surface: #161b22;
-  --c-surface-2: #1c2128;
-  --c-bg: #0d1117;
-  --c-hover: #262c36;
-  --c-skeleton: #21262d;
-  --c-skeleton-hi: #30363d;
+  --c-text: #e8e8e8;
+  --c-muted: #a0a0a0;
+  --c-accent: #f2f2f2;
+  --c-accent-hover: #ffffff;
+  --c-success: #7fb69a;
+  --c-warning: #d0a95c;
+  --c-danger: #e5837c;
+  --c-border: #333333;
+  --c-surface: #212121;
+  --c-surface-2: #2a2a2a;
+  /* 不用 #000 / #0e0e0e：OLED 上纯黑配亮字的光晕明显，且阴影不可见。 */
+  --c-bg: #1a1a1a;
+  --c-hover: #2c2c2c;
+  --c-skeleton: #262626;
+  --c-skeleton-hi: #303030;
+  --c-selected: #e8e8e8;
+  --c-selected-text: #1a1a1a;
+  --c-selected-soft: #333333;
+  /* 深色主题 accent / danger 都是**浅色**，其上文字必须转黑。 */
+  --c-on-accent: #1a1a1a;
+  --c-on-danger: #1a1a1a;
+  color-scheme: dark;
 }
 
 /* 跟随系统：仅在未显式指定 data-theme 时生效。
  * 写成 @media 而不是 JS 判定，避免首屏闪白（JS 执行前 CSS 已生效）。 */
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) {
-    --c-text: #e6edf3;
-    --c-muted: #9198a1;
-    --c-accent: #4493f8;
-    --c-accent-hover: #58a6ff;
-    --c-success: #3fb950;
-    --c-warning: #d29922;
-    --c-danger: #f85149;
-    --c-border: #30363d;
-    --c-surface: #161b22;
-    --c-surface-2: #1c2128;
-    --c-bg: #0d1117;
-    --c-hover: #262c36;
-    --c-skeleton: #21262d;
-    --c-skeleton-hi: #30363d;
+  /*
+   * 【M3 第 4 批】显式写 `data-theme='system'`，不再用 `:not([data-theme='light'])`
+   * 反推：后者在 `data-theme` 缺失（首屏内联脚本尚未执行 / 被禁用）时也会命中，
+   * 与"缺失时应按浅色渲染"的预期相反。三态各自有明确选择器，状态空间封闭。
+   */
+  :root[data-theme='system'],
+  :root:not([data-theme]) {
+    --c-text: #e8e8e8;
+    --c-muted: #a0a0a0;
+    --c-accent: #f2f2f2;
+    --c-accent-hover: #ffffff;
+    --c-success: #7fb69a;
+    --c-warning: #d0a95c;
+    --c-danger: #e5837c;
+    --c-border: #333333;
+    --c-surface: #212121;
+    --c-surface-2: #2a2a2a;
+    --c-bg: #1a1a1a;
+    --c-hover: #2c2c2c;
+    --c-skeleton: #262626;
+    --c-skeleton-hi: #303030;
+    --c-selected: #e8e8e8;
+    --c-selected-text: #1a1a1a;
+    --c-selected-soft: #333333;
+    --c-on-accent: #1a1a1a;
+    --c-on-danger: #1a1a1a;
+    color-scheme: dark;
   }
 }
 
@@ -192,8 +278,13 @@ input {
  *      加回来。两条同特异性 (0,1,0)，后者写在后面 ⇒ 键盘聚焦时赢、显示环；
  *      鼠标点击时 `:focus-visible` 不匹配 ⇒ 只有 ① 生效、无环。
  *
- * 鼠标用户的聚焦反馈由各组件自己的 `:focus` / `:focus-within` 边框变色承担
- * （.title-input / .field-input / .cm-host 三处同一口径），不是没有反馈。
+ * 鼠标用户的聚焦反馈由各组件自己的 `:focus` 边框变色承担
+ * （.title-input / .field-input 两处同一口径）。
+ *
+ * 【M3 第 4 批 · UI 修复】`.cm-host`（正文编辑区）**已不在其中**：正文的焦点
+ * 反馈改为"CM6 闪烁光标 + 状态栏保存状态"，不再靠边框变色或 focus ring
+ * （详见 NoteEditorView 的 .cm-host 注释）。
+ *
  * 曾经偷懒写成"只保留 :focus-visible"——在旧浏览器上 UA 点线框直接透出来。
  */
 :focus {
@@ -241,8 +332,10 @@ textarea:focus-visible,
  *
  * 这里用带父级限定（0,3,0）的选择器确定性压过去——不用 `!important`：
  * 同等特异性时胜负取决于 CM 注入的 <style> 与本表的先后顺序，而运行时注入
- * 的位置不由我们控制。聚焦可见性不降级：由外层 `.cm-host:focus-within`
- * 的边框变强调色承担，与标题框、登录框同一口径。
+ * 的位置不由我们控制。
+ *
+ * 【M3 第 4 批 · UI 修复】删掉这条虚线之后**不再补任何替代边框**：正文区改为
+ * 无框无圆角（见 NoteEditorView 的 .cm-host），焦点由 CM6 光标 + 状态栏承担。
  */
 .cm-host .cm-editor.cm-focused {
   outline: none;

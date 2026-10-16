@@ -60,6 +60,7 @@ import { typewriterEnabled, typewriterMode } from '../editor/typewriter'
 import { completionSources, invalidateTitles } from '../editor/completion'
 // 5.6：锚点滚动与预览区内部锚点链接**共用**这一个实现。
 import { scrollToAnchor } from '../markdown/anchor'
+import { buildOutline } from '../editor/outline'
 import { htmlToMarkdown, markupFor, PLACEHOLDER, remoteImages, uploadFile } from '../composables/useImageUpload'
 import FloatingToolbar from '../components/FloatingToolbar.vue'
 import ContextMenu from '../components/ContextMenu.vue'
@@ -76,6 +77,7 @@ import {
   List,
   ListOrdered,
   ListChecks,
+  ListTree,
   Quote,
   Code,
   SquareCode,
@@ -284,7 +286,16 @@ function scheduleStats(): void {
     statsTimer = null
     const t = currentText()
     stats.value = { chars: charCount(t), words: wordCount(t) }
-    panelContent.value = t
+    /*
+     * 【M3 第 4 批 · 性能 · 第二轮】`panelContent` **只在信息面板可见时才更新**。
+     *
+     * 它是 InfoPanel 里 `buildOutline(content)` 的输入 —— 那是全文逐行扫描 +
+     * 每行一次正则，O(n)。面板不可见时写它，等于让每个用户每 200 ms 为
+     * "可能打开大纲"付一次全文解析的代价，而这次解析的结果根本没人看。
+     *
+     * 状态栏的字符 / 词数**不受此限**（它常驻可见，必须更新）。
+     */
+    if (outlineVisible.value) panelContent.value = t
   }, 200)
 }
 
@@ -1109,8 +1120,16 @@ function buildEditor(): void {
   // 这个是大纲高亮（把滚动位置映射成行号给信息面板），编辑 / 分屏都要。
   // 两者都读 posAtCoords 只是为了拿行号，目的不同，故不合并 —— 合并后
   // 分屏态下"关掉同步"就要连带关掉大纲高亮，是错误的耦合。
-  view.scrollDOM.addEventListener('scroll', onEditorScroll, { passive: true })
-  refreshActiveLine()
+  /*
+   * 【M3 第 4 批 · 性能】不再无条件挂滚动监听。
+   *
+   * 改为"信息面板可见时才挂"（`attachOutlineTracking`），不可见时代价为 0。
+   * 这里只负责**实例重建后补挂**：换笔记 / 切回编辑态都会新建 EditorView，
+   * 旧的 scrollDOM 随之销毁，监听也就没了 —— 不补挂则大纲高亮会静默失效。
+   */
+  outlineListening = false
+  if (outlineVisible.value) attachOutlineTracking()
+  else refreshActiveLine()
 }
 
 /**
@@ -2151,6 +2170,47 @@ const panel = ref<PanelKind | null>(readPanelState())
 function togglePanelOf(kind: PanelKind): void {
   panel.value = togglePanel(panel.value, kind)
   writePanelState(panel.value)
+  // 固定后清掉悬停预览态：固定态本身已经显示了面板，再留一个 peek 会让
+  // "移出后是否收起"取决于两个状态的组合，用户无法预测。
+  if (panel.value !== null) peekPanel.value = null
+}
+
+/*
+ * 【M3 第 4 批 · 性能】**停靠区（dock）** 的状态。
+ *
+ * `panel` = 固定态（点击产生，写 localStorage，跨会话保留）；
+ * `peekPanel` = 悬停 / 键盘聚焦产生的**临时预览**（不持久化）。
+ * 实际显示的面板 = `activePanel = panel ?? peekPanel`。
+ *
+ * 为什么要两个状态而不是只留一个固定态：面板默认是"不看"的，但用户又需要
+ * 频繁瞄一眼大纲。若只有固定态，每次瞄一眼都要"点开 → 再点关"两次点击；
+ * 悬停预览把这件事降为 0 次点击，且**离开自动收起**，不需要用户记得关。
+ *
+ * 键盘可达性：`@focus` 与 `@mouseenter` 走同一个入口。只读屏用户拿不到 hover，
+ * 没有 focus 分支就等于把这条路径对他们关掉了（4.13）。
+ */
+const peekPanel = ref<PanelKind | null>(null)
+
+const activePanel = computed<PanelKind | null>(() => panel.value ?? peekPanel.value)
+
+/** 关闭：固定态与预览态一起清，否则点关闭后鼠标一移回来它又冒出来。 */
+function closePanel(): void {
+  if (panel.value !== null) {
+    togglePanelOf(panel.value)
+  }
+  peekPanel.value = null
+}
+
+/**
+ * focusout 的处理：只在**焦点真的离开了整个停靠区**时才收起预览。
+ *
+ * 直接用 focusout 会在"从停靠按钮移到面板内部"时也触发（焦点在同一区内移动），
+ * 表现为刚 Tab 进面板它就消失了。`relatedTarget` 是焦点的新去向，还在区内就忽略。
+ */
+function onZoneFocusOut(e: FocusEvent): void {
+  const next = e.relatedTarget as Node | null
+  if (next && (e.currentTarget as HTMLElement)?.contains(next)) return
+  peekPanel.value = null
 }
 
 /**
@@ -2265,39 +2325,242 @@ function applySearchNav(): void {
 // "现在看到第几行"告诉面板，面板也就无从高亮。
 const activeLine = ref(1)
 
-/** 100 ms 节流计时器（5.6 明文：滚动事件 100 ms 节流）。 */
-let activeLineTimer: number | null = null
-const ACTIVE_LINE_THROTTLE_MS = 100
+/*
+ * 【M3 第 4 批 · 性能】大纲高亮的滚动追踪 —— **面板不可见时完全不监听**。
+ *
+ * 原实现有两个真实代价（4.14.1）：
+ *   ① 滚动监听**无条件常驻**：用户即使从不打开大纲，每次滚动都在跑
+ *      `posAtCoords`（它会触发一次强制布局），纯属白烧 CPU；
+ *   ② 用 `setTimeout(100ms)` 节流：与帧不对齐，一帧内可能算多次、也可能跨帧漂移。
+ *
+ * 改法：
+ *   · 监听随"信息面板是否可见"**挂上 / 摘掉**（见下方 watch）——不可见时代价为 0；
+ *   · 回调用 `requestAnimationFrame` 合并：每帧至多算一次，且发生在布局干净之后；
+ *   · 加 `scrollTop` 早退闸：滚动位置没变就直接返回，连布局都不触发。
+ */
+let activeLineRaf = 0
+/** 上一次计算时的 scrollTop：用于"位置没变就不算"这道早退闸。 */
+let lastOutlineScrollTop = -1
+let outlineListening = false
 
 function computeActiveLine(): void {
   if (!view) return
+  const scroller = view.scrollDOM
+  // 早退闸①：滚动位置没变就什么都不做。这是最便宜的一道闸 —— 滚动事件在惯性
+  // 滚动下每帧都来，而大多数时候行号其实没变。
+  const top = scroller.scrollTop
+  if (top === lastOutlineScrollTop) return
+  lastOutlineScrollTop = top
+
+  /*
+   * 【M3 第 4 批 · 性能 · 第二轮】**用 `view.viewport` 取代 `posAtCoords`**。
+   *
+   * 原实现是 `getBoundingClientRect()` + `posAtCoords({x,y})`：
+   *   ① `getBoundingClientRect()` 读几何属性 —— 若此前有未提交的样式变更，
+   *      它会**强制浏览器同步完成一次布局**（forced synchronous layout）；
+   *   ② `posAtCoords()` 内部还要遍历可视区的行块做坐标→位置映射，
+   *      是 CM6 里相当昂贵的一次调用。
+   * 两者叠加，等于**每帧至少一次强制布局 + 一次行块遍历**。
+   *
+   * `view.viewport` 是 CM6 为虚拟滚动自己维护的"当前渲染范围"，读它只是取
+   * 一个已算好的值 —— **不读任何几何属性、不触发任何布局**。CM6 在滚动后
+   * 的 measure 阶段会更新它，精度是"渲染区顶部"，对**章节级**的大纲高亮
+   * 完全够用（所有编辑器的大纲高亮都是章节级精度，没有行级精度的必要）。
+   *
+   * 代价从"每帧一次强制布局"降到"一次内存读取 + `doc.lineAt` 的二分查找"。
+   */
   try {
-    const scroller = view.scrollDOM
-    const box = scroller.getBoundingClientRect()
-    // 取可视区顶部往下 8px 处的文档位置：直接取 top 会命中被上一行半遮挡的边界，
-    // 8px 的偏移让"刚滚过标题"就立刻切换到该标题，符合观感。
-    const pos = view.posAtCoords({ x: box.left + 8, y: box.top + 8 })
-    if (pos === null) return
-    const ln = view.state.doc.lineAt(pos).number
+    const vpFrom = view.viewport.from
+    if (vpFrom < 0) return
+    const ln = view.state.doc.lineAt(vpFrom).number
     if (ln > 0) activeLine.value = ln
   } catch {
-    // 取坐标失败（编辑器尚未布局完成）时保持上一次的值，不影响其它功能。
+    // 编辑器尚未布局完成 / 文档为空时保持上一次的值，不影响其它功能。
   }
 }
 
 function onEditorScroll(): void {
-  if (activeLineTimer !== null) return
-  activeLineTimer = window.setTimeout(() => {
-    activeLineTimer = null
+  // 每帧至多一次：rAF 与帧对齐，比 setTimeout 节流更准也更省。
+  if (activeLineRaf !== 0) return
+  activeLineRaf = window.requestAnimationFrame(() => {
+    activeLineRaf = 0
     computeActiveLine()
-  }, ACTIVE_LINE_THROTTLE_MS)
+  })
+}
+
+/** 信息面板（大纲）当前是否可见 —— 不可见就一个监听都不挂。 */
+const outlineVisible = computed(() => activePanel.value === 'info')
+
+function attachOutlineTracking(): void {
+  if (!view || outlineListening) return
+  view.scrollDOM.addEventListener('scroll', onEditorScroll, { passive: true })
+  outlineListening = true
+  refreshActiveLine()
+}
+
+function detachOutlineTracking(): void {
+  if (!view || !outlineListening) return
+  view.scrollDOM.removeEventListener('scroll', onEditorScroll)
+  outlineListening = false
+  if (activeLineRaf !== 0) {
+    window.cancelAnimationFrame(activeLineRaf)
+    activeLineRaf = 0
+  }
 }
 
 /** 面板打开 / 切到编辑态时立刻算一次，否则要等第一次滚动才有高亮。 */
 function refreshActiveLine(): void {
-  activeLine.value = 1
+  lastOutlineScrollTop = -1 // 强制重算（早退闸要失效一次）
   computeActiveLine()
 }
+
+/*
+ * 可见性变化时挂 / 摘监听。
+ *
+ * `flush: 'post'` 让它在 DOM 更新后再跑 —— 组件刚挂载时 view 可能还没建好，
+ * 同步跑会拿到 null 从而"挂了个空监听、之后再也不补"。
+ */
+watch(
+  outlineVisible,
+  (v) => {
+    if (!v) {
+      detachOutlineTracking()
+      return
+    }
+    /*
+     * 打开面板时要**立刻补一次正文**。
+     *
+     * `panelContent` 为省 CPU 只在面板可见时更新（见 scheduleStats），于是
+     * "开了一篇笔记直接点开大纲"时它还是空串 —— 大纲会是一片空白，且要等用户
+     * 敲下一个字才出现。这是把优化做成了 bug，故这里补一次。
+     */
+    if (!panelContent.value && view) panelContent.value = currentText()
+    attachOutlineTracking()
+  },
+  { flush: 'post' },
+)
+
+// 编辑器实例重建（换笔记）后要重新挂：旧的 scrollDOM 已被销毁。
+watch(
+  () => view,
+  () => {
+    outlineListening = false
+    if (outlineVisible.value) attachOutlineTracking()
+  },
+)
+
+onBeforeUnmount(() => {
+  detachOutlineTracking()
+  disconnectPreviewOutline()
+})
+
+/*
+ * ── 预览态的大纲高亮：`IntersectionObserver` ──
+ *
+ * 预览态下 DOM 里**有** `<h1>`–`<h6>`，于是完全不需要滚动监听：
+ * IntersectionObserver 由浏览器在合成线程上判定相交，只在"阈值被跨越"时回调
+ * 一次，**不占用主线程轮询**（4.14.1 的"零滚动监听"）。
+ *
+ * 编辑态不能用它 —— 那时预览组件未挂载、DOM 里没有标题节点，故编辑态仍走
+ * 上面的 rAF + posAtCoords。两种形态各有最省的办法，不强行统一。
+ */
+let previewObserver: IntersectionObserver | null = null
+/** 当前相交的标题（按文档序取第一个）。 */
+const visibleHeads = new Set<HTMLElement>()
+
+function disconnectPreviewOutline(): void {
+  if (previewObserver) {
+    previewObserver.disconnect()
+    previewObserver = null
+  }
+  visibleHeads.clear()
+}
+
+/*
+ * 退化为"按序配对"时用的大纲快照。
+ *
+ * 【M3 第 4 批 · 性能 · 第二轮】**只构建一次并缓存**，不在每次回调里重算。
+ *
+ * 原实现在 `headingToLine` 的退化分支里直接调 `buildOutline(contentRef.value)`
+ * —— 那是**全文逐行扫描 + 每行一次正则**。而 IntersectionObserver 的回调在
+ * 快速滚动时会**每个标题进入/离开判定带**各触发一次，于是长文快速滚动时
+ * 等价于"每秒几十次全文解析"，这是本条链路里最贵的一处浪费。
+ *
+ * 缓存随"预览标题集重建"一起失效即可（那时才可能不一致）。
+ */
+let fallbackOutline: ReturnType<typeof buildOutline> | null = null
+
+/** 标题 → 大纲条目行号。优先用 `data-line`（5.6 已要求标题带它），退化为按序配对。 */
+function headingToLine(el: HTMLElement, index: number, total: number): number | null {
+  const dl = el.getAttribute('data-line')
+  if (dl) {
+    const n = Number.parseInt(dl, 10)
+    if (Number.isFinite(n) && n > 0) return n
+  }
+  // 退化：预览里的第 i 个标题 ↔ 大纲的第 i 项。数量不一致时这一映射不成立，
+  // 宁可不高亮也不要高亮错（高亮错比不高亮更容易被当成 bug）。
+  fallbackOutline ??= buildOutline(contentRef.value)
+  if (fallbackOutline.length !== total) return null
+  return fallbackOutline[index]?.line ?? null
+}
+
+function connectPreviewOutline(): void {
+  disconnectPreviewOutline()
+  // 标题集要重建 → 老的"按序配对"快照随之作废。
+  fallbackOutline = null
+  if (mode.value !== 'preview') return
+  const root = bodyEl.value
+  if (!root || typeof IntersectionObserver === 'undefined') return
+
+  const heads = Array.from(
+    root.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6'),
+  )
+  if (heads.length === 0) return
+
+  previewObserver = new IntersectionObserver(
+    (entries) => {
+      for (const e of entries) {
+        const el = e.target as HTMLElement
+        if (e.isIntersecting) visibleHeads.add(el)
+        else visibleHeads.delete(el)
+      }
+      // 取文档序最靠前的那个可见标题 = 当前所在章节。
+      let picked: HTMLElement | null = null
+      for (const h of heads) {
+        if (visibleHeads.has(h)) {
+          picked = h
+          break
+        }
+      }
+      // 没有任何标题落在判定带里（例如停在两个标题之间）时**保持上一个值**：
+      // 归零会让高亮在滚动中反复闪没，比不动更糟。
+      if (!picked) return
+      const ln = headingToLine(picked, heads.indexOf(picked), heads.length)
+      if (ln !== null) activeLine.value = ln
+    },
+    {
+      root,
+      // 只看顶部一条窄带：谁进入这条带，谁就是"当前章节"。
+      rootMargin: '-8px 0px -85% 0px',
+      threshold: 0,
+    },
+  )
+  for (const h of heads) previewObserver.observe(h)
+}
+
+// 预览态的标题节点随正文 / 形态变化而重建，观察器要跟着重建。
+watch(
+  [() => mode.value, () => contentRef.value, () => outlineVisible.value],
+  () => {
+    if (!outlineVisible.value) {
+      disconnectPreviewOutline()
+      return
+    }
+    if (mode.value === 'preview') connectPreviewOutline()
+    else disconnectPreviewOutline()
+  },
+  { flush: 'post' },
+)
 
 // ── 5.6 跳转协议：`/note/:uid?line=<行号>` ──────────────────────────────
 
@@ -2533,7 +2796,10 @@ watch(
       多文件时显示"3 / 8"（上传是持续性过程，Toast 会反复刷新干扰阅读）。
     -->
     <div v-if="uploadTotal > 0" class="upbar" role="status" aria-live="polite">
-      <div class="upbar-fill" :style="{ width: `${(uploadDone / uploadTotal) * 100}%` }"></div>
+      <div
+        class="upbar-fill"
+        :style="{ transform: `scaleX(${uploadTotal > 0 ? uploadDone / uploadTotal : 0})` }"
+      ></div>
       <span v-if="uploadTotal > 1" class="upbar-text">{{ uploadDone }} / {{ uploadTotal }}</span>
     </div>
 
@@ -2785,23 +3051,61 @@ watch(
         容器只负责"当前该显示哪一个"。这样"两个面板同时展开"不是靠约定避免的，
         而是**不可能发生**。
       -->
-      <aside
-        v-if="panel !== null"
-        class="panel"
-        :aria-label="panel === 'property' ? '属性面板' : '信息面板'"
+      <!--
+        【M3 第 4 批 · 性能】**右侧停靠区（dock）** —— 原"面板进入布局流、挤压正文"
+        的做法作废，改为恒覆盖式。
+      -->
+      <div
+        class="panel-zone"
+        :class="{ 'zone-open': activePanel !== null }"
+        @mouseleave="peekPanel = null"
+        @focusout="onZoneFocusOut"
       >
+        <div class="dock" role="toolbar" aria-label="右侧面板">
+          <button
+            class="dock-btn"
+            :class="{ 'dock-on': panel === 'info' }"
+            type="button"
+            aria-label="大纲与信息面板（悬停预览，点击固定）"
+            title="大纲 / 信息面板 —— 悬停预览，点击固定"
+            @mouseenter="peekPanel = 'info'"
+            @focus="peekPanel = 'info'"
+            @click="togglePanelOf('info')"
+          >
+            <ListTree :size="16" />
+          </button>
+          <button
+            class="dock-btn"
+            :class="{ 'dock-on': panel === 'property' }"
+            type="button"
+            aria-label="属性面板（悬停预览，点击固定）"
+            title="属性面板 —— 悬停预览，点击固定"
+            @mouseenter="peekPanel = 'property'"
+            @focus="peekPanel = 'property'"
+            @click="togglePanelOf('property')"
+          >
+            <SlidersHorizontal :size="16" />
+          </button>
+        </div>
+
+        <aside
+          v-if="activePanel !== null"
+          class="panel"
+          :class="{ 'panel-pinned': panel !== null }"
+          :aria-label="activePanel === 'property' ? '属性面板' : '信息面板'"
+        >
         <button
           class="panel-close"
           type="button"
           aria-label="关闭面板"
           title="关闭面板"
-          @click="togglePanelOf(panel)"
+          @click="closePanel"
         >
           <X :size="18" />
         </button>
 
         <PropertyPanel
-          v-if="panel === 'property'"
+          v-if="activePanel === 'property'"
           :uid="uid"
           :folder-id="note?.folderId ?? null"
           :tags="note?.tags ?? []"
@@ -2826,7 +3130,8 @@ watch(
           @open-note="openNote"
           @error="onPanelError"
         />
-      </aside>
+        </aside>
+      </div>
     </div>
 
     <!-- 4.4.2.4 状态栏 -->
@@ -2949,7 +3254,8 @@ watch(
  * 显隐是纯表现的事，交给 CSS 就不需要把视口宽度搬进 JS 并监听 resize。
  */
 .ed-burger {
-  display: none;
+  /* 【移动优先】基础态可见：小屏抽屉入口是刚需，≥1080px 才隐藏（见下方断点）。 */
+  display: inline-flex;
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
@@ -2966,9 +3272,18 @@ watch(
   color: var(--c-text);
   border-color: var(--c-border);
 }
-@media (max-width: 1080px) {
+/*
+ * 【M3 第 4 批 · 移动优先】汉堡按钮：**基础态可见**，≥ 1080px（侧边栏常驻）才隐藏。
+ * 与 NoteListView 的 .list-burger 同一口径。
+ */
+@media (min-width: 1081px) {
+  /*
+   * 【M3 第 4 批 · 审查修正】1081 而非 1080：1080px 属 Tablet Landscape
+   * （4.2 / 4.4.4），那时侧边栏仍是抽屉，汉堡入口不能消失。
+   * 与 AppShell 的三栏断点、编辑器的 isDesktop 判定同口径。
+   */
   .ed-burger {
-    display: inline-flex;
+    display: none;
   }
 }
 /*
@@ -3081,7 +3396,18 @@ watch(
 .upbar-fill {
   height: 100%;
   background: var(--c-accent);
-  transition: width 0.2s ease-out;
+  /*
+   * 【M3 第 4 批 · 性能】用 `transform: scaleX()` 取代动画 `width`。
+   *
+   * `width` 是**布局属性**：动画它的每一帧都要重算布局并重绘，而进度条在上传
+   * 期间每 200 ms 更新一次（0.2s 过渡 × 多次更新 = 连续重排）。
+   * `scaleX` 走合成层，不触发布局、不触发重绘 —— 4.14 的"禁止动画化布局属性"。
+   * 故这里 width 恒为 100%（基准），进度由 scaleX 表达，见模板里的绑定。
+   */
+  width: 100%;
+  transform-origin: left center;
+  transform: scaleX(0);
+  transition: transform 0.2s ease-out;
 }
 .upbar-text {
   position: absolute;
@@ -3316,37 +3642,148 @@ watch(
   flex: 1 1 auto;
   min-width: 0;
   overflow: auto;
+  /*
+   * 【M3 第 4 批 · UI 修复】正文区用**表面色**（白）铺底，与外围的页面底色
+   * （浅灰）划分开。
+   *
+   * 编辑框去掉自己的卡片背景之后，"写作区"的边界要由**这一层**承担 ——
+   * 否则正文与工具栏、状态栏之间没有任何视觉分界，正文像是浮在灰底上。
+   * 这也让"侧栏 / 列表 = 浅灰，写作区 = 白"成为稳定的层次规则，
+   * 与 Apple Notes / Bear 的"导航灰、纸张白"同一做法。
+   */
+  background: var(--c-surface);
 }
 /*
- * 4.4.2.5 / 4.4.3.2：右侧面板，宽 320px。
+ * 【M3 第 4 批 · 性能】**右侧停靠区**：面板恒为覆盖式，永不进入布局流。
  *
- * 默认（视口 < 1440px）是**覆盖式**：`position: absolute` 浮于正文之上，
- * 正文行宽保持 `--content-max-width`（800px）不变 —— 方案书原文
- * "面板打开时**不降低正文行宽**"。
+ * 原实现在 ≥ 1440px 把面板改成 `position: static`（挤压式），正文区被收窄 ——
+ * 那会让 CM6 与预览区**整片重排重绘**；而宽屏恰恰是长文场景，最不该动行宽。
+ * 方案书 4.4.2.5 的"≥ 1440px 挤压"规则已随 4.14.1 作废。
+ *
+ * `.panel-zone` 绝对定位于正文区右缘，**只占停靠条那点宽**：
+ *   · 未展开时宽 = 停靠条宽（28px），鼠标移出即收起；
+ *   · 展开时宽 = 停靠条 + 面板，这样"从停靠条移进面板"仍在区内，不会被
+ *     mouseleave 判定为离开而把用户正在看的面板收掉。
+ * 宽度变化只影响这个绝对定位元素自身，**不触发兄弟节点的重排**。
  */
-.panel {
+.panel-zone {
   position: absolute;
   top: 0;
   right: 0;
   bottom: 0;
-  width: 320px;
-  flex: 0 0 320px;
+  z-index: var(--z-drawer);
+  display: flex;
+  align-items: stretch;
+  /* 未展开时只有停靠条那么宽，且不吃掉正文的点击（4.14：浮层不挤压）。 */
+  width: 28px;
+  pointer-events: none;
+}
+.panel-zone.zone-open {
+  width: 348px;
+}
+.panel-zone > * {
+  pointer-events: auto;
+}
+
+/*
+ * 停靠条：默认态的唯一可见物 —— 一小竖条 + 两个图标（大纲 / 属性）。
+ */
+.dock {
+  flex: 0 0 28px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2) 0;
   background: var(--c-surface);
   border-left: 1px solid var(--c-border);
+}
+.dock-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  color: var(--c-muted);
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-sm);
+}
+.dock-btn:hover {
+  color: var(--c-text);
+  background: var(--c-hover);
+}
+/* 固定态的图标要能看出来"这一个开着" —— 否则两个图标长得一样，
+ * 用户不知道点哪个能关掉当前面板。 */
+.dock-btn.dock-on {
+  color: var(--c-on-accent);
+  background: var(--c-accent);
+}
+
+/*
+ * 面板本体：**只靠 transform 进出**，不动画任何布局属性。
+ *
+ * `translateX(100%)` → `0` 全程走合成层：不触发布局、不触发重绘，
+ * 正文区的排版一动不动（这正是把"挤压"改成"覆盖"的全部收益）。
+ * `contain` 把重排/重绘范围锁在面板内，不外溢到正文。
+ */
+/*
+ * 【M3 第 4 批 · 移动优先】`.panel` 的**基础态是底部抽屉**（最小屏的默认形态，
+ * 4.4.2.5："移动端为底部抽屉"）；≥ 841px 的右侧停靠形态由下方断点**追加**。
+ *
+ * 原写法是基础态为右侧面板、`max-width:840px` 里改抽屉 —— 桌面优先的"小屏例外"。
+ * 移动优先下抽屉是基准，桌面形态靠断点叠加，规则之间不存在"撤销"关系。
+ *
+ * 【性能】进出只动 `transform`（`translateY`）：纯合成层，不触发布局、不重绘。
+ */
+.panel {
+  position: fixed;
+  top: auto;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  width: auto;
+  max-height: 72vh;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--c-surface);
+  border-left: none;
+  border-top: 1px solid var(--c-border);
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
   box-shadow: var(--shadow-2);
-  z-index: var(--z-drawer);
   overflow: hidden;
+  contain: layout paint;
+  transform: translateY(100%);
+  transition: transform 180ms ease;
 }
 /*
- * ≥ 1440px 改为**挤压式**：面板回到流内（static），正文区被它收窄。
- *
- * 两个面板共用这一条规则（4.4.3.2："不得各写一套，否则同一位置会出现两种
- * 不同的动画与布局行为"）。
+ * `will-change` **只在展开态开**：常驻会让浏览器为面板永久保留一个合成层，
+ * 白占显存（面板大部分时间是不可见的）。只在即将动画时才提示浏览器提升，
+ * 动画结束由浏览器自行回收。
  */
-@media (min-width: 1440px) {
+.panel-zone.zone-open .panel {
+  will-change: transform;
+}
+.panel-pinned,
+.panel-zone.zone-open .panel {
+  transform: translateY(0);
+}
+/*
+ * 直接子节点（.pp / .ip）参与 flex 分配：容器被 max-height 夹住时它们随之收缩
+ * （min-height: 0 允许缩到内容以下），各自的 overflow-y: auto 接管滚动。
+ * 不这么做的话 .pp 的 height: 100% 在 auto 高度的父级上解析成 auto，
+ * 长内容会顶破 max-height 后被 .panel 的 overflow: hidden 裁掉。
+ */
+.panel > * {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+/* 4.13：尊重系统"减少动效"设置 —— 位移是前庭不适的主要来源，必须关掉。 */
+@media (prefers-reduced-motion: reduce) {
   .panel {
-    position: static;
-    box-shadow: none;
+    transition: none;
   }
 }
 /*
@@ -3361,30 +3798,30 @@ watch(
  * transform，抽屉既不会被裁剪，也不会被 transform 祖先篡夺包含块
  * （≤1080px 时对话框被定位到屏幕外的那个坑，见三个 Teleport 浮层）。
  */
-@media (max-width: 840px) {
+/*
+ * 【M3 第 4 批 · 移动优先】≥ 841px：面板恢复为**右侧停靠区**内的右侧面板。
+ *
+ * 断点取 841 而不是 840：`min-width` 含下界，若写 `min-width:840` 会把 840px
+ * 这一像素划进桌面档；原 `max-width:840` 则含 840。取 841 让两套写法在任意
+ * 整数宽度上完全等价（前者含 840 ⟺ 后者从 841 起），4.2 表格不必改。
+ */
+@media (min-width: 841px) {
   .panel {
-    position: fixed;
+    position: relative;
     top: auto;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    width: auto;
-    max-height: 72vh;
-    display: flex;
-    flex-direction: column;
-    border-left: none;
-    border-top: 1px solid var(--c-border);
-    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
-  }
-  /*
-   * 直接子节点（.pp / .ip）参与 flex 分配：容器被 max-height 夹住时它们
-   * 随之收缩（min-height: 0 允许缩到内容以下），各自的 overflow-y: auto
-   * 接管滚动。不这么做的话 .pp 的 height: 100% 在 auto 高度的父级上解析成
-   * auto，长内容会顶破 max-height 后被 .panel 的 overflow: hidden 裁掉。
-   */
-  .panel > * {
+    left: auto;
+    right: auto;
+    bottom: auto;
     flex: 1 1 auto;
-    min-height: 0;
+    max-height: none;
+    border-left: 1px solid var(--c-border);
+    border-top: none;
+    border-radius: 0;
+    transform: translateX(100%);
+  }
+  .panel-pinned,
+  .panel-zone.zone-open .panel {
+    transform: translateX(0);
   }
 }
 .panel-close {
@@ -3407,33 +3844,46 @@ watch(
   border-color: var(--c-border);
 }
 /*
- * 正文编辑区：与外层预览同一口径的可见边框卡片（UI-1）。
+ * 正文编辑区：**无外框、无圆角、无独立卡片背景**（UI-1 的反向修正）。
  *
- * 曾是无框的裸编辑区，与"文档卡片"的视觉约定不符；CM6 自身不画任何边框，
- * 不在此处补就永远没有。内边距同时保证文字不贴边框（CM6 默认无左右内边距）。
+ * 【M3 第 4 批 · UI 修复】此前这里是一个"圆角 + 描边 + 独立白底 + 聚焦变色"
+ * 的卡片，三层问题：
+ *   ① **框中框**：正文已经在 800px 的内容列里居中，外面再套一圈圆角描边，
+ *      视觉权重从内容转移到边框上，屏幕上是"一个白框里写着字"；
+ *   ② **聚焦变色**：点击正文后整圈边框变强调色，等于把"正在编辑"这件事
+ *      用一圈 800px 长的彩色描边喊出来 —— 而光标本身已经说明了这一点；
+ *   ③ **贴着工具栏**：上下内边距都是 16px，与上方 40px 工具栏之间没有呼吸。
+ *
+ * 行业口径（Bear / Typora / Obsidian / Notion 一致）：**正文是视觉主体，
+ * 圆角与阴影只留给明确的内容对象**（图片、代码块、引用、卡片），
+ * 正文最外层不再重复这些装饰。故：
+ *   · `border: 0` / `border-radius: 0` / `background: transparent`；
+ *   · 与工具栏之间给 24px（"呼吸间距"，不是无意义的空白带）；
+ *   · 左右保留 16px，与预览列的 32px 一起构成"窄容器小边距、宽容器大边距"。
  */
 .cm-host {
   max-width: var(--content-max-width);
   margin: 0 auto;
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-lg);
-  background: var(--c-surface);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
   overflow: hidden;
-  /* 内边距在边框内侧：既撑开文字与边框的距离，也让滚动条不压边框。 */
-  padding: var(--sp-4);
-  transition: border-color var(--transition);
+  /* 上 24px 是与工具栏的呼吸间距；左右 16px + 内容列 800px 的既有口径。 */
+  padding: var(--sp-6) var(--sp-4) var(--sp-8);
 }
+
 /*
- * 编辑卡片持有焦点时的反馈：边框变强调色，与标题输入框同一口径。
+ * 焦点反馈：**不再用边框变色，也不画 focus ring**。
  *
- * 为什么不用 outline：① 卡片自己已有边框，再画一圈 focus ring 是双框；
- * ② UA 默认点线框（部分浏览器画在边框内侧、比边框小一圈）正是用户明确
- * 要求去掉的东西（见 tokens.css 的 :focus 规则与 0.5 节问题 1）。
- * 焦点环本身没有删除——键盘聚焦仍有 :focus-visible 的可见环（4.13）。
+ * 为什么连 focus ring 一起去掉（4.13 的"焦点可见"仍是要求，此处换了承担者）：
+ *   · CM6 的 `.cm-content` 是 `contenteditable`，而 Chrome 对文本输入类的
+ *     `:focus-visible` 启发式是"**任何聚焦方式都匹配**"（与 `<input>` 同款，
+ *     见 tokens.css 表单原语段的实测记录）。也就是说给正文加 focus ring，
+ *     鼠标点击照样会出现 —— 那正是用户明确反对的"点击后外面一圈颜色"。
+ *   · 故焦点指示交给**更贴切的两处**：CM6 自身的闪烁光标（它只在 `cm-focused`
+ *     时显示，比一圈描边精确得多）+ 状态栏的保存状态。二者合起来已经完整
+ *     回答了"我现在在编辑哪一篇、改动有没有保存"，不需要再画一圈 800px 的线。
  */
-.cm-host:focus-within {
-  border-color: var(--c-accent);
-}
 /*
  * 4.4.2.3：分屏时取消 720px 上限，按栏宽铺满。
  *
@@ -3447,7 +3897,13 @@ watch(
 .cm-host.split-cm {
   max-width: none;
   margin: 0;
-  padding: var(--sp-4);
+  /*
+   * 【M3 第 4 批 · UI 修复】分屏态同样**无框无圆角**，与单栏态同一口径。
+   *
+   * 左右内边距改为 32px：分屏时每栏更窄，两栏之间只有 4px 的分隔条，
+   * 若沿用 16px，两栏文字会隔着 4px 的线贴在一起（用户报的"两侧都贴边"）。
+   */
+  padding: var(--sp-6) var(--sp-8) var(--sp-8);
 }
 .split {
   display: flex;

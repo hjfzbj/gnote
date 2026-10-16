@@ -92,9 +92,13 @@ type ListParams struct {
 	Desc     bool
 	FolderID *int64
 	TagID    *int64
-	Filter   string
-	From     string
-	To       string
+	// TagPrefix 是 5.15.2 层级标签的子树命中：命中该标签**及其全部子标签**
+	// （`工作` → `工作` + `工作/会议` + `工作/会议/周会` …）。
+	// 与 TagID 互斥（同时传时二者为 AND，前端不会这么做）。
+	TagPrefix string
+	Filter    string
+	From      string
+	To        string
 }
 
 // ── 5.2.1 摘要清洗 ───────────────────────────────────────────────────
@@ -196,6 +200,27 @@ func ListNotes(ctx context.Context, d *sql.DB, p ListParams) ([]NoteListItem, *s
 			"EXISTS (SELECT 1 FROM note_tags nt WHERE nt.note_id = notes.id AND nt.tag_id = ?)")
 		args = append(args, *p.TagID)
 	}
+	if p.TagPrefix != "" {
+		/*
+		 * 【M3 第 4 批 · UI 修复】层级标签的**子树命中**（5.15.2）。
+		 *
+		 * 原实现只能按 `tag_id` 精确匹配，于是点父标签只出直接挂在该标签下的
+		 * 笔记，子标签（`工作/会议`）下的笔记一条都不出现 —— 用户点"工作"却
+		 * 看不到任何会议笔记，会直接判定"按标签归类没做对"。
+		 *
+		 * 按 5.15.2 的口径用前缀命中整棵子树：`name = ?`（父标签自身也是个标签时
+		 * 它自己挂的笔记也要算）`OR name LIKE '<前缀>/%'`。
+		 *
+		 * 用 `ESCAPE '\'` 并对前缀中的 `%` `_` `\` 做转义：标签名是用户输入，
+		 * 不转义的话名为 `100%` 的标签会把 `%` 当通配符，命中范围失真。
+		 * 成本：标签总量 ≤ 500，`tags.name` 上有 UNIQUE 索引，可忽略。
+		 */
+		esc := likeEscape(p.TagPrefix)
+		where = append(where,
+			`EXISTS (SELECT 1 FROM note_tags nt JOIN tags t ON t.id = nt.tag_id
+                 WHERE nt.note_id = notes.id AND (t.name = ? OR t.name LIKE ? ESCAPE '\'))`)
+		args = append(args, p.TagPrefix, esc+"/%")
+	}
 	if p.From != "" {
 		where = append(where, "created_at >= ?")
 		args = append(args, p.From)
@@ -209,23 +234,48 @@ func ListNotes(ctx context.Context, d *sql.DB, p ListParams) ([]NoteListItem, *s
 		op = ">"
 	}
 	if len(cur) > 0 {
-		// 5.2.1：**sort=title 必须用展开式 OR，不得用行值比较**。
-		// 原文：SQLite 对 `(a COLLATE X, b) > (?, ?)` 形式的 COLLATE 绑定支持不明确，
-		// 展开式 OR 语义确定、可验证。updated / created 无 COLLATE，仍用行值比较。
+		// 【M3 第 4 批 · UI 修复】游标条件整体包一层 is_pinned 比较。
+		//
+		// ORDER BY 的前置键是 `is_pinned DESC`，游标的第一元素（cur[0]）就是
+		// 上一页最后一条的 is_pinned。比较方向**固定为 `<`**（置顶段恒降序：
+		// 从 1 走到 0 才是"往后翻"），**不随 `order=asc` 反转** —— 升序只是把
+		// 内层排序键翻过来，置顶仍在最前。
+		//
+		// 内层两键比较沿用既有实现（5.2.1：sort=title 必须用展开式 OR，
+		// 不得用行值比较 —— SQLite 对 `(a COLLATE X, b) > (?, ?)` 的 COLLATE
+		// 绑定支持不明确）。内层参数从 cur[1] 起取。
+		inner := ""
+		var innerArgs []interface{}
 		if p.Sort == SortTitle {
-			where = append(where,
-				fmt.Sprintf("( %s %s ? OR (%s = ? AND id %s ?) )", sortColumn(p.Sort), op, sortColumn(p.Sort), op))
-			args = append(args, cur[0], cur[0], cur[1])
+			inner = fmt.Sprintf("( %s %s ? OR (%s = ? AND id %s ?) )",
+				sortColumn(p.Sort), op, sortColumn(p.Sort), op)
+			innerArgs = []interface{}{cur[1], cur[1], cur[2]}
 		} else {
-			where = append(where, fmt.Sprintf("(%s, id) %s (?, ?)", sortColumn(p.Sort), op))
-			args = append(args, cur[0], cur[1])
+			inner = fmt.Sprintf("(%s, id) %s (?, ?)", sortColumn(p.Sort), op)
+			innerArgs = []interface{}{cur[1], cur[2]}
 		}
+		where = append(where, fmt.Sprintf(
+			"( is_pinned < ? OR (is_pinned = ? AND %s) )", inner))
+		// 占位符按出现顺序绑定：先 is_pinned（比较位与相等位各一次），再内层。
+		args = append(args, cur[0], cur[0])
+		args = append(args, innerArgs...)
 	}
 
 	dir := "DESC"
 	if !p.Desc {
 		dir = "ASC"
 	}
+	/*
+	 * 【M3 第 4 批 · UI 修复】ORDER BY 前置 `is_pinned DESC`。
+	 *
+	 * 置顶 = "在当前列表内固定排最前"，这是**排序优先级**而非筛选维度：
+	 *   · 用户选了"按修改时间"或"按标题"，置顶的仍然在最前 —— 这是"钉住"
+	 *     这个词本身的语义，也是 Bear / Joplin / Apple Notes 的共同行为；
+	 *   · 它**不随 `order` 反转**：升序时置顶若跑到最后，置顶就失去意义。
+	 *
+	 * 置顶因此与"收藏"彻底分工：收藏是**集合**（侧边栏入口，列出所有收藏），
+	 * 置顶是**位置**（没有独立入口，只表现为排最前 + 卡片徽标）。二者不重复。
+	 */
 	q := fmt.Sprintf(`SELECT id, uid, title,
        substr(content, 1, 200)  AS excerpt,
        is_pinned, is_favorite, is_archived,
@@ -234,7 +284,7 @@ func ListNotes(ctx context.Context, d *sql.DB, p ListParams) ([]NoteListItem, *s
        folder_id, created_at, updated_at, version
 FROM notes
 WHERE %s
-ORDER BY %s %s, id %s
+ORDER BY is_pinned DESC, %s %s, id %s
 LIMIT ?`, strings.Join(where, " AND "), sortColumn(p.Sort), dir, dir)
 	args = append(args, p.Limit+1)
 
@@ -279,14 +329,20 @@ LIMIT ?`, strings.Join(where, " AND "), sortColumn(p.Sort), dir, dir)
 	if len(items) > p.Limit {
 		items = items[:p.Limit]
 		last := items[len(items)-1]
+		// 【M3 第 4 批 · UI 修复】游标首元素补 `is_pinned`：必须与 ORDER BY
+		// 的排序键一一对应、顺序一致（3.3），ORDER BY 已前置 is_pinned DESC。
+		pinVal := 0
+		if last.IsPinned {
+			pinVal = 1
+		}
 		var curVals []interface{}
 		switch p.Sort {
 		case SortCreated:
-			curVals = []interface{}{last.CreatedAt, last.ID}
+			curVals = []interface{}{pinVal, last.CreatedAt, last.ID}
 		case SortTitle:
-			curVals = []interface{}{last.Title, last.ID}
+			curVals = []interface{}{pinVal, last.Title, last.ID}
 		default:
-			curVals = []interface{}{last.UpdatedAt, last.ID}
+			curVals = []interface{}{pinVal, last.UpdatedAt, last.ID}
 		}
 		c, err := EncodeCursor(curVals)
 		if err != nil {

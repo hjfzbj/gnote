@@ -26,6 +26,7 @@
 
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { PanelLeftOpen } from '@lucide/vue'
 import NoteListView from '../views/NoteListView.vue'
 import SidebarNav from './SidebarNav.vue'
 import { api, ApiRequestError } from '../api/client'
@@ -36,10 +37,22 @@ import { ListFilter } from '@shared/types'
 const LS_COLLAPSED = 'ui:sidebar-collapsed'
 /** 4.4.4：Tablet Landscape 的"固定 / 折叠"选择，仅该断点生效。 */
 const LS_PINNED = 'ui:sidebar-pinned'
+/**
+ * 【M3 第 4 批 · UI 修复】**沉浸模式**（收起第一栏 + 第二栏，只留编辑区）。
+ *
+ * 命名必须避开 5.13 的 `focusMode`（编辑器内的专注模式，作用是隐藏工具栏与
+ * 状态栏）：那是**编辑器内**的状态，这是**布局级**的状态，二者可同时开启。
+ * 共用名字会让「按 Alt+Z 之后侧边栏为什么没收起来」变成无法回答的问题。
+ *
+ * 它与 `collapsed`（第一栏变 56px 图标条）是**两个独立的本地状态**，
+ * 各自持久化，互不覆盖：用户可能长期保持"图标条"，但只在写长文时进沉浸模式，
+ * 退出后应当回到图标条而不是回到 240px。
+ */
+const LS_ZEN = 'ui:zen-mode'
 
 // `settings` 是 4.4.1 ④ 的底部固定项，页面本身随 M3.8（第 5 批）落地。
 type NavKey =
-  | 'today' | 'inbox' | 'all' | 'favorite' | 'archived' | 'trash'
+  | 'today' | 'inbox' | 'all' | 'favorite' | 'pinned' | 'archived' | 'trash'
   | 'tasks' | 'kanban' | 'calendar' | 'graph'
   | 'settings'
 
@@ -49,6 +62,8 @@ const router = useRouter()
 const collapsed = ref(false)
 const pinned = ref(false)
 const drawerOpen = ref(false)
+/** 沉浸模式：只显示编辑区。窄屏（≤ 1080px）不启用（那里本来就是单列）。 */
+const zenMode = ref(false)
 const listRef = ref<InstanceType<typeof NoteListView> | null>(null)
 
 /** 右侧视图容器当前是否承载编辑器（决定窄屏显示哪一栏）。 */
@@ -70,13 +85,33 @@ onMounted(() => {
   window.addEventListener('keydown', onKeydown)
   collapsed.value = localStorage.getItem(LS_COLLAPSED) === '1'
   pinned.value = localStorage.getItem(LS_PINNED) === '1'
+  zenMode.value = localStorage.getItem(LS_ZEN) === '1'
 })
 
 watch(collapsed, (v) => localStorage.setItem(LS_COLLAPSED, v ? '1' : '0'))
 watch(pinned, (v) => localStorage.setItem(LS_PINNED, v ? '1' : '0'))
+watch(zenMode, (v) => localStorage.setItem(LS_ZEN, v ? '1' : '0'))
 
 function toggleCollapsed(): void {
   collapsed.value = !collapsed.value
+}
+
+/**
+ * 沉浸模式的开关。
+ *
+ * 【M3 第 4 批 · UI 修复】进入时**不动 `collapsed`**（用户的图标条偏好要保留），
+ * 退出时也不需要重建它 —— 两个状态各管一件事，合成一个布尔值就会出现
+ * "从沉浸模式退出来，侧边栏从 56px 变回 240px"这种用户没要求的变化。
+ *
+ * 只在**编辑器打开**时才有意义：没有笔记在编辑时收起两栏，屏幕上是空的。
+ * 故未打开笔记时点击给出明确说明 —— 静默无反应会被判成"按钮坏了"。
+ */
+function toggleZen(): void {
+  if (!zenMode.value && !editorOpen.value) {
+    pushToast('先打开一篇笔记，再进入沉浸模式', 'info')
+    return
+  }
+  zenMode.value = !zenMode.value
 }
 
 function closeDrawer(): void {
@@ -121,14 +156,22 @@ function onKeydown(e: KeyboardEvent): void {
  * 与"快速访问"的筛选 chip 是**两条不同的轴**：chip 是状态（全部 / 收藏 /
  * 置顶 / 归档），文件夹与标签是归属。二者叠加生效，故这里不重置 chip。
  */
-async function onSelectFolder(id: number | null, _name: string): Promise<void> {
+async function onSelectFolder(id: number | null, name: string): Promise<void> {
   closeDrawer()
-  listRef.value?.setScope({ folderId: id, tagId: null })
+  // 【M3 第 4 批 · UI 修复】名字要往下传：中间栏顶部靠它显示"我在哪个文件夹"
+  // 以及"新建"按钮的悬浮提示（后者要说明笔记会建在哪）。
+  listRef.value?.setScope({ folderId: id, tagId: null, folderName: id === null ? '' : name })
 }
 
-async function onSelectTag(id: number | null, _name: string): Promise<void> {
+/**
+ * 【M3 第 4 批 · UI 修复】标签收窄也要传**完整名**。
+ *
+ * 层级标签的父节点可以是虚拟节点（`tags` 表里没有对应行、`id` 为 null），
+ * 只传 id 的话虚拟节点点不动。名字走 `tagPrefix` 命中整棵子树（5.15.2）。
+ */
+async function onSelectTag(id: number | null, name: string): Promise<void> {
   closeDrawer()
-  listRef.value?.setScope({ folderId: null, tagId: id })
+  listRef.value?.setScope({ folderId: null, tagId: id, tagName: name })
 }
 
 /**
@@ -148,6 +191,16 @@ async function onNavigate(key: NavKey): Promise<void> {
       return
     case 'archived':
       listRef.value?.setFilter(ListFilter.ARCHIVED)
+      return
+    case 'pinned':
+      /*
+       * 【M3 第 4 批 · UI 修复】`filter=pinned` **只作为 API 契约保留**
+       * （6.2 白名单不变、后端索引 idx_notes_pinned 仍有效），
+       * **侧边栏不再提供该入口** —— 置顶是"排最前"的位置属性，与收藏（集合）
+       * 分工不同；再给它一个"列出所有置顶"的入口等于把收藏复制一遍。
+       * 保留此分支仅为契约完整，UI 无调用路径。
+       */
+      listRef.value?.setFilter(ListFilter.PINNED)
       return
     case 'today': {
       // 5.15.4：今日笔记走"取今日 / 不存在则创建"的幂等端点。
@@ -203,10 +256,35 @@ onBeforeUnmount(() => {
       'shell-pinned': pinned,
       'shell-drawer': drawerOpen,
       'shell-editor': editorOpen,
+      'shell-zen': zenMode && editorOpen,
     }"
   >
     <!-- 4.4.4：抽屉打开时的遮罩（Tablet Portrait / Phone 必带）。 -->
     <div v-if="drawerOpen" class="shell-mask" @click="closeDrawer" />
+
+    <!--
+      【M3 第 4 批 · UI 修复】沉浸模式的**恢复入口**：屏幕左边缘一条很窄的竖条。
+
+      三条硬性要求：
+        ① **必须常驻**：收起两栏后，如果没有这条，用户就只剩"再点一次同一个
+           按钮"这一条退路，而那个按钮此刻已经被收进去了 —— 等于把自己锁死在
+           沉浸模式里（这是自绘折叠最常见的致命缺陷）。
+        ② **要窄**：它的作用是"存在"，不是"显示信息"。取 24px —— 足够鼠标命中
+           （4.5 桌面端 36px 是**按钮**的最小尺寸，这条是**停靠带**，且它同时
+           提供键盘可达的等价按钮，故不受该约束），又不明显挤占正文宽度。
+        ③ **要能认出来**：带一条右侧分隔线与一个展开图标，鼠标悬停时底色变化，
+           `aria-label` 与 `title` 都写"退出沉浸模式"，不能只放一根无标识的线。
+    -->
+    <button
+      v-if="zenMode && editorOpen"
+      class="shell-rail"
+      type="button"
+      aria-label="退出沉浸模式，恢复侧边栏与列表"
+      title="退出沉浸模式（恢复侧边栏与列表）"
+      @click="toggleZen"
+    >
+      <PanelLeftOpen :size="16" />
+    </button>
 
     <!--
       4.4.4 / 4.2：左栏。桌面端是三栏之首（240px，可折叠为 56px 图标条），
@@ -228,6 +306,8 @@ onBeforeUnmount(() => {
         @select-folder="onSelectFolder"
         @select-tag="onSelectTag"
         @toggle-collapse="toggleCollapsed"
+        @toggle-zen="toggleZen"
+        @expand="collapsed = false"
       />
     </aside>
 
@@ -278,30 +358,88 @@ onBeforeUnmount(() => {
   overflow: hidden;
 }
 
-/* ── 4.4.1 Desktop（> 1080px）：三栏 ───────────────────────────────── */
+/* ============================================================================
+ * 【M3 第 4 批 · 移动优先】断点体系从 **max-width（桌面优先）** 改为
+ * **min-width（移动优先）**。
+ *
+ * 4.1 第 1 条明文要求移动优先，原实现却用 `max-width` 从桌面往下"降级"，
+ * 那是桌面优先的写法，直接违反该条。两种写法的差别不只是方向：
+ *
+ *   · **max-width（桌面优先）**：基础样式是三栏，小屏要靠一堆
+ *     `display:none` / `position:absolute` 去**撤销**已经生效的布局。
+ *     每加一个断点都在"拆掉"上游的东西，规则互相打架，
+ *     且小屏要下载并解析那些它永远用不上的桌面规则；
+ *   · **min-width（移动优先）**：基础样式是**最小屏**的单列，断点只做
+ *     **增强**。没有"撤销"，只有"添加"——规则单调叠加，不会互相抵消。
+ *
+ * 断点的**数值不变**（4.2 表格：840 / 1080），只是方向反过来：
+ *   基础              → Phone / Phone Small（< 840px）  单列
+ *   min-width: 840px  → Tablet Portrait 起              双栏
+ *   min-width: 1080px → Desktop                        三栏
+ *
+ * 注意 840 与 1080 的**边界归属**也随之翻转：原来是 `max-width:840`（含 840），
+ * 现在是 `min-width:840`（含 840）。4.2 表里 840 属于 Tablet Landscape 的下界、
+ * 1080 属于 Desktop 的下界，正好与 min-width 的"含下界"一致 —— 断点语义没有
+ * 错位，只是表达方式从"上限"换成"下限"。
+ * ========================================================================== */
+
+/* ── 基础（< 840px）：Phone / Phone Small —— 单列全屏，侧边栏抽屉 ────── */
+
+/*
+ * 【M3 第 4 批 · 性能】三栏各自 `contain: layout paint`：把重排 / 重绘锁在栏内，
+ * 任一栏内部变化都不会扩散到兄弟栏，尤其不会波及含 CM6 的编辑区。
+ * `contain` 是 CSS 原生能力，代价为零。
+ */
 .shell-side {
-  position: relative;
-  flex: 0 0 240px;
+  /*
+   * 抽屉形态：**必须显式给宽度**。
+   *
+   * `position: absolute` 之后元素脱离 flex 流，`flex-basis` 不再起作用，宽度
+   * 会退化成 shrink-to-fit（内容宽）—— 抽屉宽度会随侧边栏里"文件夹名 / 标签名"
+   * 的长短变化，短名字时窄一条、长名字时又宽出来。
+   * 抽屉是浮层（不是内容列），宽度由它自己定；再用 86vw 兜住，
+   * 否则 280px 的抽屉在 375px 屏上会顶到右边。
+   */
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: min(280px, 86vw);
+  flex: 0 0 auto;
   min-width: 0;
   display: flex;
-  transition: flex-basis 0.15s ease;
+  z-index: var(--z-drawer, 100);
+  /* 进出只动 transform：纯合成层，不触发布局（4.14）。 */
+  transform: translateX(-100%);
+  transition: transform 0.18s ease;
+  contain: layout paint;
 }
-.shell-collapsed .shell-side {
-  flex-basis: 56px;
+.shell-drawer .shell-side {
+  transform: none;
+  box-shadow: 0 0 24px rgba(0, 0, 0, 0.18);
 }
-.shell-mid {
-  flex: 0 0 320px;
-  min-width: 0;
-  border-right: 1px solid var(--c-border);
-  display: flex;
-  min-height: 0;
-}
+
+/*
+ * 单列：列表与编辑器**二选一**（4.2：Phone / Tablet Portrait 都是"编辑 / 预览
+ * 二选一"）。未打开笔记时显示列表，打开笔记后显示编辑器 —— 手机上没有空间
+ * 同时放两列，强行并排会让两边都窄得没法用。
+ */
+.shell-mid,
 .shell-main {
+  display: none;
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
+  border-right: 0;
+  contain: layout paint;
+}
+.shell-editor .shell-main {
   display: flex;
 }
+.shell:not(.shell-editor) .shell-mid {
+  display: flex;
+}
+
 .shell-mask {
   position: absolute;
   inset: 0;
@@ -309,33 +447,59 @@ onBeforeUnmount(() => {
   z-index: calc(var(--z-drawer, 100) - 1);
 }
 
-/* ── 4.2 Tablet Landscape（840–1080px）：双栏，侧边栏可固定或折叠 ──── */
-@media (max-width: 1080px) {
-  .shell-side {
-    position: absolute;
-    left: 0;
-    top: 0;
-    bottom: 0;
+/*
+ * 沉浸模式：收起第一栏与第二栏，只留编辑区。
+ *
+ * `display: none` 而不是 `width: 0`：后者会让两栏继续参与 flex 计算
+ * （min-width 是内容宽，压不到 0），正文拿不到全部空间；`display:none`
+ * 是彻底移出布局流。
+ */
+.shell-zen .shell-side,
+.shell-zen .shell-mid {
+  display: none;
+}
+
+/*
+ * 左边缘的恢复条：24px 竖条，贴在窗口最左边（Fitts 定律里屏幕边缘命中成本最低）。
+ * 悬停时底色变浅、图标转强调色 —— 没有反馈的话它就是一条静态分隔线。
+ */
+.shell-rail {
+  flex: 0 0 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-right: 1px solid var(--c-border);
+  background: var(--c-bg);
+  color: var(--c-muted);
+  cursor: pointer;
+  transition: background var(--transition), color var(--transition);
+}
+.shell-rail:hover {
+  background: var(--c-hover);
+  color: var(--c-accent);
+}
+
+/* ── ≥ 840px：Tablet Portrait / Landscape —— 双栏（列表 + 编辑器）─────── */
+@media (min-width: 840px) {
+  .shell-mid {
+    display: flex;
     /*
-     * 【响应式修正】抽屉**必须显式给宽度**。
-     *
-     * `position: absolute` 之后元素脱离 flex 流，`flex-basis: 240px` 对它不再
-     * 起作用，宽度退化成 shrink-to-fit（内容宽）—— 抽屉宽度会随侧边栏里
-     * "文件夹名 / 标签名"的长短变化，短名字时抽屉窄一条，长名字时又宽出来。
-     * 抽屉是浮层（不是内容列），宽度必须由它自己定，故这里显式给出；
-     * 手机上再用 86vw 兜住，否则 280px 的抽屉在 375px 屏上会顶到右边。
+     * 4.4.1：中间栏可调范围 280–420px。
+     * 桌面取 320；840–1080px 时右栏也要能读，取范围下限 280 给它让位，
+     * 否则 900px 的窗口里中栏占掉三分之一，正文只剩 620px。
      */
-    width: min(280px, 86vw);
-    flex: 0 0 auto;
-    z-index: var(--z-drawer, 100);
-    transform: translateX(-100%);
-    transition: transform 0.18s ease;
+    flex: 0 0 280px;
+    border-right: 1px solid var(--c-border);
   }
-  .shell-drawer .shell-side {
-    transform: none;
-    box-shadow: 0 0 24px rgba(0, 0, 0, 0.18);
+  .shell-main {
+    display: flex;
   }
-  /* 用户选择"固定"：抽屉变回占位栏，不覆盖内容区（宽度交回 flex）。 */
+  /*
+   * 用户选择"固定"（4.4.4：840–1080px 侧边栏**可固定或折叠**，偏好存
+   * localStorage）：抽屉变回占位栏，不覆盖内容区，宽度交回 flex。
+   */
   .shell-pinned .shell-side {
     position: relative;
     width: auto;
@@ -346,39 +510,36 @@ onBeforeUnmount(() => {
   .shell-pinned.shell-collapsed .shell-side {
     flex-basis: 56px;
   }
-  /*
-   * 4.4.1：中间栏可调范围 280–420px。
-   * 桌面取 320（默认）；≤ 1080px 时右栏也要能读，取范围下限 280 给它让位，
-   * 否则 900px 的窗口里中栏占掉三分之一，正文只剩 620px。
-   */
-  .shell-mid {
-    flex-basis: 280px;
-  }
 }
 
-/* ── 4.2 Tablet Portrait / Phone（≤ 840px）：单列，侧边栏恒为抽屉 ──── */
-@media (max-width: 840px) {
-  /* 4.4.4：Tablet Portrait 及以下**只有抽屉**，"固定"不再生效。 */
-  .shell-pinned .shell-side {
-    position: absolute;
-    width: min(280px, 86vw);
-    transform: translateX(-100%);
-  }
-  .shell-pinned.shell-drawer .shell-side {
+/*
+ * ── ≥ 1081px：Desktop —— 三栏，侧边栏常驻 ───────────────────────────
+ *
+ * 【M3 第 4 批 · 审查修正】断点取 **1081** 而不是 1080。
+ *
+ * 4.2 断点表与 4.4.4 都写明：Tablet Landscape 是 **840–1080px**、Desktop 是
+ * **> 1080px**。即 **1080 这一像素属于 Tablet Landscape**，不属 Desktop。
+ * 而 `min-width` 含下界 —— 写 `min-width: 1080px` 会把 1080 划进桌面档，
+ * 与表格冲突。
+ *
+ * 更直接的证据：编辑器里 `isDesktop` 的 JS 判定用的是
+ * `matchMedia('(min-width: 1081px)')`。CSS 写 1080、JS 写 1081，二者在
+ * 1080px 这一像素上给出**相反答案** —— 表现为面包屑与侧边栏形态不一致。
+ * 统一到 1081（即 `> 1080px`）后两处口径吻合。
+ */
+@media (min-width: 1081px) {
+  .shell-side {
+    position: relative;
+    width: auto;
+    flex: 0 0 240px;
     transform: none;
+    box-shadow: none;
   }
-  .shell-mid,
-  .shell-main {
-    display: none;
-    flex: 1 1 auto;
-    border-right: 0;
+  .shell-collapsed .shell-side {
+    flex-basis: 56px;
   }
-  /* 编辑 / 预览二选一（4.2：840–1440px 不给分屏）。 */
-  .shell-editor .shell-main {
-    display: flex;
-  }
-  .shell:not(.shell-editor) .shell-mid {
-    display: flex;
+  .shell-mid {
+    flex-basis: 320px;
   }
 }
 </style>

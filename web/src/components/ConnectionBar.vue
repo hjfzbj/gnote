@@ -132,7 +132,7 @@ function onDownload(): void {
 }
 .is-danger {
   background: var(--c-danger);
-  color: #fff;
+  color: var(--c-on-danger);
 }
 .conn-text {
   border: none;

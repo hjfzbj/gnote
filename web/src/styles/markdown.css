@@ -283,8 +283,11 @@
 
 /* 脚注 / 高亮 / GitHub alerts */
 .markdown-body mark {
-  background: #fde68a;
-  color: inherit;
+  /* 【M3 第 4 批】原为写死的 `#fde68a`（琥珀色高亮）。它是全站唯一的**非灰阶
+   * 大面积色块**，在黑白配色里非常突兀，且深色主题下不会变（写死值不参与
+   * 主题切换）。改为走令牌：浅色是一层浅灰底 + 黑字，深色是深底 + 亮字。 */
+  background: var(--c-selected-soft);
+  color: var(--c-text);
   padding: 0 0.15em;
   border-radius: 2px;
 }
@@ -450,4 +453,49 @@
 .katex-error {
   color: var(--c-danger);
   font-family: var(--font-mono, monospace);
+}
+
+/* ──【M3 第 4 批 · 性能】Shiki 双主题：切主题是纯 CSS 变量切换 ────────────
+ *
+ * phase2.ts 用 `themes: {light, dark} + defaultColor: false` 生成，每个 token
+ * 输出的是 `--shiki-light` / `--shiki-dark` 两组变量而不是一个写死的 `color`。
+ * 于是**切换主题不碰 DOM**：不重排、不重绘、不重新高亮，代价为零。
+ *
+ * 没有这两条规则时，`defaultColor: false` 的产物**完全没有颜色**（Shiki 故意
+ * 不写默认值，把选择权交给 CSS）—— 表现是"代码高亮整体失效"，且不报任何错。
+ * 故本规则与 phase2 的 `defaultColor: false` 是**成对**的，改一处必须改另一处。
+ *
+ * 选择器要覆盖到 `span`：Shiki 把变量写在每个 token 的 span 上，而 `.shiki`
+ * 根元素的背景变量来自 `--shiki-*-bg`。
+ */
+.markdown-body .shiki,
+.markdown-body .shiki span {
+  color: var(--shiki-light);
+  background-color: var(--shiki-light-bg);
+  font-style: var(--shiki-light-font-style);
+  font-weight: var(--shiki-light-font-weight);
+  text-decoration: var(--shiki-light-text-decoration);
+}
+
+:root[data-theme='dark'] .markdown-body .shiki,
+:root[data-theme='dark'] .markdown-body .shiki span {
+  color: var(--shiki-dark);
+  background-color: var(--shiki-dark-bg);
+  font-style: var(--shiki-dark-font-style);
+  font-weight: var(--shiki-dark-font-weight);
+  text-decoration: var(--shiki-dark-text-decoration);
+}
+
+/* 跟随系统：与 tokens.css 的三态选择器同一口径（显式 system，不用 :not 反推）。 */
+@media (prefers-color-scheme: dark) {
+  :root[data-theme='system'] .markdown-body .shiki,
+  :root[data-theme='system'] .markdown-body .shiki span,
+  :root:not([data-theme]) .markdown-body .shiki,
+  :root:not([data-theme]) .markdown-body .shiki span {
+    color: var(--shiki-dark);
+    background-color: var(--shiki-dark-bg);
+    font-style: var(--shiki-dark-font-style);
+    font-weight: var(--shiki-dark-font-weight);
+    text-decoration: var(--shiki-dark-text-decoration);
+  }
 }

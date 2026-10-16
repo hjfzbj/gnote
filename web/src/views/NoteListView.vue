@@ -7,14 +7,13 @@
 // 三处容易写错、且写错了不会报错的地方，已在下方各常量处注明理由。
 
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
-import { PanelLeft } from '@lucide/vue'
+import { useRoute, useRouter } from 'vue-router'
+import { ChevronLeft, ChevronRight, Ellipsis, PanelLeft, Plus } from '@lucide/vue'
 import { api, ApiRequestError } from '../api/client'
 import { ListFilter, ListViewMode, type ApiResponse, type NoteListItem } from '@shared/types'
 import NoteCard from '../components/NoteCard.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import WelcomeGuide from '../components/WelcomeGuide.vue'
-import FilterChip from '../components/FilterChip.vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import PickerDialog from '../components/PickerDialog.vue'
 import { pushToast } from '../ui/toast'
@@ -24,8 +23,19 @@ import { clearListContext, setListContext } from '../state/listContext'
 const MAX_ITEMS = 2000
 /** 5.2 批量接口上限；4.3.2 要求达到上限时"全选"自动截断并提示。 */
 const MAX_SELECT = 200
-/** 4.3.2：容器 < 420px 自动以紧凑样式渲染（渲染层自适应，不是另一个默认值）。 */
-const NARROW_PX = 420
+/**
+ * 【M3 第 4 批 · UI 修复】窄容器自动降级的阈值：**420 → 300px**。
+ *
+ * 原值 420 与 4.4.1 的中间栏宽度（320px，≤1080px 时 280px）直接冲突：
+ * 中间栏**永远是窄容器**，于是降级**恒成立**，用户无论选"卡片"还是"列表"，
+ * 渲染出来的都是同一个降级态 —— 这就是"卡片和列表样式完全一致"的根因。
+ * 它不是样式写错，而是这条规则让两个偏好值永远落不到自己的分支上。
+ *
+ * 阈值必须**低于中间栏的默认宽度**（320px），否则等于把用户偏好废掉。
+ * 取 300：桌面 320px 中间栏不降级（卡片能正常显示卡片）；≤ 1080px 时中间栏
+ * 收到 280px（4.4.1 可调范围下限），此时降为列表是合理的响应式行为。
+ */
+const NARROW_PX = 300
 /**
  * 4.12：骨架屏条目数。
  *
@@ -71,9 +81,18 @@ const filter = ref<ListFilter>(ListFilter.ALL)
  * 二者**互斥**（folderId / tagId 不能同时下传，6.4 同一口径），故用一个
  * `scope` 承载，切换时整体替换。
  */
-const scope = ref<{ folderId: number | null; tagId: number | null }>({
+/**
+ * 【M3 第 4 批 · UI 修复】`tagName` 是标签节点的**完整名**（如 `工作/会议`）。
+ *
+ * 为什么除 `tagId` 之外还要带名字：层级标签的父节点可以是**虚拟节点** —— 用户
+ * 只建了 `工作/会议` 这一个标签时，父节点 `工作` 在 `tags` 表里**没有对应行**，
+ * 也就没有 id。若只用 id 表达收窄，虚拟父节点就点不动，而它恰恰是"按标签归类"
+ * 最主要的入口（5.15.2：筛选某父标签时按前缀命中整棵子树）。
+ */
+const scope = ref<{ folderId: number | null; tagId: number | null; tagName: string }>({
   folderId: null,
   tagId: null,
+  tagName: '',
 })
 /** 用户偏好值，跨设备同步（4.3.2）。窄列降级不改这个值。 */
 const viewMode = ref<ListViewMode>(ListViewMode.CARD)
@@ -244,16 +263,81 @@ let sentinelObserver: IntersectionObserver | null = null
 const listEl = ref<HTMLElement | null>(null)
 const sentinelEl = ref<HTMLElement | null>(null)
 
-const CHIPS: { key: ListFilter; text: string }[] = [
-  { key: ListFilter.ALL, text: '全部' },
-  { key: ListFilter.FAVORITE, text: '收藏' },
-  { key: ListFilter.PINNED, text: '置顶' },
-  { key: ListFilter.ARCHIVED, text: '归档' },
-]
+/**
+ * 【M3 第 4 批 · UI 修复】中间栏顶部**不再放与左栏重复的筛选 chip**。
+ *
+ * 原顶部四枚（全部 / 收藏 / 置顶 / 归档）与 4.4.1 左栏"快速访问"六项里的
+ * 全部笔记 / 收藏 / 归档**逐项重复**：同一组导航在屏幕上出现两次，
+ * 用户改了一处另一处不跟着变，会直接被判成"筛选失效"。
+ *
+ * 行业口径（Bear / Obsidian / Apple Notes / Notion 一致）：**导航归左栏，
+ * 列表顶部只负责"当前结果怎么排、怎么看"**。故 chip 整排删除，改为显示
+ * **当前视图名**（由左栏的导航决定），筛选的唯一入口回到左栏。
+ */
+const VIEW_TITLES: Record<string, string> = {
+  all: '全部笔记',
+  favorite: '收藏',
+  pinned: '置顶',
+  archived: '归档',
+}
 
-/** 4.3.2：紧凑是渲染层的降级结果；用户偏好值始终参与计算。 */
-const effectiveMode = computed<'card' | 'list' | 'compact'>(() =>
-  narrow.value ? 'compact' : (viewMode.value as 'card' | 'list'),
+/** 当前视图名：让"我在看哪个筛选"始终可见（chip 删掉后不能变成无从判断）。 */
+const viewTitle = computed(() => {
+  if (scope.value.folderId !== null) return scopeFolderName.value || '文件夹'
+  if (scope.value.tagId !== null) return scopeTagName.value || '标签'
+  return VIEW_TITLES[filter.value] ?? '全部笔记'
+})
+/** 左栏收窄时给出的具体名字（由 AppShell 的 setScope 一并写入）。 */
+const scopeFolderName = ref('')
+const scopeTagName = ref('')
+
+/** 新建中：防止连点建出两篇空笔记（POST 不是幂等的）。 */
+const creating = ref(false)
+
+/**
+ * 新建按钮的悬浮提示要**说清建在哪** —— 同样一个"新建"，在"工作"文件夹里
+ * 和在"全部笔记"里结果不同，不说明的话用户只能靠建完再看它出现在哪。
+ */
+const newBtnHint = computed(() => {
+  if (scope.value.folderId !== null) return `在「${scopeFolderName.value || '该文件夹'}」下新建笔记`
+  if (scope.value.tagId !== null) return `新建笔记并打上「${scopeTagName.value || '该标签'}」标签`
+  if (filter.value === ListFilter.ARCHIVED) return '新建笔记（不归档，出现在「全部笔记」里）'
+  if (filter.value === ListFilter.FAVORITE) return '新建笔记（出现在「全部笔记」里）'
+  return '新建笔记'
+})
+
+/**
+ * 【M3 第 4 批 · UI 修复】**当前打开的笔记**在列表里要高亮。
+ *
+ * 这是三栏笔记器的通用约定（Bear / Apple Notes / Joplin / Obsidian 都有）：
+ * 中间栏与右侧编辑区是**同一份数据**的两个视图，若列表里看不出"正在看哪一篇"，
+ * 用户在列表与正文之间来回时必须靠标题文字去比对。
+ *
+ * 只读路由，不订阅 —— 列表只需要"当前 uid"这一个值，且它变化时必须重渲染
+ * （Vue Router 的 `route.params` 本身就是响应式的，computed 会自动追踪）。
+ */
+const currentUid = computed(() => {
+  const p = route.value.path
+  return p.startsWith('/note/') ? p.slice('/note/'.length) : ''
+})
+
+/**
+ * 4.3.2 的**两档**展示密度：卡片 / 列表（紧凑并入列表，见下方说明）。
+ *
+ * 【M3 第 4 批 · UI 修复】紧凑档删除：它与列表的差异只在字号与行高，
+ * 在 320px 的中间栏里用户看不出区别，却要为此多一个按钮、多一个偏好值。
+ * 已存的 `preferences.list_view_mode = 'compact'` **不报错、按列表渲染**
+ * （见下方 normalizeMode）—— 直接把枚举值删掉会让老用户的偏好变成非法值。
+ */
+type Density = 'card' | 'list'
+
+/** 老值 `compact` → `list`：偏好是跨设备同步的单值，不能因为改名而失效。 */
+function normalizeMode(m: unknown): Density {
+  return m === 'card' ? 'card' : 'list'
+}
+
+const effectiveMode = computed<Density>(() =>
+  narrow.value ? 'list' : normalizeMode(viewMode.value),
 )
 
 const selectedCount = computed(() => selected.value.size)
@@ -267,7 +351,10 @@ function query(): string {
   if (sortOrder.value !== 'desc') p.set('order', sortOrder.value)
   // 4.4.1：左栏文件夹树 / 标签的收窄（服务端过滤，见 6.2）。
   if (scope.value.folderId !== null) p.set('folderId', String(scope.value.folderId))
-  if (scope.value.tagId !== null) p.set('tagId', String(scope.value.tagId))
+  // 有名字一律走 `tagPrefix`（命中整棵子树，含虚拟父节点）；
+  // 只有 id 没有名字时（如老代码路径）才退回精确 tagId。
+  if (scope.value.tagName !== '') p.set('tagPrefix', scope.value.tagName)
+  else if (scope.value.tagId !== null) p.set('tagId', String(scope.value.tagId))
   if (cursor.value) p.set('cursor', cursor.value)
   return `/api/notes?${p.toString()}`
 }
@@ -317,8 +404,129 @@ function setFilter(f: ListFilter): void {
   filter.value = f
 }
 
-function setMode(m: ListViewMode): void {
+function setMode(m: Density): void {
   viewMode.value = m
+  // 展示密度是跨设备偏好（5.16），改完立刻落库；失败不影响本次渲染。
+  void api.put('/api/preferences', { list_view_mode: m }).catch(() => {})
+}
+
+// ── 【M3 第 4 批 · UI 修复】中间栏顶部的「⋯」菜单 ─────────────────────────
+//
+// 原顶部把 chip、排序下拉、三个视图按钮、"选择"平铺成**两行还带换行**，
+// 在 320px 的中间栏里必然挤爆（chip 组被迫 flex-wrap，把标题栏撑成三行）。
+//
+// 改法（与 Bear / Apple Notes / Notion 同一口径）：**高频的一个不留、低频的收进菜单**。
+// 顶部只留三样：当前视图名（告知"我在哪"）、"选择"（批量操作的唯一入口）、
+// "⋯"（排序 + 展示方式两级菜单）。菜单项**当前项打勾** —— 触发器是纯文字时，
+// 没有勾选标记用户无法判断当前处于哪一项。
+type SortOption = { key: SortKey; order: SortOrder; text: string }
+
+const SORT_OPTIONS: SortOption[] = [
+  { key: 'updated', order: 'desc', text: '修改时间（新→旧）' },
+  { key: 'updated', order: 'asc', text: '修改时间（旧→新）' },
+  { key: 'created', order: 'desc', text: '创建时间（新→旧）' },
+  { key: 'created', order: 'asc', text: '创建时间（旧→新）' },
+  { key: 'title', order: 'asc', text: '标题（A→Z）' },
+  { key: 'title', order: 'desc', text: '标题（Z→A）' },
+]
+
+const VIEW_OPTIONS: { key: Density; text: string }[] = [
+  { key: 'card', text: '卡片' },
+  { key: 'list', text: '列表' },
+]
+
+/** 菜单整体开关。 */
+const barMenuOpen = ref(false)
+/** 二级面板：null = 只显示一级；'sort' / 'view' = 展开对应子菜单。 */
+const barSub = ref<'sort' | 'view' | null>(null)
+
+function toggleBarMenu(): void {
+  barMenuOpen.value = !barMenuOpen.value
+  // 关闭时一并收起二级面板，否则下次打开会直接停在上一组子菜单里。
+  if (!barMenuOpen.value) barSub.value = null
+}
+
+function pickSort(o: SortOption): void {
+  if (sortKey.value === o.key && sortOrder.value === o.order) {
+    barSub.value = null
+    return
+  }
+  sortKey.value = o.key
+  sortOrder.value = o.order
+  barSub.value = null
+  reload()
+}
+
+function pickView(k: Density): void {
+  setMode(k)
+  barSub.value = null
+}
+
+/** 当前排序项的文案（菜单按钮上显示，让"当前怎么排"不必展开就能看到）。 */
+const sortText = computed(
+  () => SORT_OPTIONS.find((o) => o.key === sortKey.value && o.order === sortOrder.value)?.text ?? '',
+)
+
+// ── 批量操作 ────────────────────────────────────────────────────────────
+//
+// 【M3 第 4 批 · UI 修复】"选择"进入多选后，原实现把"全选 + 两个下拉 + 两个
+// 目标按钮 + 归档 + 删除"全部塞进**同一行**并允许 flex-wrap —— 320px 的行里
+// 根本放不下，撑破后把右侧内容顶出容器（用户报的"点击选择，布局直接撑破了"）。
+//
+// 改法：多选态拆成**两条各司其职的横条**：
+//   · 顶行（在 .list-bar 内）：全选 / 已选计数 / 完成 —— 只管"选了哪些"；
+//   · 底条（吸在列表底部）：移动 / 加标签 / 归档 / 删除 —— 只管"做什么"。
+// 目标（移到哪个文件夹、加哪个标签）不再用行内下拉（它是撑破的直接原因），
+// 改为点击后弹**模态选择**（复用 4.4.3.1 的 PickerDialog）—— 这与桌面端右键
+// 菜单里"移动到…"的处理方式一致，同一类动作在两处不应两套交互。
+
+/** 模态选择的分支：批量移动 / 批量加标签（与单篇的 move / merge 区分）。 */
+type BatchKind = 'batchMove' | 'batchTag'
+
+function toggleSelectMode(): void {
+  selectMode.value = !selectMode.value
+  // 退出多选必须清空选中：残留的选中集会在下次进入时凭空多出几篇已选，
+  // 且卡片上的勾选框仍处于勾选态（界面与状态两套真源）。
+  if (!selectMode.value) {
+    selected.value = new Set()
+    anchorUid.value = null
+  }
+}
+
+/**
+ * 全选 / 取消全选（三态复选框的宿主逻辑）。
+ *
+ * `indeterminate` 只能由 JS 设置（HTML 属性不生效），故这里用 `:indeterminate`
+ * 绑定表达式 —— 部分选中时显示横线，全选时显示对勾，这是原生复选框的语义，
+ * 不自己画图标（自绘的三态框读屏读不出来）。
+ */
+function onSelectAllToggle(): void {
+  if (selectedCount.value >= items.value.length && items.value.length > 0) {
+    selected.value = new Set()
+  } else {
+    selectAll()
+  }
+}
+
+function openBatchPicker(kind: BatchKind): void {
+  if (selectedCount.value === 0) {
+    errorText.value = '请先勾选笔记，再执行批量操作'
+    return
+  }
+  if (kind === 'batchMove') {
+    if (folders.value.length === 0) {
+      // 控件不可用时给出**理由**，而不是让它消失（4.12 同款要求）。
+      errorText.value = '暂无文件夹，请先新建文件夹'
+      return
+    }
+    openPicker(kind, '移动到…', folders.value.map((f) => ({ key: String(f.id), text: f.name })))
+  } else {
+    if (tags.value.length === 0) {
+      errorText.value = '暂无标签，请先新建标签'
+      return
+    }
+    openPicker(kind, '添加标签', tags.value.map((t) => ({ key: String(t.id), text: t.name })))
+  }
 }
 
 function toggleSelect(uid: string): void {
@@ -446,19 +654,57 @@ const showWelcome = computed(
 // 在文件夹收窄态下新建的笔记**直接归入该文件夹**（POST /api/notes 带
 // `folderId`）：用户此刻的意图就是"在这个文件夹里写一篇"，建完再手动移动一次
 // 是多余的。
+/**
+ * 【M3 第 4 批 · UI 修复】**新建笔记（常驻入口）**。
+ *
+ * 修复前的状态：全应用**只有三处**能新建笔记 —— 欢迎引导（仅"零笔记 + 全部 +
+ * 未收窄"时可见）、空态按钮、搜索面板空态。于是一旦用户点了左栏的任何一个入口
+ * （文件夹 / 标签 / 收藏 / 归档），"新建笔记"这个动作就**从界面上彻底消失**，
+ * 且没有任何替代路径。这不是视觉瑕疵，是主操作缺失：
+ * 4.1 第 5 条明写"每个视图只有一个主操作"，列表视图的主操作是"打开笔记"，
+ * 但**"新建"必须是常驻可得的**——它是把内容放进这个列表的唯一方式。
+ *
+ * 行业口径（Bear / Apple Notes / Joplin / QOwnNotes / VNote 一致）：
+ * 新建笔记是**列表列顶部的一个常驻按钮**，与当前列表的筛选 / 收窄状态无关。
+ *
+ * 落点选在**中间栏顶部**而不是左栏：
+ *   · 新建笔记是"作用于当前列表"的动作（建在哪、归到哪个文件夹由当前列表决定），
+ *     与列表同栏才能表达这种归属；
+ *   · 左栏是导航，把"新建"放进去会让"导航项"与"动作"混排，且左栏折叠为 56px
+ *     图标条时它还得为图标条再设计一次。
+ *
+ * 作用域：文件夹收窄态下新建的笔记**直接归入该文件夹**（POST 带 `folderId`）；
+ * 标签收窄态下**先建后打标**（建完 PUT tags）—— 用户的意图是"在这个标签下写一篇"，
+ * 建完再手动打一次标签是多余的，且不打标的话新建的笔记会立刻从当前列表消失，
+ * 用户会以为新建失败。
+ */
 async function createNoteInScope(): Promise<void> {
+  if (creating.value) return
+  creating.value = true
   try {
     const body: Record<string, unknown> = { title: '', content: '' }
     if (scope.value.folderId !== null) body.folderId = scope.value.folderId
     const r = await api.post<{ uid: string }>('/api/notes', body)
-    if (r?.uid) {
-      pushToast('已创建笔记', 'info')
-      void router.push({ path: `/note/${r.uid}` })
+    const uid = r?.uid
+    if (!uid) {
+      reload()
       return
     }
-    reload()
+    // 标签收窄态：建完立刻打上当前标签，否则它不在当前列表里（见上）。
+    if (scope.value.tagId !== null) {
+      try {
+        await api.put(`/api/notes/${uid}/tags`, { tagIds: [scope.value.tagId] })
+      } catch {
+        // 打标失败不阻断：笔记已建好，用户可在属性面板补上。
+        // 静默失败比"整篇新建回滚"好——后者会让用户以为内容丢了。
+      }
+    }
+    pushToast('已创建笔记', 'info')
+    void router.push({ path: `/note/${uid}` })
   } catch (e) {
     pushToast(e instanceof ApiRequestError ? e.message || '新建失败' : '新建失败', 'error')
+  } finally {
+    creating.value = false
   }
 }
 
@@ -474,7 +720,7 @@ onMounted(async () => {
     type Prefs = { list_view_mode?: ListViewMode }
     const res = await api.get<Prefs>('/api/preferences')
     const m = res?.list_view_mode
-    if (m === 'card' || m === 'list' || m === 'compact') viewMode.value = m
+    if (m === 'card' || m === 'list' || m === 'compact') viewMode.value = normalizeMode(m)
   } catch {
     // 取不到偏好就用默认 card，不阻断列表渲染。
   }
@@ -500,13 +746,44 @@ onMounted(async () => {
   // 批量移动 / 加标签的目标列表。失败不影响列表本身，故不 await 到底。
   void loadBatchTargets()
 
+  // 【M3 第 4 批 · UI 修复】「⋯」菜单的两种关闭方式：点外部、按 Esc。
+  // 只靠"再点一次按钮"关闭的菜单，用户在菜单外点了别处会发现菜单一直挂着，
+  // 遮住列表 —— 这是自绘下拉最常见的缺陷。
+  document.addEventListener('pointerdown', onDocPointerDown)
+  window.addEventListener('keydown', onDocKeydown)
+
   await loadMore()
 })
+
+/**
+ * 点菜单外部关闭：只在菜单打开时判断，命中菜单内部则放过。
+ *
+ * 用 `pointerdown` 而不是 `click`：click 在按钮上会与按钮自身的 click 竞态
+ * （同一次点击先关后开，等于没关）。
+ */
+function onDocPointerDown(e: Event): void {
+  if (!barMenuOpen.value) return
+  const t = e.target as HTMLElement | null
+  if (t?.closest('.list-menu-wrap')) return
+  barMenuOpen.value = false
+  barSub.value = null
+}
+
+function onDocKeydown(e: KeyboardEvent): void {
+  if (!barMenuOpen.value) return
+  if (e.key === 'Escape') {
+    // 二级面板先退一级：一次 Esc 关掉整个菜单会让"只是想换一组"的用户重来一遍。
+    if (barSub.value !== null) barSub.value = null
+    else barMenuOpen.value = false
+  }
+}
 
 onBeforeUnmount(() => {
   if (noticeTimer) clearTimeout(noticeTimer)
   resizeObserver?.disconnect()
   sentinelObserver?.disconnect()
+  document.removeEventListener('pointerdown', onDocPointerDown)
+  window.removeEventListener('keydown', onDocKeydown)
 })
 
 // ── 4.4.3.1 桌面端右键菜单（笔记列表项） ────────────────────────────────
@@ -523,6 +800,7 @@ onBeforeUnmount(() => {
 // （PickerDialog）：右键菜单里的子菜单有"移动鼠标跨过兄弟项即关闭"的老问题。
 
 const router = useRouter()
+const route = useRoute()
 
 interface MenuItem {
   key: string
@@ -544,7 +822,7 @@ const pickerOpen = ref(false)
 const pickerTitle = ref('')
 const pickerOptions = ref<PickOption[]>([])
 /** 模态确认后走哪条分支：move 改 folder_id，merge 走合并端点。 */
-const pickerKind = ref<'move' | 'merge'>('move')
+const pickerKind = ref<'move' | 'merge' | BatchKind>('move')
 
 /** 置顶 / 收藏 / 归档三项按**当前态**给出反向文案，避免出现两个"取消置顶"。 */
 const menuItems = computed<MenuItem[]>(() => {
@@ -574,7 +852,7 @@ function errText(e: unknown, fallback: string): string {
   return e instanceof ApiRequestError ? e.message || fallback : fallback
 }
 
-function openPicker(kind: 'move' | 'merge', title: string, options: PickOption[]): void {
+function openPicker(kind: 'move' | 'merge' | BatchKind, title: string, options: PickOption[]): void {
   pickerKind.value = kind
   pickerTitle.value = title
   pickerOptions.value = options
@@ -650,6 +928,13 @@ async function onMenuSelect(key: string): Promise<void> {
 }
 
 async function onPick(key: string): Promise<void> {
+  // 批量分支：目标是"选中的一批"，与单篇分支（menuUid）互斥，先走。
+  if (pickerKind.value === 'batchMove' || pickerKind.value === 'batchTag') {
+    const action = pickerKind.value === 'batchMove' ? 'move' : 'addTag'
+    const extra = pickerKind.value === 'batchMove' ? { folderId: Number(key) } : { tagId: Number(key) }
+    await batch(action, extra)
+    return
+  }
   const uid = menuUid.value
   if (!uid) return
   try {
@@ -684,13 +969,25 @@ async function onPick(key: string): Promise<void> {
  *
  * 传 null 表示回到"全部"（清收窄）。
  */
-function setScope(next: { folderId?: number | null; tagId?: number | null }): void {
-  scope.value = { folderId: next.folderId ?? null, tagId: next.tagId ?? null }
+function setScope(next: {
+  folderId?: number | null
+  tagId?: number | null
+  folderName?: string
+  tagName?: string
+}): void {
+  scope.value = {
+    folderId: next.folderId ?? null,
+    tagId: next.tagId ?? null,
+    tagName: next.tagName ?? '',
+  }
+  // 收窄态下中间栏标题要显示"我在哪个文件夹 / 标签"（chip 删除后这是唯一提示）。
+  scopeFolderName.value = next.folderName ?? ''
+  scopeTagName.value = next.tagName ?? ''
   setListContext({
     folderId: scope.value.folderId,
     tagId: scope.value.tagId,
-    folderName: '',
-    tagName: '',
+    folderName: scopeFolderName.value,
+    tagName: scopeTagName.value,
   })
 }
 
@@ -723,24 +1020,6 @@ type SortOrder = 'desc' | 'asc'
 const sortKey = ref<SortKey>('updated')
 const sortOrder = ref<SortOrder>('desc')
 
-const SORT_LABELS: Record<SortKey, string> = {
-  updated: '修改时间',
-  created: '创建时间',
-  title: '标题',
-}
-
-/** 排序改了必须回到第一页：游标是按当前排序键编码的，换键后旧游标无意义。 */
-function setSort(k: SortKey): void {
-  if (sortKey.value === k) return
-  sortKey.value = k
-  reload()
-}
-
-function toggleOrder(): void {
-  sortOrder.value = sortOrder.value === 'desc' ? 'asc' : 'desc'
-  reload()
-}
-
 /**
  * 【第 15 章审查补录 · M3.1 第 1 批】4.4.1 三栏布局补入后，列表页成为左栏
  * "快速访问"的下游：点"全部笔记 / 收藏 / 归档"要切的是**本页的筛选态**，
@@ -771,100 +1050,178 @@ defineExpose({ setFilter, setScope })
       >
         <PanelLeft :size="20" />
       </button>
-      <!--
-        4.10：筛选 chip 与搜索面板顶部的收窄 chip **复用同一个组件**
-        （FilterChip），样式 / 交互 / 选中态只有一份。此前是本视图 scoped 的
-        `.chip`，搜索面板要用只能抄一份，抄完必然漂移。
-
-        这里的语义是"切换列表口径"，故 `role="tab"`（父级 role="tablist"）；
-        搜索面板那两枚是"叠加筛选条件"，用 `aria-pressed`。二者不可混用。
-      -->
-      <div class="list-chips" role="tablist" aria-label="列表筛选">
-        <FilterChip
-          v-for="c in CHIPS"
-          :key="c.key"
-          :text="c.text"
-          :on="filter === c.key"
-          role="tab"
-          @click="setFilter(c.key)"
-        />
-      </div>
-
-      </div>
 
       <!--
-        4.4.1 中间栏顶部第②行：排序下拉（修改时间 / 创建时间 / 标题 + 升降序）。
+        【M3 第 4 批 · UI 修复】中间栏顶部 = **当前视图名 + 新建 + 选择 + ⋯**，一行放下。
 
-        【第二轮审查补录】此前只有第①行（筛选 chip），第②行整行缺失。
+        删掉的四枚筛选 chip（全部 / 收藏 / 置顶 / 归档）与左栏"快速访问"逐项
+        重复：同一组导航在屏幕出现两次，改一处另一处不跟变，会被直接判成
+        "筛选失效"。行业口径是**导航归左栏，列表顶部只管"怎么排 / 怎么看"**。
 
-        用原生 `<select>` 而不是自绘下拉：这里只有三个选项、没有图标也没有
-        分组，自绘要额外处理浮层定位、键盘导航与 aria，收益为零（1.2 复杂度禁令）。
-        升降序单独做成按钮——它是对同一字段的正反切换，塞进 select 会变成
-        六个冗长选项（"修改时间（新→旧）"…），反而更难选。
+        视图名**必须留下来**：它是"我现在看的是哪个筛选"的唯一提示，chip 一删
+        而标题不留，用户就只剩列表内容可猜。
       -->
-      <div class="list-sort">
-        <label class="sort-label" for="list-sort-key">排序</label>
-        <select
-          id="list-sort-key"
-          class="sort-select"
-          :value="sortKey"
-          @change="setSort(($event.target as HTMLSelectElement).value as SortKey)"
-        >
-          <option v-for="k in (['updated', 'created', 'title'] as SortKey[])" :key="k" :value="k">
-            {{ SORT_LABELS[k] }}
-          </option>
-        </select>
+      <h2 class="list-title">{{ viewTitle }}</h2>
+      <span class="grow" />
+
+      <!--
+        【M3 第 4 批 · UI 修复】**新建笔记：常驻主按钮**。
+
+        它必须**无条件可见**——此前"新建"只存在于欢迎引导与空态里，用户一点
+        左栏入口（文件夹 / 标签 / 收藏 / 归档）它就消失，且没有替代路径。
+        现在它挂在标题栏的 flex 流里，与筛选状态、收窄状态、列表是否为空**全部无关**。
+
+        形态：图标 + 文字。只放一个"+"图标会在 320px 的中间栏里变得难以辨认
+        （它与"⋯"菜单按钮都是方形图标按钮，容易误点）；带上文字后主操作的
+        权重也明显高于旁边的"选择"，符合 4.1 第 5 条"主操作唯一且突出"。
+      -->
+      <button
+        class="list-new"
+        type="button"
+        :disabled="creating"
+        :title="newBtnHint"
+        @click="createNoteInScope"
+      >
+        <Plus :size="16" />
+        <span>新建</span>
+      </button>
+
+      <!--
+        4.3.2 多选入口：必须常驻可见（原实现把它放进默认 `display:none` 的
+        selectbar 里，于是"选择"按钮自己也是隐藏的 —— 用户永远点不到它，
+        也就永远进不了多选模式，是个死锁）。
+
+        文案在"选择 / 完成"之间切换而不是"退出选择"：进入多选后下方已有
+        "已选 N 篇"，再写"退出选择"等于把同一个状态说两遍。
+
+        文案在"选择 / 完成"之间切换而不是"退出选择"：进入多选后顶部左侧已经
+        有"已选 N 篇"，再写"退出选择"等于把同一个状态说两遍。
+      -->
+      <button
+        class="list-btn"
+        type="button"
+        :class="{ 'list-btn-on': selectMode }"
+        :aria-pressed="selectMode"
+        @click="toggleSelectMode"
+      >
+        {{ selectMode ? '完成' : '选择' }}
+      </button>
+
+      <!--
+        【M3 第 4 批 · UI 修复】排序 + 展示方式收进一个「⋯」菜单。
+
+        原实现把排序下拉、三个视图按钮平铺成两行（还允许换行），320px 的
+        中间栏里必然挤爆；而这两项都属于**低频设置**（设一次用很久），
+        没有理由长期占着横向空间。
+
+        两级菜单：一级两项（排序方式 / 展示方式），点击展开对应子菜单；
+        子菜单内**当前项打勾**（✓）——触发器是纯文字时，没有勾选标记用户
+        无法判断当前处于哪一项（这也是 macOS / Windows 原生菜单的惯例）。
+      -->
+      <div class="list-menu-wrap">
         <button
-          class="sort-dir"
+          class="list-btn list-menu-btn"
           type="button"
-          :aria-label="sortOrder === 'desc' ? '当前降序，点击切升序' : '当前升序，点击切降序'"
-          :title="sortOrder === 'desc' ? '降序（点击切升序）' : '升序（点击切降序）'"
-          @click="toggleOrder"
+          aria-label="列表设置"
+          aria-haspopup="true"
+          :aria-expanded="barMenuOpen"
+          title="排序与展示方式"
+          @click="toggleBarMenu"
         >
-          {{ sortOrder === 'desc' ? '↓ 降序' : '↑ 升序' }}
+          <Ellipsis :size="20" />
         </button>
+        <div v-if="barMenuOpen" class="list-menu" role="menu">
+          <!-- 一级：两组，各自点开自己的子菜单（不是 hover —— hover 在
+               窄栏里手指/鼠标稍偏就关掉，且触屏无 hover）。 -->
+          <button
+            v-if="barSub === null"
+            class="list-menu-item list-menu-parent"
+            type="button"
+            role="menuitem"
+            @click="barSub = 'sort'"
+          >
+            <span class="mi-text">排序方式</span>
+            <span class="mi-hint">{{ sortText }}</span>
+            <ChevronRight :size="16" />
+          </button>
+          <button
+            v-if="barSub === null"
+            class="list-menu-item list-menu-parent"
+            type="button"
+            role="menuitem"
+            @click="barSub = 'view'"
+          >
+            <span class="mi-text">展示方式</span>
+            <span class="mi-hint">{{ viewMode === 'card' ? '卡片' : '列表' }}</span>
+            <ChevronRight :size="16" />
+          </button>
+
+          <!-- 二级：排序选项，当前项前打勾 -->
+          <template v-if="barSub === 'sort'">
+            <button class="list-menu-back" type="button" @click="barSub = null">
+              <ChevronLeft :size="16" />
+              <span>排序方式</span>
+            </button>
+            <button
+              v-for="o in SORT_OPTIONS"
+              :key="`${o.key}-${o.order}`"
+              class="list-menu-item"
+              type="button"
+              role="menuitemradio"
+              :aria-checked="sortKey === o.key && sortOrder === o.order"
+              @click="pickSort(o)"
+            >
+              <span class="mi-tick" aria-hidden="true">{{
+                sortKey === o.key && sortOrder === o.order ? '✓' : ''
+              }}</span>
+              <span class="mi-text">{{ o.text }}</span>
+            </button>
+          </template>
+
+          <!-- 二级：展示方式，当前项前打勾 -->
+          <template v-if="barSub === 'view'">
+            <button class="list-menu-back" type="button" @click="barSub = null">
+              <ChevronLeft :size="16" />
+              <span>展示方式</span>
+            </button>
+            <button
+              v-for="v in VIEW_OPTIONS"
+              :key="v.key"
+              class="list-menu-item"
+              type="button"
+              role="menuitemradio"
+              :aria-checked="normalizeMode(viewMode) === v.key"
+              @click="pickView(v.key)"
+            >
+              <span class="mi-tick" aria-hidden="true">{{
+                normalizeMode(viewMode) === v.key ? '✓' : ''
+              }}</span>
+              <span class="mi-text">{{ v.text }}</span>
+            </button>
+          </template>
+        </div>
+      </div>
       </div>
 
-      <div class="list-bar-row">
-      <!-- 4.3.2：切换入口在中间栏右上角。 -->
-      <div class="list-modes">
-        <button
-          class="mode"
-          :class="{ 'mode-on': viewMode === 'card' }"
-          type="button"
-          aria-label="卡片视图"
-          @click="setMode('card')"
-        >
-          卡片
-        </button>
-        <button
-          class="mode"
-          :class="{ 'mode-on': viewMode === 'list' }"
-          type="button"
-          aria-label="列表视图"
-          @click="setMode('list')"
-        >
-          列表
-        </button>
-        <button
-          class="mode"
-          :class="{ 'mode-on': viewMode === 'compact' }"
-          type="button"
-          aria-label="紧凑视图"
-          @click="setMode('compact')"
-        >
-          紧凑
-        </button>
-        <!-- 4.3.2 多选入口：必须常驻可见（见下方 selectbar 的修正说明）。 -->
-        <button
-          class="list-btn"
-          type="button"
-          :aria-pressed="selectMode"
-          @click="selectMode = !selectMode"
-        >
-          {{ selectMode ? '退出选择' : '选择' }}
-        </button>
-      </div>
+      <!--
+        多选态的**第一行**：只管"选了哪些"。
+
+        【M3 第 4 批 · UI 修复】它原先与"移动 / 加标签 / 归档 / 删除"挤在同一行，
+        还要再塞两个下拉 —— 320px 里放不下，撑破后把内容顶出容器。
+        拆成"选哪些"（顶行）与"做什么"（底条）两条之后，每行都只有两三个控件。
+      -->
+      <div v-if="selectMode" class="list-selrow">
+        <label class="sel-all">
+          <input
+            type="checkbox"
+            :checked="selectedCount > 0 && selectedCount >= items.length && items.length > 0"
+            :indeterminate="selectedCount > 0 && selectedCount < items.length"
+            aria-label="全选当前列表"
+            @change="onSelectAllToggle"
+          />
+          <span>全选</span>
+        </label>
+        <span class="list-count">已选 {{ selectedCount }} 篇</span>
       </div>
     </header>
 
@@ -893,85 +1250,56 @@ defineExpose({ setFilter, setScope })
       修复：把"选择 / 退出选择"移到 header（始终可见），selectbar 只承载
       进入多选**之后**才需要的操作项。
     -->
-    <div class="list-selectbar" :class="{ 'list-selectbar-on': selectMode }">
-      <template v-if="selectMode">
-        <span class="list-count">已选 {{ selectedCount }}</span>
-        <button class="list-btn" type="button" @click="selectAll">全选</button>
+    <!--
+      多选态的**第二行（吸底操作条）**：只管"做什么"。
 
-        <!--
-          4.3.2：批量移动 / 加标签 / 归档 / 删除四项。
+      【M3 第 4 批 · UI 修复】四个批量操作 + 两个目标下拉原先挤在同一行，
+      是"点击选择后布局撑破"的直接来源。现在：
+        · 操作条**吸在列表底部**（`position: sticky` 于滚动容器末尾），不占
+          标题栏的横向空间 —— 这与 Apple Notes / Gmail 的批量操作条同形态；
+        · 移动 / 加标签的**目标不再用行内下拉**，改为点击后弹模态选择
+          （PickerDialog）：下拉是最占宽度的控件，把它移出这一行，四个按钮
+          就稳稳放得下，且与右键菜单里"移动到…"的交互保持一致。
 
-          【审查修正 M3.2-R32】移动 / 加标签原本整块包在 `v-if="folders.length > 0"`
-          里 —— 一旦后端返回空（新建库里没有额外文件夹是完全正常的），
-          **"移动"按钮会整个消失**，用户连入口都看不到，只会以为功能没做。
-          改为：按钮常驻，目标为空时置灰并显示原因（"暂无文件夹"）。
-          控件不可用时**给出理由**，比让它凭空消失好得多。
-
-          另外给下拉加了可见的文字标签（"移动到" / "标签"）。修复前只有一个
-          光秃秃的 <select>，紧挨着"移动"按钮，用户实测没意识到那是选目标的
-          地方（"点了也没有弹出来要移动到哪里"）。
-        -->
-        <div class="list-field">
-          <span class="list-field-label">移动到</span>
-          <select
-            v-if="folders.length > 0"
-            v-model="moveTarget"
-            class="list-select"
-            aria-label="批量移动目标文件夹"
-          >
-            <option v-for="f in folders" :key="f.id" :value="f.id">{{ f.name }}</option>
-          </select>
-          <span v-else class="list-hint">暂无文件夹</span>
-          <button
-            class="list-btn"
-            type="button"
-            :disabled="acting || folders.length === 0 || moveTarget === null"
-            @click="batch('move', { folderId: moveTarget })"
-          >
-            移动
-          </button>
-        </div>
-
-        <div class="list-field">
-          <span class="list-field-label">标签</span>
-          <select
-            v-if="tags.length > 0"
-            v-model="tagTarget"
-            class="list-select"
-            aria-label="批量加标签目标"
-          >
-            <option v-for="t in tags" :key="t.id" :value="t.id">{{ t.name }}</option>
-          </select>
-          <span v-else class="list-hint">暂无标签</span>
-          <button
-            class="list-btn"
-            type="button"
-            :disabled="acting || tags.length === 0 || tagTarget === null"
-            @click="batch('addTag', { tagId: tagTarget })"
-          >
-            加标签
-          </button>
-        </div>
-
-        <button class="list-btn" type="button" :disabled="acting" @click="batch('archive')">
-          归档
-        </button>
-        <button
-          class="list-btn list-btn-danger"
-          type="button"
-          :disabled="acting"
-          @click="batch('trash')"
-        >
-          删除
-        </button>
-      </template>
+      按钮常驻、不可用时给理由（置灰 + title）而不是消失（M3.2-R32 的既有口径）。
+    -->
+    <div v-if="selectMode" class="list-actbar" role="toolbar" aria-label="批量操作">
+      <button
+        class="act-btn"
+        type="button"
+        :disabled="acting || folders.length === 0"
+        :title="folders.length === 0 ? '暂无文件夹' : '批量移动到…'"
+        @click="openBatchPicker('batchMove')"
+      >
+        移动
+      </button>
+      <button
+        class="act-btn"
+        type="button"
+        :disabled="acting || tags.length === 0"
+        :title="tags.length === 0 ? '暂无标签' : '批量添加标签…'"
+        @click="openBatchPicker('batchTag')"
+      >
+        加标签
+      </button>
+      <button class="act-btn" type="button" :disabled="acting" @click="batch('archive')">
+        归档
+      </button>
+      <button
+        class="act-btn act-btn-danger"
+        type="button"
+        :disabled="acting"
+        @click="batch('trash')"
+      >
+        删除
+      </button>
     </div>
 
     <p v-if="noticeText" class="list-notice" role="status" aria-live="polite">{{ noticeText }}</p>
     <p v-if="errorText" class="list-error" role="status" aria-live="polite">{{ errorText }}</p>
 
     <!-- overscroll-behavior-y: contain —— 4.3.2：否则下拉会触发浏览器原生刷新。 -->
-    <div ref="listEl" class="list-body">
+    <div ref="listEl" class="list-body" :class="`list-body-${effectiveMode}`">
       <!--
         4.12：首屏骨架屏（复用卡片轮廓），只在这一屏还没有任何卡片时出现。
 
@@ -1002,6 +1330,7 @@ defineExpose({ setFilter, setScope })
         :mode="effectiveMode"
         :selectable="selectMode"
         :selected="selected.has(n.uid)"
+        :current="n.uid === currentUid"
         @toggle-select="toggleSelect"
         @multi-select="onMultiSelect"
         @contextmenu="onCardContextMenu($event, n)"
@@ -1120,7 +1449,9 @@ defineExpose({ setFilter, setScope })
  * resize 回调里读 `offsetWidth` 会强制同步布局，拖动窗口时每帧都触发一次。
  */
 .list-burger {
-  display: none;
+  /* 【移动优先】基础态**可见**：小屏没有常驻侧边栏，抽屉入口是刚需。
+   * 下方的 ≥1080px 断点才把它隐藏（那时侧边栏常驻，不需要入口）。 */
+  display: inline-flex;
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
@@ -1137,10 +1468,230 @@ defineExpose({ setFilter, setScope })
   color: var(--c-text);
   border-color: var(--c-border);
 }
-@media (max-width: 1080px) {
-  .list-burger {
-    display: inline-flex;
-  }
+/*
+ * 【M3 第 4 批 · 移动优先】汉堡按钮：**基础态可见**，≥ 1080px（三栏常驻）才隐藏。
+ *
+ * 原写法是 `max-width:1080px { display:inline-flex }`（基础态隐藏、小屏才显示），
+ * 那是桌面优先的"按需补一个入口"；移动优先下入口是**默认就有的** —— 小屏没有
+ * 常驻侧边栏，抽屉入口是刚需，不该是"到了某个尺寸才追加"。
+ */
+
+
+/*
+ * 【M3 第 4 批 · UI 修复】中间栏顶部：一行，不换行。
+ *
+ * 原顶部是 chip 组 + 排序行 + 视图按钮行三段，每段都允许 `flex-wrap`
+ * （为了在 280px 的窄栏里塞下四枚 chip），结果标题栏在实际使用中会长成
+ * 三行高、且换行位置随内容长短漂移。现在顶部只有"标题 + 两个按钮"，
+ * 一行固定，不再需要 wrap —— `flex-wrap: nowrap` 是**故意**的：
+ * 一旦允许换行，任何新增控件都会悄悄把标题栏顶高。
+ */
+.list-title {
+  /* 视图名是这一栏的"面包屑"，不是章节大标题：16px 会与笔记标题抢权重。 */
+  margin: 0;
+  font-size: var(--fs-14);
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--c-text);
+  min-width: 0;
+  /* 标题被两个按钮挤到时先截断标题，而不是把按钮挤出去。 */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.grow {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/*
+ * 【M3 第 4 批 · UI 修复】新建按钮：本栏唯一的主操作，用**实心黑底**。
+ *
+ * 黑白配色里"主操作"的强调只能来自明度差，不能用色相：黑底白字是整屏对比
+ * 最强的一块，正好承载"新建"这个唯一主操作（4.1 第 5 条）。
+ * 深色主题下由 `--c-on-accent` 自动转成黑字白底，不写死 `#fff`。
+ */
+.list-new {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  flex: 0 0 auto;
+  padding: var(--sp-1) var(--sp-2);
+  min-height: 28px;
+  font-size: var(--fs-14);
+  color: var(--c-on-accent);
+  background: var(--c-accent);
+  border: 1px solid var(--c-accent);
+  border-radius: var(--radius-sm);
+  white-space: nowrap;
+}
+.list-new:hover:not(:disabled) {
+  background: var(--c-accent-hover);
+}
+.list-new:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+/* 「⋯」菜单：定位在标题栏内，浮层绝对定位于按钮下方右对齐。 */
+.list-menu-wrap {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.list-menu-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+}
+
+/* 4.6：下拉用 --shadow-2 与 --z-sticky；菜单必须浮在列表之上。 */
+.list-menu {
+  position: absolute;
+  top: calc(100% + var(--sp-1));
+  right: 0;
+  z-index: var(--z-sticky, 10);
+  min-width: 200px;
+  padding: var(--sp-1);
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-2);
+  display: flex;
+  flex-direction: column;
+}
+
+.list-menu-item {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  padding: var(--sp-2);
+  font-size: var(--fs-14);
+  color: var(--c-text);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  text-align: left;
+}
+.list-menu-item:hover {
+  background: var(--c-hover);
+}
+/* 父项：右侧留出箭头与当前值提示。 */
+.list-menu-parent .mi-text {
+  flex: 0 0 auto;
+}
+.mi-hint {
+  margin-left: auto;
+  font-size: var(--fs-12);
+  color: var(--c-muted);
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/*
+ * 勾选位**固定宽度**：不占位的话，未选中项的文字会比选中项左移一个字符，
+ * 鼠标上下移动时整列文字在跳 —— 这类"抖动"在纯文字菜单里特别刺眼。
+ */
+.mi-tick {
+  flex: 0 0 16px;
+  font-size: var(--fs-12);
+  color: var(--c-accent);
+  text-align: center;
+}
+.mi-text {
+  min-width: 0;
+}
+
+/* 二级面板的返回：与子菜单项同构，只是颜色降一档（它不是可选项）。 */
+.list-menu-back {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: var(--sp-2);
+  margin-bottom: var(--sp-1);
+  font-size: var(--fs-12);
+  color: var(--c-muted);
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--c-border);
+  border-radius: 0;
+}
+
+/*
+ * 多选态顶行：全选 / 已选计数。
+ * 与 .list-bar 同一梯度（字号 12–14），不抢标题的位置。
+ */
+.list-selrow {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  font-size: var(--fs-12);
+  color: var(--c-muted);
+}
+.sel-all {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  cursor: pointer;
+}
+.sel-all input {
+  margin: 0;
+  cursor: pointer;
+}
+
+/*
+ * 多选态的**吸底操作条**。
+ *
+ * 【M3 第 4 批 · UI 修复】四个按钮 + 一条上边框，横向排满中间栏。
+ * 它不进标题栏（那里已经没有横向空间了），也不随列表滚动 —— 批量操作
+ * 是"对整屏内容生效"的动作，操作条必须始终可见，否则勾选完还得滚回去找按钮。
+ *
+ * 四个按钮等分（`flex: 1`）：中间栏宽度会变（280–420px，4.4.1 可调），
+ * 固定宽度在 280px 下必然溢出，等分则永远放得下。
+ */
+.list-actbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-4);
+  border-top: 1px solid var(--c-border);
+  background: var(--c-surface);
+}
+.act-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: var(--sp-2) var(--sp-1);
+  font-size: var(--fs-14);
+  color: var(--c-text);
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  white-space: nowrap;
+}
+.act-btn:hover:not(:disabled) {
+  background: var(--c-hover);
+}
+.act-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.act-btn-danger {
+  color: var(--c-danger);
+  border-color: var(--c-danger);
+}
+
+/* 按钮的"激活"态（进入多选后的"完成"按钮）：黑白配下用实心底反白字。 */
+.list-btn-on {
+  color: var(--c-selected-text);
+  background: var(--c-selected);
+  border-color: var(--c-selected);
 }
 
 /*
@@ -1160,12 +1711,6 @@ defineExpose({ setFilter, setScope })
   border-bottom: 1px solid var(--c-border);
 }
 
-.list-bar-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-3);
-}
 
 /*
  * 筛选 chip 组：**允许换行**，且允许收缩到内容宽以下。
@@ -1180,130 +1725,19 @@ defineExpose({ setFilter, setScope })
  * `min-width: 0` 同样必需：flex item 的自动最小尺寸是 min-content，不给 0
  * 时这一组拒绝收缩，`flex-wrap` 根本没有发挥机会。
  */
-.list-chips,
-.list-modes,
-.list-sort {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
-/* 4.4.1 第②行：排序下拉 + 升降序切换。 */
-.sort-label {
-  font-size: var(--fs-12);
-  color: var(--c-muted);
-}
-.sort-select {
-  padding: var(--sp-1) var(--sp-2);
-  font-size: var(--fs-12);
-  color: var(--c-text);
-  background: var(--c-surface);
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm);
-  min-height: 28px;
-}
-.sort-dir {
-  padding: var(--sp-1) var(--sp-2);
-  font-size: var(--fs-12);
-  color: var(--c-muted);
-  background: var(--c-surface);
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm);
-  min-height: 28px;
-  cursor: pointer;
-}
-.sort-dir:hover {
-  color: var(--c-text);
-  border-color: var(--c-accent);
-}
-
 /*
- * `.chip` / `.chip-on` **已从本视图删除**，改由 `components/FilterChip.vue`
- * 承载（4.10：搜索面板与列表筛选器复用同一套）。
+ * 【M3 第 4 批 · UI 修复】顶部行**不再允许换行**。
  *
- * 为什么不留一份"兜底"：Vue 的 scoped 样式会把父级作用域属性打到子组件
- * **根节点**上，于是这里留下的 `.chip` 会照样命中 FilterChip —— 两处样式
- * 同时生效、特异性相同，胜负取决于编译顺序，改一个地方等于掷骰子。
- * `.mode`（视图切换）与 chip 只是碰巧长得像，语义不同，故保留在这里。
+ * 原 `.list-chips / .list-modes / .list-sort` 共用"允许 wrap + min-width:0"
+ * 的规则，那是为四枚 chip 能在 280px 里放下而加的权宜之计；现在顶部只有
+ * 标题 + 两个 28px 按钮，wrap 只会让它在极端窄栏下把标题栏顶成两行。
  */
-.mode {
-  padding: var(--sp-1) var(--sp-3);
-  font-size: var(--fs-14);
-  color: var(--c-muted);
-  background: var(--c-surface);
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-lg);
-}
-
-.mode-on {
-  color: var(--c-text);
-  border-color: var(--c-accent);
-}
-
-.list-selectbar {
-  display: none;
+.list-bar-row {
+  display: flex;
+  align-items: center;
   gap: var(--sp-2);
-  align-items: center;
-  /* 侧向与 .list-bar / .list-body 同一梯度（16px）。 */
-  padding: var(--sp-2) var(--sp-4);
-  font-size: var(--fs-14);
-}
-
-.list-selectbar-on {
-  display: flex;
-}
-
-.list-count {
-  color: var(--c-muted);
-}
-
-.list-btn {
-  padding: var(--sp-1) var(--sp-3);
-  font-size: var(--fs-14);
-  color: var(--c-text);
-  background: var(--c-surface);
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm);
-}
-
-.list-btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.list-btn-danger {
-  color: var(--c-danger);
-  border-color: var(--c-danger);
-}
-
-/*
- * R32：批量操作的目标选择区。
- * .list-field 让"标签 + 下拉 + 按钮"成为一个视觉整体，避免下拉孤零零地
- * 夹在两个按钮之间被当成装饰。
- */
-.list-field {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-1);
-}
-
-.list-field-label {
-  color: var(--c-muted);
-  font-size: var(--fs-12);
-  white-space: nowrap;
-}
-
-/* 目标为空时说明原因，而不是让控件凭空消失。 */
-.list-hint {
-  padding: var(--sp-1) var(--sp-2);
-  font-size: var(--fs-12);
-  color: var(--c-muted);
-  background: var(--c-surface);
-  border: 1px dashed var(--c-border);
-  border-radius: var(--radius-sm);
-  white-space: nowrap;
+  flex-wrap: nowrap;
+  min-width: 0;
 }
 
 /* 成功反馈：与错误同等重要（R32），不能只做错误不做成功。 */
@@ -1336,6 +1770,41 @@ defineExpose({ setFilter, setScope })
   gap: var(--sp-3);
   /* 与 .list-bar 同一梯度：侧向 16px（见 .list-bar 处说明）。 */
   padding: var(--sp-3) var(--sp-4);
+}
+
+/*
+ * 【M3 第 4 批 · 性能】**长列表的渲染跳过**：`content-visibility: auto`。
+ *
+ * 列表上限是 2000 条（4.10 的 MAX_ITEMS），全部渲染成 DOM 是数千个节点 ——
+ * 内存占用大、首屏慢、滚动时每一帧都要为屏幕外的节点计算样式。
+ *
+ * `content-visibility: auto` 让浏览器**跳过屏幕外子树的布局与绘制**（只保留
+ * 盒子尺寸占位），效果接近虚拟滚动，但：
+ *   · **零 JS、零依赖**（4.14 明令不引入虚拟滚动库）；
+ *   · 不破坏 DOM 结构，Ctrl+F 页内查找与读屏仍可访问（Chrome 90+ 起
+ *     `auto` 的内容对 find-in-page 可见）；
+ *   · 骨架屏与"加载中"同样受益。
+ *
+ * 必须配 `contain-intrinsic-size`：不给占位尺寸的话，屏幕外元素高度为 0，
+ * 滚动条会在滚动过程中不断伸缩（用户看到的是"滚动条长度乱跳"）。
+ * 取 96px（卡片态的实测中位高度）作为估计值，真实高度进入视口后再修正。
+ */
+.list-body > .card,
+.list-body > .list-more {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
+}
+
+/*
+ * 【M3 第 4 批 · UI 修复】**列表态行间距归零**。
+ *
+ * 卡片态靠 12px 间距分隔（卡片本身有框、有背景，间距是分组手段）；
+ * 列表态的分隔手段是**每行底部那条 1px 分隔线**，此时再给 12px 间距，
+ * 线与线之间会出现一段空白，整列看起来是"若干条断开的横线"而不是一张表 ——
+ * 这是列表视图最典型的观感问题（Apple Notes / Joplin 的列表行间距都是 0）。
+ */
+.list-body-list {
+  gap: 0;
 }
 
 /*

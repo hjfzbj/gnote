@@ -207,7 +207,7 @@ onBeforeUnmount(() => {
 .btn.primary {
   border-color: var(--c-accent);
   background: var(--c-accent);
-  color: #fff;
+  color: var(--c-on-accent);
 }
 .btn.danger {
   border-color: var(--c-danger);

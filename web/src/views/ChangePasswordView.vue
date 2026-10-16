@@ -194,7 +194,7 @@ async function goLogin() {
   width: 100%;
   margin-top: var(--sp-4);
   padding: var(--sp-3);
-  color: #fff;
+  color: var(--c-on-accent);
   background: var(--c-accent);
   border: none;
   border-radius: var(--radius-sm);

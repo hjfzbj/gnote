@@ -62,9 +62,21 @@ async function highlightCode(container: HTMLElement, signal?: AbortSignal): Prom
   const hl = await getHighlighter()
   if (aborted(signal)) return
 
-  const theme = document.documentElement.classList.contains('dark')
-    ? 'github-dark'
-    : 'github-light'
+  /*
+   * 【M3 第 4 批 · 性能】**双主题一次生成**，切换主题时零成本。
+   *
+   * 原实现按当前主题二选一生成**单份**内联色值，于是每次切主题都必须把页面上
+   * 所有代码块重新 `codeToHtml` 一遍 —— 长文里那是几十次正则引擎调用，切换会
+   * 明显卡顿，且切完之前代码块配色与界面不一致。
+   *
+   * `defaultColor: false` 让 Shiki 输出 `--shiki-light` / `--shiki-dark` 两组
+   * **CSS 变量**（而不是写死一个 `color`），由 markdown.css 里两条规则按主题
+   * 取值。于是切主题是**纯 CSS 变量切换**，不碰 DOM、不重排、不重绘。
+   *
+   * 两份主题早已随 highlighter 一起加载（shiki.ts 的 themes 数组），不增加
+   * 任何产物体积 —— 这是本方案成立的前提。
+   */
+  const shikiThemes = { light: 'github-light', dark: 'github-dark' }
 
   for (const pre of nodes) {
     if (aborted(signal)) return
@@ -76,14 +88,14 @@ async function highlightCode(container: HTMLElement, signal?: AbortSignal): Prom
     let html: string | null = null
     const transformers: ShikiTransformer[] = makeLineNumbers ? [makeLineNumbers()] : []
     try {
-      html = hl.codeToHtml(code, { lang, theme, transformers })
+      html = hl.codeToHtml(code, { lang, themes: shikiThemes, defaultColor: false, transformers })
     } catch {
       // 【审查修正 M3.2-R6】5.3.2 明确要求"未知语言 → plaintext 兜底"。
       // 此前 catch 后什么都不做，块就停在纯文本；虽然视觉接近，但那是"没高亮"
       // 而不是"按 plaintext 高亮"，且用户无从区分"语言不支持"与"高亮失败"。
       // 这里显式降级到 plaintext，失败才保留纯文本。
       try {
-        html = hl.codeToHtml(code, { lang: 'plaintext', theme, transformers })
+        html = hl.codeToHtml(code, { lang: 'plaintext', themes: shikiThemes, defaultColor: false, transformers })
       } catch {
         html = null
       }

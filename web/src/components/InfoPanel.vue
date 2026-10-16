@@ -70,12 +70,32 @@ const outline = computed<OutlineItem[]>(() => buildOutline(props.content))
 const activeOutlineIndex = computed<number>(() => {
   const line = props.activeLine
   if (!line || line <= 0) return -1
-  let idx = -1
-  for (let i = 0; i < outline.value.length; i++) {
-    if (outline.value[i].line <= line) idx = i
-    else break
+
+  /*
+   * 【M3 第 4 批 · 性能 · 第二轮】**二分查找**取代线性扫描。
+   *
+   * 原实现从 0 扫到第一个 `line > 目标` 的位置，即 O(k)（k = 命中位置）。
+   * 长文标题可达数百个，而这个 computed 在滚动时**每帧都可能重算** ——
+   * 线性扫描在最坏情况下就是"每帧几百次比较"。
+   *
+   * 大纲是按行号**升序**生成的（buildOutline 逐行扫描），天然有序，
+   * 故可直接二分：找**最后一个 `line <= 目标`** 的下标，O(log n)。
+   * 这正是不额外建索引的理由 —— 有序性是大纲结构的固有属性。
+   */
+  const items = outline.value
+  let lo = 0
+  let hi = items.length - 1
+  let ans = -1
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    if (items[mid].line <= line) {
+      ans = mid
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
   }
-  return idx
+  return ans
 })
 
 // ── 出链 / 反链：切到该标签时才取数（首屏不为两个面板各发一次请求）──────

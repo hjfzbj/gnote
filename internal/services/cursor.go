@@ -43,14 +43,25 @@ const (
 )
 
 // sortSpecOf 返回该 sort 对应的游标排序键数组（3.3 的对照表）。
+//
+// 【M3 第 4 批 · UI 修复】首个键恒为 `is_pinned`（整数，0/1）。
+//
+// 原因：置顶的语义是"**在当前列表内排最前**"（排序优先级），而不是"又一个
+// 筛选维度"。SQL 的 ORDER BY 因此变成 `is_pinned DESC, <排序键>, id`，
+// 而 3.3 规定游标元素必须与 ORDER BY 的排序键**一一对应、顺序一致**，
+// 故游标数组必须在最前面补上 is_pinned，否则末页判断与续拉会整体错位
+// （多取一条截断出来的那条，其 is_pinned 不再能被游标表达）。
+//
+// 注意 is_pinned 段**恒为 DESC**：置顶永远在最前，不随 order=asc 反转 ——
+// 升序时"置顶的仍在最前"正是置顶的定义。
 func sortSpecOf(s ListSort) SortSpec {
 	switch s {
 	case SortCreated:
-		return SortSpec{Keys: []SortKey{SortKeyTime, SortKeyInt}}
+		return SortSpec{Keys: []SortKey{SortKeyInt, SortKeyTime, SortKeyInt}}
 	case SortTitle:
-		return SortSpec{Keys: []SortKey{SortKeyText, SortKeyInt}}
+		return SortSpec{Keys: []SortKey{SortKeyInt, SortKeyText, SortKeyInt}}
 	default:
-		return SortSpec{Keys: []SortKey{SortKeyTime, SortKeyInt}}
+		return SortSpec{Keys: []SortKey{SortKeyInt, SortKeyTime, SortKeyInt}}
 	}
 }
 

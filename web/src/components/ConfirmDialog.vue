@@ -209,7 +209,7 @@ const open = computed(() => props.payload !== null)
 .cd-btn.is-danger {
   background: var(--c-danger);
   border-color: var(--c-danger);
-  color: #fff;
+  color: var(--c-on-danger);
 }
 
 /* 4.13：按钮等非文本控件走全局 :focus-visible 的强调色环（由 tokens.css 统一）。 */

@@ -15,6 +15,13 @@ const props = withDefaults(
     /** 4.4.2.5：多选模式下的勾选框。 */
     selectable?: boolean
     selected?: boolean
+    /**
+     * 【M3 第 4 批 · UI 修复】是否为**当前打开的笔记**。
+     *
+     * 三栏笔记器的通用约定：中间栏与右侧编辑区是同一份数据的两个视图，
+     * 列表里看不出"正在看哪一篇"，用户在两栏之间来回时必须靠标题文字比对。
+     */
+    current?: boolean
     /** 回收站模式：主操作是"恢复"，不是"打开"。 */
     trash?: boolean
     /** 剩余 N 天自动清理（trash_retain_days - 已过天数）。 */
@@ -134,7 +141,7 @@ const title = computed(() => props.note.title || '未命名')
   -->
   <article
     class="card"
-    :class="[`card-${mode}`]"
+    :class="[`card-${mode}`, { 'card-selected': selected, 'card-current': current }]"
     :data-uid="note.uid"
     :data-mode="mode"
     @click="onCardClick"
@@ -217,9 +224,22 @@ const title = computed(() => props.note.title || '未命名')
 
 /*
  * 卡片：竖排 —— 标题 / 摘要 / 元信息各占一行，有边框圆角与背景，封面为顶部横幅。
+ *
+ * 【M3 第 4 批 · UI 修复】卡片与列表的差异必须落在**结构**上，只改内边距等于
+ * 没改（实测反馈："卡片和列表的呈现样式完全一致，差别仅在内边距"）。
+ * 卡片态的四条结构特征，缺一不可：
+ *   ① 竖排三行（标题 / 摘要 / 元信息）；
+ *   ② 有卡片框、圆角、与页面底色不同的表面色；
+ *   ③ 摘要**两行**截断（列表只有一行）；
+ *   ④ 有封面时封面是顶部 16:9 横幅（列表态不显示封面，只显示图标）。
  */
 .card-card {
   flex-direction: column;
+}
+/* 卡片态的摘要是"预览"，两行；列表态被压成一行（见 .card-list 的覆写）。 */
+.card-card .card-excerpt {
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
 }
 
 /*
@@ -227,8 +247,7 @@ const title = computed(() => props.note.title || '未命名')
  * **无卡片框、无背景**。
  *
  * 差异必须落在**结构**上（横排 vs 竖排、有无边框背景），不能只改内边距 ——
- * 只改 padding / radius 时三种视图在用户眼里仍然是"同一种卡片"
- * （实测反馈："卡片和列表的呈现样式完全一致，差别仅在内边距"）。
+ * 只改 padding / radius 时两种视图在用户眼里仍然是"同一种卡片"。
  */
 .card-list {
   flex-direction: row;
@@ -254,10 +273,43 @@ const title = computed(() => props.note.title || '未命名')
   min-width: 0;
 }
 
+/* 列表行的标题降一档（16 → 14）：卡片态标题是"封面下的主标题"，列表态是
+ * 一行里的第一列，字号再大就与摘要、元信息抢权重。 */
+.card-list .card-title {
+  font-size: var(--fs-14);
+  font-weight: 500;
+}
+
 /* 元信息推到行尾 —— 列表行的通行排布，也是"横排"最直观的证据。 */
 .card-list .card-meta {
   margin-left: auto;
   flex: none;
+}
+
+/* ── 多选选中态 ──────────────────────────────────────────────────────────
+ *
+ * 【黑白配色】成片选中用"浅底 + 黑描边"，不用强调色实心底：
+ * 选中可能一次覆盖几十行，实心黑底会把整屏变成黑白块，正文反而看不见。
+ * 单行选中仍然可辨（底变深一档 + 描边转黑），且与"当前打开的笔记"的高亮
+ * 方式不冲突（后者用左侧 2px 竖线，见 .card-current）。
+ */
+.card-selected {
+  background: var(--c-selected-soft);
+  border-color: var(--c-accent);
+}
+
+/*
+ * 【M3 第 4 批 · UI 修复】**当前打开的笔记**在列表里的高亮。
+ *
+ * 三栏笔记器的通用约定：中间栏与右侧编辑区是同一份数据的两个视图，
+ * 列表里看不出"正在看哪一篇"，用户在两栏之间来回时必须靠标题文字比对。
+ *
+ * 用**左侧一条 2px 竖线**而不是整行底色：底色会与"多选选中"（--c-selected-soft）
+ * 撞在一起，两种状态同时出现时（选中若干篇、当前篇在其中）无法分辨；
+ * 竖线是独立的视觉通道，与选中底色可以叠加而不冲突。
+ */
+.card-current {
+  box-shadow: inset 2px 0 0 var(--c-accent);
 }
 
 /*
