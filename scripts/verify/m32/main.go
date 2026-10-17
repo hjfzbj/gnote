@@ -1237,12 +1237,17 @@ func partC(root string) {
 		"C21k 骨架屏用专用色 + opacity 脉冲动画（不用 border 色、不用 background-position 重绘）",
 		"仍用 --c-border 或 background-position shimmer，会重现「黑影」或每帧重绘")
 
-	// C21l：骨架屏与"加载中…"互斥。
+	// C21l：骨架屏与"加载中…"互斥，且**旧内容还在时不得插入该行**。
 	//
 	// 两者同时出现时，数据回来后下方凭空少一行文字，整块内容往上跳一次。
-	check(regexp.MustCompile(`v-if="loading && !showSkeleton"`).MatchString(viewNoCmt),
-		"C21l 骨架屏显示时不再叠加「加载中…」（避免下方位移）",
-		"骨架屏与加载中文案同时出现")
+	//
+	// 【第九轮】原来只钉 `loading && !showSkeleton`。切筛选（全部笔记 ↔ 收藏）
+	// 时 `showSkeleton` 已是 false（`loadedOnce` 仍为真）而 `loading` 为真，于是
+	// 旧列表下方被插入一行"加载中…"，数据回来后它消失 —— 正是用户报的"抖一下、
+	// 黑影"。故守卫再加 `items.length === 0`：只有**首屏无内容**时才允许出现。
+	check(regexp.MustCompile(`v-if="loading && !showSkeleton && items\.length === 0"`).MatchString(viewNoCmt),
+		"C21l 骨架屏显示时不叠加「加载中…」，且旧内容仍在时不插入该行（避免位移 / 抖动）",
+		"缺少 items.length === 0 守卫：切筛选时会在旧列表下方凭空插一行，数据回来后又消失")
 }
 
 // ── D. 前后端列表字段一致性（12 章）──────────────────────────────────

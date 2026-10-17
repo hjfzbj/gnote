@@ -958,9 +958,20 @@ func partJ(root string) {
 	check(strings.Contains(stripComments(ps), "current === kind ? null : kind"),
 		"J11b togglePanel makes exclusion structural (single value cannot hold two)",
 		"togglePanel not a single-value toggle")
-	check(strings.Contains(ps, "PANEL_WIDTH_PX = 320") && strings.Contains(ps, "PANEL_SQUEEZE_MIN_PX = 1440"),
-		"J12 panel width 320px / squeeze at 1440px as spec constants (state/panel.ts)",
-		"constants missing")
+	// ── 4.4.2.5：面板宽度 320px；**挤压式已作废**（第九轮）───────────────
+	//
+	// 原判据还钉了 `PANEL_SQUEEZE_MIN_PX = 1440`（宽屏挤压分界）。第九轮实测后
+	// 挤压式整体删除：开合面板会让正文列宽度真的变化（1600 下 1576 → 1228，
+	// 一次完整重排），且折叠左/中栏后 `.panel-zone` 的 `right: 0` 落在"宽盒子"
+	// 右缘，面板被推到屏幕外（用户报的"折叠后信息面板再也不出现"）。
+	// 现口径：**任何宽度下都是覆盖 + 平移**，故分界常量必须**不再导出** ——
+	// 留一个没人读的 1440 只会让后来者以为挤压式还在（判据第二半钉这个回归）。
+	// 钉 `export const` 而不是裸名字：panel.ts 的**退役说明**里必须能写出这个
+	// 名字（否则注释都不能提它，等于把结论从源码里抹掉）。
+	check(strings.Contains(ps, "PANEL_WIDTH_PX = 320") &&
+		!strings.Contains(ps, "export const PANEL_SQUEEZE_MIN_PX"),
+		"J12 panel width 320px as spec constant; squeeze threshold retired (state/panel.ts)",
+		"320px constant missing, or squeeze threshold still exported (overlay-only since round 9)")
 	evStyle := stripComments(readFile(filepath.Join(root, "web/src/views/NoteEditorView.vue")))
 	// J13：面板默认**覆盖式**（或窄屏底部抽屉），正文宽度不受影响（4.4.2.5 / 4.14.1）。
 	//
@@ -979,23 +990,35 @@ func partJ(root string) {
 		strings.Contains(evStyle, "width: 348px"),
 		"J13 面板默认覆盖式 / 底部抽屉，正文宽度不受影响（4.4.2.5 / 条目 34/35）",
 		"覆盖式或底部抽屉未落地：面板会盖住正文或挤窄正文")
-	// J14：固定态 ≥1440px **挤压式**（4.4.3.2 / 条目 59 / 72）。
+	// J14：桌面档（≥1081px）**固定画布 + 纯平移**（4.14.4 / 条目 59 / 72）。
 	//
-	// 钉**媒体查询块的内容**，不是文件里有没有这串查询串 —— 删掉块里的规则
-	// 会让面板永远浮在正文上，文件里查询串还在（J14 最初就踩过这个坑：
-	// `.body-with-panel` 类名写了、注释也写了"≥1440 改挤压"，但**没有任何
-	// 一条 CSS 规则**，挤压式从未落地，1081px 下正文被盖掉三分之二）。
+	// 【第九轮】原判据钉的是"≥1440px 挤压式"（把 `.panel-zone` 拽进流内、正文
+	// 随之收窄）。该形态有两个硬伤，已整体删除：
+	//   ① 开合面板让正文列宽度真的变化（1600 下 1576 → 1228）—— 一次完整重排，
+	//      长文下可感知地卡一下；
+	//   ② 折叠左/中栏后 `.panel-zone` 的 `right: 0` 落在"宽盒子"右缘，面板被推到
+	//      屏幕外 —— 用户报的"折叠两栏后信息面板再也不出现"。
 	//
-	// 【M3 第 4 批】挤压的承担者从 `.panel`（position:static）改为
-	// **`.panel-zone`**（position:relative + flex:0 0 348px 入流）：
-	// zone 本就是覆盖层的定位载体，让它入流比把面板拽出浮层更小侵入，
-	// 且悬停预览（peekPanel）仍走覆盖式、零重排（条目 72 的精确化口径）。
-	mq := mediaBlock(evStyle, "@media (min-width: 1440px)")
-	check(mq != "" && strings.Contains(mq, ".panel-zone") &&
-		strings.Contains(mq, "flex: 0 0 348px") &&
-		(strings.Contains(mq, "position: relative") || strings.Contains(mq, "position: static")),
-		"J14 固定态 ≥1440px 挤压式：停靠区入流 + 定宽基准（4.4.3.2 / 条目 59）",
-		"squeeze media query missing or does not bring the zone into flow")
+	// 新口径（钉**块内容**，不是文件里有没有那串查询串）：
+	//   · 三栏宽度首屏按视口一次定死，折叠只改 `--rail-shift`（transform）；
+	//   · 正文列恒宽 `--note-base`，折叠只做居中补偿平移 → 零布局；
+	//   · 面板停靠区反向平移，贴住**可见区**右缘 → 永不掉出屏幕；
+	//   · 全仓不得复活 ≥1440 的挤压块（回归守卫）。
+	shCode := stripComments(readFile(filepath.Join(root, "web/src/components/AppShell.vue")))
+	desk := mediaBlock(shCode, "@media (min-width: 1081px)")
+	check(strings.Contains(desk, "--note-base: calc(100% - var(--rail-shift-max))") &&
+		strings.Contains(desk, "transform: translateX(var(--rail-shift, 0px))") &&
+		strings.Contains(desk, "width: var(--note-base)"),
+		"J14 桌面档固定画布：三栏宽度定死、正文列恒宽 --note-base，折叠只改 translateX（4.14.4）",
+		"1081 块里缺 --note-base / .shell-main 平移 / 正文定宽 —— 折叠会退回 flex 重排")
+	check(strings.Contains(desk, ".panel-zone") &&
+		strings.Contains(desk, "transform: translateX(calc(-1 * var(--rail-shift, 0px)))"),
+		"J14b 面板停靠区反向平移贴可见区右缘（折叠后不推出屏幕）",
+		"缺 .panel-zone 反向平移：折叠两栏后面板 left 落在盒子右缘之外（屏幕外）")
+	check(!strings.Contains(evStyle, "@media (min-width: 1440px)") &&
+		!strings.Contains(shCode, "@media (min-width: 1440px)"),
+		"J14c 挤压式不再复活：不得出现 ≥1440px 的面板入流块（4.4.2.5 现口径为恒覆盖）",
+		"≥1440px 挤压块又回来了 —— 正文列会随面板开合重排")
 
 	// ── 4.4.3.2：信息面板四标签 + 导图阈值按字节 + 大纲跳过围栏 ──
 	missingTabs := ""

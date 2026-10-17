@@ -400,6 +400,14 @@ async function load(): Promise<void> {
     if (view) {
       view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: n.content } })
     }
+    /*
+     * 【第九轮】换篇后必须把正文同步给信息面板。
+     *
+     * `panelContent` 只在面板可见时更新，且上面的 watch 只在"可见性变化"时
+     * 补一次 —— 于是"面板开着 → 点另一篇"时，大纲仍是**上一篇**的标题
+     * （上一篇没有标题时就是"这篇笔记还没有标题"，看起来像大纲坏了）。
+     */
+    if (outlineVisible.value) panelContent.value = n.content
     scheduleStats()
     checkDraft()
     // 从搜索面板跳转进来的关键词高亮（一次性，取走即清空）。
@@ -2501,11 +2509,30 @@ function onMetadata(next: Record<string, unknown>): void {
 /** 标签写入成功（端点在面板内打），只回写本地引用，不重载整篇。 */
 function onTagsChanged(tags: { id: number; name: string; color?: string }[]): void {
   if (note.value) note.value = { ...note.value, tags }
+  // 左栏的标签计数也要跟着变（见 SidebarNav 的 gnote:notes-changed 监听）。
+  notifyNotesChanged()
 }
 
 /** 移动成功：端点返回的是更新后的 folderId。 */
 function onFolderChanged(folderId: number | null): void {
   if (note.value) note.value = { ...note.value, folderId }
+  /*
+   * 【第九轮 · 文件夹计数恒为 0】
+   *
+   * 左栏的文件夹树只在挂载时拉一次（`/api/folders/tree` 的 noteCount 由后端
+   * 现算）。移动笔记走的是属性面板里的端点，打完**没有任何人通知左栏**，
+   * 于是 `noteCount` 一直停在打开页面时的值 —— 新建的文件夹永远是 0，
+   * 移进去多少篇都不变，除非手动刷新整页。
+   *
+   * 用一次全局事件把"数据变了"这件事广播出去，比让编辑器持有侧栏引用轻，
+   * 也不引入新的全局状态（与 `gnote:open-folder` 同一惯例）。
+   */
+  notifyNotesChanged()
+}
+
+/** 笔记归属 / 标签变化 → 通知左栏刷新文件夹树与标签计数。 */
+function notifyNotesChanged(): void {
+  window.dispatchEvent(new CustomEvent('gnote:notes-changed'))
 }
 
 /** 面板内的失败统一走 Toast（4.12：失败反馈全局唯一）。 */
@@ -2704,8 +2731,16 @@ watch(
      * `panelContent` 为省 CPU 只在面板可见时更新（见 scheduleStats），于是
      * "开了一篇笔记直接点开大纲"时它还是空串 —— 大纲会是一片空白，且要等用户
      * 敲下一个字才出现。这是把优化做成了 bug，故这里补一次。
+     *
+     * 【第九轮 · 大纲恒为空的真 bug】这里原来还要求 `&& view`，而 `view` 只在
+     * **编辑态**存在 —— 预览态下编辑器是销毁的（`destroyEditor`），`view` 为
+     * null，于是这次补写**永远不执行**：用户打开一篇已有标题的笔记（默认预览）、
+     * 点开信息面板，看到的是"这篇笔记还没有标题"，进编辑态敲一个字才突然出现。
+     *
+     * `currentText()` 本身就带兜底（`view ? doc : docText || note.content`），
+     * 不需要调用方再判 `view`。
      */
-    if (!panelContent.value && view) panelContent.value = currentText()
+    if (!panelContent.value) panelContent.value = currentText()
     attachOutlineTracking()
   },
   { flush: 'post' },
@@ -2939,6 +2974,18 @@ watch(
     if (n !== o && route.query.mode === NEW_NOTE_EDIT_QUERY) {
       setMode('edit')
       consumeEditIntent()
+    }
+    /*
+     * 【第九轮 · 打开已有笔记一律预览】
+     *
+     * `mode` 是组件级状态，而 KeepAlive 复用实例 —— 上一轮停在编辑态时，
+     * 点另一篇笔记会**继承编辑态**。两种入口的语义必须分开：
+     *   · 新建（`?mode=edit`）→ 编辑：笔记是空的，让用户直接写；
+     *   · 打开已有笔记 → 预览：第一诉求是"看"，误触改字的代价由用户承担。
+     * 故换篇且没有 `?mode=edit` 时，强制回预览。
+     */
+    if (n !== o && route.query.mode !== NEW_NOTE_EDIT_QUERY) {
+      setMode('preview')
     }
     applyLineJump()
   },
@@ -4185,37 +4232,23 @@ watch(
 }
 
 /*
- * ── ≥ 1440px：固定态面板由覆盖改为**挤压** ──────────────────────────
+ * ── 固定（点击）态：**仍然是覆盖式** ────────────────────────────────
+ *
+ * 【第九轮 · 性能】原来的 ≥1440px「挤压式」已删除。
+ *
+ * 挤压式把 `.panel-zone` 改成 `position: relative; flex: 0 0 348px`，正文区
+ * 因此从 1576px 缩到 1228px —— 一次**整片重排**：CM6 重新测量行块、预览区
+ * 重新折行。而宽屏恰恰是长文场景，最不该动行宽（用户实测反馈"面板一开就
+ * 重排重绘"）。
+ *
+ * 行业口径（VS Code / Obsidian / Bear 的默认侧栏）也是**覆盖 + 平移**：
+ * 面板进出只动 `transform`，代价是一个合成层，正文的排版一动不动。
+ *
+ * 面板贴的是**可见区**右缘：桌面端第三栏是一个比视口更宽的固定画布，
+ * `.panel-zone` 的 `right: 0` 落在画布右缘（视口外），故由 AppShell 的
+ * ≥1081 块统一加 `translateX(-rail-shift)` 把它拉回可见区右缘。
+ * 少了那一条的后果就是用户报的"折叠两栏后信息面板被推出屏幕、再也不出现"。
  */
-@media (min-width: 1440px) {
-  /*
-   * 【M3 第 4 批 · 响应式 · 第五轮】≥ 1440px：**固定（点击）态改为挤压式**。
-   *
-   * 模板里一直有 `body-with-panel`（`panel !== null` 时挂上），注释也写明
-   * "≥ 1440px 时改为挤压式" —— 但**全项目没有任何一条 `.body-with-panel` 的
-   * CSS 规则**，这个类名是死的，挤压式从未落地。于是面板在任何宽度下都是
-   * 覆盖式，正文被压在下面。
-   *
-   * 覆盖式在**悬停预览**时是对的（临时看一眼，不该让正文重排）；但**点击固定**
-   * 意味着面板要长期停留，此时盖住正文就是"界面遮挡" —— 1081px 下正文区只有
-   * 521px，面板 348px 盖掉三分之二，正文只剩 173px 可读。
-   *
-   * 行业口径（VS Code / Obsidian / Notion / Bear 一致）：**临时浮层用覆盖，
-   * 常驻面板用挤压**。故这里只把 `panel !== null`（固定）在 ≥ 1440px 时改为流内；
-   * `peekPanel`（悬停 / 聚焦预览）仍走上面的覆盖式，不触发任何重排。
-   *
-   * 代价只有 **1 次重排**（固定 / 取消固定的那一帧），面板滑入本身仍是 transform。
-   */
-    .body-with-panel .panel-zone {
-      position: relative;
-      top: auto;
-      right: auto;
-      bottom: auto;
-      flex: 0 0 348px;
-      width: 348px;
-      pointer-events: auto;
-    }
-}
 
 /*
  * 直接子节点（.pp / .ip）参与 flex 分配：容器被 max-height 夹住时它们随之收缩

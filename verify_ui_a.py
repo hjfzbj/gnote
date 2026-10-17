@@ -155,7 +155,7 @@ MUST_HAVE = [
     ("A89 高亮二分查找",            "web/src/components/InfoPanel.vue", "const mid = (lo + hi) >> 1"),
     ("A90 大纲快照缓存",            "web/src/views/NoteEditorView.vue", "fallbackOutline ??="),
     ("A91 panelContent 按需更新",   "web/src/views/NoteEditorView.vue", "if (outlineVisible.value) panelContent.value = t"),
-    ("A92 打开面板补内容",          "web/src/views/NoteEditorView.vue", "if (!panelContent.value && view) panelContent.value = currentText()"),
+    ("A92 打开面板补内容（预览态也补，不判 view）", "web/src/views/NoteEditorView.vue", "if (!panelContent.value) panelContent.value = currentText()"),
 
     # ── 长列表与进度条（第 28 / 29 / 30 条，4.14.3）──
     ("A93 列表 content-visibility", "web/src/views/NoteListView.vue", "content-visibility: auto"),
@@ -188,7 +188,7 @@ MUST_HAVE = [
     # ── 第二轮复查：方案书内部口径一致性（第 72–74 条）──────────────────
     # 这三项**不是代码 bug，是方案书自相矛盾**。危险在于：后来者按旧文案去
     # "修正"代码，会把已修好的实现回退掉，或把已取消的功能再做一遍。
-    ("A116 4.14 已区分临时/常驻浮层", "笔记软件设计方案书v69.md", "临时浮层一律覆盖；常驻面板才允许挤压"),
+    ("A116 4.14 面板形态已收口为恒覆盖", "笔记软件设计方案书v69.md", "浮层与面板一律覆盖 + 平移；挤压式已作废（第九轮）"),
     ("A117 4.4.1 阈值统一为 220",     "笔记软件设计方案书v69.md", "窄容器降级阈值 `NARROW_PX` 现为 220"),
     ("A118 4.3.2 阈值同为 220",       "笔记软件设计方案书v69.md", "`NARROW_PX`（**220**）"),
     ("A119 移动端工具栏归属已点名",   "笔记软件设计方案书v69.md", "底部工具栏随 4.3.3 归 M3.9"),
@@ -199,8 +199,8 @@ MUST_HAVE = [
     # 只验补偿不验"只给窄栏"，全屏态会被推歪。
     ("A123 平移量有计算源",      "web/src/components/AppShell.vue", "railShiftPx"),
     ("A124 第三栏宽度随屏推算",  "web/src/components/AppShell.vue", "width: calc(100% - 24px)"),
-    ("A125 内容列补偿 -shift/2", "web/src/components/AppShell.vue", "translateX(calc(var(--rail-shift, 0px) * -0.5))"),
-    ("A126 门槛为 1440",         "web/src/components/AppShell.vue", "@media (min-width: 1440px)"),
+    ("A125 内容列补偿 (max-shift)/2", "web/src/components/AppShell.vue", "calc((var(--rail-shift-max) - var(--rail-shift, 0px)) / 2)"),
+    ("A126 固定画布门槛 1081（原 1440 挤压作废）", "web/src/components/AppShell.vue", "--note-base: calc(100% - var(--rail-shift-max))"),
     ("A127 左栏折叠用 clip-path","web/src/components/AppShell.vue", "clip-path: inset(0 184px 0 0)"),
     ("A128 打印复位位移",        "web/src/styles/print.css", "--rail-shift: 0px !important"),
     ("A129 选区未变早退",        "web/src/views/NoteEditorView.vue", "lastSelKey"),
@@ -211,9 +211,13 @@ MUST_HAVE = [
     # 三项**必须一起验**：只验宽度推算不验全屏语义，全屏仍是错的；
     # 只验补偿存在不验"只给窄栏"，全屏态会被推歪。
     ("A133 宽度随屏幕推算(100%)",  "web/src/components/AppShell.vue", "width: calc(100% - 24px)"),
-    ("A134 可见宽变量",            "web/src/components/AppShell.vue", "--note-visible: calc(100% - var(--rail-shift, 0px))"),
+    ("A134 可见宽变量",            "web/src/components/AppShell.vue", "--note-visible: var(--note-base)"),
     ("A135 全屏按可见宽铺满",      "web/src/components/AppShell.vue", ":deep(.np-body:not(.narrow)) {"),
-    ("A135b 全屏宽=可见宽",         "web/src/components/AppShell.vue", "max-width: var(--note-visible);"),
+    # 第九轮：铺满态（全屏预览）**不得再给内容列加上限**。原写法
+    # `max-width: var(--note-visible)` 会二次扣减（--note-visible 含 100%，
+    # 在 .np-body 那一层解析成 1040 − 536 = 504，比窄栏 800 还窄）。
+    # 可见宽由 `.body-main` 的 `width: var(--note-base)` 独占表达。
+    ("A135b 铺满态不加内容列上限",   "web/src/components/AppShell.vue", ".shell-main :deep(.np-body:not(.narrow)) { max-width: none; }"),
     ("A136 补偿只给窄栏",          "web/src/components/AppShell.vue", ".np-body.narrow"),
     ("A137 分屏撤销 max-width",    "web/src/components/AppShell.vue", ".shell-main:has(.split-pane) :deep(.np-body:not(.narrow))"),
     ("A138 击键路径无全文统计",    "web/src/views/NoteEditorView.vue", "if (outlineVisible.value) panelContent.value = t"),

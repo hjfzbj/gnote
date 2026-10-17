@@ -107,8 +107,14 @@ describe('localStorage 不可用时降级（不是崩溃）', () => {
 })
 
 describe('规格常量与 CSS 一致（由 m35 比对）', () => {
-  it('面板宽 320px、挤压分界 1440px', () => {
+  /*
+   * 【第九轮】挤压分界（原 PANEL_SQUEEZE_MIN_PX = 1440）已随挤压式一起退役：
+   * 面板在任何宽度下都只走"覆盖 + 平移"，正文列宽度不随面板开合变化。
+   * 故这里只钉宽度；"分界常量不得再导出"由 m35 J12 的反向断言守着
+   * （若有人把它加回来，J12 会红）。
+   */
+  it('面板宽 320px（挤压分界已退役，见 m35 J12）', () => {
     expect(panelMod.PANEL_WIDTH_PX).toBe(320)
-    expect(panelMod.PANEL_SQUEEZE_MIN_PX).toBe(1440)
+    expect('PANEL_SQUEEZE_MIN_PX' in panelMod).toBe(false)
   })
 })

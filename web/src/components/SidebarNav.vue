@@ -35,7 +35,7 @@
 // 焦点要求都不适用；第 5 批（M3.8）的文件夹管理 / 标签管理页落地后，这三类
 // 操作一并改走页面内的表单。
 
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   Archive,
   CalendarDays,
@@ -383,6 +383,33 @@ async function loadTags(): Promise<void> {
 onMounted(() => {
   void loadTree()
   void loadTags()
+  window.addEventListener('gnote:notes-changed', onNotesChanged)
+})
+
+/*
+ * 【第九轮 · 文件夹 / 标签计数不刷新】
+ *
+ * `noteCount` 由后端现算（`/api/folders/tree` 与 `/api/tags`），而这两个接口
+ * 此前**只在挂载时各拉一次** —— 之后新建 / 移入 / 打标签 / 删除都不会重拉，
+ * 用户看到的就是"文件夹数量永远是 0，移进去也不变"。
+ *
+ * 刷新时机由数据变更方广播（列表页的新建 / 批量 / 删除，编辑器属性面板的
+ * 移动与打标签），侧栏只负责重拉。合并到一帧里执行：一次批量操作可能连发
+ * 多个事件，逐个拉会把接口打成串。
+ */
+let notesChangedTimer = 0
+function onNotesChanged(): void {
+  if (notesChangedTimer !== 0) return
+  notesChangedTimer = window.setTimeout(() => {
+    notesChangedTimer = 0
+    void loadTree()
+    void loadTags()
+  }, 120)
+}
+
+onBeforeUnmount(() => {
+  window.removeEventListener('gnote:notes-changed', onNotesChanged)
+  if (notesChangedTimer !== 0) window.clearTimeout(notesChangedTimer)
 })
 
 // ── 4.4.3.1 文件夹树节点 / 标签的右键菜单 ────────────────────────────────

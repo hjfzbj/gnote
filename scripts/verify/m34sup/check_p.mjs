@@ -37,7 +37,12 @@ const checks = [
   ['P11 高亮二分查找',            has(IP, '(lo + hi) >> 1')],
   ['P12 大纲快照缓存',            has(ED, 'fallbackOutline ??=')],
   ['P13 panelContent 按需更新',   has(ED, 'if (outlineVisible.value) panelContent.value = t')],
-  ['P14 打开面板补内容',          has(ED, 'if (!panelContent.value && view) panelContent.value = currentText()')],
+  // 第九轮：去掉 `&& view` 这个守卫 —— `view` 只在**编辑态**存在，预览态下
+  // 编辑器已销毁（destroyEditor）、`view` 为 null，补写永远不执行 →
+  // 打开一篇有标题的笔记（默认预览）点开大纲，看到的是"这篇笔记还没有标题"。
+  // `currentText()` 自带兜底（view ? doc : docText || note.content），不需要调用方判 view。
+  ['P14 打开面板补内容',
+    has(ED, 'if (!panelContent.value) panelContent.value = currentText()')],
   ['P15 列表 content-visibility', has(LIST, 'content-visibility: auto')],
   ['P16 列表占位尺寸',            has(LIST, 'contain-intrinsic-size')],
   ['P17 进度条用 scaleX',         has(ED, 'transform: scaleX(')],
@@ -135,7 +140,16 @@ const checks = [
   ['P55 悬浮工具栏垂直夹取',      has('web/src/components/FloatingToolbar.vue', 'window.innerHeight - height - 8')],
   ['P56 返回箭头按列表列判定',    has(ED, 'listColumnVisible') && has(ED, 'v-if="!listColumnVisible"')],
   ['P57 对话框高度上限',          has('web/src/components/ConfirmDialog.vue', 'max-height: calc(100dvh - 32px)')],
-  ['P58 面板挤压式落地',          has(ED, '.body-with-panel .panel-zone') && has(ED, '@media (min-width: 1440px)')],
+  // 第九轮：挤压式**作废**。宽屏挤压会随面板开合改变正文列宽度（1600 下
+  // 1576 → 1228，一次完整重排），且折叠栏后 `.panel-zone` 的 right:0 落在
+  // 宽盒子右缘、面板被推出屏幕。现口径：**恒覆盖 + 纯平移**，正文列宽度在
+  // 视口不变时一次都不重算。判据两头钉：新机制在（固定画布 + 反向平移），
+  // 旧机制不在（没有 ≥1440 挤压块）。
+  ['P58 面板恒覆盖 + 平移（挤压式作废）',
+                                 has(SHELL, '--note-base: calc(100% - var(--rail-shift-max))') &&
+                                 has(SHELL, 'transform: translateX(calc(-1 * var(--rail-shift, 0px)))') &&
+                                 hasnt(ED, '@media (min-width: 1440px)') &&
+                                 hasnt(SHELL, '@media (min-width: 1440px)')],
   ['P59 选择弹窗 dvh',            has('web/src/components/PickerDialog.vue', 'max-height: 70dvh')],
 
   // ── 反向断言：这些旧写法必须消失 ─────────────────────────────────────

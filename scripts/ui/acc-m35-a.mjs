@@ -10,6 +10,7 @@ const W = 1280
 
 let pass = 0
 let fail = 0
+let skipped = 0
 const fails = []
 function step(name, ok, detail) {
   if (ok) {
@@ -20,6 +21,18 @@ function step(name, ok, detail) {
     fails.push(name)
     console.log(`  FAIL ${name}${detail ? ' — ' + detail : ''}`)
   }
+}
+/*
+ * SKIP 与 FAIL 必须分开。
+ *
+ * 有的判据依赖**数据前提**（需要一个已存在的标签 / 一个笔记数少于列表上限的
+ * 文件夹）。数据目录不同（干净的种子库 vs 被历史脚本堆了几十篇的验收库）
+ * 时，前提不成立 —— 此时判据**区分不出实现好坏**，报红是假红、报绿是假绿。
+ * 明确 SKIP 并打印缺的前提，比让后来人对着一条红 X 猜半天要诚实得多。
+ */
+function skip(name, reason) {
+  skipped += 1
+  console.log(`  SKIP ${name} — ${reason}`)
 }
 async function waitFor(cdp, js, tries = 40, gap = 250) {
   for (let i = 0; i < tries; i += 1) {
@@ -168,10 +181,16 @@ try {
   const tagsReq = reqs.filter((r) => /\/tags(\?|$)/.test(r.url) && r.m === 'PUT')
   const moveReq = reqs.filter((r) => /\/move(\?|$)/.test(r.url) && r.m === 'PUT')
   const noteReq = reqs.filter((r) => /\/api\/notes\/[^/]+$/.test(r.url) && r.m === 'PUT')
-  step('手动3 标签走 PUT /tags 且不带 version', tagsReq.length >= 1 && tagsReq.every((r) => !/"version"/.test(r.body)), `${tagsReq.length} 次`)
+  // 前提：面板里至少有一枚可点亮的标签（干净的数据目录可能一枚标签都没有）。
+  // 没有标签时"点亮标签"这一步根本不会发请求，tagsReq=0 是实现问题还是数据问题
+  // 区分不出来 —— 故明确 SKIP，不冒充 FAIL/PASS。
+  if (tagClicked) {
+    step('手动3 标签走 PUT /tags 且不带 version', tagsReq.length >= 1 && tagsReq.every((r) => !/"version"/.test(r.body)), `${tagsReq.length} 次`)
+  } else {
+    skip('手动3 标签走 PUT /tags 且不带 version', '数据目录里没有已存在的标签（.pp-tags .pp-tag 为空），本判据需要一枚可点亮的标签')
+  }
   step('手动3 文件夹走 PUT /move 且不带 version', moveReq.length >= 1 && moveReq.every((r) => !/"version"/.test(r.body)), `${moveReq.length} 次`)
   step('手动3 图标走 PUT notes 且带 version', noteReq.length >= 1 && noteReq.some((r) => /"version"/.test(r.body)), `${noteReq.length} 次`)
-
   // ── 手动 4：面板不降低正文行宽（同视口内开关对比） ─────────────────
   console.log('\n== 手动 4：面板不降低正文行宽 ==')
   const bodyW = () => cdp.evalJs(`(function () {
@@ -193,7 +212,7 @@ try {
   })()`)
   await sleep(500)
   const w1280On = await bodyW()
-  step('手动4 <1440 覆盖式：正文宽不变', w1280Off !== null && w1280Off === w1280On, `${w1280Off} -> ${w1280On}`)
+  step('手动4 1280 覆盖式：正文宽不变', w1280Off !== null && w1280Off === w1280On, `${w1280Off} -> ${w1280On}`)
   // 1600 档：同样关→量→开→量
   await cdp.setViewport(1600)
   await sleep(400)
@@ -209,7 +228,13 @@ try {
   })()`)
   await sleep(500)
   const wWideOn = await bodyW()
-  step('手动4 ≥1440 挤压式：正文收窄', wWideOff !== null && wWideOn !== null && wWideOn < wWideOff, `${wWideOff} -> ${wWideOn}`)
+  /*
+   * 【第九轮】原判据是「≥1440 挤压式：正文收窄」。挤压式已整体作废
+   * （开合面板会让正文列宽度真的变化 = 一次完整重排，1600 下实测 1576 → 1228），
+   * 现口径为**任何宽度下都只走覆盖 + 平移**，故 1600 档也必须"宽度不变"。
+   * 判据方向随之反转：这里断言的是**相等**，不是变小。
+   */
+  step('手动4 1600 也是覆盖式：正文宽不变（挤压式已作废）', wWideOff !== null && wWideOff === wWideOn, `${wWideOff} -> ${wWideOn}`)
   await cdp.setViewport(W)
   await sleep(400)
 
@@ -307,13 +332,30 @@ try {
   })()`)
   await sleep(400)
   const listAll = await cdp.evalJs("document.querySelectorAll('.card').length")
+  /*
+   * 收窄断言不能写成"点上文件夹后卡片数必须变少"——那是个**依赖数据**的判据：
+   * 文件夹里的笔记数 ≥ 列表上限（50）时，收窄前后都是 50，实现完全正确却报红
+   * （2026-10-17 实测：验收库里"工作"有 60 篇，占满首屏）。
+   *
+   * 改成与**该文件夹自己的计数**对账：期望卡片数 = min(文件夹计数, 列表已加载数)，
+   * 既覆盖"结果变少"的原意，又在数据量大时依然成立。
+   */
+  const folderCount = await cdp.evalJs(`(function () {
+    var hit = Array.from(document.querySelectorAll('.side-node')).find(function (r) { return /工作/.test(r.textContent); });
+    if (!hit) return null;
+    var c = hit.querySelector('.side-count');
+    if (c) return Number((c.textContent || '').trim());
+    var m = /(\\d+)\\s*$/.exec((hit.textContent || '').trim());
+    return m ? Number(m[1]) : null;
+  })()`)
   await cdp.evalJs(`(function () {
     var hit = Array.from(document.querySelectorAll('.side-node')).find(function (r) { return /工作/.test(r.textContent); });
     if (hit) hit.click();
   })()`)
   await sleep(900)
   const listScoped = await cdp.evalJs("document.querySelectorAll('.card').length")
-  step('手动9 列表页收窄：点文件夹后结果变少', listScoped >= 0 && listScoped < listAll, `全部=${listAll} → 工作=${listScoped}`)
+  const expectScoped = folderCount === null ? null : Math.min(folderCount, listAll)
+  step('手动9 列表页收窄：点文件夹后条数与该文件夹计数一致', expectScoped !== null && listScoped === expectScoped, `全部=${listAll} → 工作=${listScoped}（文件夹计数=${folderCount}，期望=${expectScoped}）`)
   // 收窄后计数一致性：列表栏标题/计数与卡片数一致（若有计数元素）
   const countOk = await cdp.evalJs(`(function () {
     var t = document.querySelector('.list-title');
@@ -413,5 +455,5 @@ try {
 } finally {
   cdp.close()
 }
-console.log(`\nSCRIPT_A: pass=${pass} fail=${fail}${fail ? ' FAILED=' + fails.join(' | ') : ''}`)
+console.log(`\nSCRIPT_A: pass=${pass} fail=${fail}${skipped ? ' skip=' + skipped : ''}${fail ? ' FAILED=' + fails.join(' | ') : ''}`)
 process.exit(fail === 0 ? 0 : 1)

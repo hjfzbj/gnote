@@ -89,6 +89,7 @@ func run() error {
 	fmt.Println("\n=== F. 三栏布局骨架（4.4.1 / 4.2 / 4.4.4：第 15 章审查补录入 M3.1）===")
 	partF(root)
 	partV(root)
+	partW(root)
 	return nil
 }
 
@@ -1118,9 +1119,13 @@ func partF(root string) {
 	// "是否有笔记 / 当前筛选"变化 —— 新建一篇后另外两处同时消失，用户据此以为
 	// "新建失败了"。4.1 第 5 条：一个视图里的主操作只应有一处。
 	// 空态与欢迎引导改为**指路文案**（"点击列表顶部的「+」"），不再自带按钮。
+	//
+	// 【第九轮】三个按钮统一成无背景图标（`.list-icon-btn`），类名从
+	// `class="list-new"` 变成 `class="list-icon-btn list-new"`。判据跟着改成
+	// **完整 class 属性**（CSS 里的 `.list-new {` 不会误满足，F39 原有牙口不变）。
 	lvCode := stripComments(readFile(filepath.Join(root, "web/src/views/NoteListView.vue")))
 	wgCode := stripComments(readFile(filepath.Join(root, "web/src/components/WelcomeGuide.vue")))
-	check(strings.Count(lvCode, `class="list-new"`) == 1 &&
+	check(strings.Count(lvCode, `class="list-icon-btn list-new"`) == 1 &&
 		!strings.Contains(empty, "<button") && !strings.Contains(wgCode, "<button"),
 		"F39 新建笔记入口全应用唯一：中间栏顶部常驻一枚，空态/欢迎引导只指路不放按钮（4.1 第 5 条）",
 		"存在第二处新建入口：其出现条件随数据变化，会让用户以为新建失败")
@@ -1231,4 +1236,171 @@ func partV(root string) {
 	check(strings.Contains(tk, "prefers-reduced-motion"),
 		"V5 prefers-reduced-motion 已响应（4.6 / 4.13）",
 		"")
+}
+
+// mqBlock 返回某个 @media 规则块的文本（按花括号深度配对取第一个匹配）。
+//
+// 为什么不能只 `strings.Contains(src, query)`：判据必须钉在**块内容**上。
+// "文件里有 `@media (min-width: 1081px)` 这串字"是完全不设防的 —— 把块里的
+// 规则全删掉，文件里那串查询串还在，判据照样全绿。
+func mqBlock(src, query string) string {
+	k := strings.Index(src, query)
+	if k < 0 {
+		return ""
+	}
+	rest := src[k:]
+	open := strings.Index(rest, "{")
+	if open < 0 {
+		return ""
+	}
+	rest = rest[open+1:]
+	depth := 1
+	for j := 0; j < len(rest); j++ {
+		switch rest[j] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return rest[:j]
+			}
+		}
+	}
+	return rest
+}
+
+// partW：【第九轮 UI 修复】布局性能（固定画布 + 纯平移）、信息面板不丢、
+// 列表图标按钮 / 菜单 hover、刷新不闪、"新建编辑 / 打开预览"、大纲识别、
+// 左栏计数刷新。
+//
+// 这一组判据存在的理由是**上一轮的教训**：源码级"这里有段逻辑"能全绿，功能
+// 却可以是坏的（M3.5 的 14 项手工项一实跑就暴露 3 个 P0）。故这里每条都钉
+// **具体实现手段**（哪个变量、哪条 transform、哪个守卫），配合 acc-ui9.mjs 的
+// CDP 实测几何互为印证 —— 单靠一边都不够。
+func partW(root string) {
+	lv := stripComments(readFile(filepath.Join(root, "web/src/views/NoteListView.vue")))
+	ev := stripComments(readFile(filepath.Join(root, "web/src/views/NoteEditorView.vue")))
+	sh := stripComments(readFile(filepath.Join(root, "web/src/components/AppShell.vue")))
+	side := stripComments(readFile(filepath.Join(root, "web/src/components/SidebarNav.vue")))
+
+	// ── W1~W4：桌面档固定画布 + 纯平移（4.14.4）──────────────────────
+	//
+	// 用户实测：「折叠第一栏时第三栏整体变宽，然后重排重绘」。原因是 1081–1439
+	// 这一档当时仍是弹性布局，折叠改的是 `flex-basis`（240 → 56），于是三栏
+	// 重新分配宽度 —— 第三栏（CM6 + 预览）的**布局宽度真的变了**。
+	// 修法：把原先只在 ≥1440 生效的"固定画布"下移到整个桌面档。
+	desk := mqBlock(sh, "@media (min-width: 1081px)")
+	check(len(desk) > 0 &&
+		strings.Contains(desk, "--note-base: calc(100% - var(--rail-shift-max))") &&
+		strings.Contains(desk, "transform: translateX(var(--rail-shift, 0px))") &&
+		strings.Contains(desk, "width: var(--note-base)"),
+		"W1 桌面档固定画布：宽度按视口一次定死，折叠只改 --rail-shift（4.14.4）",
+		"1081 块里缺 --note-base / .shell-main 平移 / 正文定宽 —— 折叠会退回 flex 重排")
+	check(strings.Contains(desk,
+		"transform: translateX(calc((var(--rail-shift-max) - var(--rail-shift, 0px)) / 2))"),
+		"W2 正文列折叠只做居中补偿平移，宽度一次不变（方向：max − shift）",
+		"补偿量为 (shift − max)/2 时符号反了，沉浸模式会把正文列推到屏幕左侧外")
+	check(strings.Contains(desk, ".panel-zone") &&
+		strings.Contains(desk, "transform: translateX(calc(-1 * var(--rail-shift, 0px)))"),
+		"W3 面板停靠区反向平移贴可见区右缘（折叠后不推出屏幕）",
+		"缺反向平移：.panel-zone 的 right:0 相对宽盒子，折叠后面板落在屏幕外")
+	check(strings.Contains(desk, ".shell-collapsed .shell-side") &&
+		strings.Contains(desk, "clip-path: inset(0 184px 0 0)"),
+		"W4 左栏折叠用 clip-path 裁剪而非改宽度（裁剪不进布局，零重排）",
+		"折叠若改 width/flex-basis，会触发三栏重新分配宽度")
+	check(!strings.Contains(sh, "@media (min-width: 1440px)") &&
+		!strings.Contains(ev, "@media (min-width: 1440px)"),
+		"W5 挤压式不复活：任何宽度下都不许让面板入流改正文宽度（4.4.2.5 现口径）",
+		"≥1440px 挤压块回来了 —— 开合面板会让正文列宽度真的变化（实测 1600 下 1576→1228）")
+
+	// ── W5b：铺满态（全屏预览）**不得再给内容列加上限** ────────────────
+	//
+	// 可见宽由 `.body-main` 的 `width: var(--note-base)` 独占表达，铺满只需摘掉
+	// 内容列的 800px 上限。
+	//
+	// 这里原先是 `max-width: var(--note-visible)`，而 `--note-visible` 的值是
+	// `calc(100% - 536px)` —— **自定义属性里的百分比在使用处的包含块上解析**：
+	// 用在 `.body-main` 上得 1040（对），再往下用在 `.np-body` 上时包含块已经变成
+	// `.body-main`，1040 − 536 = **504**，比窄栏的 800 还窄（第九轮实测抓到）。
+	// 故判据要钉"没有上限"，不是"等于某个派生变量"。
+	check(strings.Contains(desk, ".shell-main :deep(.np-body:not(.narrow)) { max-width: none; }"),
+		"W5b 铺满态不加内容列上限（可见宽由 .body-main 独占表达，避免百分比二次扣减 504）",
+		"写成 max-width: var(--note-visible) 会让铺满态只有 504px（百分比在使用处二次扣减）；漏掉这条则铺满被 800px 钳住")
+
+	// ── W6：第二栏顶部三枚按钮统一为无背景图标 ────────────────────────	//
+	// 三枚按钮原先各写一套（`.list-btn` / `.list-menu-btn` / 独立的 selectbar
+	// 按钮），尺寸与底色不一致，一排看过去像三个不同层级的控件。
+	iconBlk := ""
+	if i := strings.Index(lv, ".list-icon-btn {"); i >= 0 {
+		if e := strings.Index(lv[i:], "}"); e >= 0 {
+			iconBlk = lv[i : i+e]
+		}
+	}
+	check(strings.Count(lv, `class="list-icon-btn`) == 3 &&
+		strings.Contains(iconBlk, "width: 28px") &&
+		strings.Contains(iconBlk, "background: transparent") &&
+		strings.Contains(iconBlk, "border: 0") &&
+		strings.Contains(lv, "ListChecks") && strings.Contains(lv, "SquareCheckBig") &&
+		strings.Contains(lv, "Ellipsis"),
+		"W6 新建/选择/菜单三枚按钮同规格无背景（28×28 / 透明底 / 无边框），选择态图标切换",
+		"三枚按钮未统一到 .list-icon-btn，或选择态/菜单图标缺失（@lucide/vue 里 MoreHorizontal 已改名 Ellipsis）")
+
+	// ── W7：菜单一级项 hover 即展开二级（手风琴式）───────────────────
+	//
+	// 原实现必须点一下才展开。而组名旁带「›」箭头本身就是"可展开"的暗示，
+	// 行业口径（原生菜单 / Notion / Bear）都是悬停即展开。
+	// 必须同时钉 `@mouseleave` 复位：否则鼠标移出菜单后子面板还开着。
+	check(strings.Contains(lv, `@mouseenter="barSub = 'sort'"`) &&
+		strings.Contains(lv, `@mouseenter="barSub = 'view'"`) &&
+		strings.Contains(lv, `@mouseleave="barSub = null"`) &&
+		strings.Contains(lv, `'list-menu-parent-open': barSub === 'sort'`),
+		"W7 菜单一级项悬停即展开二级，移出复位（手风琴，不替换整个面板）",
+		"缺 mouseenter 展开或 mouseleave 复位；写成\"替换整个面板\"会在鼠标处立刻关回去、抖动")
+
+	// ── W8：新建 → 编辑，打开已有 → 预览（两种入口语义分离）──────────
+	//
+	// KeepAlive 复用实例，`mode` 是组件级状态 —— 上一轮停在编辑态时点另一篇
+	// 会**继承编辑态**，用户的预览诉求被吞掉。换篇且没有 `?mode=edit` 必须回预览。
+	check(strings.Contains(ev, "if (n !== o && route.query.mode !== NEW_NOTE_EDIT_QUERY) {\n      setMode('preview')"),
+		"W8 打开已有笔记强制回预览，只有 ?mode=edit（新建）进编辑",
+		"换篇分支缺 setMode('preview')：从编辑态点另一篇会继承编辑态")
+
+	// ── W9：大纲"这篇笔记还没有标题"的真 bug ──────────────────────────
+	//
+	// 双层根因：
+	//   ① 补写 panelContent 时还要求 `&& view`，而 `view` 只在编辑态存在 ——
+	//      预览态（默认）下这次补写**永远不执行**；
+	//   ② 换篇只 load 正文，没同步 panelContent，大纲停在上篇的内容上。
+	check(strings.Contains(ev, "if (!panelContent.value) panelContent.value = currentText()") &&
+		strings.Contains(ev, "if (outlineVisible.value) panelContent.value = n.content"),
+		"W9 大纲：预览态也补正文（不判 view），换篇同步 panelContent",
+		"判 view 会让预览态永不补正文 → 大纲恒显示\"还没有标题\"；换篇不同步则显示上一篇的标题")
+
+	// ── W10：切筛选不闪骨架屏 / 不插"加载中"行（stale-while-revalidate）──
+	var reloadBody string
+	if i := strings.Index(lv, "function reload(): void {"); i >= 0 {
+		if e := strings.Index(lv[i:], "\n}"); e >= 0 {
+			reloadBody = lv[i : i+e]
+		}
+	}
+	check(strings.Contains(lv, "const showSkeleton = computed(() => !loadedOnce.value)") &&
+		!strings.Contains(reloadBody, "items.value = []") &&
+		strings.Contains(reloadBody, "querySeq += 1"),
+		"W10 切筛选保留旧列表（stale-while-revalidate）：不清空 items、骨架屏只认 loadedOnce",
+		"reload 清空 items/loadedOnce 会让列表闪成骨架屏再长回来（用户报的\"黑影、抖动\"）")
+	check(strings.Contains(lv, "if (seq !== querySeq) return"),
+		"W11 列表请求有竞态守卫（连点两个筛选不会谁也没写进 items）",
+		"缺 querySeq 比对：两次 in-flight 响应乱序落地，列表可能永久为空")
+
+	// ── W12：左栏文件夹计数随数据变更刷新 ─────────────────────────────
+	//
+	// 根因：`/api/folders/tree` 只在挂载时拉一次，移入笔记后没人通知它重拉 ——
+	// 文件夹计数恒为 0。用全局自定义事件（与既有 `gnote:open-folder` 同惯例）
+	// 在"数据变了"的三个源头广播，侧栏 120ms 合并后重拉。
+	check(strings.Count(lv, "new CustomEvent('gnote:notes-changed')") >= 1 &&
+		strings.Count(ev, "new CustomEvent('gnote:notes-changed')") >= 1 &&
+		strings.Contains(side, "addEventListener('gnote:notes-changed'") &&
+		strings.Contains(side, "removeEventListener('gnote:notes-changed'"),
+		"W12 数据变更广播 gnote:notes-changed，侧栏订阅并在卸载时移除（文件夹计数不再恒为 0）",
+		"只在挂载时拉一次文件夹树 → 移入笔记后计数不动；或监听器挂在 window 上没移除")
 }

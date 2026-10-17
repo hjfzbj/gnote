@@ -8,7 +8,7 @@
 
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ChevronLeft, ChevronRight, Ellipsis, PanelLeft, Plus } from '@lucide/vue'
+import { ChevronRight, Ellipsis, ListChecks, PanelLeft, Plus, SquareCheckBig } from '@lucide/vue'
 import { api, ApiRequestError } from '../api/client'
 import { ListFilter, ListViewMode, type ApiResponse, type NoteListItem } from '@shared/types'
 import NoteCard from '../components/NoteCard.vue'
@@ -373,15 +373,48 @@ function query(): string {
   return `/api/notes?${p.toString()}`
 }
 
-async function loadMore(): Promise<void> {
-  if (loading.value || reachedEnd.value) return
+/**
+ * 【第九轮 · 刷新不闪骨架屏】
+ *
+ * `reload()` 原来做的是 `items = []` + `loadedOnce = false` —— 于是每次切筛选
+ * （左栏点"全部笔记/收藏/归档"）或新建笔记后，列表里先出现 5 个**脉冲骨架块**，
+ * 再被真实卡片替换。深色主题下那是一整片会呼吸的深灰块，用户描述为
+ * "严重的黑影 + 抖动"。
+ *
+ * 行业做法是 **stale-while-revalidate**：旧内容先留着（它最多存在 100ms），
+ * 新结果回来了再原子替换。视觉上只有内容更新，没有任何中间态。
+ *
+ * `refreshing` 只驱动一条 2px 的顶部进度条（绝对定位，不占布局）；
+ * `querySeq` 是竞态守卫：连续切换筛选时，先发的请求晚回来会被丢弃，
+ * 否则列表会停在"上一次筛选"的结果上。
+ */
+const refreshing = ref(false)
+let querySeq = 0
+
+async function loadMore(reset = false): Promise<void> {
+  /*
+   * `reset`（重新查询）**不能被 `loading` 挡掉**。
+   *
+   * 原写法 `if (loading) return` 在"快速连点两个筛选"时会出事：第一个请求
+   * 还在飞，第二次 reload 直接 return —— 而它已经把 `querySeq` 递增过，
+   * 在飞的旧响应回来时被判定过期丢弃，于是**谁也没写 items，列表永远空着**。
+   * （实测：点"收藏"→ 立刻点"全部笔记"，列表停在 0 条。）
+   *
+   * 重新查询走"新请求覆盖旧请求"，由 `querySeq` 决定谁说了算；
+   * 只有**追加**（滚动加载）才需要 `loading` 互斥。
+   */
+  if (!reset && (loading.value || reachedEnd.value)) return
+  const seq = querySeq
   loading.value = true
   errorText.value = ''
   try {
     // 列表走 getList：cursor 是 data 的兄弟字段，用 api.get 会把它丢掉。
     const res = await api.getList<NoteListItem[]>(query())
+    // 已经有更新的查询发出 → 这份结果作废（否则会覆盖新筛选的内容）。
+    if (seq !== querySeq) return
     const batch = res.data ?? []
-    items.value.push(...batch)
+    if (reset) items.value = batch
+    else items.value.push(...batch)
     cursor.value = res.cursor ?? null
 
     // 4.10：到 2000 条停止加载。
@@ -392,22 +425,38 @@ async function loadMore(): Promise<void> {
     // 没有下一页游标也停止（否则会一直用同一个游标重复拉同一页）。
     if (!cursor.value) reachedEnd.value = true
   } catch (e) {
-    errorText.value = e instanceof ApiRequestError ? e.message || '加载失败' : '加载失败'
+    if (seq === querySeq) {
+      errorText.value = e instanceof ApiRequestError ? e.message || '加载失败' : '加载失败'
+    }
   } finally {
-    loading.value = false
-    // 失败也要置 true：否则会永远停在骨架屏，连错误提示都看不到。
-    loadedOnce.value = true
+    if (seq === querySeq) {
+      loading.value = false
+      refreshing.value = false
+      // 失败也要置 true：否则会永远停在骨架屏，连错误提示都看不到。
+      loadedOnce.value = true
+    }
   }
 }
 
+/**
+ * 通知左栏"数据变了"：文件夹 / 标签的 noteCount 由后端现算，而侧栏只在挂载时
+ * 拉一次。本页的每一次 reload 都对应一次数据变更（新建 / 批量 / 删除 / 打标）
+ * 或一次筛选切换，顺手广播一次，比在每个调用点各写一行更不容易漏。
+ * 侧栏那边有 120ms 合并，不会把接口打成串。
+ */
+function notifyNotesChanged(): void {
+  window.dispatchEvent(new CustomEvent('gnote:notes-changed'))
+}
+
 function reload(): void {
-  items.value = []
+  querySeq += 1
   cursor.value = null
-  loadedOnce.value = false
   reachedEnd.value = false
   atCap.value = false
   selected.value = new Set()
-  void loadMore()
+  refreshing.value = true
+  notifyNotesChanged()
+  void loadMore(true)
 }
 
 watch(filter, reload)
@@ -657,9 +706,15 @@ function selectAll(): void {
  *
  * 骨架屏只在 items 为空时出现；滚动追加时 items 非空，仍用"加载中…"即可。
  */
-const showSkeleton = computed(
-  () => !loadedOnce.value || (loading.value && items.value.length === 0),
-)
+/**
+ * 【第九轮】骨架屏**只在真正的首屏**出现：`!loadedOnce`。
+ *
+ * 原来还带一个 `(loading && items.length === 0)` 分支 —— 切筛选时若上一次
+ * 结果是空（例如"收藏"里没有笔记），紧接着切到别的筛选就会命中这个分支，
+ * 于是又闪一遍骨架块。骨架屏的职责是"首屏没有内容可占位"，不是"每次加载都
+ * 重画一遍"；刷新时旧内容留着（见 reload），根本不需要占位。
+ */
+const showSkeleton = computed(() => !loadedOnce.value)
 
 const emptyText = computed(() => {
   // 加载中不判空：此时"空"只是还没取到，不是真的没有笔记。
@@ -1171,22 +1226,18 @@ defineExpose({ setFilter, setScope })
       <span class="grow" />
 
       <!--
-        【M3 第 4 批 · UI 修复】**新建笔记：常驻主按钮**。
+        【第九轮 · 三个图标按钮统一】
 
-        它必须**无条件可见**——此前"新建"只存在于欢迎引导与空态里，用户一点
-        左栏入口（文件夹 / 标签 / 收藏 / 归档）它就消失，且没有替代路径。
-        现在它挂在标题栏的 flex 流里，与筛选状态、收窄状态、列表是否为空**全部无关**。
+        新建 / 多选 / 菜单是**同一组工具**，此前三者的形态各不相同：新建是
+        强调色实心底、多选是带文字的白色按钮、菜单是图标 —— 一排里三种视觉
+        语言。现统一为**无背景的图标按钮**（同尺寸、同悬停反馈），只有主操作
+        （新建）用强调色图标表示权重。
 
-        形态：**只放图标**（用户要求）。全应用只有它一处新建入口，位置固定在
-        标题栏右侧，不需要靠文字与旁边的"选择"区分；图标省下的横向空间留给
-        视图名（中间栏只有 280–320px）。
-
-        去掉文字后 `aria-label` 与 `title` 必须都给：图标按钮没有可访问的
-        可读名称，读屏与悬停提示就只剩"一个加号"（4.13）。`title` 还承担
-        "建在哪"的说明（见 newBtnHint），这是纯图标最容易丢的信息。
+        图标按钮没有可读名称，`aria-label` 与 `title` 必须都给（4.13）：
+        `title` 还承担"建在哪"的说明（见 newBtnHint）。
       -->
       <button
-        class="list-new"
+        class="list-icon-btn list-new"
         type="button"
         :disabled="creating"
         :aria-label="newBtnHint"
@@ -1198,23 +1249,23 @@ defineExpose({ setFilter, setScope })
 
       <!--
         4.3.2 多选入口：必须常驻可见（原实现把它放进默认 `display:none` 的
-        selectbar 里，于是"选择"按钮自己也是隐藏的 —— 用户永远点不到它，
-        也就永远进不了多选模式，是个死锁）。
+        selectbar 里，于是"选择"按钮自己也是隐藏的 —— 用户永远点不到它）。
 
-        文案在"选择 / 完成"之间切换而不是"退出选择"：进入多选后下方已有
-        "已选 N 篇"，再写"退出选择"等于把同一个状态说两遍。
-
-        文案在"选择 / 完成"之间切换而不是"退出选择"：进入多选后顶部左侧已经
-        有"已选 N 篇"，再写"退出选择"等于把同一个状态说两遍。
+        【第九轮】文案改成图标：`ListChecks`（进入多选）/ `SquareCheckBig`
+        （已在多选中，图标转强调色）。状态靠图标 + 颜色两条通道表达，
+        比"选择 / 完成"两个字的切换在一排图标里更易读。
       -->
       <button
-        class="list-btn"
+        class="list-icon-btn list-select-toggle"
+        :class="{ 'list-icon-btn-on': selectMode }"
         type="button"
-        :class="{ 'list-btn-on': selectMode }"
         :aria-pressed="selectMode"
+        :aria-label="selectMode ? '退出多选' : '多选'"
+        :title="selectMode ? '退出多选' : '多选'"
         @click="toggleSelectMode"
       >
-        {{ selectMode ? '完成' : '选择' }}
+        <SquareCheckBig v-if="selectMode" :size="18" />
+        <ListChecks v-else :size="18" />
       </button>
 
       <!--
@@ -1224,14 +1275,14 @@ defineExpose({ setFilter, setScope })
         中间栏里必然挤爆；而这两项都属于**低频设置**（设一次用很久），
         没有理由长期占着横向空间。
 
-        两级菜单：一级两项（排序方式 / 展示方式），点击展开对应子菜单；
-        子菜单内**当前项打勾**（✓）——触发器是纯文字时，没有勾选标记用户
-        无法判断当前处于哪一项（这也是 macOS / Windows 原生菜单的惯例）。
+        两级菜单：一级两项（排序方式 / 展示方式），**鼠标悬停**即展开对应的
+        二级选项（点击同样可用，触屏与键盘走点击）；选项内**当前项打勾**（✓）
+        —— 没有勾选标记用户无法判断当前处于哪一项（macOS / Windows 原生菜单惯例）。
       -->
       <div class="list-menu-wrap">
         <button
           ref="menuBtnEl"
-          class="list-btn list-menu-btn"
+          class="list-icon-btn list-menu-btn"
           type="button"
           aria-label="列表设置"
           aria-haspopup="true"
@@ -1239,7 +1290,7 @@ defineExpose({ setFilter, setScope })
           title="排序与展示方式"
           @click="toggleBarMenu"
         >
-          <Ellipsis :size="20" />
+          <Ellipsis :size="18" />
         </button>
         <!--
           【菜单可见性修复】菜单 Teleport 到 body。
@@ -1254,42 +1305,37 @@ defineExpose({ setFilter, setScope })
             class="list-menu"
             role="menu"
             :style="{ top: menuPos.top + 'px', right: menuPos.right + 'px' }"
+            @mouseleave="barSub = null"
           >
-          <!-- 一级：两组，各自点开自己的子菜单（不是 hover —— hover 在
-               窄栏里手指/鼠标稍偏就关掉，且触屏无 hover）。 -->
+          <!--
+            【第九轮 · hover 展开】原来必须点一下才展开子菜单，而组名旁边带
+            「›」箭头意味着"这里是可展开的"—— 行业口径（原生菜单 / Notion /
+            Bear）都是**悬停即展开**。
+
+            用**手风琴**（选项展开在组名下方）而不是"替换整个面板"：替身的写法
+            里，鼠标悬停处正好变成"返回"行，`mouseenter` 会立刻把子菜单关回去，
+            产生抖动。手风琴下两组始终可见，鼠标往下移就能切到另一组。
+          -->
           <button
-            v-if="barSub === null"
             class="list-menu-item list-menu-parent"
+            :class="{ 'list-menu-parent-open': barSub === 'sort' }"
             type="button"
             role="menuitem"
-            @click="barSub = 'sort'"
+            :aria-expanded="barSub === 'sort'"
+            @mouseenter="barSub = 'sort'"
+            @focus="barSub = 'sort'"
+            @click="barSub = barSub === 'sort' ? null : 'sort'"
           >
             <span class="mi-text">排序方式</span>
             <span class="mi-hint">{{ sortText }}</span>
             <ChevronRight :size="16" />
           </button>
-          <button
-            v-if="barSub === null"
-            class="list-menu-item list-menu-parent"
-            type="button"
-            role="menuitem"
-            @click="barSub = 'view'"
-          >
-            <span class="mi-text">展示方式</span>
-            <span class="mi-hint">{{ viewMode === 'card' ? '卡片' : '列表' }}</span>
-            <ChevronRight :size="16" />
-          </button>
-
           <!-- 二级：排序选项，当前项前打勾 -->
           <template v-if="barSub === 'sort'">
-            <button class="list-menu-back" type="button" @click="barSub = null">
-              <ChevronLeft :size="16" />
-              <span>排序方式</span>
-            </button>
             <button
               v-for="o in SORT_OPTIONS"
               :key="`${o.key}-${o.order}`"
-              class="list-menu-item"
+              class="list-menu-item list-menu-sub"
               type="button"
               role="menuitemradio"
               :aria-checked="sortKey === o.key && sortOrder === o.order"
@@ -1302,16 +1348,26 @@ defineExpose({ setFilter, setScope })
             </button>
           </template>
 
+          <button
+            class="list-menu-item list-menu-parent"
+            :class="{ 'list-menu-parent-open': barSub === 'view' }"
+            type="button"
+            role="menuitem"
+            :aria-expanded="barSub === 'view'"
+            @mouseenter="barSub = 'view'"
+            @focus="barSub = 'view'"
+            @click="barSub = barSub === 'view' ? null : 'view'"
+          >
+            <span class="mi-text">展示方式</span>
+            <span class="mi-hint">{{ viewMode === 'card' ? '卡片' : '列表' }}</span>
+            <ChevronRight :size="16" />
+          </button>
           <!-- 二级：展示方式，当前项前打勾 -->
           <template v-if="barSub === 'view'">
-            <button class="list-menu-back" type="button" @click="barSub = null">
-              <ChevronLeft :size="16" />
-              <span>展示方式</span>
-            </button>
             <button
               v-for="v in VIEW_OPTIONS"
               :key="v.key"
-              class="list-menu-item"
+              class="list-menu-item list-menu-sub"
               type="button"
               role="menuitemradio"
               :aria-checked="normalizeMode(viewMode) === v.key"
@@ -1438,7 +1494,12 @@ defineExpose({ setFilter, setScope })
     <p v-if="errorText" class="list-error" role="status" aria-live="polite">{{ errorText }}</p>
 
     <!-- overscroll-behavior-y: contain —— 4.3.2：否则下拉会触发浏览器原生刷新。 -->
-    <div ref="listEl" class="list-body" :class="`list-body-${effectiveMode}`">
+    <div
+      ref="listEl"
+      class="list-body"
+      :class="`list-body-${effectiveMode}`"
+      :aria-busy="refreshing ? 'true' : 'false'"
+    >
       <!--
         4.12：首屏骨架屏（复用卡片轮廓），只在这一屏还没有任何卡片时出现。
 
@@ -1505,9 +1566,12 @@ defineExpose({ setFilter, setScope })
       <!--
         骨架屏与"加载中…"**互斥**：两者同时出现时，数据回来后下方会凭空少一行
         文字，整块内容往上跳一次（实测"抖动"的一个来源）。
-        骨架屏已经承担了"正在加载"的表达，此时再叠一行文字是重复且有害的。
+
+        【第九轮】再加一条 `items.length === 0`：刷新时旧内容还留着（见 reload），
+        此时在列表末尾补一行"加载中…"会让整列高度突然 +28px，同样是一次抖动。
+        只在**真的什么都没有**时才显示这行。
       -->
-      <p v-if="loading && !showSkeleton" class="list-loading">加载中…</p>
+      <p v-if="loading && !showSkeleton && items.length === 0" class="list-loading">加载中…</p>
       <!-- 4.10：只有**真的撞上 2000 上限**才提示用搜索。 -->
       <!-- 仅"到底了"时不提示——否则笔记不足 2000 条也会看到指向不存在结果的文案。 -->
       <p v-if="atCap" class="list-cap">已加载 {{ items.length }} 条，更多结果请使用搜索</p>
@@ -1662,19 +1726,19 @@ defineExpose({ setFilter, setScope })
 }
 
 /*
- * 【M3 第 4 批 · UI 修复】新建按钮：本栏唯一的主操作，用**实心黑底**。
+ * 【第九轮 · 统一图标按钮】新建 / 多选 / 菜单**共用一条规格**。
  *
- * 黑白配色里"主操作"的强调只能来自明度差，不能用色相：黑底白字是整屏对比
- * 最强的一块，正好承载"新建"这个唯一主操作（4.1 第 5 条）。
- * 深色主题下由 `--c-on-accent` 自动转成黑字白底，不写死 `#fff`。
- */
-/*
- * 新建：**纯图标**（用户要求 —— 全应用只留这一处新建入口）。
+ * 此前三者是三种视觉语言：新建 = 强调色实心底、多选 = 带文字的白色按钮、
+ * 菜单 = 无底图标。同一排工具长成三个样子，既不好看也不好读。
  *
- * 方形 28×28 与旁边的"选择"/"⋯"同规格，主操作的区分度改由**实心强调色**
- * 承担（4.1 第 5 条"主操作唯一且突出"），不再靠"带文字"来加重它。
+ * 现在统一为：28×28、**无背景、无边框**、图标色为 `--c-text`（次要）或
+ * `--c-muted`，悬停时才出现一层 `--c-hover` 底色。主操作不靠"更大的块"，
+ * 而靠**图标用强调色**（4.1 第 5 条：主操作唯一且突出仍然成立）。
+ *
+ * 为什么悬停底色用 `background` 而不是缩放/阴影：这类 28px 控件一排三个，
+ * 任何几何变化都会让相邻按钮看起来在动。
  */
-.list-new {
+.list-icon-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1682,62 +1746,33 @@ defineExpose({ setFilter, setScope })
   width: 28px;
   height: 28px;
   padding: 0;
-  color: var(--c-on-accent);
-  background: var(--c-accent);
-  border: 1px solid var(--c-accent);
-  border-radius: var(--radius-sm);
-}
-.list-new:hover:not(:disabled) {
-  background: var(--c-accent-hover);
-}
-.list-new:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
-}
-
-/*
- * 「选择」/「完成」按钮（4.3.2 多选入口）+「⋯」触发器共用的规格。
- *
- * 【样式补全】`.list-btn` 此前**没有任何规则** —— 它一直是浏览器原生按钮的
- * 样子（系统灰底、无圆角、字号与整条标题栏不一致），在一排自定义控件里非常
- * 突兀。批量操作的唯一入口长成"没做完"的样子，会让人怀疑它能不能点。
- *
- * 规格与 `.act-btn` / `.list-menu-btn` 对齐：28px 高、圆角、细边框、透明底，
- * 悬停走 `--c-hover`。选中态见 `.list-btn-on`（实心底反白字）。
- */
-.list-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: 0 0 auto;
-  min-width: 28px;
-  height: 28px;
-  padding: 0 var(--sp-2);
-  font-size: var(--fs-14);
   color: var(--c-text);
-  background: var(--c-surface);
-  border: 1px solid var(--c-border);
+  background: transparent;
+  border: 0;
   border-radius: var(--radius-sm);
   cursor: pointer;
-  white-space: nowrap;
+  transition: background var(--transition), color var(--transition);
 }
-.list-btn:hover {
+.list-icon-btn:hover:not(:disabled) {
   background: var(--c-hover);
+}
+.list-icon-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+/* 新建：唯一的主操作 —— 只把**图标**染成强调色，不加背景。 */
+.list-new {
+  color: var(--c-accent);
+}
+/* 多选已开启：图标换成"已勾选"并转强调色（颜色是第二条状态通道）。 */
+.list-icon-btn-on {
+  color: var(--c-accent);
 }
 
 /* 「⋯」菜单：定位在标题栏内，浮层绝对定位于按钮下方右对齐。 */
 .list-menu-wrap {
   position: relative;
   flex: 0 0 auto;
-}
-
-.list-menu-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  padding: 0;
 }
 
 /* 4.6：下拉用 --shadow-2 与 --z-sticky；菜单必须浮在列表之上。
@@ -1802,19 +1837,29 @@ defineExpose({ setFilter, setScope })
   min-width: 0;
 }
 
-/* 二级面板的返回：与子菜单项同构，只是颜色降一档（它不是可选项）。 */
-.list-menu-back {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-1);
-  padding: var(--sp-2);
-  margin-bottom: var(--sp-1);
-  font-size: var(--fs-12);
+/*
+ * 手风琴展开时，组名右侧的「›」转 90°（纯 transform，不重排）。
+ * 组名本身也保持一层浅底，表示"这一组正在展开"。
+ */
+.list-menu-parent-open {
+  background: var(--c-hover);
+}
+.list-menu-parent-open svg {
+  transform: rotate(90deg);
+}
+.list-menu-parent svg {
+  margin-left: var(--sp-1);
   color: var(--c-muted);
-  background: transparent;
-  border: 0;
-  border-bottom: 1px solid var(--c-border);
-  border-radius: 0;
+  transition: transform var(--transition);
+}
+
+/*
+ * 二级选项：比一级缩进一档（14px），并用左侧竖线标出归属 ——
+ * 手风琴下两组共存，没有缩进就分不清哪些选项属于哪一组。
+ */
+.list-menu-sub {
+  padding-left: calc(var(--sp-2) + 14px);
+  border-left: 2px solid transparent;
 }
 
 /*
@@ -1904,13 +1949,6 @@ defineExpose({ setFilter, setScope })
 .act-btn-danger {
   color: var(--c-danger);
   border-color: var(--c-danger);
-}
-
-/* 按钮的"激活"态（进入多选后的"完成"按钮）：黑白配下用实心底反白字。 */
-.list-btn-on {
-  color: var(--c-selected-text);
-  background: var(--c-selected);
-  border-color: var(--c-selected);
 }
 
 /*
