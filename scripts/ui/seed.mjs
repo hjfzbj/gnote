@@ -8,11 +8,16 @@
 //
 // 输出：把登录拿到的 auth_token 打到 stdout 最后一行（供 shots.mjs --cookie 使用）。
 
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { dirname, resolve } from 'node:path'
+
 function arg(name, fallback) {
   const hit = process.argv.slice(2).find((a) => a.startsWith(`--${name}=`))
   return hit ? hit.slice(name.length + 3) : fallback
 }
 
+const HERE = dirname(fileURLToPath(import.meta.url))
 const BASE = arg('url', 'http://127.0.0.1:18080').replace(/\/$/, '')
 const PASSWORD = arg('password', 'ui-pass-1234')
 
@@ -44,6 +49,27 @@ async function put(path, body, cookie) {
   })
   const text = await res.text()
   if (!res.ok) throw new Error(`PUT ${path} -> ${res.status}: ${text.slice(0, 200)}`)
+  return unwrap(JSON.parse(text))
+}
+
+async function getJson(path, cookie = '') {
+  const res = await fetch(BASE + path, {
+    headers: cookie ? { Cookie: `auth_token=${cookie}` } : {},
+  })
+  if (!res.ok) throw new Error(`GET ${path} -> ${res.status}`)
+  return unwrap(await res.json())
+}
+
+async function upload(path, form, cookie) {
+  const res = await fetch(BASE + path, {
+    method: 'POST',
+    // 注意：**不能**带 WRITE_HEADERS 里的 Content-Type —— multipart 的
+    // boundary 由 fetch 自动生成，手写 json 头会让服务端解析失败。
+    headers: { 'X-Notes-Client': '1', Cookie: `auth_token=${cookie}` },
+    body: form,
+  })
+  const text = await res.text()
+  if (!res.ok) throw new Error(`POST ${path} -> ${res.status}: ${text.slice(0, 200)}`)
   return unwrap(JSON.parse(text))
 }
 
@@ -112,6 +138,22 @@ const NOTE_C = `# 灵感速记
 容器会缩到内容宽度，而不是撑满设定的宽度。
 `
 
+// 【M3 第 4 批 · D9】七列宽表格：min-content 远大于正文容器宽，用来验
+// "表格自身可横向滚动、右边几列能滚到"（方案书条目 45）。列内容刻意写长，
+// 保证 min-content 超过任何合理容器宽度。
+const NOTE_WIDE = `# 宽表格验收
+
+下面是一张**七列**宽表格，用来验证正文里的表格可以横向滚动。
+
+| 列一 | 列二 | 列三 | 列四 | 列五 | 列六 | 列七 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 第一行第一列 | 第一行第二列 | 第一行第三列 | 第一行第四列 | 第一行第五列 | 第一行第六列 | 第一行第七列 |
+| 第二行第一列 | 第二行第二列 | 第二行第三列 | 第二行第四列 | 第二行第五列 | 第二行第六列 | 第二行第七列 |
+| 第三行第一列 | 第三行第二列 | 第三行第三列 | 第三行第四列 | 第三行第五列 | 第三行第六列 | 第三行第七列 |
+
+表格之后还有一段正文，确认滚到底后能回来。
+`
+
 async function main() {
   // ① 建账号（已存在则 409，忽略）
   const setupRes = await fetch(BASE + '/api/auth/setup', {
@@ -136,8 +178,24 @@ async function main() {
   // ③ 文件夹：让侧边栏有东西可折叠。
   // Create 只回 id（数字），不是对象 —— 直接用返回值当 folderId 会传 undefined，
   // 笔记会静默落到根目录。
+  //
+  // 幂等：先拉全树按名复用，避免重复执行 seed 时堆出一模一样的文件夹
+  // （服务与数据目录常驻，seed 会被反复跑）。
   const folderId = {}
+  const flat = (nodes, out = []) => {
+    for (const n of nodes ?? []) {
+      out.push(n)
+      flat(n.children, out)
+    }
+    return out
+  }
+  const existing = flat(await getJson('/api/folders/tree', cookie))
   for (const name of ['工作', '灵感']) {
+    const hit = existing.find((n) => n.name === name)
+    if (hit) {
+      folderId[name] = hit.id
+      continue
+    }
     const r = await post('/api/folders', { name }, cookie)
     folderId[name] = typeof r === 'object' ? (r.id ?? r.uid) : r
     if (!folderId[name]) throw new Error(`建文件夹「${name}」未拿到 id`)
@@ -151,6 +209,26 @@ async function main() {
     cookie,
   )
   const c = await post('/api/notes', { title: '灵感速记', content: NOTE_C, folderId: folderId['灵感'] }, cookie)
+  const wide = await post('/api/notes', { title: '宽表格验收', content: NOTE_WIDE, folderId: folderId['工作'] }, cookie)
+
+  // ⑤ 封面笔记（D5：卡片视图的封面横幅）：先建笔记 → 上传图片附件 →
+  //    PUT metadata.cover 指向附件内容端点（4.3.2：封面 16:9，仅卡片视图）。
+  const coverNote = await post('/api/notes', { title: '封面卡片验收', content: '# 封面卡片验收\n\n这篇笔记带封面图。', folderId: folderId['灵感'] }, cookie)
+  const png = readFileSync(resolve(HERE, '../../web/public/icons/192.png'))
+  const form = new FormData()
+  form.append('file', new Blob([png], { type: 'image/png' }), 'cover.png')
+  const att = await upload(`/api/attachments?noteUid=${encodeURIComponent(coverNote.uid)}`, form, cookie)
+  const coverFull = await getJson(`/api/notes/${coverNote.uid}`, cookie)
+  await put(
+    `/api/notes/${coverNote.uid}`,
+    {
+      title: '封面卡片验收',
+      content: '# 封面卡片验收\n\n这篇笔记带封面图。',
+      metadata: { cover: `/api/attachments/${att.uid}/content` },
+      version: coverFull.version,
+    },
+    cookie,
+  )
 
   // ⑤ 让 B 反向链回 A（验证反链上下文）。PUT 需带乐观锁 version。
   const bFull = await (await fetch(`${BASE}/api/notes/${b.uid}`, {
@@ -168,7 +246,7 @@ async function main() {
   )
 
   console.error(
-    `seed 完成：folders=工作/灵感 notes=${a.uid.slice(0, 8)}/${b.uid.slice(0, 8)}/${c.uid.slice(0, 8)}`,
+    `seed 完成：folders=工作/灵感 notes=${a.uid.slice(0, 8)}/${b.uid.slice(0, 8)}/${c.uid.slice(0, 8)}/${wide.uid.slice(0, 8)}/${coverNote.uid.slice(0, 8)}`,
   )
   // stdout 只给 Cookie，方便 `node seed.mjs` 直接喂给 shots --cookie
   console.log(cookie)

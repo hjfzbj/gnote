@@ -50,7 +50,7 @@ const props = withDefaults(
   },
 )
 
-defineEmits<{
+const emit = defineEmits<{
   (e: 'toggle-select', uid: string): void
   (e: 'restore', uid: string): void
   (e: 'purge', uid: string): void

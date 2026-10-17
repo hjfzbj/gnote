@@ -643,6 +643,32 @@ onBeforeUnmount(() => {
   .shell-collapsed .shell-side {
     clip-path: inset(0 184px 0 0);
   }
+  /*
+   * 【折叠态可见性修复】`.shell-side` 被 clip-path 裁成 56px，但**导航组件内部
+   * 仍按 240px 排版** —— `.side-item-icon` 是 `justify-content: center`，图标
+   * 因此居中在 x≈111px，正好落在被裁掉的 184px 里。
+   *
+   * 后果是两个（用户同时报了这两个）：
+   *   · 折叠后**图标一个都不显示**（看起来像配色问题，实为被裁）；
+   *   · **折叠按钮自己也居中到 x≈106**，点不到 → 折叠态无法恢复；
+   *     沉浸模式按钮同样不可达 → 表现为"只留笔记栏那个按钮不工作"。
+   *
+   * clip-path 只裁渲染与命中测试，**不改变布局**，所以必须显式把内容宽度
+   * 压到可见宽；否则"裁剪"与"排版"各说各话。这里给导航根元素 56px，
+   * 其内部的居中/对齐全部按 56px 计算，图标与折叠按钮自然落在可见区。
+   *
+   * 只在本媒体块（clip-path 生效的那一档）内限定：1081–1439px 的折叠态是
+   * 真实 `flex-basis: 56px`，容器本就是 56px，不需要也不应再加这条。
+   */
+  .shell-collapsed .shell-side :deep(.side) {
+    /*
+     * 只写 `width: 56px` 不够：导航根元素是 `flex: 1 1 auto`，`width` 只是
+     * flex-basis 的输入，随后 grow 会把它拉回父级的 240px —— 实测宽度仍是 240，
+     * 图标照样落在被裁区。必须连 grow 一起关掉。
+     */
+    width: 56px;
+    flex: 0 0 56px;
+  }
   .shell-zen .shell-side {
     transform: translateX(-100%);
     clip-path: none;

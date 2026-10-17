@@ -666,8 +666,13 @@ func partC(root string) {
 	check(!strings.Contains(wg, "preferences") && !strings.Contains(wg, "/api/preferences"),
 		"C9c 欢迎引导不依赖后端新增字段（5.13 明文要求）", "")
 	// 5.17.3：离线创建失败必须落 isNew=true 的草稿，不得静默丢弃。
-	check(strings.Contains(wg, "isNew: true"),
-		"C9d 离线新建失败落 isNew=true 草稿（5.17.0 原则 3 绝不静默丢弃）", "")
+	//
+	// 【入口统一后改钉列表】三处新建入口收成中间栏顶部那一枚之后，离线兜底
+	// 随入口迁到 `NoteListView.createNoteInScope` —— 入口搬走而兜底没跟走，
+	// 就等于把离线新建能力一起删了。判据必须跟着实现走，否则它钉的是一个
+	// 已经没有入口的死文件（删掉 WelcomeGuide 里的兜底照样绿 = 假绿）。
+	check(strings.Contains(lv, "isNew: true"),
+		"C9d 离线新建失败落 isNew=true 草稿（5.17.0 原则 3 绝不静默丢弃；入口统一后由列表唯一入口承担）", "")
 
 	// 4.12 全局规范：空状态「一律包含：一句说明 + 一个主操作按钮 +（可选）一句提示」。
 	// 修复前筛选无结果只有一行 <p>，缺主操作按钮 —— 这是收口空状态时连带发现的。
@@ -1154,9 +1159,9 @@ func partF(root string) {
 	check(strings.Contains(ti, "border: 1px solid var(--c-border)"),
 		"F7 标题输入框有常驻可见边框（UI-1）",
 		"无框输入 + 仅聚焦虚线 outline，可编辑性没有视觉提示")
-	check(strings.Contains(cm, "border: 1px solid var(--c-border)") &&
-		strings.Contains(cm, "border-radius"),
-		"F7b 正文编辑区有可见边框（UI-1）", "CM6 自身不画边框，不补就永远没有")
+	check(strings.Contains(cm, "border: 0") && strings.Contains(cm, "border-radius: 0"),
+		"F7b 正文编辑区无框无圆角（4.6 / 条目 8：焦点交给 CM6 光标 + 状态栏）",
+		"编辑区仍带外框线或圆角：用户明确要求去掉（CM6 自身不画框，写了才会有）")
 
 	// ── UI-2：版本号去重 ──
 	verN := strings.Count(ev, `class="ver"`)
@@ -1248,10 +1253,17 @@ func partG(root string) {
 	// 段落左右各 0px。根因是铺满态（非 .narrow）**根本没有 padding 规则**，
 	// 只有 .narrow 有。判据钉在 .np-body 的**基础块**里（.np-body.narrow
 	// 满足不了它，两条规则在文件里是两个独立块）。
+	//
+	// 【M3 第 4 批 · 移动优先】数值随断点分层：基础态（小屏）侧向 **16px**
+	// （`--sp-4`），≥600px 才放宽到 **32px**（`--sp-8`）—— 验收文档条目 67
+	// 明文"断言基础态 16px、≥600px 才放宽到 32px"。旧判据要求基础块直接写
+	// 32px，那是桌面优先的口径；现在 32px 在 `min-width: 600px` 的断点块里。
+	// 纵向恒 24px（--sp-6）不变。
 	nb := cssBlock(pv, ".np-body")
-	check(strings.Contains(nb, "padding:") && strings.Contains(nb, "var(--sp-8)"),
-		"G1 铺满态预览有 32px 左右内边距（全屏/分屏不贴边，问题 1）",
-		"只有 .narrow 有 padding 时，全屏预览文字直接贴屏幕边缘（实测 0px）")
+	check(strings.Contains(nb, "padding: var(--sp-6) var(--sp-4)") &&
+		regexp.MustCompile(`(?s)min-width:\s*600px[^{}]*\{[^}]*var\(--sp-8\)`).MatchString(pv),
+		"G1 铺满态预览有侧向内边距：基础态 16px、≥600px 放宽到 32px（问题 1 / 条目 67）",
+		"铺满态无侧向内边距，或未按移动优先分层（基础态应 16px，32px 在断点里）")
 	// 反向：基础块不能出现把内边距顶掉的写法。
 	check(!strings.Contains(nb, "max-width: none") && !strings.Contains(nb, "padding: 0"),
 		"G1b 铺满态不写 max-width:none / padding:0（老坑：分屏豁免泄漏成全局默认）", "")
@@ -1358,9 +1370,20 @@ func partH(root string) {
 	check(strings.Contains(cssBlock(tk, ".field-input:focus"), "border-color: var(--c-accent)"),
 		"H3 登录框聚焦反馈 = 边框变强调色（与标题框同一口径）",
 		"表单原语已全局化，不再写在 LoginView 的 scoped 块里")
-	check(strings.Contains(ev, ".cm-host:focus-within") &&
-		strings.Contains(ev, "border-color: var(--c-accent)"),
-		"H4 编辑卡片聚焦反馈 = 边框变强调色（不再叠一层 focus ring）", "")
+	// H4：编辑区聚焦**不再**用边框变色，也不画 focus ring。
+	//
+	// 【M3 第 4 批 · UI 修复】条目 8 / 4.13：CM6 的 `.cm-content` 是 contenteditable，
+	// Chrome 对文本输入类的 `:focus-visible` 启发式是"任何聚焦方式都匹配"（与
+	// `<input>` 同款，见 tokens.css 表单原语段的实测记录）—— 给正文加边框变色或
+	// focus ring，鼠标点击照样会出现，正是用户明确反对的"点击后外面一圈颜色"。
+	// 焦点可见改由两处更贴切的承担：CM6 闪烁光标（仅 `cm-focused` 时显示）+
+	// 状态栏的保存状态。旧判据（断言 `.cm-host:focus-within` + border-color）
+	// 是条目 8 之前的口径，现反转：该规则**不得存在**，且 `.cm-host` 规则体里
+	// 不得出现 border-color。
+	cmHost := cssBlock(ev, ".cm-host")
+	check(!strings.Contains(ev, ".cm-host:focus-within") && !strings.Contains(cmHost, "border-color"),
+		"H4 编辑区聚焦无边框变色 / focus ring（4.13 焦点可见由 CM6 光标 + 状态栏承担）",
+		"又给正文加了聚焦外圈：鼠标点击也会出现，用户明确反对")
 	dashedRing := regexp.MustCompile(`outline[^{};]*dashed`)
 	check(!dashedRing.MatchString(ev) && !dashedRing.MatchString(tk) &&
 		!dashedRing.MatchString(lv) && !dashedRing.MatchString(np) && !dashedRing.MatchString(mc),

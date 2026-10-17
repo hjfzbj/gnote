@@ -105,8 +105,14 @@ import {
  *
  * 默认进入**预览**：打开一篇已存在的笔记，第一诉求是"看"，不是"改"；
  * 默认进编辑态会让"打开即进入可修改状态"成为常态，误触改字的代价由用户承担。
+ *
+ * 【新建即编辑】唯一例外是**刚新建**的笔记：它是空的，预览态下一片空白，
+ * 用户还得再点一次「编辑」。新建入口带 `?mode=edit`，在 `route` 就绪后立刻
+ * 落到 `mode`（见下方 route 定义处）—— 必须在 watch(mode) 注册之前改，
+ * 否则 setMode 会额外触发一次 buildEditor，与 onMounted 里那次叠成"建了又拆再建"。
  */
 type Mode = 'edit' | 'preview' | 'split'
+const NEW_NOTE_EDIT_QUERY = 'edit'
 const mode = ref<Mode>('preview')
 
 /** 4.4.2.3：分屏后每栏需 ≥ 420px，反推视口需 ≥ 1440px。 */
@@ -179,6 +185,34 @@ function imageSizesOf(m: RawMetadata | null | undefined): Record<string, 'small'
 
 const route = useRoute()
 const router = useRouter()
+
+/*
+ * 【新建即编辑】`?mode=edit` 落到 `mode` —— 必须在 **`watch(mode)` 注册之前**。
+ *
+ * 晚一步（例如放进 onMounted）就会先被 watch(mode) 触发一次，与 onMounted 里
+ * 那次 `buildEditor()` 叠成"建了又拆再建"（见 mode 声明处的注释）。setup 体
+ * 早于所有 watch 注册，是唯一安全的位置。
+ */
+if (route.query.mode === NEW_NOTE_EDIT_QUERY) mode.value = 'edit'
+
+/**
+ * 消费 `?mode=edit`：把"新建后直接开写"这个**一次性意图**从地址栏抹掉。
+ *
+ * `mode` 的初值已在上方按该参数取过，这里只负责清参数 —— 留着它会让
+ * 刷新页面、或把地址分享出去时**再次**进入编辑态；一次性意图不该有第二次
+ * 副作用（也正因如此，`?line=` 那种可分享的参数不在此列）。
+ *
+ * 两处调用：① `onMounted`，整页导航 / 刷新进来的首次挂载；
+ * ② `watch([uid, line])` 的换篇分支，KeepAlive 复用组件、setup 不再执行。
+ */
+function consumeEditIntent(): void {
+  if (route.query.mode !== NEW_NOTE_EDIT_QUERY) return
+  const next: Record<string, string> = {}
+  for (const [k, v] of Object.entries(route.query)) {
+    if (k !== 'mode' && typeof v === 'string') next[k] = v
+  }
+  void router.replace({ path: route.path, query: next })
+}
 
 const uid = computed(() => String(route.params.uid ?? ''))
 const note = ref<NoteDTO | null>(null)
@@ -1298,8 +1332,16 @@ interface CmdButton {
    * 560px 那一档是按"双栏下第三列 440px"算的，没算过手机：390px 的视口里
    * 12 个按钮（6 常驻 + 标题 + 更多 + 保存 + 三个模式 + 宽度）需要 408px，
    * 比容器本身还宽 18px —— 精简判据生效了，但精简后的集合对手机仍然太宽。
-   * 于是再加一档：手机下只留加粗 / 斜体 / 标题 / 列表 / 链接五个（任务列表
-   * 使用频率明显低于无序列表，且"更多"里点两下就到），其余一律进下拉。
+   * 于是再加一档：手机下只留加粗 / 斜体 / 高亮 / 无序列表 / 任务列表 / 链接
+   * 六个（与 4.4.2.2 移动端口径一致），其余一律进下拉。
+   *
+   * 【第八轮修复】光裁命令组仍然不够：右侧的 保存 / 分屏 / 宽度 三个按钮
+   * 不在 `MAIN_BUTTONS` 里，`cmdVisible` 管不到它们，实测手机档仍有 13 个
+   * 按钮、408px 内容宽 —— 600px 视口的双栏态（容器 320px）下最后两个按钮
+   * 被 shell 的 overflow:hidden 裁掉。现三者一并按 `toolbarPhone` 隐藏
+   * （保存 = 自动保存 + Ctrl+S 已覆盖；分屏 = 视口结构上不可达；宽度 =
+   * narrowAvailable 恒假），分隔线也收起，手机档共 10 个按钮 ≈ 314px，
+   * 320px 的容器放得下。
    */
   keepCore?: boolean
 }
@@ -1863,6 +1905,7 @@ onMounted(async () => {
   // 故统一由下面的 watch(note) 驱动，此处不再直接调。
 
   await load()
+  consumeEditIntent()
   docText = note.value?.content ?? ''
   if (mode.value !== 'preview') {
     await nextTick()
@@ -1918,6 +1961,7 @@ onBeforeUnmount(() => {
   // 切换笔记 / 离开编辑器：**立即 flush 这一拍**，不得 clearTimeout 了事
   // （1153 明确"切换笔记时立即 flush"）。草稿虽已落盘，但 flush 能让内容
   // 当场进服务端，避免"明明保存了却要等下次打开才恢复"的困惑。
+  // doSave 依赖 view.state 取值，必须在 destroy 之前完成派发。
   flushOnLeave()
   unsub?.()
   if (prevHandlers) {
@@ -1941,11 +1985,6 @@ onBeforeUnmount(() => {
   window.removeEventListener('pointerup', onDividerUp)
   detachSync()
   stopStats()
-  // doSave 依赖 view.state 取值，必须在 destroy 之前完成派发。
-  if (activeLineTimer !== null) {
-    window.clearTimeout(activeLineTimer)
-    activeLineTimer = null
-  }
   detachOutlineTracking()
   view?.scrollDOM?.removeEventListener('scroll', onEditorScroll)
   view?.destroy()
@@ -2892,6 +2931,15 @@ watch(
       // 重排统计、检查草稿、消费搜索跳转高亮。
       await load()
     }
+    /*
+     * 【新建即编辑 · 换篇分支】编辑器已被 KeepAlive 缓存、组件不会重新挂载时，
+     * "初始值消费"那条路径走不到（mode 还是上一次的值）。这里补上：
+     * 带 `?mode=edit` 进来就切到编辑态（watch(mode) 负责重建编辑器）。
+     */
+    if (n !== o && route.query.mode === NEW_NOTE_EDIT_QUERY) {
+      setMode('edit')
+      consumeEditIntent()
+    }
     applyLineJump()
   },
 )
@@ -3139,7 +3187,12 @@ watch(
         </div>
       </template>
 
-      <span class="tb-sep" />
+      <!--
+        【响应式修正 · 手机档】分隔线也只在非手机档出现：极简档一共 10 个按钮，
+        320px 的容器里（600px 视口的双栏态）每一像素都要算 —— 分隔线连边距
+        占 9px，去掉它才放得下（见 TOOLBAR_PHONE_PX 处的算术）。
+      -->
+      <span v-if="!toolbarPhone" class="tb-sep" />
       <div class="tb-drop">
         <button
           class="tb"
@@ -3174,8 +3227,16 @@ watch(
       </div>
 
       <span class="grow" />
-      <!-- 保存用图标（不用文字）：快捷键只进 title，不占工具栏宽度 -->
+      <!--
+        【响应式修正 · 手机档】保存按钮在容器 < 480px 时隐藏。
+
+        三个理由：① 自动保存（1.5s 防抖）与 Ctrl+S 已覆盖持久化，这个按钮只是
+        "立刻落盘"的手动加速；② 极简档一共只剩 10 个按钮，320px 的容器里
+        （600px 视口的双栏态）放不下第 11 个；③ 4.12 的口径是"不可用要给理由"，
+        而这里是"冗余"—— 该给理由的是消失的功能，保存功能并没有消失。
+      -->
       <button
+        v-if="!toolbarPhone"
         class="tb tb-save"
         type="button"
         :disabled="readOnly || mode === 'preview'"
@@ -3206,7 +3267,14 @@ watch(
       >
         <Eye :size="20" />
       </button>
+      <!--
+        【响应式修正 · 手机档】分屏按钮在容器 < 480px 时隐藏：分屏的前提是
+        视口 ≥ 1440px（splitAvailable），而容器 < 480px 只可能出现在视口
+        < 1080px 的布局里（单列 = 视口宽；双栏 = 视口 − 280）—— 这一档里
+        分屏**结构上不可用**，放一个永远点不动的按钮不如不放。
+      -->
       <button
+        v-if="!toolbarPhone"
         class="tb"
         type="button"
         :class="{ active: mode === 'split' }"
@@ -3226,7 +3294,14 @@ watch(
         —— 那比没有按钮更糟（用户会以为没点上）。故此时禁用，并在 title
         里写明实际宽度与阈值（4.12：不可用要给出原因，不是一个灰按钮）。
       -->
+      <!--
+        【响应式修正 · 手机档】阅读宽度按钮在容器 < 480px 时隐藏：
+        `narrowAvailable` 要求容器宽于舒适宽度 800px，而手机档容器最大也不到
+        480px —— 这一档里窄栏与铺满完全同形，按钮去了也永远 disabled。
+        工具栏空间让给"编辑 / 预览"这两个真需要的模式开关。
+      -->
       <button
+        v-if="!toolbarPhone"
         class="tb"
         type="button"
         :class="{ active: previewFullOn }"

@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""M3 第 4 批 UI 修复 —— A 组源码级检查（零第三方依赖）
+
+用法：
+    python3 verify_ui_a.py            # 在仓库根目录运行
+    GNOTE_ROOT=/path/to/gnote python3 verify_ui_a.py
+
+退出码：0 = 全部通过，1 = 存在 FAIL
+"""
+import os
+import re
+import sys
+
+ROOT = os.environ.get("GNOTE_ROOT", ".")
+
+
+def read(rel):
+    p = os.path.join(ROOT, rel)
+    if not os.path.exists(p):
+        return None
+    with open(p, encoding="utf-8") as f:
+        return f.read()
+
+
+def strip_comments(s):
+    """剥离注释：CSS/JS 块注释、行首 // 注释、**Vue 模板的 HTML 注释**。
+
+    "不存在性"判据必须跑在剥离注释后的文本上：注释里常常提到被改掉的旧值
+    （例如 `.list-selectbar` 这个类名已彻底删除，但审查记录里的说明文字仍提到它），
+    不剥离会把"已修复"误判成"仍存在"——这正是源码级断言最容易退化的地方。
+    """
+    s = re.sub(r"/\*.*?\*/", "", s, flags=re.S)
+    s = re.sub(r"<!--.*?-->", "", s, flags=re.S)
+    s = re.sub(r"(?m)^[ \t]*//.*$", "", s)
+    return s
+
+
+def haystack(src, rel):
+    """取"应当用于匹配"的文本。
+
+    **`.md`（方案书）不剥离注释**：`strip_comments` 的三条正则是给源码写的，
+    而方案书正文里大量出现 `/*`（SQL / Go 注释示例、CSS 片段），非贪婪的
+    `/\*.*?\*/` 会跨段吞掉大块正文 —— 实测把 337 KB 的方案书削成 89 KB，
+    **本条断言因此假 FAIL、而"应当已消失"的断言会假 PASS**（旧字符串已被吃掉）。
+
+    方案书里本来也没有"注释"这一层：所有文字都是条款本身，不需要剥离。
+    """
+    if rel.endswith(".md"):
+        return src
+    return strip_comments(src)
+
+# (编号与描述, 相对路径, 应当存在的字符串)
+MUST_HAVE = [
+    # ── 配色：黑白中性灰阶 ──
+    ("A1  强调色为墨黑",            "web/src/styles/tokens.css", "--c-accent: #1a1a1a"),
+    ("A2  正文为近黑",              "web/src/styles/tokens.css", "--c-text: #1a1a1a"),
+    ("A3  深色主题为明度反转",      "web/src/styles/tokens.css", "--c-bg: #1a1a1a"),
+    ("A4  有成片选中用的浅底",      "web/src/styles/tokens.css", "--c-selected-soft"),
+
+    # ── 中间栏顶部：删重复 chip、收菜单 ──
+    ("A5  有当前视图名",            "web/src/views/NoteListView.vue", "list-title"),
+    ("A6  有「⋯」菜单状态",         "web/src/views/NoteListView.vue", "barMenuOpen"),
+    ("A7  排序选项表",              "web/src/views/NoteListView.vue", "SORT_OPTIONS"),
+    ("A8  展示方式选项表",          "web/src/views/NoteListView.vue", "VIEW_OPTIONS"),
+    ("A9  降级阈值为 220（低于最窄档容器宽 248）", "web/src/views/NoteListView.vue", "NARROW_PX = 220"),
+
+    # ── 批量操作：拆两条 ──
+    ("A10 多选顶行",                "web/src/views/NoteListView.vue", "list-selrow"),
+    ("A11 多选底条",                "web/src/views/NoteListView.vue", "list-actbar"),
+    ("A12 批量目标走模态",          "web/src/views/NoteListView.vue", "openBatchPicker"),
+
+    # ── 三栏折叠 ──
+    ("A13 折叠态纯图标样式",        "web/src/components/SidebarNav.vue", "side-item-icon"),
+    ("A14 沉浸模式状态",            "web/src/components/AppShell.vue", "zenMode"),
+    ("A15 左缘恢复竖条",            "web/src/components/AppShell.vue", "shell-rail"),
+    ("A16 沉浸模式隐藏两栏",        "web/src/components/AppShell.vue", ".shell-zen .shell-mid"),
+
+    # ── 编辑区 ──
+    ("A17 正文容器无边框",          "web/src/views/NoteEditorView.vue", "border: 0"),
+
+    # ── 列表 ──
+    ("A18 当前笔记高亮样式",        "web/src/components/NoteCard.vue", "card-current"),
+    ("A19 多选选中样式",            "web/src/components/NoteCard.vue", "card-selected"),
+    ("A20 列表态行间距归零",        "web/src/views/NoteListView.vue", ".list-body-list"),
+
+    # ── 置顶 = 排序优先级（后端）──
+    ("A21 ORDER BY 前置置顶",       "internal/services/noteService.go", "ORDER BY is_pinned DESC"),
+    ("A22 游标首键为 is_pinned",    "internal/services/cursor.go", "SortKeyInt, SortKeyTime, SortKeyInt"),
+
+    # ── 新建笔记常驻入口（第 13 条）──
+    ("A33 中间栏新建按钮",          "web/src/views/NoteListView.vue", "list-new"),
+    ("A34 新建防连点",              "web/src/views/NoteListView.vue", "creating"),
+    ("A35 新建按收窄态归属",        "web/src/views/NoteListView.vue", "newBtnHint"),
+
+    # ── on-accent：深色主题下按钮文字不可见（第 16 条）──
+    ("A36 on-accent 令牌",          "web/src/styles/tokens.css", "--c-on-accent"),
+    ("A37 on-danger 令牌",          "web/src/styles/tokens.css", "--c-on-danger"),
+    ("A38 深色下 on-accent 转黑",   "web/src/styles/tokens.css", "--c-on-accent: #1a1a1a"),
+
+    # ── 文件夹树任意层级（第 14 条）──
+    ("A39 文件夹展平渲染",          "web/src/components/SidebarNav.vue", "flatFolders"),
+    ("A40 展平带深度",              "web/src/components/SidebarNav.vue", "depth * 14"),
+
+    # ── 标签按 / 归类为树（第 15 条）──
+    ("A41 标签树构建",              "web/src/components/SidebarNav.vue", "tagTree"),
+    ("A42 标签累计笔记数",          "web/src/components/SidebarNav.vue", "n.total"),
+    ("A43 标签前缀命中后端",        "internal/services/noteService.go", "TagPrefix"),
+    ("A44 标签前缀转义",            "internal/services/noteService.go", "ESCAPE '\\'"),
+
+    # ── 点快速访问清高亮（第 17 条）──
+    ("A45 快速访问清标签高亮",      "web/src/components/SidebarNav.vue", "activeTagName.value = ''"),
+
+    # ── 主题系统（第 19 / 23 条，4.6.1）──
+    ("A59 主题模块",                "web/src/theme.ts", "export function setTheme("),
+    ("A60 主题循环切换",            "web/src/theme.ts", "export function cycleTheme("),
+    ("A61 首屏免闪白内联脚本",      "web/index.html", "data-theme"),
+    ("A62 浅色 color-scheme",       "web/src/styles/tokens.css", "color-scheme: light"),
+    ("A63 深色 color-scheme",       "web/src/styles/tokens.css", "color-scheme: dark"),
+    ("A64 深色底非纯黑",            "web/src/styles/tokens.css", "--c-bg: #1a1a1a"),
+    ("A65 深色正文非纯白",          "web/src/styles/tokens.css", "--c-text: #e8e8e8"),
+    ("A66 浅色正文非纯黑",          "web/src/styles/tokens.css", "--c-text: #1a1a1a"),
+    ("A67 动态 theme-color",        "web/src/theme.ts", "theme-color"),
+    ("A68 Shiki 双主题变量",        "web/src/markdown/phase2.ts", "defaultColor: false"),
+    ("A69 Shiki 变量取值规则",      "web/src/styles/markdown.css", "var(--shiki-dark)"),
+
+    # ── 右侧停靠区（第 20 条，4.14.1）──
+    ("A70 停靠区容器",              "web/src/views/NoteEditorView.vue", "panel-zone"),
+    ("A71 停靠条按钮",              "web/src/views/NoteEditorView.vue", "dock-btn"),
+    ("A72 预览态状态",              "web/src/views/NoteEditorView.vue", "peekPanel"),
+    ("A73 面板只动 transform",      "web/src/views/NoteEditorView.vue", "transform: translateX(100%)"),
+    ("A74 面板 contain",            "web/src/views/NoteEditorView.vue", "contain: layout paint"),
+
+    # ── 大纲高亮性能（第 21 条，4.14.1）──
+    ("A75 高亮随可见性挂摘",        "web/src/views/NoteEditorView.vue", "outlineVisible"),
+    ("A76 rAF 合并",                "web/src/views/NoteEditorView.vue", "requestAnimationFrame"),
+    ("A77 scrollTop 早退闸",        "web/src/views/NoteEditorView.vue", "lastOutlineScrollTop"),
+    ("A78 预览态 IntersectionObserver", "web/src/views/NoteEditorView.vue", "new IntersectionObserver("),
+
+    # ── 左栏不做布局动画（第 22 条，4.14.2）──
+    ("A79 三栏 contain",            "web/src/components/AppShell.vue", "contain: layout paint"),
+
+    # ── 移动优先：断点必须 min-width（第 24 条，4.1 第 1 条 / 4.2）──
+    ("A83 外壳用 min-width 840",    "web/src/components/AppShell.vue", "@media (min-width: 840px)"),
+    ("A84 外壳三栏断点 1081",       "web/src/components/AppShell.vue", "@media (min-width: 1081px)"),
+    ("A104 JS isDesktop 1081",      "web/src/views/NoteEditorView.vue", "matchMedia('(min-width: 1081px)')"),
+    ("A105 编辑器汉堡断点 1081",    "web/src/views/NoteEditorView.vue", "@media (min-width: 1081px)"),
+    ("A106 侧栏折叠断点 1081",      "web/src/components/SidebarNav.vue", "@media (min-width: 1081px)"),
+    ("A85 面板用 min-width 841",    "web/src/views/NoteEditorView.vue", "@media (min-width: 841px)"),
+    ("A86 侧栏折叠按钮移动端隐藏",  "web/src/components/SidebarNav.vue", "display: none;"),
+    ("A87 汉堡按钮移动端可见",      "web/src/views/NoteListView.vue", "display: inline-flex;"),
+
+    # ── 大纲高亮：第二轮性能审查（第 25 / 26 / 27 条，4.14.1）──
+    ("A88 用 lineBlockAtHeight 取行号", "web/src/views/NoteEditorView.vue", "view.lineBlockAtHeight(rect.top - view.documentTop)"),
+    ("A89 高亮二分查找",            "web/src/components/InfoPanel.vue", "const mid = (lo + hi) >> 1"),
+    ("A90 大纲快照缓存",            "web/src/views/NoteEditorView.vue", "fallbackOutline ??="),
+    ("A91 panelContent 按需更新",   "web/src/views/NoteEditorView.vue", "if (outlineVisible.value) panelContent.value = t"),
+    ("A92 打开面板补内容",          "web/src/views/NoteEditorView.vue", "if (!panelContent.value && view) panelContent.value = currentText()"),
+
+    # ── 长列表与进度条（第 28 / 29 / 30 条，4.14.3）──
+    ("A93 列表 content-visibility", "web/src/views/NoteListView.vue", "content-visibility: auto"),
+    ("A94 列表占位尺寸",            "web/src/views/NoteListView.vue", "contain-intrinsic-size"),
+    ("A95 进度条用 scaleX",         "web/src/views/NoteEditorView.vue", "transform: scaleX("),
+    ("A96 will-change 不常驻",      "web/src/views/NoteEditorView.vue", ".panel-zone.zone-open .panel {"),
+
+    # ── 段头常驻「+」创建入口（第 18 条）──
+    ("A54 段头容器",                "web/src/components/SidebarNav.vue", "side-head"),
+    ("A55 「+」按钮样式",           "web/src/components/SidebarNav.vue", "side-add"),
+    ("A56 新建顶层文件夹",          "web/src/components/SidebarNav.vue", "async function createFolder()"),
+    ("A57 新建顶层文件夹不带父",    "web/src/components/SidebarNav.vue", "api.post('/api/folders', { name: name.trim() })"),
+    ("A58 新建标签",                "web/src/components/SidebarNav.vue", "async function createTag()"),
+
+    # ── 5.2「笔记重组（拆分）」补录（第 71 条）────────────────────────────
+    # 拆分此前前端从未实现、15.4 也无落点，本批补齐。四项断言必须**成套**：
+    # 只验入口不验两步保存，等于没验。
+    ("A107 拆分入口在选区菜单",     "web/src/components/FloatingToolbar.vue", "拆分"),
+    ("A108 拆分只读态移除入口",     "web/src/components/FloatingToolbar.vue", 'v-if="!readOnly"'),
+    ("A109 拆分走两步、不新增端点", "web/src/views/NoteEditorView.vue", "api.post('/api/notes', { uid: newUid"),
+    ("A110 拆分失败不回滚+给链接",  "web/src/views/NoteEditorView.vue", "splitNotice.value = { uid: newUid"),
+
+    # ── 方案书与代码的口径同步（防止照旧文案做出第二遍）────────────────────
+    # 紧凑档取消后代码早已改完，方案书五处仍写"三种视图"与旧降级阈值 420。
+    # 不验这一条的下场：下一个人按旧文案把已废弃的功能再实现一遍。
+    ("A111 拆分解耦：拆分 emit",    "web/src/components/FloatingToolbar.vue", "(e: 'split'): void"),
+    ("A112 方案书阈值改为 220",     "笔记软件设计方案书v69.md", "NARROW_PX"),
+    ("A113 方案书面板两态规则",     "笔记软件设计方案书v69.md", "悬停 / 聚焦预览"),
+
+    # ── 第二轮复查：方案书内部口径一致性（第 72–74 条）──────────────────
+    # 这三项**不是代码 bug，是方案书自相矛盾**。危险在于：后来者按旧文案去
+    # "修正"代码，会把已修好的实现回退掉，或把已取消的功能再做一遍。
+    ("A116 4.14 已区分临时/常驻浮层", "笔记软件设计方案书v69.md", "临时浮层一律覆盖；常驻面板才允许挤压"),
+    ("A117 4.4.1 阈值统一为 220",     "笔记软件设计方案书v69.md", "窄容器降级阈值 `NARROW_PX` 现为 220"),
+    ("A118 4.3.2 阈值同为 220",       "笔记软件设计方案书v69.md", "`NARROW_PX`（**220**）"),
+    ("A119 移动端工具栏归属已点名",   "笔记软件设计方案书v69.md", "底部工具栏随 4.3.3 归 M3.9"),
+    ("A120 方案书点名了 4.3.2 联动",  "笔记软件设计方案书v69.md", "三者不一致等于废掉用户偏好"),
+
+    # ── 第三轮：三栏折叠零重排 + 选区浮层（第 75–77 条）──────────────────
+    # 这几项**成对**断言：只验"宽度定死"不验"补偿"，布局一定是歪的；
+    # 只验补偿不验"只给窄栏"，全屏态会被推歪。
+    ("A123 平移量有计算源",      "web/src/components/AppShell.vue", "railShiftPx"),
+    ("A124 第三栏宽度随屏推算",  "web/src/components/AppShell.vue", "width: calc(100% - 24px)"),
+    ("A125 内容列补偿 -shift/2", "web/src/components/AppShell.vue", "translateX(calc(var(--rail-shift, 0px) * -0.5))"),
+    ("A126 门槛为 1440",         "web/src/components/AppShell.vue", "@media (min-width: 1440px)"),
+    ("A127 左栏折叠用 clip-path","web/src/components/AppShell.vue", "clip-path: inset(0 184px 0 0)"),
+    ("A128 打印复位位移",        "web/src/styles/print.css", "--rail-shift: 0px !important"),
+    ("A129 选区未变早退",        "web/src/views/NoteEditorView.vue", "lastSelKey"),
+    ("A130 极简档常驻高亮",      "web/src/views/NoteEditorView.vue", "name: 'highlight', label: '高亮', icon: Highlighter, keepCore: true"),
+    ("A131 极简档常驻任务列表",  "web/src/views/NoteEditorView.vue", "name: 'task', label: '任务列表', icon: ListChecks, keep: true, keepCore: true"),
+
+    # ── 确认项：宽度推算 + 全屏语义（第 78 条）──────────────────────────
+    # 三项**必须一起验**：只验宽度推算不验全屏语义，全屏仍是错的；
+    # 只验补偿存在不验"只给窄栏"，全屏态会被推歪。
+    ("A133 宽度随屏幕推算(100%)",  "web/src/components/AppShell.vue", "width: calc(100% - 24px)"),
+    ("A134 可见宽变量",            "web/src/components/AppShell.vue", "--note-visible: calc(100% - var(--rail-shift, 0px))"),
+    ("A135 全屏按可见宽铺满",      "web/src/components/AppShell.vue", ":deep(.np-body:not(.narrow)) {"),
+    ("A135b 全屏宽=可见宽",         "web/src/components/AppShell.vue", "max-width: var(--note-visible);"),
+    ("A136 补偿只给窄栏",          "web/src/components/AppShell.vue", ".np-body.narrow"),
+    ("A137 分屏撤销 max-width",    "web/src/components/AppShell.vue", ".shell-main:has(.split-pane) :deep(.np-body:not(.narrow))"),
+    ("A138 击键路径无全文统计",    "web/src/views/NoteEditorView.vue", "if (outlineVisible.value) panelContent.value = t"),
+]
+
+# (编号与描述, 相对路径, 必须已消失的字符串)
+MUST_NOT_HAVE = [
+    ("A23 旧蓝色强调已移除",        "web/src/styles/tokens.css", "--c-accent: #2563eb"),
+    ("A24 旧蓝灰底色已移除",        "web/src/styles/tokens.css", "--c-bg: #f6f8fa"),
+    ("A25 中间栏筛选 chip 已删除",  "web/src/views/NoteListView.vue", "const CHIPS"),
+    ("A26 中间栏不再引用 FilterChip", "web/src/views/NoteListView.vue", "FilterChip"),
+    ("A27 旧降级阈值 420 已移除",   "web/src/views/NoteListView.vue", "NARROW_PX = 420"),
+    ("A28 紧凑档已移除",            "web/src/views/NoteListView.vue", "'compact' }"),
+    ("A29 旧单行批量条已移除",      "web/src/views/NoteListView.vue", "list-selectbar"),
+    ("A30 折叠态文字缩写已移除",    "web/src/components/SidebarNav.vue", "function abbrev"),
+    ("A31 侧边栏置顶入口已移除",    "web/src/components/SidebarNav.vue", "PINNED_ENTRY"),
+    ("A32 编辑框聚焦变色已移除",    "web/src/views/NoteEditorView.vue", "cm-host:focus-within"),
+
+    # ── accent / danger 底上不得再写死白字（第 16 条）──
+    ("A46 登录页无写死白字",        "web/src/views/LoginView.vue", "color: #fff"),
+    ("A47 设置密码页无写死白字",    "web/src/views/SetupView.vue", "color: #fff"),
+    ("A48 改密页无写死白字",        "web/src/views/ChangePasswordView.vue", "color: #fff"),
+    ("A49 确认对话框无写死白字",    "web/src/components/ConfirmDialog.vue", "color: #fff"),
+    ("A50 冲突对话框无写死白字",    "web/src/components/ConflictDialog.vue", "color: #fff"),
+    ("A51 连接状态条无写死白字",    "web/src/components/ConnectionBar.vue", "color: #fff"),
+
+    # ── 文件夹树不得再硬编码两层（第 14 条）──
+    ("A52 不再手写第二层子列表",    "web/src/components/SidebarNav.vue", "side-node-sub"),
+    ("A53 不再用缩写块",            "web/src/components/SidebarNav.vue", "side-abbr"),
+
+    # ── 禁止动画化布局属性（第 22 条）──
+    ("A80 不再动画 flex-basis",     "web/src/components/AppShell.vue", "transition: flex-basis"),
+    ("A81 面板不再挤压正文",        "web/src/views/NoteEditorView.vue", "position: static;"),
+    ("A82 高亮不再用 setTimeout 节流", "web/src/views/NoteEditorView.vue", "ACTIVE_LINE_THROTTLE_MS"),
+
+    # ── 禁止桌面优先的 max-width 布局断点（第 24 条）──
+    # 注意：prefers-color-scheme / prefers-reduced-motion 不是布局断点，不在此列。
+    ("A97 AppShell 无 max-width 布局断点", "web/src/components/AppShell.vue", "@media (max-width"),
+    ("A98 编辑器无 max-width 布局断点", "web/src/views/NoteEditorView.vue", "@media (max-width"),
+    ("A99 列表无 max-width 布局断点", "web/src/views/NoteListView.vue", "@media (max-width"),
+    ("A100 侧栏无 max-width 布局断点", "web/src/components/SidebarNav.vue", "@media (max-width"),
+    ("A101 预览无 max-width 布局断点", "web/src/components/NotePreview.vue", "@media (max-width"),
+
+    # ── 禁止每帧强制布局（第 25 条）──
+    ("A102 高亮不再读几何取坐标", "web/src/views/NoteEditorView.vue", "posAtCoords({ x: box.left + 8, y: box.top + 8 })"),
+    ("A103 进度条不再动画 width", "web/src/views/NoteEditorView.vue", "transition: width 0.2s ease-out"),
+
+    # ── 方案书不得残留已取消的"三种视图"与旧阈值 420（第 71 条配套）────────
+    ("A114 方案书无“三种视图”表述", "笔记软件设计方案书v69.md", "三种视图（卡片 / 列表 / 紧凑）"),
+    ("A115 方案书无旧 420 降级规则", "笔记软件设计方案书v69.md", "容器宽度 < 420px 时自动以紧凑样式渲染"),
+
+    # ── 第二轮复查：旧口径残留（照它们改代码 = 回退已修好的实现）──────────
+    ("A121 无“浮层一律覆盖/作废”旧口径", "笔记软件设计方案书v69.md", "浮层一律覆盖，不挤压"),
+    ("A132 选区不再逐次测量", "web/src/views/NoteEditorView.vue", "const r = view.coordsAtPos(to)"),
+
+    # 100vw 含滚动条宽度 → 显示纵向滚动条时横向溢出。必须按 100% 推算。
+    ("A139 第三栏不再用 100vw", "web/src/components/AppShell.vue", "width: calc(100vw - 24px)"),
+    # 居中补偿误加给全屏态 → 全屏预览整体被推歪（第 78 条）
+    ("A140 补偿不再无差别套 np-body", "web/src/components/AppShell.vue", ".shell-main :deep(.np-body) {"),
+    ("A122 无“阈值由 420 改为 300”", "笔记软件设计方案书v69.md", "`NARROW_PX` 由 420 改为 300"),
+]
+
+
+
+def main():
+    fail = 0
+
+    print("── 应当存在 ──")
+    for name, rel, needle in MUST_HAVE:
+        src = read(rel)
+        if src is None:
+            print(f"FAIL  {name}  （文件不存在：{rel}）")
+            fail += 1
+            continue
+        ok = needle in haystack(src, rel)
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+        if not ok:
+            print(f"        期望在 {rel} 找到：{needle!r}")
+            fail += 1
+
+    print("\n── 应当已消失 ──")
+    for name, rel, needle in MUST_NOT_HAVE:
+        src = read(rel)
+        if src is None:
+            print(f"FAIL  {name}  （文件不存在：{rel}）")
+            fail += 1
+            continue
+        ok = needle not in haystack(src, rel)
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+        if not ok:
+            print(f"        {rel} 中仍存在：{needle!r}")
+            fail += 1
+
+    total = len(MUST_HAVE) + len(MUST_NOT_HAVE)
+    print(f"\nA 组：{total - fail}/{total} 通过")
+    return 1 if fail else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

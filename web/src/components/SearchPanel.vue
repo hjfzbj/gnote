@@ -115,7 +115,11 @@ async function run(reset: boolean): Promise<void> {
     const t = activeTagId.value
     if (f !== null) params.set('folderId', String(f))
     if (t !== null) params.set('tagId', String(t))
-    const r = await api.get<SearchResult>(`/api/search?${params.toString()}`)
+    // 6.4 的搜索响应是专用契约 `{ data, total, hasMore }`（无 cursor、不经
+    // WriteData 包装），必须 `full: true` 拿整个响应体——api.get 默认只解包
+    // `json.data`，少了 full 会把 items 数组当成响应体，`r.total` 恒 undefined，
+    // 表现为"搜任何词都显示无结果"。
+    const r = await api.get<SearchResult>(`/api/search?${params.toString()}`, { full: true })
     if (mine !== seq) return // 已被更新的查询取代
     if (reset) items.value = r.data ?? []
     else items.value = [...items.value, ...(r.data ?? [])]

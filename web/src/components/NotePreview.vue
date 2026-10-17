@@ -12,7 +12,7 @@
 
 import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { render, renderWithMath } from '../markdown/pipeline'
-import { enhance } from '../markdown/phase2'
+import { applyImageSizes, enhance } from '../markdown/phase2'
 import { attachCodeCopy } from '../markdown/fence'
 import { attachLightbox, closeLightbox } from '../markdown/lightbox'
 import { attachInternalAnchor } from '../markdown/anchor'
@@ -142,6 +142,28 @@ watch(html, async () => {
 })
 
 watch(() => props.disabled, () => applyTaskState(el.value))
+
+// ── 5.14：图片尺寸档位变化必须重渲染 ──────────────────────────────────────
+//
+// 尺寸 class（`img-small` / `img-medium` / `img-full`）是在**阶段二增强**里
+// 追加到已渲染 DOM 上的（`phase2.applyImageSizes`），不是 Vue 模板产出的。
+// 因此只把 `imageSizes` 传进来是不够的：DOM 不重建，`applyImageSizes` 就不会
+// 再跑一次，右键改完尺寸界面上毫无变化 —— 4.4.3.1 手动验收的判据恰恰是
+// "图片**真的变大**（不是菜单有了但界面没变化）"。
+//
+// 不走 150 ms 防抖：这是一次性的点击结果，不是击键流，防抖只会让反馈变迟钝。
+//
+// 也不能靠 `renderNow()`：改尺寸**不改变正文**，重渲染产出的 HTML 与旧值
+// 逐字节相同，`watch(html)` 压根不会触发，阶段二（追加 class 的那一步）也就
+// 不会重跑。所以这里直接对现有 DOM 打档位 class —— 传进来的 `imageSizes`
+// 变了，DOM 就得跟着变，不看正文有没有变。
+watch(
+  () => props.imageSizes,
+  () => {
+    applyImageSizes(el.value, props.imageSizes)
+  },
+  { deep: true },
+)
 
 // 分屏时正文随击键变化：不做防抖会每个按键都触发一次完整渲染（含 KaTeX /
 // mermaid 增强），长文下直接掉帧。

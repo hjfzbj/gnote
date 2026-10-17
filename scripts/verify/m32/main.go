@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing/fstest"
 	"time"
@@ -912,17 +913,43 @@ func partC(root string) {
 	check(regexp.MustCompile(`MAX_SELECT\s*=\s*200`).MatchString(view),
 		"C2 已选上限 200，达到时全选截断并提示（4.3.2）", "未定义 MAX_SELECT=200")
 
-	// C3：窄容器 < 420px 自动降级为紧凑（渲染层，不是另一个默认值）。
-	check(regexp.MustCompile(`NARROW_PX\s*=\s*420`).MatchString(view),
-		"C3 容器 < 420px 自动降级紧凑（4.3.2）", "未定义 NARROW_PX=420")
+	// C3：窄容器自动降级（4.3.2），阈值必须低于**最窄档的列表容器内容宽**。
+	//
+	// 【M3 第 4 批】阈值口径收窄过三次：420 → 300 → **220**。前两个值都错在
+	// 拿"中间栏宽"当比较对象，而真正的判据是**列表容器内容宽**
+	// （中间栏宽 − 左右各 16px 内边距）：
+	//   桌面（≥1081）中间栏 320px → 容器 288px
+	//   平板（600–1080）中间栏 280px → 容器 248px
+	// 420 与 300 都大于 288，降级在两档恒成立，卡片视图永远显示不出来
+	// （验收文档条目 4 / 33 / 73）。故判据从"等于某个数"改为"**小于最窄档
+	// 容器宽 248**"：中间栏将来到哪一档，这条依然盯着真正的约束。
+	narrowPx := regexp.MustCompile(`NARROW_PX\s*=\s*(\d+)`).FindStringSubmatch(view)
+	narrowVal := 1 << 30
+	if len(narrowPx) == 2 {
+		if n, err := strconv.Atoi(narrowPx[1]); err == nil {
+			narrowVal = n
+		}
+	}
+	check(narrowVal < 248,
+		"C3 窄容器降级阈值低于最窄档容器宽 248px（4.3.2 / 4.4.1 第 5 条）",
+		fmt.Sprintf("NARROW_PX=%d 不小于 248：桌面容器 288px / 平板 248px 下降级恒成立，卡片视图显示不出", narrowVal))
 	// 降级**不改**用户偏好值：viewMode 与 narrow 必须是两个独立状态。
 	check(strings.Contains(view, "effectiveMode") && strings.Contains(view, "narrow.value"),
 		"C3 降级不改 preferences 值（偏好与渲染分离）", "未分离")
 
-	// C4：四个筛选 chip（4.10）。
-	check(strings.Contains(view, "'全部'") && strings.Contains(view, "'收藏'") &&
-		strings.Contains(view, "'置顶'") && strings.Contains(view, "'归档'"),
-		"C4 一行筛选 chip：全部 / 收藏 / 置顶 / 归档（4.10）", "chip 不全")
+	// C4：中间栏顶部**不再放筛选 chip**，改为显示当前视图名。
+	//
+	// 【M3 第 4 批】方案书 v69 4.4.1 第 1 条 / 验收文档条目 1 明文：全部 / 收藏 /
+	// 置顶 / 归档四枚 chip 与左栏"快速访问"逐项重复 —— 同一组导航在屏幕出现两次，
+	// 改一处另一处不跟变，会被直接判成"筛选失效"。**整排删除**，中间栏顶部改为
+	// 显示**当前视图名**（全部笔记 / 收藏 / 归档 / 文件夹名 / 标签名），筛选的
+	// 唯一入口回归左栏。旧判据（断言四枚 chip 存在）是 v69 之前的口径，现反转。
+	// 只做正向断言（视图名在标题位展示）：'收藏'等字样在 VIEW_TITLES、右键菜单里
+	// 仍合法存在，"chip 不存在"判在这里没有牙，钉展示本身才有牙。
+	check(strings.Contains(viewNoCmt, "VIEW_TITLES") && strings.Contains(viewNoCmt, "viewTitle") &&
+		strings.Contains(viewNoCmt, `class="list-title"`),
+		"C4 中间栏顶部显示当前视图名（chip 整排删除，筛选入口回归左栏，4.4.1）",
+		"chip 删除后视图名未展示：用户无从判断当前在哪个筛选下")
 
 	// C5：默认 card，且从 preferences 读取（跨设备同步）。
 	check(regexp.MustCompile(`viewMode\s*=\s*ref<ListViewMode>\(ListViewMode\.CARD\)`).MatchString(view),
@@ -1077,9 +1104,15 @@ func partC(root string) {
 	//
 	// 注意判据：**不**检查"selectbar 不许隐藏"（容器默认隐藏本身是正确的，
 	// 它只承载进入多选后的操作项），只检查"切换按钮不许在容器里"。
-	check(strings.Count(view, `selectMode = !selectMode`) >= 1 &&
-		!regexp.MustCompile(`(?s)\.list-selectbar[\s\S]{0,400}?selectMode = !selectMode`).MatchString(view),
-		"C21g 「选择」按钮不在 list-selectbar 内部（避免死锁）",
+	//
+	// 【M3 第 4 批 · UI 修复】批量操作拆成两条后，默认隐藏的容器是吸底操作条
+	// `.list-actbar`（`v-if="selectMode"`），切换收敛为 `toggleSelectMode()`
+	// （退出时还要清空选中集与区间锚点）。判据随实现更新为函数形态，
+	// "入口不在默认隐藏容器里"的断言不变 —— 入口在常驻标题栏（选择 / 完成）。
+	check(strings.Count(view, "selectMode.value = !selectMode.value") >= 1 &&
+		!regexp.MustCompile(`(?s)\.list-actbar[\s\S]{0,400}?selectMode\.value = !selectMode\.value`).MatchString(view) &&
+		!regexp.MustCompile(`(?s)\.list-selectbar[\s\S]{0,400}?selectMode\.value = !selectMode\.value`).MatchString(view),
+		"C21g 「选择」按钮不在默认隐藏的多选容器内部（避免死锁）",
 		"「选择」按钮仍被包在默认隐藏的容器里，用户永远点不到")
 
 	// C22：渲染管线必须有宿主，否则本批能力完全不可验证。
@@ -1125,12 +1158,22 @@ func partC(root string) {
 	//（控件常驻 + 置灰 + 给出原因）。若照"不许出现该 v-if"来判，
 	// 正确实现会被判红。判据因此钉在"常驻 + 置灰 + 说明原因"三点上：
 	// 一旦回退成整块 v-if，v-else 提示即消失，本条立刻转红。
-	check(regexp.MustCompile(`v-else[^>]*list-hint`).MatchString(viewNoCmt) &&
-		strings.Count(viewNoCmt, "暂无文件夹") >= 1 &&
-		strings.Count(viewNoCmt, "暂无标签") >= 1 &&
-		regexp.MustCompile(`:disabled="[^"]*folders\.length === 0`).MatchString(viewNoCmt),
+	//
+	// 【M3 第 4 批 · UI 修复】目标选择从行内下拉改为 **PickerDialog 模态**
+	// （条目 5：行内下拉是最占宽度的控件，320px 里放不下），select + v-else
+	// 的结构随之不存在。理由改挂操作条上的**常驻可见行**（`.act-hint`）——
+	// 不能只靠 `:title`：disabled 按钮在 Chrome 不弹原生 tooltip（鼠标事件被
+	// 抑制），"置灰 + 无可见理由"等于把原因藏起来。判据随结构更新，三点不变。
+	check(regexp.MustCompile(`v-if="folders\.length === 0 \|\| tags\.length === 0"`).MatchString(viewNoCmt) &&
+		strings.Contains(viewNoCmt, `class="act-hint"`) &&
+		strings.Contains(viewNoCmt, "{{ batchHint }}") &&
+		strings.Contains(viewNoCmt, "batchHint = computed") &&
+		regexp.MustCompile(`miss\.push\('文件夹'\)`).MatchString(viewNoCmt) &&
+		regexp.MustCompile(`miss\.push\('标签'\)`).MatchString(viewNoCmt) &&
+		regexp.MustCompile(`:disabled="[^"]*folders\.length === 0`).MatchString(viewNoCmt) &&
+		regexp.MustCompile(`:disabled="[^"]*tags\.length === 0`).MatchString(viewNoCmt),
 		"C22c 移动/加标签：目标为空时控件常驻但置灰并说明原因（不得整体隐藏）",
-		"未做到「常驻+置灰+说明原因」，或仍整块 v-if 隐藏")
+		"未做到「常驻+置灰+可见理由」，或仍整块 v-if 隐藏")
 
 	// C21i/j/k：骨架屏的**平顺性**三项（实测"屏闪 / 抖动 / 黑影"）。
 	//
@@ -1167,19 +1210,32 @@ func partC(root string) {
 		"C21j 骨架屏三态各有 min-height（占位高度贴近真实卡片，减少抖动）",
 		"骨架屏未逐态设 min-height")
 
-	// C21k：填充色用专用 --c-skeleton，且动画是 shimmer 而非整块 opacity 脉动。
+	// C21k：填充色用专用 --c-skeleton；动画走 **opacity 脉冲**（合成层），
+	// 不用 `background-position` 的 shimmer（重绘属性）。
 	//
-	// 反例（都是本批实际发生过的）：
-	//  - `background: var(--c-border)` —— border 色作大面积填充偏重，脉动如"黑影"；
-	//  - `@keyframes sk-pulse` 里 opacity 1 → 0.45 —— 整片一起亮灭，对比强烈即"屏闪"。
-	// 判"不用 --c-border"而不是"用了 --c-skeleton"：只查后者的话，
-	// 有人改成别的重色同样会绿。
-	check(!regexp.MustCompile(`(?s)\.sk-line\s*\{[^}]*var\(--c-border\)`).MatchString(viewNoCmt) &&
-		regexp.MustCompile(`(?s)\.sk-line\s*\{[^}]*var\(--c-skeleton\)`).MatchString(viewNoCmt) &&
-		strings.Contains(viewNoCmt, "sk-shimmer") &&
-		!strings.Contains(viewNoCmt, "sk-pulse"),
-		"C21k 骨架屏用专用色 + shimmer（不用 border 色、不用整块 opacity 脉动）",
-		"仍用 --c-border 或 sk-pulse，会重现「黑影 / 屏闪」")
+	// 反例（都是实际发生过的）：
+	//  - `background: var(--c-border)` —— border 色作大面积填充偏重，如"黑影"；
+	//  - shimmer 的 `background-position` 是**重绘**属性：15 个骨架块
+	//    （5 条 × 3 行）加载期间每帧各重绘一次，还与首屏数据请求、markdown
+	//    渲染抢同一帧。
+	//
+	// 【M3 第 4 批 · 性能】验收文档条目 42 明文：shimmer（background-position）
+	// 改 **opacity 脉冲**（合成层属性，GPU 处理、不重绘）—— 骨架屏要的是
+	// "在动"这个信号，不是精确的扫光位置。旧判据"必须 shimmer、不得 sk-pulse"
+	// 是条目 42 之前的视觉口径，现按条目 42 反转；"不用 --c-border 作大面积
+	// 填充"这条（黑影）不变，且仍钉在 `.sk-line` 规则体上（注释复述不误满足）。
+	// 注意：判据跑在 viewNoCmt 上，而 `.sk-line` 规则体**内部**的注释复述了
+	// "background-position"字样（记录本轮为何改掉它），故不存在性断言额外跑在
+	// **再剥 CSS 注释**的文本上（viewCss）—— 否则注释本身就会让判据恒红。
+	// NoteListView.vue 无 `/*` 属性值陷阱，剥离安全；只影响本条的局部变量。
+	viewCss := regexp.MustCompile(`(?s)/\*.*?\*/`).ReplaceAllString(viewNoCmt, "")
+	check(!regexp.MustCompile(`(?s)\.sk-line\s*\{[^}]*var\(--c-border\)`).MatchString(viewCss) &&
+		regexp.MustCompile(`(?s)\.sk-line\s*\{[^}]*var\(--c-skeleton\)`).MatchString(viewCss) &&
+		regexp.MustCompile(`(?s)\.sk-line\s*\{[^}]*animation:\s*sk-pulse`).MatchString(viewCss) &&
+		!regexp.MustCompile(`(?s)\.sk-line\s*\{[^}]*background-position`).MatchString(viewCss) &&
+		regexp.MustCompile(`(?s)@keyframes\s+sk-pulse\s*\{[^}]*opacity`).MatchString(viewCss),
+		"C21k 骨架屏用专用色 + opacity 脉冲动画（不用 border 色、不用 background-position 重绘）",
+		"仍用 --c-border 或 background-position shimmer，会重现「黑影」或每帧重绘")
 
 	// C21l：骨架屏与"加载中…"互斥。
 	//

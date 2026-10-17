@@ -9,80 +9,20 @@
  * 4.10 表格：笔记列表空状态为"首次使用 → 欢迎引导（5.13）"，而非占位文案。
  * 5.13 要求"不依赖后端新增字段"——判定"首次使用"只用列表总数，不加表不加列。
  *
- * 离线新建（5.17.3）：POST 失败且判定为网络层失败时，把内容写为 isNew=true
- * 的草稿，之后进入该 uid 会走 checkOrphanDraft → "检测到未保存的新笔记，
- * 是否创建？"。这是"绝不静默丢弃"（5.17.0 原则 3）在本入口的落点。
+ * 【入口统一】这里原先还有一个"创建第一篇笔记"按钮，与中间栏顶部那枚、右侧
+ * 空态那枚凑成**三处入口**。后果不是"多两个按钮"，而是入口的**出现与消失**随
+ * 数据状态变化：新建一篇后本按钮与右侧空态同时消失，用户据此以为新建失败了。
+ * 现收成**中间栏顶部那一枚常驻按钮**，本组件只做 5.13 要求的引导说明。
+ *
+ * 5.17.3 的离线草稿兜底已随入口一并迁到唯一入口（`NoteListView.createNoteInScope`）
+ * —— 入口搬走了，兜底必须跟着走，否则"统一入口"等于砍掉离线新建能力。
  */
-import { ref } from 'vue'
-import { useRouter } from 'vue-router'
-import { api, ApiRequestError } from '../api/client'
-import * as outbox from '../sync/outbox'
-
-const router = useRouter()
-const busy = ref(false)
-const errText = ref('')
-const offlineHint = ref('')
-
-/** 22 字符 base64url（16 字节随机），与 1.3 / 5.17.3 的 uid 规格一致。 */
-function generateUid(): string {
-  const b = new Uint8Array(16)
-  crypto.getRandomValues(b)
-  let s = ''
-  for (const x of b) s += String.fromCharCode(x)
-  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
-}
-
-async function createFirst(): Promise<void> {
-  if (busy.value) return
-  busy.value = true
-  errText.value = ''
-  offlineHint.value = ''
-  const uid = generateUid()
-  const title = '第一篇笔记'
-  const content = ''
-  try {
-    await api.post('/api/notes', { uid, title, content })
-    await router.push(`/note/${uid}`)
-    return
-  } catch (e) {
-    // 网络层失败（含离线）：写 isNew=true 的草稿，等恢复后由编辑器页收口。
-    // 不发第二次请求——离线时重试只会多一次注定失败的往返。
-    if (!(e instanceof ApiRequestError) || e.status === 0) {
-      const ok = outbox.writeDraft({
-        uid,
-        title,
-        content,
-        baseVersion: 0,
-        baseContent: '',
-        baseTitle: '',
-        isNew: true,
-        updatedAt: Date.now(),
-        clientId: outbox.CLIENT_ID,
-      })
-      if (ok) {
-        offlineHint.value = '当前离线，已在本机保存为草稿。恢复连接后打开该笔记即可创建。'
-        await router.push(`/note/${uid}`)
-        return
-      }
-      errText.value = '本机存储写入失败，无法离线保存。'
-      return
-    }
-    errText.value = e.code || String(e.status)
-  } finally {
-    busy.value = false
-  }
-}
 </script>
 
 <template>
   <div class="welcome">
     <h2 class="welcome-title">欢迎使用笔记</h2>
-    <p class="welcome-desc">还没有任何笔记。创建第一篇，开始记录。</p>
-    <button class="welcome-btn" type="button" :disabled="busy" @click="createFirst">
-      {{ busy ? '创建中…' : '创建第一篇笔记' }}
-    </button>
-    <p v-if="offlineHint" class="welcome-hint">{{ offlineHint }}</p>
-    <p v-if="errText" class="welcome-err">创建失败：{{ errText }}</p>
+    <p class="welcome-desc">还没有任何笔记。点击列表顶部的「+」，创建第一篇。</p>
   </div>
 </template>
 
@@ -105,28 +45,5 @@ async function createFirst(): Promise<void> {
   margin: 0;
   color: var(--c-muted);
   font-size: var(--fs-14);
-}
-.welcome-btn {
-  padding: var(--sp-2) var(--sp-4);
-  border: 1px solid var(--c-accent);
-  border-radius: var(--radius-sm);
-  background: var(--c-accent);
-  color: var(--c-bg);
-  font-size: var(--fs-14);
-  cursor: pointer;
-}
-.welcome-btn:disabled {
-  opacity: 0.6;
-  cursor: default;
-}
-.welcome-hint {
-  margin: 0;
-  color: var(--c-muted);
-  font-size: var(--fs-12);
-}
-.welcome-err {
-  margin: 0;
-  color: var(--c-danger);
-  font-size: var(--fs-12);
 }
 </style>

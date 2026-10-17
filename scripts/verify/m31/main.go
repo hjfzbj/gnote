@@ -722,6 +722,85 @@ func cssBlock(src, selector string) string {
 	return rest[:k]
 }
 
+// mediaBlock 取出某个媒体查询的规则体（花括号配对，不依赖块的书写顺序）。
+//
+// 【M3 第 4 批 · 移动优先】断点表达式从 `max-width`（桌面优先）统一为 `min-width`
+// （验收文档条目 24 / 31：1080 属 Tablet Landscape，桌面断点必须写 1081）。
+// 旧判据按 `max-width: 840px` 后的 `\n}\n` 截块，移动优先后该锚点不存在，
+// 且新结构里同一形态的规则可能跨多个断点块，故改为按查询串定位 + 括号配对。
+func mediaBlock(src, query string) string {
+	i := strings.Index(src, "@media ("+query+")")
+	if i < 0 {
+		return ""
+	}
+	rest := src[i:]
+	j := strings.Index(rest, "{")
+	if j < 0 {
+		return ""
+	}
+	rest = rest[j+1:]
+	depth := 1
+	for k := 0; k < len(rest); k++ {
+		switch rest[k] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return rest[:k]
+			}
+		}
+	}
+	return rest
+}
+
+// stripMedia 删掉所有 @media 块，剩下的是**基础态**规则。
+//
+// 移动优先后"≤840 的形态"由基础态表达，而基础态规则不一定都在第一个 @media
+// 之前（文件里媒体查询与基础规则是交错的），故必须整段删除媒体块而非截头。
+func stripMedia(src string) string {
+	var b strings.Builder
+	for {
+		i := strings.Index(src, "@media")
+		if i < 0 {
+			b.WriteString(src)
+			return b.String()
+		}
+		b.WriteString(src[:i])
+		rest := src[i:]
+		j := strings.Index(rest, "{")
+		if j < 0 {
+			return b.String()
+		}
+		rest = rest[j+1:]
+		depth := 1
+		end := -1
+		for k := 0; k < len(rest) && end < 0; k++ {
+			switch rest[k] {
+			case '{':
+				depth++
+			case '}':
+				depth--
+				if depth == 0 {
+					end = k
+				}
+			}
+		}
+		if end < 0 {
+			return b.String()
+		}
+		src = rest[end+1:]
+	}
+}
+
+// stripCssComments 删除 CSS 块注释。m31 的 stripComments 只剥 HTML 与 `//`
+// 行注释，**不剥** `/* */` —— 布局判据若跑在含注释文本上，注释里复述的旧值
+// （如"宽 240 恒定"）会让判据失去牙口。仅对确认无 `/*` 属性值的 .vue 使用
+// （本函数只用于 AppShell.vue 与 NoteEditorView.vue 的样式段）。
+func stripCssComments(s string) string {
+	return regexp.MustCompile(`(?s)/\*.*?\*/`).ReplaceAllString(s, "")
+}
+
 // partF 三栏布局骨架（4.4.1 / 4.2 / 4.4.4）。
 //
 // 【第 15 章审查补录】这三节此前**未被 15.4 任何子阶段认领**：M3.1 的范围只写了
@@ -737,14 +816,19 @@ func partF(root string) {
 	empty := stripComments(readFile(filepath.Join(root, "web/src/views/EmptyView.vue")))
 
 	// ── 4.4.1：三栏宽度 240 / 320 / 自适应 ──
-	sideBlock := cssBlock(shell, ".shell-side")
-	midBlock := cssBlock(shell, ".shell-mid")
-	check(strings.Contains(sideBlock, "240px") && strings.Contains(shell, "56px"),
+	//
+	// 【M3 第 4 批 · 移动优先】宽度规则随断点分层：基础态侧边栏是 280px 抽屉、
+	// 中栏隐藏；240 / 320 落在 ≥1081px 的 Desktop 块里。故判据改取 **Desktop
+	// 媒体块**（剥离注释后），不再取文件中第一个 `.shell-side` —— 那已是抽屉形态。
+	// 语义不变：Desktop 档左栏必须 240 且可折叠为 56，中栏必须 320。
+	shellCss := stripCssComments(shell)
+	desk := mediaBlock(shellCss, "min-width: 1081px")
+	check(desk != "" && strings.Contains(desk, "240px") && strings.Contains(desk, "56px"),
 		"F1 左侧栏 240px、可折叠为 56px 图标条（4.4.1）",
-		"宽度或折叠态不符 240/56")
-	check(strings.Contains(midBlock, "320px"),
+		"Desktop 档宽度或折叠态不符 240/56")
+	check(desk != "" && strings.Contains(desk, "320px"),
 		"F2 中间栏 320px（4.4.1：由 280 调整为 320）",
-		"中间栏宽度不是 320px")
+		"Desktop 档中间栏宽度不是 320px")
 	check(strings.Contains(cssBlock(shell, ".shell-main"), "flex: 1 1 auto"),
 		"F3 右侧主区域自适应（flex:1 1 auto，4.4.1）",
 		"右侧未取自适应")
@@ -773,9 +857,15 @@ func partF(root string) {
 		"F8 任务/看板/日历/图谱单列为视图分组（4.4.1：与筛选笔记不同类）",
 		"视图分组缺失")
 
-	// ── 4.2 / 4.4.4：断点 1080 / 840 ──
-	check(strings.Contains(shell, "max-width: 1080px") && strings.Contains(shell, "max-width: 840px"),
-		"F9 断点只有 1080 与 840 两档（4.2 分界）",
+	// ── 4.2 / 4.4.4：断点 600 / 840 / 1081 ──
+	//
+	// 【M3 第 4 批 · 移动优先】表达式统一为 min-width（验收文档条目 24：基础态 =
+	// 最小屏，断点只做增强；条目 31：1080 属 Tablet Landscape，桌面断点写 1081）。
+	// 三档各自改变一种形态：600 = 单列→双栏、840 = 抽屉→可固定、1081 = 双栏→三栏。
+	// 仍跑在含注释文本上无妨：断言的是"三个查询串同时存在"，注释复述不会凑齐三者。
+	check(strings.Contains(shell, "min-width: 600px") && strings.Contains(shell, "min-width: 840px") &&
+		strings.Contains(shell, "min-width: 1081px"),
+		"F9 断点 600 / 840 / 1081 三档齐全（4.2 分界，移动优先 min-width）",
 		"断点缺失：不同形态会被当成同一种")
 	check(strings.Contains(shell, "shell-mask") && strings.Contains(shell, "translateX(-100%)"),
 		"F10 抽屉形态：覆盖内容区 + 半透明遮罩（4.4.4）",
@@ -785,27 +875,44 @@ func partF(root string) {
 		"本地 UI 状态未落 localStorage（或误进 preferences 白名单）")
 
 	// ── 4.4.4：≤ 840px 只有抽屉，"固定"失效 ──
-	block840 := ""
-	if i := strings.Index(shell, "max-width: 840px"); i >= 0 {
-		rest := shell[i:]
-		if j := strings.Index(rest, "\n}\n"); j >= 0 {
-			block840 = rest[:j]
-		}
-	}
-	check(block840 != "" && strings.Contains(block840, "position: absolute") &&
-		strings.Contains(block840, "translateX(-100%)"),
+	//
+	// 【M3 第 4 批 · 移动优先】"≤840 为抽屉"改由**基础态**表达：`.shell-side`
+	// 基础态即 position:absolute + translateX(-100%)，占位形态（position:relative）
+	// 只出现在 ≥840 的媒体块里 —— 于是 ≤839px 即便 pinned 也不占位。判据因此断言
+	// "抽屉在基础态 + 占位只在 ≥840"，与旧写法（查 max-width:840 块）语义等价。
+	//
+	// 必须取 `.shell-side` 的**规则体**再断言：基础态里 `.shell-mask` 同样带
+	// `position: absolute`，在整个基础态文本上做 Contains 会互相打掩护（变异
+	// `position: relative` 后依旧全绿的那种假绿）。
+	base := stripMedia(shellCss)
+	land := mediaBlock(shellCss, "min-width: 840px")
+	baseSide := cssBlock(base, ".shell-side")
+	check(baseSide != "" && strings.Contains(baseSide, "position: absolute") &&
+		strings.Contains(baseSide, "translateX(-100%)") &&
+		land != "" && strings.Contains(land, "position: relative"),
 		"F12 小于等于 840px 恒为抽屉：pinned 也不再占位（4.4.4）",
 		"窄屏下侧边栏仍占栏：内容区会被挤没")
 
 	// ── 4.2：≤ 840px 编辑/预览二选一，不分屏 ──
-	check(strings.Contains(block840, "shell-editor"),
+	check(strings.Contains(base, ".shell-editor .shell-main") &&
+		strings.Contains(base, ".shell:not(.shell-editor) .shell-mid"),
 		"F13 窄屏按路由二选一显示中间栏或右侧（4.2：不分屏）",
 		"两栏同屏会挤成两条窄缝")
 
-	// ── 4.12：空态必须"一句说明 + 一个主操作" ──
-	check(strings.Contains(empty, "选择一篇笔记") && strings.Contains(empty, "新建笔记"),
-		"F14 容器空态含说明与主操作按钮（4.12）",
-		"空容器会被当成页面坏了")
+	// ── 4.12：空态 = 一句说明 + **指路文案**（不再自带主操作按钮）──
+	//
+	// 【入口统一】原判据要求空态含"新建笔记"按钮。收口后全应用只有**中间栏顶部
+	// 一枚常驻新建按钮**：原先三处入口（列表顶部 / 右侧空态 / 欢迎引导）同一个
+	// 动作出现三次，且出现的组合随"是否有笔记 / 当前筛选"此消彼长 —— 新建一篇后
+	// 另外两处同时消失，用户据此以为"新建失败了"。4.1 第 5 条：一个视图里的主操作
+	// 只应有一处。故空态与欢迎引导改为**指路文案**（"点击列表顶部的「+」"）。
+	//
+	// 判据随之反转：说明文字**必须还在**（空容器会被当成页面坏了），
+	// 按钮**必须不在**（按钮回来说明入口又分叉了）。
+	check(strings.Contains(empty, "选择一篇笔记") && strings.Contains(empty, "列表顶部") &&
+		!strings.Contains(empty, "<button"),
+		"F14 容器空态=一句说明 + 指路文案，不自带主操作按钮（4.12 / 4.1 第 5 条）",
+		"空容器会被当成页面坏了；或空态又长出一枚按钮，与列表顶部那枚重复")
 
 	// ── 4.4.1：左栏四段齐全（① 快速访问 ② 文件夹树 ③ 标签 ④ 底部固定）──
 	//
@@ -954,23 +1061,69 @@ func partF(root string) {
 		"F35 SidebarNav import 了 ConfirmDialog（防生产构建静默降级）",
 		"未 import 的组件被渲染成原生自定义元素，功能全失且无任何报错")
 
-	// F36：≤840px 右侧面板为底部抽屉（4.4.2.5 形态行原文"移动端为底部抽屉"）。
+	// F36：右侧面板基础态为底部抽屉（4.4.2.5 形态行原文"移动端为底部抽屉"）。
 	//
 	// 原实现窄屏下仍是右侧覆盖层：390px 手机上 320px 面板盖掉正文 82%，
 	// 只剩 70px 缝。方案书对移动端面板形态写的是底部抽屉（iOS sheet /
 	// Android bottom sheet 同款），与侧边栏窄屏抽屉形态一致（4.4.4）。
-	drawer840 := ""
-	if i := strings.Index(ev, "@media (max-width: 840px)"); i >= 0 {
-		rest := ev[i:]
-		if j := strings.Index(rest, "\n}\n"); j >= 0 {
-			drawer840 = rest[:j]
-		}
-	}
-	check(drawer840 != "" && strings.Contains(drawer840, ".panel") &&
-		strings.Contains(drawer840, "position: fixed") &&
-		strings.Contains(drawer840, "bottom: 0"),
-		"F36 ≤840px 右侧面板改底部抽屉（4.4.2.5：移动端为底部抽屉）",
+	//
+	// 【M3 第 4 批 · 移动优先】底部抽屉改为**基础态**（`position: fixed` +
+	// `bottom: 0` 落在所有 @media 之外），≥841px 才升级为右侧停靠形态 ——
+	// 与旧写法（把抽屉规则塞进 max-width:840 块）等价，且断点体系统一。
+	evCss := stripCssComments(ev)
+	evBase := stripMedia(evCss)
+	check(strings.Contains(evBase, ".panel") && strings.Contains(evBase, "position: fixed") &&
+		strings.Contains(evBase, "bottom: 0"),
+		"F36 基础态右侧面板为底部抽屉（4.4.2.5：移动端为底部抽屉）",
 		"窄屏右侧覆盖层会盖掉正文 82%，底部抽屉才是方案书规格")
+
+	// ── F37：新建即编辑（`?mode=edit`）的声明与消费位置 ──────────────
+	//
+	// 实测抓到的真 bug：`consumeEditIntent()` 被调用两处（onMounted 与换篇分支）
+	// 却**从未定义** —— tsc 不覆盖 .vue、Vite 不做类型检查，构建与 typecheck
+	// 全绿，运行期一进"新建"流程就 `ReferenceError`，`?mode=edit` 永不生效：
+	// 用户新建完仍停在**空白预览态**，还得再点一次「编辑」才写得进去。
+	// 同类"用了却没声明"已踩三次（`activeLineTimer` / `emit` / 本次）。
+	//
+	// 同时钉**消费位置**：初值必须在 `watch(mode…)` 注册之前落到 `mode`，
+	// 否则会与 onMounted 里那次 `buildEditor()` 叠成"建了又拆再建"。
+	//
+	// 锚点用 `watch(mode,`（带逗号）而不是 `watch(mode`：本文件的 `/** */`
+	// 块注释里多处复述"必须在 watch(mode) 注册之前"（本仓的 stripComments 只剥
+	// `//` 与 HTML 注释，**不剥块注释**），裸串会把注释里的那处当成真代码，
+	// 索引落在赋值之前 → 判据恒红。
+	evDecl := strings.Index(ev, "function consumeEditIntent(): void {")
+	evAssign := strings.Index(ev, "route.query.mode === NEW_NOTE_EDIT_QUERY")
+	evWatch := strings.Index(ev, "watch(mode,")
+	check(evDecl >= 0 && strings.Count(ev, "consumeEditIntent()") >= 2 &&
+		evAssign >= 0 && evWatch > evAssign,
+		"F37 新建即编辑：consumeEditIntent 有定义，且 ?mode=edit 的初值消费早于 watch(mode) 注册",
+		"只调用不定义 → 运行期 ReferenceError、?mode=edit 永久失效；或消费晚于 watch 注册 → 建了又拆再建")
+
+	// ── F38：折叠态不得阉割导航（文件夹 / 标签入口留存 + 可恢复）──────
+	//
+	// 原实现折叠后只剩快速访问与视图两组图标，文件夹树与标签列表**整体消失**，
+	// 且没有任何恢复入口 —— 用户被卡在 56px 图标条里，"折叠"等于"功能少一半"。
+	// 层级树压不进 56px 是事实，但**入口**不该消失：点它恢复展开态即可。
+	check(strings.Contains(side, `title="文件夹（展开后查看层级）"`) &&
+		strings.Contains(side, `title="标签（展开后查看）"`) &&
+		strings.Contains(side, "emit('expand')") &&
+		strings.Contains(shell, `@expand="collapsed = false"`),
+		"F38 折叠态保留文件夹/标签入口且点击可恢复展开（4.4.4：折叠 ≠ 功能阉割）",
+		"折叠后入口消失又无恢复路径，用户被卡在图标条里")
+
+	// ── F39：新建笔记入口全应用唯一 ────────────────────────────────
+	//
+	// 修复前有**三处**入口（中间栏顶部 / 右侧空态 / 欢迎引导），且出现的组合随
+	// "是否有笔记 / 当前筛选"变化 —— 新建一篇后另外两处同时消失，用户据此以为
+	// "新建失败了"。4.1 第 5 条：一个视图里的主操作只应有一处。
+	// 空态与欢迎引导改为**指路文案**（"点击列表顶部的「+」"），不再自带按钮。
+	lvCode := stripComments(readFile(filepath.Join(root, "web/src/views/NoteListView.vue")))
+	wgCode := stripComments(readFile(filepath.Join(root, "web/src/components/WelcomeGuide.vue")))
+	check(strings.Count(lvCode, `class="list-new"`) == 1 &&
+		!strings.Contains(empty, "<button") && !strings.Contains(wgCode, "<button"),
+		"F39 新建笔记入口全应用唯一：中间栏顶部常驻一枚，空态/欢迎引导只指路不放按钮（4.1 第 5 条）",
+		"存在第二处新建入口：其出现条件随数据变化，会让用户以为新建失败")
 }
 
 // partT：【第十四轮代码审查补录】SFC 块结构守卫 + 图标按钮语义。
@@ -1061,8 +1214,14 @@ func partV(root string) {
 	check(strings.Contains(tk, ":root[data-theme='dark']"),
 		"V2 深色主题是一套变量覆盖，不是重复定义样式（4.6「主题一行」）",
 		"把深色写成另一套选择器会让主题切换只能改一半")
+	// 【M3 第 4 批】选择器从 `:root:not([data-theme='light'])` 反推改为
+	// **显式三态**：`:root[data-theme='system']` + `:root:not([data-theme])`
+	// （缺失时按浅色渲染的预期由后者在浅色系统下天然满足，深色系统下两者都命中
+	// 深色令牌）。行为与旧写法等价，但状态空间封闭。两种写法都接受 —— 本条判的
+	// 是"用 @media 而非 JS 判定"，选择器形态不改变这一实质。
 	check(strings.Contains(tk, "@media (prefers-color-scheme: dark)") &&
-		strings.Contains(tk, ":root:not([data-theme='light'])"),
+		(strings.Contains(tk, ":root[data-theme='system']") ||
+			strings.Contains(tk, ":root:not([data-theme='light'])")),
 		"V3 跟随系统用 @media 而非 JS 判定（4.6：避免首屏闪白）",
 		"用 JS 判定时 CSS 生效前会先渲染浅色，深色用户看到白闪")
 	// 三态必须覆盖同一批令牌，否则某个态下会有变量回落。

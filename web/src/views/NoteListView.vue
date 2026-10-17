@@ -17,6 +17,7 @@ import WelcomeGuide from '../components/WelcomeGuide.vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import PickerDialog from '../components/PickerDialog.vue'
 import { pushToast } from '../ui/toast'
+import * as outbox from '../sync/outbox'
 import { clearListContext, setListContext } from '../state/listContext'
 
 /** 4.10 / 9.5：无限滚动到 2000 条停止加载并提示使用搜索。 */
@@ -322,9 +323,15 @@ const newBtnHint = computed(() => {
  *
  * 只读路由，不订阅 —— 列表只需要"当前 uid"这一个值，且它变化时必须重渲染
  * （Vue Router 的 `route.params` 本身就是响应式的，computed 会自动追踪）。
+ *
+ * 【修复】`useRoute()` 返回的是**响应式路由对象本身**（inject 得到的
+ * shallowReactive(reactiveRoute)），**不是 ref** —— 写 `route.value.path` 会读
+ * undefined 抛 TypeError，整个 NoteListView 渲染崩塌，中栏只剩一个注释占位
+ * （`<!---->`）：卡片全消失但侧边栏与右侧正常，控制台只有一条 Vue 记录的
+ * console.error。正确写法就是 `route.path`（与 AppShell 的 editorOpen 一致）。
  */
 const currentUid = computed(() => {
-  const p = route.value.path
+  const p = route.path
   return p.startsWith('/note/') ? p.slice('/note/'.length) : ''
 })
 
@@ -446,8 +453,32 @@ const VIEW_OPTIONS: { key: Density; text: string }[] = [
 const barMenuOpen = ref(false)
 /** 二级面板：null = 只显示一级；'sort' / 'view' = 展开对应子菜单。 */
 const barSub = ref<'sort' | 'view' | null>(null)
+/** 「⋯」触发器，用于给 Teleport 出去的菜单算位置。 */
+const menuBtnEl = ref<HTMLElement | null>(null)
+/** 菜单的 fixed 定位坐标（Teleport 到 body 后必须自己算，见模板处说明）。 */
+const menuPos = ref({ top: 0, right: 0 })
 
 function toggleBarMenu(): void {
+  if (!barMenuOpen.value) {
+    /*
+     * 【菜单可见性修复】菜单原本是 `.list-menu-wrap` 内的绝对定位元素，而它的
+     * 祖先 `.list-bar-row` 带 `overflow: hidden`（用于防止换行撑破标题栏）——
+     * 菜单被**裁到标题栏那一行的高度里**，视觉上几乎看不见，命中测试也落到
+     * 下面的列表上。用户看到的就是"按了没反应"（aria-expanded 已经变 true、
+     * DOM 里菜单也在，只是被裁没了）。
+     *
+     * 这与"transform 祖先篡夺 fixed 包含块"是同一类病：浮层不能待在会裁剪
+     * 或变换的祖先里。故按项目既有口径把菜单 `<Teleport to="body">` + `fixed`，
+     * 位置在这里按触发器的矩形算一次。
+     */
+    const r = menuBtnEl.value?.getBoundingClientRect()
+    if (r) {
+      menuPos.value = {
+        top: Math.round(r.bottom + 4),
+        right: Math.round(Math.max(8, window.innerWidth - r.right)),
+      }
+    }
+  }
   barMenuOpen.value = !barMenuOpen.value
   // 关闭时一并收起二级面板，否则下次打开会直接停在上一组子菜单里。
   if (!barMenuOpen.value) barSub.value = null
@@ -489,6 +520,19 @@ const sortText = computed(
 
 /** 模态选择的分支：批量移动 / 批量加标签（与单篇的 move / merge 区分）。 */
 type BatchKind = 'batchMove' | 'batchTag'
+
+/**
+ * 批量操作条的**可见理由行**（M3.2-R32：置灰必须配看得见的原因）。
+ *
+ * 只说明"缺什么、去哪建"：左栏的文件夹 / 标签段头都有常驻「+」创建入口
+ * （第 4 批条目 18），指路到那里比指路到右键菜单准确（右键需要宿主节点）。
+ */
+const batchHint = computed(() => {
+  const miss: string[] = []
+  if (folders.value.length === 0) miss.push('文件夹')
+  if (tags.value.length === 0) miss.push('标签')
+  return `暂无${miss.join(' / ')}，请先在左侧栏创建`
+})
 
 function toggleSelectMode(): void {
   selectMode.value = !selectMode.value
@@ -685,11 +729,30 @@ const showWelcome = computed(
  * 建完再手动打一次标签是多余的，且不打标的话新建的笔记会立刻从当前列表消失，
  * 用户会以为新建失败。
  */
+/** 22 字符 base64url（16 字节随机），与 1.3 / 5.17.3 的 uid 规格一致。 */
+function generateUid(): string {
+  const b = new Uint8Array(16)
+  crypto.getRandomValues(b)
+  let s = ''
+  for (const x of b) s += String.fromCharCode(x)
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
 async function createNoteInScope(): Promise<void> {
   if (creating.value) return
   creating.value = true
+  /*
+   * 5.17.3【离线新建】POST 失败且判定为**网络层失败**时，把内容写为 `isNew: true`
+   * 的本地草稿，再进该 uid —— 编辑器页的 checkOrphanDraft 会问"检测到未保存的
+   * 新笔记，是否创建？"。这是 5.17.0 原则 3「绝不静默丢弃」在本入口的落点。
+   *
+   * 【入口统一后必须搬过来】离线兜底原先只存在于 WelcomeGuide 的"创建第一篇"
+   * 里；三处入口收成一处之后，那一处没了，兜底必须跟着迁到唯一入口上，
+   * 否则"统一入口"等于**砍掉离线新建能力**。
+   */
+  const offlineDraftUid = generateUid()
   try {
-    const body: Record<string, unknown> = { title: '', content: '' }
+    const body: Record<string, unknown> = { uid: offlineDraftUid, title: '', content: '' }
     if (scope.value.folderId !== null) body.folderId = scope.value.folderId
     const r = await api.post<{ uid: string }>('/api/notes', body)
     const uid = r?.uid
@@ -706,10 +769,44 @@ async function createNoteInScope(): Promise<void> {
         // 静默失败比"整篇新建回滚"好——后者会让用户以为内容丢了。
       }
     }
+    /*
+     * 【新建后必须刷新列表】此前建完只 push 路由，列表数据一动不动 ——
+     * 中间栏仍显示 0 条（于是"欢迎引导"继续挂着，看起来像"新建了但没建出来"），
+     * 用户只能去左栏点一次「全部笔记」触发 scope 变更 → reload 才看得到它。
+     * 新建是**列表自身**的状态变更，列表必须自己重拉一次。
+     */
+    reload()
     pushToast('已创建笔记', 'info')
-    void router.push({ path: `/note/${uid}` })
+    /*
+     * 【新建即进入编辑】默认模式是 preview（打开已有笔记的默认口径），但新建的
+     * 笔记是空的 —— 预览态下一片空白，用户还得再点一次「编辑」才能开始写。
+     * 带 `mode=edit` 让编辑器这一跳直接落到编辑态（消费后即清，见编辑器处）。
+     */
+    void router.push({ path: `/note/${uid}`, query: { mode: 'edit' } })
   } catch (e) {
-    pushToast(e instanceof ApiRequestError ? e.message || '新建失败' : '新建失败', 'error')
+    // 网络层失败（含离线）：落 isNew=true 草稿，把"新建"这件事保下来。
+    // 不发第二次请求 —— 离线时重试只会多一次注定失败的往返。
+    if (!(e instanceof ApiRequestError) || e.status === 0) {
+      const ok = outbox.writeDraft({
+        uid: offlineDraftUid,
+        title: '',
+        content: '',
+        baseVersion: 0,
+        baseContent: '',
+        baseTitle: '',
+        isNew: true,
+        updatedAt: Date.now(),
+        clientId: outbox.CLIENT_ID,
+      })
+      if (ok) {
+        pushToast('当前离线，已在本机保存为草稿', 'info')
+        void router.push({ path: `/note/${offlineDraftUid}`, query: { mode: 'edit' } })
+        return
+      }
+      pushToast('本机存储写入失败，无法离线新建', 'error')
+      return
+    }
+    pushToast(e.message || '新建失败', 'error')
   } finally {
     creating.value = false
   }
@@ -771,7 +868,9 @@ onMounted(async () => {
 function onDocPointerDown(e: Event): void {
   if (!barMenuOpen.value) return
   const t = e.target as HTMLElement | null
-  if (t?.closest('.list-menu-wrap')) return
+  // 菜单已 Teleport 到 body，**不在 .list-menu-wrap 里了**，必须单独放过它，
+  // 否则点菜单里的选项会先被判成"点了外部"而关掉，选项永远点不到。
+  if (t?.closest('.list-menu-wrap') || t?.closest('.list-menu')) return
   barMenuOpen.value = false
   barSub.value = null
 }
@@ -1078,19 +1177,23 @@ defineExpose({ setFilter, setScope })
         左栏入口（文件夹 / 标签 / 收藏 / 归档）它就消失，且没有替代路径。
         现在它挂在标题栏的 flex 流里，与筛选状态、收窄状态、列表是否为空**全部无关**。
 
-        形态：图标 + 文字。只放一个"+"图标会在 320px 的中间栏里变得难以辨认
-        （它与"⋯"菜单按钮都是方形图标按钮，容易误点）；带上文字后主操作的
-        权重也明显高于旁边的"选择"，符合 4.1 第 5 条"主操作唯一且突出"。
+        形态：**只放图标**（用户要求）。全应用只有它一处新建入口，位置固定在
+        标题栏右侧，不需要靠文字与旁边的"选择"区分；图标省下的横向空间留给
+        视图名（中间栏只有 280–320px）。
+
+        去掉文字后 `aria-label` 与 `title` 必须都给：图标按钮没有可访问的
+        可读名称，读屏与悬停提示就只剩"一个加号"（4.13）。`title` 还承担
+        "建在哪"的说明（见 newBtnHint），这是纯图标最容易丢的信息。
       -->
       <button
         class="list-new"
         type="button"
         :disabled="creating"
+        :aria-label="newBtnHint"
         :title="newBtnHint"
         @click="createNoteInScope"
       >
-        <Plus :size="16" />
-        <span>新建</span>
+        <Plus :size="18" />
       </button>
 
       <!--
@@ -1127,6 +1230,7 @@ defineExpose({ setFilter, setScope })
       -->
       <div class="list-menu-wrap">
         <button
+          ref="menuBtnEl"
           class="list-btn list-menu-btn"
           type="button"
           aria-label="列表设置"
@@ -1137,7 +1241,20 @@ defineExpose({ setFilter, setScope })
         >
           <Ellipsis :size="20" />
         </button>
-        <div v-if="barMenuOpen" class="list-menu" role="menu">
+        <!--
+          【菜单可见性修复】菜单 Teleport 到 body。
+
+          留在 `.list-menu-wrap` 里时，祖先 `.list-bar-row` 的 `overflow: hidden`
+          会把它裁掉（见 toggleBarMenu 处的说明）。Teleport 之后它不再是任何
+          裁剪容器的后代，`fixed` 定位的矩形按触发器算好即可。
+        -->
+        <Teleport to="body">
+          <div
+            v-if="barMenuOpen"
+            class="list-menu"
+            role="menu"
+            :style="{ top: menuPos.top + 'px', right: menuPos.right + 'px' }"
+          >
           <!-- 一级：两组，各自点开自己的子菜单（不是 hover —— hover 在
                窄栏里手指/鼠标稍偏就关掉，且触屏无 hover）。 -->
           <button
@@ -1206,8 +1323,9 @@ defineExpose({ setFilter, setScope })
               <span class="mi-text">{{ v.text }}</span>
             </button>
           </template>
+          </div>
+          </Teleport>
         </div>
-      </div>
       </div>
 
       <!--
@@ -1300,6 +1418,20 @@ defineExpose({ setFilter, setScope })
       >
         删除
       </button>
+      <!--
+        M3.2-R32：目标为空时控件**常驻 + 置灰 + 说明原因**，三件套缺一不可。
+
+        置灰用 `:disabled`，理由不能只挂 `:title` —— disabled 按钮在 Chrome 等
+        浏览器不弹原生 tooltip（鼠标事件被抑制），用户只看到一片灰却不知道
+        为什么。故这里补一条**常驻可见**的说明行：左栏建第一个文件夹 / 标签
+        后它自动消失，不占常驻空间。
+
+        `flex-wrap` + `flex-basis:100%`：四个按钮仍在一行（等分不变），
+        说明行自己换行到下一行 —— 没有理由行时布局与此前完全一致。
+      -->
+      <p v-if="folders.length === 0 || tags.length === 0" class="act-hint">
+        {{ batchHint }}
+      </p>
     </div>
 
     <p v-if="noticeText" class="list-notice" role="status" aria-live="polite">{{ noticeText }}</p>
@@ -1536,19 +1668,24 @@ defineExpose({ setFilter, setScope })
  * 最强的一块，正好承载"新建"这个唯一主操作（4.1 第 5 条）。
  * 深色主题下由 `--c-on-accent` 自动转成黑字白底，不写死 `#fff`。
  */
+/*
+ * 新建：**纯图标**（用户要求 —— 全应用只留这一处新建入口）。
+ *
+ * 方形 28×28 与旁边的"选择"/"⋯"同规格，主操作的区分度改由**实心强调色**
+ * 承担（4.1 第 5 条"主操作唯一且突出"），不再靠"带文字"来加重它。
+ */
 .list-new {
   display: inline-flex;
   align-items: center;
-  gap: var(--sp-1);
+  justify-content: center;
   flex: 0 0 auto;
-  padding: var(--sp-1) var(--sp-2);
-  min-height: 28px;
-  font-size: var(--fs-14);
+  width: 28px;
+  height: 28px;
+  padding: 0;
   color: var(--c-on-accent);
   background: var(--c-accent);
   border: 1px solid var(--c-accent);
   border-radius: var(--radius-sm);
-  white-space: nowrap;
 }
 .list-new:hover:not(:disabled) {
   background: var(--c-accent-hover);
@@ -1556,6 +1693,36 @@ defineExpose({ setFilter, setScope })
 .list-new:disabled {
   opacity: 0.6;
   cursor: not-allowed;
+}
+
+/*
+ * 「选择」/「完成」按钮（4.3.2 多选入口）+「⋯」触发器共用的规格。
+ *
+ * 【样式补全】`.list-btn` 此前**没有任何规则** —— 它一直是浏览器原生按钮的
+ * 样子（系统灰底、无圆角、字号与整条标题栏不一致），在一排自定义控件里非常
+ * 突兀。批量操作的唯一入口长成"没做完"的样子，会让人怀疑它能不能点。
+ *
+ * 规格与 `.act-btn` / `.list-menu-btn` 对齐：28px 高、圆角、细边框、透明底，
+ * 悬停走 `--c-hover`。选中态见 `.list-btn-on`（实心底反白字）。
+ */
+.list-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 var(--sp-2);
+  font-size: var(--fs-14);
+  color: var(--c-text);
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.list-btn:hover {
+  background: var(--c-hover);
 }
 
 /* 「⋯」菜单：定位在标题栏内，浮层绝对定位于按钮下方右对齐。 */
@@ -1573,11 +1740,14 @@ defineExpose({ setFilter, setScope })
   padding: 0;
 }
 
-/* 4.6：下拉用 --shadow-2 与 --z-sticky；菜单必须浮在列表之上。 */
+/* 4.6：下拉用 --shadow-2 与 --z-sticky；菜单必须浮在列表之上。
+ *
+ * 【菜单可见性修复】`position: fixed` + Teleport 到 body：菜单原先是 `.list-menu-wrap`
+ * 内的 absolute 元素，被祖先 `.list-bar-row` 的 `overflow: hidden` 裁掉（"按了没反应"）。
+ * Teleport 之后坐标由 `menuPos` 给出（相对视口），不再依赖任何祖先的包含块。
+ */
 .list-menu {
-  position: absolute;
-  top: calc(100% + var(--sp-1));
-  right: 0;
+  position: fixed;
   z-index: var(--z-sticky, 10);
   min-width: 200px;
   padding: var(--sp-1);
@@ -1687,6 +1857,18 @@ defineExpose({ setFilter, setScope })
   padding: var(--sp-2) var(--sp-4);
   border-top: 1px solid var(--c-border);
   background: var(--c-surface);
+  /* 理由行（.act-hint）独占一行：四个按钮的等分布局不受影响。 */
+  flex-wrap: wrap;
+}
+/*
+ * 批量操作条的理由行（M3.2-R32）：目标为空时说明"缺什么、去哪建"。
+ * 12px 弱化色 —— 它是辅助信息，不能抢四个操作的视觉权重。
+ */
+.act-hint {
+  flex: 1 1 100%;
+  margin: 0;
+  font-size: var(--fs-12);
+  color: var(--c-muted);
 }
 .act-btn {
   flex: 1 1 0;

@@ -183,11 +183,25 @@ async function renderMath(container: HTMLElement, signal?: AbortSignal): Promise
   }
 }
 
-/** 图片后处理：按 metadata.imageSizes 追加尺寸 class（5.14）。 */
-function applyImageSizes(container: HTMLElement, sizes?: Record<string, ImageSize>): void {
-  if (!sizes) return
+/**
+ * 图片后处理：按 metadata.imageSizes 追加尺寸 class（5.14）。
+ *
+ * 导出是为了**就地改档**：改尺寸不改变正文，重渲染产出的 HTML 与旧值逐字节
+ * 相同，`watch(html)` 不会触发、阶段二也不会重跑 —— 于是"右键改尺寸"在界面上
+ * 毫无变化。尺寸变化这条路径必须直接对**现有 DOM** 打 class，而不是等重渲染。
+ *
+ * 先移除三档再按当前档位加：就地改档时旧 class 仍在 DOM 上，只 add 会残留
+ * 两个档位（`img-small img-medium`），CSS 谁赢取决于源码顺序而不是用户选择。
+ */
+export function applyImageSizes(
+  container: HTMLElement | null,
+  sizes?: Record<string, ImageSize>,
+): void {
+  if (!container) return
   const imgs = Array.from(container.querySelectorAll<HTMLImageElement>('img'))
   for (const img of imgs) {
+    img.classList.remove(SIZE_CLASS.small, SIZE_CLASS.medium, SIZE_CLASS.full)
+    if (!sizes) continue
     // imageSizes 的键是附件 uid；附件 URL 形如 /api/attachments/<uid>/content。
     const m = /\/api\/attachments\/([^/]+)\/content/.exec(img.getAttribute('src') ?? '')
     if (!m) continue

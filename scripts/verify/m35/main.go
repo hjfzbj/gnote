@@ -56,9 +56,20 @@ func partL(root string) {
 	check(strings.Contains(ev, "onEditorScroll") && strings.Contains(ev, "addEventListener('scroll'"),
 		"J29 编辑器监听滚动以驱动大纲高亮（5.6）",
 		"不监听则大纲永远不知道当前在哪一章")
-	check(strings.Contains(ev, "ACTIVE_LINE_THROTTLE_MS = 100"),
-		"J30 滚动事件 **100 ms 节流**（5.6 明文）",
-		"不节流会在每个 scroll 事件里做坐标换算")
+	// J30：滚动回调 **rAF 合并 + scrollTop 早退闸**（4.14.1，方案书 1066 行明文）。
+	//
+	// 【M3 第 4 批 · 性能】5.6 原文写的是"100 ms 节流"，4.14.1（条目 21 / 25）
+	// 将其精确化：`requestAnimationFrame` 合并，**不用 setTimeout 节流** ——
+	// 后者与帧不对齐，一帧内可能算多次、也可能跨帧漂移。另配两道闸：
+	// ① `scrollTop` 没变就早退（惯性滚动下大多数帧行号没变）；
+	// ② 面板不可见时监听**根本不挂**（outlineVisible → attach/detach）。
+	// 旧判据钉 `ACTIVE_LINE_THROTTLE_MS = 100`，随 4.14.1 作废。
+	check(strings.Contains(ev, "requestAnimationFrame") && strings.Contains(ev, "cancelAnimationFrame") &&
+		strings.Contains(ev, "lastOutlineScrollTop") &&
+		strings.Contains(ev, "attachOutlineTracking") && strings.Contains(ev, "detachOutlineTracking") &&
+		strings.Contains(ev, "outlineVisible") && !strings.Contains(ev, "ACTIVE_LINE_THROTTLE_MS"),
+		"J30 滚动回调 rAF 合并 + scrollTop 早退闸 + 面板不可见不监听（4.14.1）",
+		"仍用 setTimeout 节流或监听常驻：与帧不对齐、面板没开也在烧 CPU")
 	check(strings.Contains(ev, ":active-line=") && strings.Contains(ev, "activeLine") && strings.Contains(ip, "activeLine"),
 		"J31 当前行号传给信息面板，面板据此高亮（5.6）",
 		"没有载体则高亮无从实现")
@@ -873,9 +884,21 @@ func partJ(root string) {
 		"missing splitHighlight or .sp-hl")
 
 	// ── 4.10：筛选 chip 复用同一套，且互斥 ──
-	check(strings.Contains(spCode, "FilterChip") && strings.Contains(lvCode, "FilterChip"),
-		"J3 search panel and list share the same FilterChip component (4.10)",
-		"FilterChip not used in both")
+	//
+	// 【M3 第 4 批】原判据要求搜索面板与中间栏列表**都用** FilterChip（4.10
+	// "组件与中间栏的筛选器复用同一套"）。第 4 批条目 1 / 方案书 v69 4.4.1 把
+	// 中间栏顶部的四枚筛选 chip **整排删除**（与左栏"快速访问"逐项重复，同一组
+	// 导航出现两次会被判成"筛选失效"），列表不再有 chip —— "复用"失去第二方，
+	// 该判据随条目 1 作废。
+	// 现行口径：搜索面板的两枚**收窄** chip（当前文件夹 / 当前标签，4.10 明文）
+	// 仍走 FilterChip，且必须 **import** —— 模板用了却没 import 会被 Vue 生产
+	// 构建静默降级为原生自定义元素，功能全失且无任何报错（m31 F35 同款坑）。
+	// 反向钉一条：列表不得再把 FilterChip 用回来（条目 1 的回归守卫）。
+	check(strings.Contains(spCode, "import FilterChip from './FilterChip.vue'") &&
+		strings.Count(spCode, "<FilterChip") >= 2 &&
+		!strings.Contains(lvCode, "FilterChip"),
+		"J3 搜索面板两枚收窄 chip 走 FilterChip 且已 import；列表不再有 chip（4.10 / 条目 1）",
+		"FilterChip 未 import 会被静默降级为原生自定义元素；或收窄 chip 不足两枚；或列表又把 chip 用回来了")
 	check(strings.Contains(spCode, "tagOn.value = false") && strings.Contains(spCode, "folderOn.value = false"),
 		"J4 narrowing chips are mutually exclusive (6.4: folderId/tagId cannot both be set)",
 		"mutual-exclusion toggle missing")
@@ -917,11 +940,17 @@ func partJ(root string) {
 
 	// ── 4.4.3.2 / 4.4.2.5：两面板互斥 + 同一套折叠 / 布局规则 ──
 	//
-	// 互斥必须是**结构性**的：面板容器里只有一个 `v-if="panel === 'property'"`
+	// 互斥必须是**结构性**的：面板容器里只有一个 `v-if="… === 'property'"`
 	// 与一个 `v-else`（信息面板），不存在两个独立的开关变量。若出现 infoOpen /
 	// propertyOpen 这类双布尔量，就退回了"记得关另一个"的约定。
+	//
+	// 【M3 第 4 批】判定式从 `panel === 'property'` 改为 `activePanel === 'property'`：
+	// 第 4 批把"悬停预览（peekPanel）"与"点击固定（panel）"分成两个状态，
+	// 实际显示的面板 = `activePanel = panel ?? peekPanel`（见 togglePanelOf 附近）。
+	// 互斥性不变：`panel` 仍是单值（J11b 钉 togglePanel 的单值切换），
+	// peekPanel 同理单值 —— 两个单值合成一个显示值，结构性互斥没有被削弱。
 	check(strings.Contains(evCode, "togglePanelOf") &&
-		strings.Contains(evCode, `v-if="panel === 'property'"`) &&
+		strings.Contains(evCode, `v-if="activePanel === 'property'"`) &&
 		strings.Contains(evCode, "v-else") &&
 		!strings.Contains(evCode, "infoOpen") && !strings.Contains(evCode, "propertyOpen"),
 		"J11 two panels mutually exclusive via single state var (4.4.3.2)",
@@ -933,16 +962,40 @@ func partJ(root string) {
 		"J12 panel width 320px / squeeze at 1440px as spec constants (state/panel.ts)",
 		"constants missing")
 	evStyle := stripComments(readFile(filepath.Join(root, "web/src/views/NoteEditorView.vue")))
+	// J13：面板默认**覆盖式**（或窄屏底部抽屉），正文宽度不受影响（4.4.2.5 / 4.14.1）。
+	//
+	// 【M3 第 4 批 · 移动优先】形态随断点分层，旧判据（`.panel` 基础块 =
+	// position:absolute + width:320px）是桌面优先口径，随改造作废：
+	//   · 基础态（≤840）：**底部抽屉** —— `.panel` = position:fixed + bottom:0
+	//     （移动端行业标准形态，4.4.2.5 原文"移动端为底部抽屉"）；
+	//   · ≥841px：右侧停靠区内的覆盖层 —— `.panel-zone` 基础态 position:absolute、
+	//     宽 28px（只占停靠条），面板 relative + translateX(100%) 滑出区外，
+	//     展开时 zone 宽 348px（= 28 停靠条 + 320 面板）。
+	// 两条都满足"不碰正文宽度"；320px 现由 zone-open 的 348px 在 841 断点给出。
+	zoneBlk := cssBlock(evStyle, ".panel-zone")
 	panelBlk := cssBlock(evStyle, ".panel")
-	check(strings.Contains(panelBlk, "position: absolute") && strings.Contains(panelBlk, "width: 320px"),
-		"J13 panel defaults to overlay (position:absolute), body width untouched (4.4.2.5)",
-		"overlay rule missing")
-	// 钉**媒体查询块的内容**（position: static），不是文件里有没有这串查询串 ——
-	// 删掉块里的 position: static 会让面板永远浮在正文上，文件里查询串还在。
+	check(strings.Contains(zoneBlk, "position: absolute") &&
+		strings.Contains(panelBlk, "position: fixed") && strings.Contains(panelBlk, "bottom: 0") &&
+		strings.Contains(evStyle, "width: 348px"),
+		"J13 面板默认覆盖式 / 底部抽屉，正文宽度不受影响（4.4.2.5 / 条目 34/35）",
+		"覆盖式或底部抽屉未落地：面板会盖住正文或挤窄正文")
+	// J14：固定态 ≥1440px **挤压式**（4.4.3.2 / 条目 59 / 72）。
+	//
+	// 钉**媒体查询块的内容**，不是文件里有没有这串查询串 —— 删掉块里的规则
+	// 会让面板永远浮在正文上，文件里查询串还在（J14 最初就踩过这个坑：
+	// `.body-with-panel` 类名写了、注释也写了"≥1440 改挤压"，但**没有任何
+	// 一条 CSS 规则**，挤压式从未落地，1081px 下正文被盖掉三分之二）。
+	//
+	// 【M3 第 4 批】挤压的承担者从 `.panel`（position:static）改为
+	// **`.panel-zone`**（position:relative + flex:0 0 348px 入流）：
+	// zone 本就是覆盖层的定位载体，让它入流比把面板拽出浮层更小侵入，
+	// 且悬停预览（peekPanel）仍走覆盖式、零重排（条目 72 的精确化口径）。
 	mq := mediaBlock(evStyle, "@media (min-width: 1440px)")
-	check(mq != "" && strings.Contains(mq, ".panel") && strings.Contains(mq, "position: static"),
-		"J14 same single .panel rule for both panels, squeeze via media query (4.4.3.2)",
-		"squeeze media query missing or does not set position: static")
+	check(mq != "" && strings.Contains(mq, ".panel-zone") &&
+		strings.Contains(mq, "flex: 0 0 348px") &&
+		(strings.Contains(mq, "position: relative") || strings.Contains(mq, "position: static")),
+		"J14 固定态 ≥1440px 挤压式：停靠区入流 + 定宽基准（4.4.3.2 / 条目 59）",
+		"squeeze media query missing or does not bring the zone into flow")
 
 	// ── 4.4.3.2：信息面板四标签 + 导图阈值按字节 + 大纲跳过围栏 ──
 	missingTabs := ""
@@ -1015,6 +1068,13 @@ func partJ(root string) {
 		!strings.Contains(ipCode, "position: absolute") && !strings.Contains(ppCode, "position: absolute"),
 		"J14b neither panel writes its own layout: one shared .panel rule (4.4.3.2)",
 		"a panel duplicated its own overlay/squeeze rules")
+	// 【M3.5 复验补录】6.4 的搜索响应是专用契约 { data, total, hasMore }（无 cursor、
+	// 不经 WriteData 包装，searchHandler 直接 c.JSON(200, res)）。api.get 默认只解包
+	// json.data——调用处少传 full: true 时，前端拿到的"响应体"其实是 items 数组，
+	// r.total 恒 undefined，表现为**搜任何词都显示无结果**。CDP 实测抓到此 P0。
+	check(strings.Contains(spCode, "/api/search?${params.toString()}") && strings.Contains(spCode, "{ full: true }"),
+		"J34 search request must pass full:true — flat {data,total,hasMore} contract (6.4)",
+		"without full:true api.get unwraps json.data, total is lost, every query shows no result")
 }
 
 // partK 桌面端右键菜单（4.4.3.1）与预览区图片尺寸（5.14）。
@@ -1179,6 +1239,34 @@ func partK(root string) {
 	check(strings.Contains(lv, "MAX_SELECT"),
 		"K28 多选受 200 上限约束且截断要提示（5.2 批量接口）",
 		"不设上限会被服务端 400 拒绝")
+
+	// ── 【M3.5 验收实跑补录】两个"源码看着对、运行期静默失效"的坑 ──
+	//
+	// ① `defineEmits<...>()` 不接收返回值时，脚本里再写 `emit(...)` 是**未声明
+	//    标识符**：tsc 不覆盖 .vue、Vite 不做类型检查，构建与 typecheck 全绿，
+	//    运行期一点击就 ReferenceError，整条多选路径静默失效（实测：Ctrl+点
+	//    两张卡片一张都选不中）。判据钉"声明"本身，不钉调用点。
+	check(regexp.MustCompile(`(?m)^\s*const\s+emit\s*=\s*defineEmits`).MatchString(nc),
+		"K29 NoteCard 必须接收 defineEmits 的返回值（脚本侧 emit 未声明则多选全挂）",
+		"defineEmits 没有赋值给 emit：脚本里 emit(...) 是未声明标识符，构建全绿但运行期 ReferenceError")
+
+	// ② 图片尺寸 class 是阶段二增强追加到 DOM 上的，不watch imageSizes 就永远
+	//    不会重跑 —— 右键改尺寸在界面上毫无变化（4.4.3.1 手动判据 1 明文禁止）。
+	npv := stripComments(readFile(filepath.Join(root, "web/src/components/NotePreview.vue")))
+	npWatch := regexp.MustCompile(`(?s)watch\(\s*\(\)\s*=>\s*props\.imageSizes`).MatchString(npv)
+	check(npWatch,
+		"K30 预览必须 watch imageSizes：尺寸 class 由增强阶段追加，DOM 不重建则改了看不见（5.14）",
+		"只 watch content：改完尺寸界面毫无变化，与'菜单有了但图没变'同一失效形态")
+
+	// 光 watch 还不够：改尺寸**不改变正文**，重渲染产出的 HTML 与旧值逐字节相同，
+	// `watch(html)` 不会触发、阶段二不重跑 —— 所以必须是"就地打 class"，
+	// 且打之前先清掉旧档（只 add 会残留两个档位，谁生效取决于 CSS 源码顺序）。
+	ph2 := stripComments(readFile(filepath.Join(root, "web/src/markdown/phase2.ts")))
+	check(strings.Contains(ph2, "export function applyImageSizes") &&
+		strings.Contains(npv, "applyImageSizes(el.value") &&
+		strings.Contains(ph2, "classList.remove("),
+		"K31 改档走就地打 class（不靠重渲染）+ 打前先清旧档（5.14）",
+		"只 add 不 remove 会残留两个档位；靠 renderNow 则因 HTML 未变而永不触发")
 }
 
 // partP：【第十轮代码审查补录】4.12 确认对话框 + 4.10 只读态的"彻底删除"。
@@ -1299,12 +1387,15 @@ func partR(root string) {
 	//
 	// R5/R6 是逐条钉住已踩的坑，这条做**全量扫描**，与 Q9（类名 → CSS）
 	// 同一思路：下次再引用一个不存在的令牌，跑脚本就过不去。
-	defined := map[string]bool{}
-	for _, m := range regexp.MustCompile(`(?m)^\s*(--[\w-]+)\s*:`).FindAllStringSubmatch(tk, -1) {
-		defined[m[1]] = true
-	}
-	orphans := []string{}
-	for _, f := range []string{
+	//
+	// 【M3 第 4 批】定义收集范围从"仅 tokens.css"扩到"**各组件自己的
+	// <style> 块**"：4.14.4 浮层档引入了组件级自定义属性
+	// （`--rail-shift` 由 JS computed 经 `:style` 内联设置、CSS 里另有 0px
+	// 基准值；`--note-visible` 在同媒体块内定义并供后代引用）——
+	// 这类"定义随组件走"的属性是合法形态，不强行塞进全局 tokens.css。
+	// 判据的牙仍在：引用一个**任何地方都没定义**的令牌照样红。
+	// 两遍扫描（先收全部定义、再查引用）避免文件顺序造成的前向引用假红。
+	scanFiles := []string{
 		"web/src/App.vue",
 		"web/src/components/AppShell.vue",
 		"web/src/components/SidebarNav.vue",
@@ -1317,9 +1408,21 @@ func partR(root string) {
 		"web/src/components/NoteCard.vue",
 		"web/src/views/NoteEditorView.vue",
 		"web/src/views/NoteListView.vue",
-	} {
-		src := readFile(filepath.Join(root, f))
-		for _, m := range regexp.MustCompile(`(?s)<style[^>]*>(.*?)</style>`).FindAllStringSubmatch(src, -1) {
+	}
+	defined := map[string]bool{}
+	for _, m := range regexp.MustCompile(`(?m)^\s*(--[\w-]+)\s*:`).FindAllStringSubmatch(tk, -1) {
+		defined[m[1]] = true
+	}
+	for _, f := range scanFiles {
+		for _, m := range regexp.MustCompile(`(?s)<style[^>]*>(.*?)</style>`).FindAllStringSubmatch(readFile(filepath.Join(root, f)), -1) {
+			for _, d := range regexp.MustCompile(`(?m)^\s*(--[\w-]+)\s*:`).FindAllStringSubmatch(m[1], -1) {
+				defined[d[1]] = true
+			}
+		}
+	}
+	orphans := []string{}
+	for _, f := range scanFiles {
+		for _, m := range regexp.MustCompile(`(?s)<style[^>]*>(.*?)</style>`).FindAllStringSubmatch(readFile(filepath.Join(root, f)), -1) {
 			for _, v := range regexp.MustCompile(`var\((--[\w-]+)`).FindAllStringSubmatch(m[1], -1) {
 				if !defined[v[1]] {
 					orphans = append(orphans, f+":"+v[1])
