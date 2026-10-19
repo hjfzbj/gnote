@@ -165,7 +165,14 @@ const title = computed(() => props.note.title || '未命名')
       </div>
 
       <!-- 4.3.2：摘要由服务端 substr(前 200) + 剥离标记生成，前端原样显示。 -->
-      <p v-if="mode !== 'compact'" class="card-excerpt">{{ note.excerpt }}</p>
+      <!--
+        【第十三轮】这里原是 `v-if="mode !== 'compact'"`，而 `Density` 只有
+        `'card' | 'list'` 两个值 —— **条件恒真**，`vue-tsc` 报 TS2367。
+        两种密度都要显示摘要（列表态是"标题 | 摘要 | 元信息"横向一行中的
+        中间列，见 `.card-list .card-excerpt` 的一行截断），故直接无条件渲染。
+        密度枚举若将来扩到三个值，再在这里加真实分支，不要留恒真的守卫。
+      -->
+      <p class="card-excerpt">{{ note.excerpt }}</p>
 
       <div class="card-meta">
         <span class="card-time">{{ timeText }}</span>

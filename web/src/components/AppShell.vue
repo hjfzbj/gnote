@@ -26,7 +26,8 @@
 
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { PanelLeftOpen } from '@lucide/vue'
+import { ChevronRight } from '@lucide/vue'
+import { railShiftPx as railShiftState } from '../state/layout'
 import NoteListView from '../views/NoteListView.vue'
 import SidebarNav from './SidebarNav.vue'
 import { api, ApiRequestError } from '../api/client'
@@ -83,6 +84,8 @@ onMounted(() => {
   window.addEventListener('gnote:open-folder', onOpenFolder)
   window.addEventListener('gnote:open-sidebar', onOpenSidebar)
   window.addEventListener('keydown', onKeydown)
+  window.addEventListener('resize', onViewportResize)
+  syncDesktop()
   collapsed.value = localStorage.getItem(LS_COLLAPSED) === '1'
   pinned.value = localStorage.getItem(LS_PINNED) === '1'
   zenMode.value = localStorage.getItem(LS_ZEN) === '1'
@@ -91,6 +94,42 @@ onMounted(() => {
 watch(collapsed, (v) => localStorage.setItem(LS_COLLAPSED, v ? '1' : '0'))
 watch(pinned, (v) => localStorage.setItem(LS_PINNED, v ? '1' : '0'))
 watch(zenMode, (v) => localStorage.setItem(LS_ZEN, v ? '1' : '0'))
+
+/*
+ * 【M3 第 4 批 · 第十一轮】回到空态时**自动退出沉浸模式**。
+ *
+ * `zenMode` 只在 `editorOpen` 为真时才生效（沉浸是"写笔记时"的形态：
+ * 没有笔记在编辑时收起两栏，屏幕上什么都没有）。于是它有一个隐蔽的
+ * 后效应：用户在某次会话里进过沉浸模式，状态被写进 localStorage，
+ * **`shell-zen` 却在空态下一律不生效** —— 界面看起来完全正常。
+ * 然后点「新建」，`editorOpen` 一变 true，两栏**瞬间一起消失**。
+ *
+ * 用户看到的是"点新建 → 第一栏第二栏莫名其妙自动折叠"，而实际上这个
+ * 状态是上一次留下的、且在此期间**完全不可见、也无从退出**（空态下
+ * 沉浸模式的开关本身就是禁用/无意义的）。
+ *
+ * 修法：离开笔记（回到空态 / 其他视图）时把 `zenMode` 清掉。
+ * 换篇（`/note/A` → `/note/B`）不触发，沉浸模式在连续写作中照常保持。
+ */
+watch(
+  editorOpen,
+  (open) => {
+    if (!open && zenMode.value) zenMode.value = false
+  },
+  /*
+   * `immediate: true` **不能省**。
+   *
+   * 没有它时，这个 watch 只在 `editorOpen` **发生变化**时才跑。而"上次进过沉浸
+   * 模式"这个状态是躺在 localStorage 里的：用户关掉页面时可能在笔记页（zen 生效），
+   * 下次打开停在首页（空态，`editorOpen` 从一开始就是 false，**从未变化**）→
+   * 回调不触发 → 那个 zenMode 一直留着，直到用户"打开一篇笔记再退出来"才被清掉。
+   *
+   * 于是首次点欢迎向导的「创建笔记」时，`editorOpen` 一变 true，zenMode 立刻生效
+   * —— 用户看到的就是"一篇笔记都没有时点创建，第一栏第二栏莫名其妙自动折叠隐藏"。
+   * 加 immediate 后，启动时若不在笔记页就当场清掉，这条路径不再成立。
+   */
+  { immediate: true },
+)
 
 function toggleCollapsed(): void {
   collapsed.value = !collapsed.value
@@ -206,11 +245,47 @@ async function onSelectTag(id: number | null, name: string): Promise<void> {
  * 平移量只走 `transform`（合成层，零重排）；内容列的居中补偿同理（见下方 CSS）。
  */
 const railShiftPx = computed<string>(() => {
-  // 沉浸模式：两栏一并收起，只有左缘 24px 竖条，主区无需位移。
+  // 沉浸模式：两栏一并收起，第三栏**完全移到最左侧**（左缘 = 0），位移为 0。
   if (zenMode.value && editorOpen.value) return '0px'
   // 桌面端中间栏常驻 320px；左栏展开 240 / 折叠 56。
-  return `${(collapsed.value ? 56 : 240) + 320 - 24}px`
+  return `${(collapsed.value ? 56 : 240) + 320}px`
 })
+
+/*
+ * 【M3 第 4 批 · UI 修复】把位移量同步进共享状态。
+ *
+ * 编辑器页要按"分配给笔记区域的最大宽度"决定是否给得起舒适宽度（800px），
+ * 而这个宽度 = 盒子宽 − rail-shift —— 折叠两栏时它会变大。编辑器拿不到本组件的
+ * 状态（它是路由视图，不是本组件的子节点），故走一个共享 ref（见 state/layout.ts）。
+ */
+/**
+ * 【M3 第 4 批 · UI 修复】桌面档判定（> 1080px，与 4.2 / `isDesktop` 同一条线）。
+ *
+ * 只有桌面档才存在"第三栏盒子被 rail-shift 平移"这回事 —— 840px 以下是单列 /
+ * 双栏，第三栏就是它自己，没有位移。把它算进可用宽会让移动端的可用宽凭空少掉
+ * 560px，窄宽判定直接崩掉。
+ */
+const desktopNow = ref(false)
+/** 4.14：resize 每帧至多合并一次（不做逐次响应式更新）。 */
+let vwRaf = 0
+function syncDesktop(): void {
+  desktopNow.value = window.matchMedia('(min-width: 1081px)').matches
+}
+function onViewportResize(): void {
+  if (vwRaf !== 0) return
+  vwRaf = requestAnimationFrame(() => {
+    vwRaf = 0
+    syncDesktop()
+  })
+}
+
+watch(
+  [railShiftPx, desktopNow],
+  ([v, d]) => {
+    railShiftState.value = d ? parseFloat(v) || 0 : 0
+  },
+  { immediate: true },
+)
 
 async function onNavigate(key: NavKey): Promise<void> {
   closeDrawer()
@@ -277,6 +352,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('gnote:open-folder', onOpenFolder)
   window.removeEventListener('gnote:open-sidebar', onOpenSidebar)
   window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('resize', onViewportResize)
+  if (vwRaf !== 0) cancelAnimationFrame(vwRaf)
 })
 </script>
 
@@ -316,7 +393,7 @@ onBeforeUnmount(() => {
       title="退出沉浸模式（恢复侧边栏与列表）"
       @click="toggleZen"
     >
-      <PanelLeftOpen :size="16" />
+      <ChevronRight :size="18" />
     </button>
 
     <!--
@@ -392,13 +469,19 @@ onBeforeUnmount(() => {
   /*
    * 【性能 · 固定画布】**三栏全展开时第三栏需要的左偏移量**。
    *
-   *   rail(240 + 320) − 24（沉浸模式恢复条）= 536
+   *   rail = 左栏宽 + 中间栏宽 = 240 + 320 = 560（左栏折叠时 56 + 320 = 376）
    *
-   * 桌面端的正文列宽 = 视口 − 560 = 盒子宽 − 536，**只随视口变化**，
-   * 与折叠状态无关。折叠只改变 `--rail-shift`（第三栏平移量），正文列的
-   * 布局宽度一次都不变 → 不重排、CM6 不重新测量。
+   * 第三栏盒子恒为**视口宽**（`left: 0; width: 100%`），折叠只改变
+   * `--rail-shift`（第三栏平移量）：左缘落在 rail 上，右缘溢出视口的那一段
+   * 由 `padding-right` / 面板反向平移收回。盒子宽度一次都不变 → 第三栏自身的
+   * 布局不重排（CM6 不重新测量）。
+   *
+   * 【沉浸模式】恢复竖条改为**浮在第三栏之上**的绝对定位元素（不再占流内的
+   * 24px），故 rail 在沉浸模式为 0 —— 第三栏左缘落到 0，**完全贴到最左侧**，
+   * 而不是像旧实现那样永远空出 24px 的一条。
    */
-  --rail-shift-max: 536px;
+  --rail-shift-max: 560px;
+
   /*
    * 平移量本身的**基准值**：JS 的 computed 经 `:style` 内联覆盖它
    * （`--rail-shift: <px>`，模板根节点上）。这里给 0px 是让 CSS 侧有单一
@@ -513,21 +596,41 @@ onBeforeUnmount(() => {
  * 左边缘的恢复条：24px 竖条，贴在窗口最左边（Fitts 定律里屏幕边缘命中成本最低）。
  * 悬停时底色变浅、图标转强调色 —— 没有反馈的话它就是一条静态分隔线。
  */
+/*
+ * 【M3 第 4 批 · UI 修复】沉浸模式的恢复入口：**浮在第三栏之上**，不再占流内 24px。
+ *
+ * 四条硬性要求（对标 VS Code / Notion / Bear 折叠侧栏后的"显示侧栏"把手）：
+ *   ① **不要边框**：它是一条停靠把手，不是一栏。旧实现的 `border-right` 让
+ *      左侧凭空多出一条竖线，视觉上像是"还有一栏没收干净"；
+ *   ② **不要占位**：旧实现是 `flex: 0 0 24px` 的流内元素，第三栏因此永远
+ *      左移 24px —— 用户报的"第三栏没有完全平移到最左侧，留有一小段宽度"
+ *      就是它。改为 `position: absolute` 后第三栏左缘真正落到 0；
+ *   ③ **狭长 + 居中**：宽 24px、上下贯通（Fitts 定律：屏幕边缘命中成本最低），
+ *      箭头垂直居中；
+ *   ④ **透明**：常态 `opacity: 0.55` 不抢正文注意力，hover 才变实并转强调色。
+ */
 .shell-rail {
-  flex: 0 0 24px;
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 24px;
+  /* 高于第三栏（第三栏 z-index 为 auto），低于抽屉（--z-drawer）。 */
+  z-index: var(--z-sticky, 10);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 0;
   border: 0;
-  border-right: 1px solid var(--c-border);
-  background: var(--c-bg);
+  background: transparent;
   color: var(--c-muted);
+  opacity: 0.55;
   cursor: pointer;
-  transition: background var(--transition), color var(--transition);
+  transition: opacity var(--transition), color var(--transition);
 }
-.shell-rail:hover {
-  background: var(--c-hover);
+.shell-rail:hover,
+.shell-rail:focus-visible {
+  opacity: 1;
   color: var(--c-accent);
 }
 
@@ -601,6 +704,24 @@ onBeforeUnmount(() => {
  * 统一到 1081（即 `> 1080px`）后两处口径吻合。
  */
 @media (min-width: 1081px) {
+  /*
+   * 【第十二轮】右侧停靠区**在桌面档需要预留的宽度** = 停靠条 28 + 面板 320。
+   *
+   * 只有 ≥ 841px 才有停靠条（更窄时面板是底部抽屉、不占横向空间），
+   * 故这个变量**只在本断点块里给出**：移动 / 平板档它不存在，
+   * `var(--panel-reserve, 0px)` 取缺省 0 —— 窄宽左移算法在小屏自动退化为
+   * "靠左"，不需要再写一条媒体查询去关掉它。
+   *
+   * ⚠️ **必须写在一条真实规则里，不能直接裸放在 @media 下**。
+   * CSS 规范：`@media` 块内只允许出现**规则与 at-rule**，不允许直接出现
+   * 声明 —— `--x: v` 是一条声明，裸放会让 lightningcss 在 minify 阶段报
+   * `Invalid qualified rule`（Vite 8 用 lightningcss 压缩 CSS）。
+   * 挂在 `.shell` 上还有一个好处：与 `--rail-shift` 同一宿主，
+   * `.body-main` 等后代都能继承到。
+   */
+  .shell {
+    --panel-reserve: 348px;
+  }
   /* ==========================================================================
    * 【M3 第 4 批 · 性能 · 第九轮】**固定画布 + 纯平移**（原来只在 ≥1440 生效）
    *
@@ -693,15 +814,26 @@ onBeforeUnmount(() => {
      * `--note-visible` 是 4.14.4 里的历史名字（"铺满"态按它收敛），指向同一个值，
      * **仅供语义对照，不要在更深层引用**。
      */
-    --note-base: calc(100% - var(--rail-shift-max));
-    --note-visible: var(--note-base);
     position: absolute;
-    left: 24px;
+    left: 0;
     top: 0;
     bottom: 0;
-    width: calc(100% - 24px);
+    width: 100%;
     flex: none;
     transform: translateX(var(--rail-shift, 0px));
+    /*
+     * 【第十二轮 · 平滑度】折叠改为 **160ms 的 transform 过渡**。
+     *
+     * 瞬时跳变本身就会被读成"抖"：眼睛跟不上位移，看起来像闪了一下。
+     * 160ms 是侧栏收放的通行值（VS Code 100–200ms、Material 动效规范里
+     * "大范围位移"一档），再长会让人等、再短看不出运动。
+     *
+     * 关键前提：这条过渡是**安全的**，因为上面的 ⑥ 已经把条内补偿全部换成
+     * transform —— 全程只有 transform 在动，没有宽度 / padding 参与，
+     * 不产生逐帧 layout（这与第 22 条砍掉的"150ms 宽度动画"是两回事：
+     * 那个每帧都在重排正文，这个一帧都不排）。
+     */
+    transition: transform 160ms cubic-bezier(0.4, 0, 0.2, 1);
   }
 
   /*
@@ -715,22 +847,186 @@ onBeforeUnmount(() => {
    *   shift = 0（沉浸）→ 268
    * 全程只改 transform，正文列的**布局宽度一次都不变**。
    */
-  .shell-main:not(:has(.split-pane)) :deep(.body-main) {
+  /*
+   * ④ 正文列：**宽度 = min(舒适宽度, 可见宽)**，位置恒为**可见区左缘**。
+   *
+   * 盒子左缘经 `--rail-shift` 平移后正好落在 rail 上（= 可见区左缘），故正文列
+   * 不需要任何位移补偿 —— `transform: none` 就是"居左"。
+   *
+   * 折叠两栏时可见宽变大，`min()` 的两个分支给出两种不同的代价：
+   *   · 折叠前后**都能给得起** 800px → 宽度恒为 800，只有盒子的 transform 变了
+   *     → **纯合成层移动，零重排**（这正是要争取的性能目标）；
+   *   · 折叠前给不起、折叠后给得起 → 宽度从"可见宽"变成 800px，**必须重排一次**
+   *     —— 这是用户明确要求的语义（"窄宽重新计算发现可以达到舒适宽度了，
+   *     则一边移动一边重排重绘"），不是缺陷。
+   *
+   * 【为什么不再做居中补偿】旧实现把正文列按 `(max − shift) / 2` 居中补偿，
+   * 代价是折叠后正文跑到了一块"更宽的画布"的正中间 —— 用户实测反馈是
+   * "折叠后正文位置不对"。行业口径（Bear / Obsidian / Notion 折叠侧栏后）
+   * 正文是**跟着左缘走**的：内容块与标题栏、工具栏的左对齐关系保持不变，
+   * 居左才有"整体平移"的观感，居中反而像换了一个布局。
+   */
+  .shell-main :deep(.body-main) {
     flex: 0 0 auto;
-    width: var(--note-base);
-    transform: translateX(calc((var(--rail-shift-max) - var(--rail-shift, 0px)) / 2));
+    min-width: 0;
+    width: min(var(--content-max-width), calc(100% - var(--rail-shift, 0px)));
+    transform: none;
+    /*
+     * 【第十二轮】窄宽模式的**左移量**（用户给定的算法，写死在此）：
+     *
+     *   可用宽 W = 100% − rail-shift；舒适宽 C = --content-max-width(800)；
+     *   面板预留 P = --panel-reserve(348 = 停靠条 28 + 面板 320)。
+     *
+     *   · C + P < W  →  左移 (W − P − C)：正文右缘正好贴住信息面板左缘，
+     *                    面板展开时**不遮正文**（这才是"给面板留位置"的意义）；
+     *   · C + P ≥ W  →  左移 0：留给面板就挤不下正文了，正文直接靠最左，
+     *                    面板按既有的覆盖式浮在正文之上（4.14.1 的口径）。
+     *
+     * 合起来就是一行 `max(0px, W − P − C)` —— 两种情况由 max 自动分流，
+     * 不需要 JS 分支，也就不需要等一次响应式往返（零额外重排）。
+     *
+     * 【为什么不按"面板当前是否展开"来算】展开与否会变 → 开合面板时正文会
+     * 左右跳一下，那正是要避免的抖动。预留是**常量**，故面板开合**正文一动不动**。
+     *
+     * 【内外边距的处理】C 用的是**含内边距的盒宽** 800（正文左右各 16px 在盒内），
+     * P 用的是**含停靠条的整个停靠区** 348。故"紧贴"= 盒右缘与面板左缘相接，
+     * 视觉上的间隙由正文自身的 16px 右内边距提供 —— 不额外加 margin，
+     * 否则实际间隙会变成 16+gap，与"紧贴"的意图不符。
+     */
+    margin-left: max(
+      0px,
+      calc(100% - var(--rail-shift, 0px) - var(--panel-reserve, 0px) - var(--content-max-width))
+    );
+  }
+  /*
+   * 铺满态（用户点了宽度缩放按钮 / 双栏模式）：宽度 = 可见宽，**随折叠重排**。
+   *
+   * 这是"铺满"的定义本身要求的：铺满 = 占满分配给笔记区域的最大宽度，
+   * 可见宽变了，铺满的结果必然跟着变。故这里不做"宽度恒定"的妥协。
+   */
+  /*
+   * 铺满态：占满可见宽，**不左移**（算法的前提"窄宽且未占满"已不成立）。
+   * 双栏（分屏）同理 —— 两栏按比例平分可见宽，没有"居中窄栏"这一档。
+   */
+  .shell-main :deep(.body-main.body-full) {
+    width: calc(100% - var(--rail-shift, 0px));
+    margin-left: 0;
+  }
+  /*
+   * 空态（一篇笔记都没有时）：与正文列同一口径 —— 宽度取可见宽、位置居左，
+   * 由它自己的 `align-items / justify-content: center` 在**可见区内**居中。
+   * 少了这条，`.empty` 会撑满整个盒子（比可见区宽出 rail），文字中心偏右
+   *  rail/2 —— 就是用户报的"空状态提示不居中，偏了"。
+   */
+  .shell-main :deep(.empty) {
+    flex: 0 0 auto;
+    min-width: 0;
+    width: calc(100% - var(--rail-shift, 0px));
   }
 
   /* ⑤ 面板停靠区贴可见区右缘：折叠只让它跟着平移，绝不掉出屏幕。 */
   .shell-main :deep(.panel-zone) {
     transform: translateX(calc(-1 * var(--rail-shift, 0px)));
+    /* 与第三栏同一条曲线：面板跟着栏一起移动，不出现"栏先动、面板后追"。 */
+    transition: transform 160ms cubic-bezier(0.4, 0, 0.2, 1);
   }
 
-  /* ⑥ 有右对齐元素的条：把可用宽收回可见宽。 */
-  .shell-main :deep(.titlebar),
-  .shell-main :deep(.toolbar),
-  .shell-main :deep(.statusbar) {
-    padding-right: var(--rail-shift, 0px);
+  /*
+   * ⑥ 【第十二轮 · 平滑度】条内元素的补偿**一律改走 transform**。
+   *
+   * 旧写法是给三条 bar 加 `padding-right: var(--rail-shift)` —— 那是**布局属性**：
+   * 每折叠一次，标题栏 / 工具栏 / 状态栏各自重新排版一次，而盒子的平移是合成层
+   * 的、瞬时完成的，两者错开一帧 → 用户实测的"变宽后有明显抖动 / 重影"。
+   *
+   * 新写法三处各取所需，全部只改 transform：
+   *   · 工具栏：整排`居中`，相对盒子中心差 rail/2 → `translateX(-rail/2)`；
+   *   · 标题栏右侧图标组、状态栏右段：贴在盒子右缘，相对可见区右缘差 rail
+   *     → `translateX(-rail)`。
+   * 三者都是纯合成层，与盒子的平移**同一条动画曲线**，观感是一整块在移动
+   * （VS Code 折叠侧栏、Notion 折叠侧栏都是这个观感），且过程中零重排。
+   */
+  /*
+   * ╔══════════════════════════════════════════════════════════════════╗
+   * ║ 【第十三轮】**右缘补偿登记处** —— 新增任何"贴右 / 撑满"元素都必须 ║
+   * ║ 在这里登记，否则它在折叠状态下会偏出屏幕。                        ║
+   * ╚══════════════════════════════════════════════════════════════════╝
+   *
+   * 根因（一次性说清，避免以后重复踩）：
+   *
+   *   第三栏盒子 `.shell-main` 是**固定画布**：宽度恒为盒子宽（视口 − 24），
+   *   靠 `translateX(var(--rail-shift))` 平移，让左缘落在可见区左缘。
+   *   于是**盒子比可见区宽出 `--rail-shift`**（全展开 560px），
+   *   盒子右缘的那一段永远在屏幕外。
+   *
+   *   盒子坐标系里有两种元素：
+   *     · **左对齐** —— 从盒子内 x=0 起排，而 x=0 正是可见区左缘 ⇒ **天然正确**，
+   *       不需要任何补偿；
+   *     · **贴右 / 撑满 / 被 flex 推到行末** —— 会以"盒子右缘"为界 ⇒ **必然偏出
+   *       屏幕**，必须补偿。
+   *
+   * 补偿手段**只能是 `translateX(-rail)`**（合成层，零重排），不能用
+   * `padding-right` / `width`：那两个是布局属性，会与盒子的 transform 过渡
+   * 错开一帧，正是第十二轮修掉的"折叠抖动"。
+   *
+   * 因此规则有两条，缺一不可：
+   *   ① **贴右元素**：`position: absolute; right: <padding>` +
+   *      `transform: translateX(calc(-1 * var(--rail-shift, 0px)))`；
+   *   ② **流内元素**：一律**不得**依赖盒子右缘 —— 不得用 `space-between`
+   *      把最后一项推到行末、不得给标题 `flex: 1` 把后续兄弟顶到行末。
+   *      流内容全部**左对齐连续排布**，位置由内容决定、与折叠状态无关。
+   *
+   * 补偿量只有两种：
+   *   · **居中**元素 → `−rail/2`（盒子中心与可见区中心差半个 shift）；
+   *   · **贴右**元素 → `−rail`（盒子右缘与可见区右缘差一整个 shift）。
+   *
+   * 已登记（改这里时同步更新本列表 + m31 的 W16 判据）：
+   *   · `.tb-row`      工具栏按钮排（居中 → −rail/2）
+   *   · `.ro`          标题栏「预览中（只读）」（居中 → −rail/2）
+   *   · `.st`          状态栏「已保存 / 正在保存 / 未保存」（居中 → −rail/2）
+   *   · `.title-right` 标题栏右侧图标组（贴右 → −rail）
+   *   · `.st-right`    状态栏右段（版本号 / 备份出口，贴右 → −rail）
+   *   · `.panel-zone`  信息 / 属性面板停靠区（贴右 → −rail）
+   *   · `.body-main`   正文列（宽度 = min(舒适宽, 可见宽)，等效于不越界）
+   */
+  .shell-main :deep(.tb-row) {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 12px;
+    right: 12px;
+    transform: translateX(calc(-0.5 * var(--rail-shift, 0px)));
+  }
+  /*
+   * 【第十三轮】**居中标签**的补偿（−rail/2）。
+   *
+   * `.ro` 与 `.st` 的基础态是 `left: 50% + translateX(-50%)`（见 NoteEditorView），
+   * 这里的 `−50%` 必须与它们**合成**写 —— 只写 `−0.5 × rail-shift` 会丢掉
+   * "自身一半"那一截，标签会右偏半个自身宽度。
+   *
+   * 两个标签都是用户明确要求还原的"居中"语义：折叠两栏后它们仍停在可见区
+   * 正中间，而不是被盒子多出来的那一段推出屏幕。
+   */
+  .shell-main :deep(.ro),
+  .shell-main :deep(.st) {
+    transform: translateX(calc(-50% - 0.5 * var(--rail-shift, 0px)));
+    /* 与第三栏同一条曲线：标签跟着栏一起移动，不出现"栏先动、标签后追"。 */
+    transition: transform 160ms cubic-bezier(0.4, 0, 0.2, 1);
+  }
+  .shell-main :deep(.title-right) {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: 12px;
+    margin-left: 0;
+    transform: translateX(calc(-1 * var(--rail-shift, 0px)));
+  }
+  .shell-main :deep(.st-right) {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: 12px;
+    margin-left: 0;
+    transform: translateX(calc(-1 * var(--rail-shift, 0px)));
   }
 
   /* ⑦ 正文/预览列**不再单独补偿**：它们的容器 `.body-main` 已经整体居中了。 */
@@ -742,11 +1038,11 @@ onBeforeUnmount(() => {
   /*
    * ⑧ 铺满态（全屏预览）：**不得再给内容列加宽度上限**。
    *
-   * 可见宽由 `.body-main` 的 `width: var(--note-base)` 独占表达（它就是"分配
-   * 给笔记区域的可见宽"），铺满态只需把内容列的 800px 上限摘掉。
+   * 可见宽由 `.body-main` 那条 `width: min(舒适宽, 100% − rail-shift)` 独占表达
+   * （它就是"分配给笔记区域的可见宽"），铺满态只需把内容列的 800px 上限摘掉。
    *
-   * 【踩过的坑 · 必须记下来】这里原先写的是 `max-width: var(--note-visible)`，
-   * 而 `--note-visible` 的值是 `calc(100% - 536px)` —— **自定义属性里的百分比
+   * 【踩过的坑 · 必须记下来】这里原先写的是"给内容列加一条 max-width，值取自
+   * 一个等于 `calc(100% - 536px)` 的变量" —— **自定义属性里的百分比
    * 是在"使用处"的包含块上解析的**，不是定义处。用在 `.body-main` 上时包含块是
    * `.shell-main`（1576 → 1040，正确）；同一个值用在 `.np-body` 上时包含块已经
    * 是 `.body-main`（1040 → 504），凭空再减一次 536 —— 实测铺满态正文只有
@@ -766,6 +1062,7 @@ onBeforeUnmount(() => {
     width: auto;
     flex: 1 1 auto;
     transform: none;
+    margin-left: 0;
     padding-right: var(--rail-shift, 0px);
   }
   .shell-main:has(.split-pane) :deep(.cm-host),

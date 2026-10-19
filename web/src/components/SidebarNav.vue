@@ -71,7 +71,13 @@ type QuickKey = 'today' | 'inbox' | 'all' | 'favorite' | 'archived' | 'trash'
 type ViewKey = 'tasks' | 'kanban' | 'calendar' | 'graph'
 
 const emit = defineEmits<{
-  (e: 'navigate', key: QuickKey | ViewKey | 'pinned'): void
+  /*
+   * `'settings'` 必须**显式列进联合类型**：模板里"设置"按钮 emit 的就是它，
+   * 漏了这一项时 `vue-tsc` 报 TS2345。而运行时它照样派发，父组件的 handler
+   * 类型里没有这个分支 —— 这就是"点了没反应"最难查的一种（类型与运行不一致）。
+   * 设置页随第 5 批（M3.8）落地，这里先把类型补齐，届时父组件加分支即可。
+   */
+  (e: 'navigate', key: QuickKey | ViewKey | 'pinned' | 'settings'): void
   /** 选中文件夹 / 标签 → 收窄列表。传 null 表示回到"全部"。 */
   (e: 'select-folder', id: number | null, name: string): void
   (e: 'select-tag', id: number | null, name: string): void
@@ -703,18 +709,23 @@ function pickFolder(f: FolderNodeDTO): void {
   if (f.children?.length) toggleExpand(f.id)
 }
 
-function pickTag(t: TagDTO): void {
-  activeFolder.value = null
-  activeTag.value = t.id
-  emit('select-tag', t.id, t.name)
-}
+/*
+ * 【第十三轮】删掉了 `pickTag`（扁平标签项入口）。
+ *
+ * 它在 `vue-tsc` 下报 TS6133「声明但从未使用」—— 全仓搜索确认**没有任何调用点**：
+ * 侧栏的标签区早已全部改成标签**树**（`flatTags` 渲染的也是 `TagNode`，
+ * 走 `pickTagNode`），右键菜单的"筛选此标签"同样走 `pickTagNode`。
+ * 注释里那句"右键菜单等老路径仍在用"是**过期说明**，函数本身是死代码。
+ *
+ * 教训与 4.15 同源：`.vue` 里的死代码 tsc 看不见（它不检查 .vue），只有
+ * `vue-tsc` 或实跑能抓到。
+ */
 
 /**
  * 【M3 第 4 批 · UI 修复】点击标签**树节点**。
  *
- * 与 `pickTag`（扁平标签项，右键菜单等老路径仍在用）的区别：树节点可能是
- * **虚拟父节点**（`tags` 表里没有对应行、`id` 为 null）。此时也要能收窄 ——
- * 靠 `fullName` 走 `tagPrefix` 前缀命中（5.15.2：父标签命中整棵子树）。
+ * 树节点可能是**虚拟父节点**（`tags` 表里没有对应行、`id` 为 null）。此时也要
+ * 能收窄 —— 靠 `fullName` 走 `tagPrefix` 前缀命中（5.15.2：父标签命中整棵子树）。
  *
  * 有子节点时顺带展开：点"工作"却只收窄不展开，用户还得再点一次箭头才能
  * 看到下面有哪些子标签，等于把两步拆成了三步。

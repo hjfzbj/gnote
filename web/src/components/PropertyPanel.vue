@@ -84,7 +84,10 @@ const ATTACHMENT_LIMIT = 50
 async function loadRefs(): Promise<void> {
   loadingRefs.value = true
   try {
-    const tg = await api.getList<TagItem>('/api/tags')
+    // `getList<T>` 的 T 是 **`ApiResponse<T>.data` 的类型**（一字不差），
+    // 不是"数组元素类型" —— 取列表要写 `TagItem[]`，写 `TagItem` 会让
+    // `tg.data` 被推断成单个对象，`vue-tsc` 报 TS2322。
+    const tg = await api.getList<TagItem[]>('/api/tags')
     allTags.value = tg.data ?? []
   } catch {
     /* 字典加载失败不阻塞面板：下面三个字段仍可编辑，只是下拉为空 */
@@ -96,7 +99,7 @@ async function loadRefs(): Promise<void> {
     /* 同上 */
   }
   try {
-    const at = await api.getList<Attachment>(
+    const at = await api.getList<Attachment[]>(
       `/api/attachments?noteUid=${encodeURIComponent(props.uid)}&limit=${ATTACHMENT_LIMIT}`,
     )
     attachments.value = at.data ?? []

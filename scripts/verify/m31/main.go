@@ -1290,16 +1290,122 @@ func partW(root string) {
 	// 重新分配宽度 —— 第三栏（CM6 + 预览）的**布局宽度真的变了**。
 	// 修法：把原先只在 ≥1440 生效的"固定画布"下移到整个桌面档。
 	desk := mqBlock(sh, "@media (min-width: 1081px)")
+	//
+	// 【第十三轮 · 判据换锚】原先钉 `--rail-shift-max: 560px`，但那个变量随重构
+	// 移到了基础态 `.shell` 上（1081 块外），判据因此假红。**固定画布的本质**
+	// 不是某个变量写在哪，而是"三栏在桌面档全部绝对定位、定宽、折叠只平移"，
+	// 故改钉这四件事本身。
 	check(len(desk) > 0 &&
-		strings.Contains(desk, "--note-base: calc(100% - var(--rail-shift-max))") &&
+		strings.Contains(desk, ".shell-side") && strings.Contains(desk, "position: absolute") &&
+		strings.Contains(desk, ".shell-mid") && strings.Contains(desk, "width: 320px") &&
 		strings.Contains(desk, "transform: translateX(var(--rail-shift, 0px))") &&
-		strings.Contains(desk, "width: var(--note-base)"),
-		"W1 桌面档固定画布：宽度按视口一次定死，折叠只改 --rail-shift（4.14.4）",
-		"1081 块里缺 --note-base / .shell-main 平移 / 正文定宽 —— 折叠会退回 flex 重排")
+		strings.Contains(desk, "width: 100%"),
+		"W1 桌面档固定画布：三栏绝对定位定宽，第三栏折叠只改 --rail-shift（4.14.4）",
+		"1081 块里缺绝对定位 / 定宽 / 平移 —— 折叠会退回 flex 重排")
+	//
+	// 【M3 第 4 批 · UI 修复】W2 由"宽度恒为 --note-base + 居中补偿"改为
+	// "宽度 = min(舒适宽度, 可见宽)、位置恒居左"。
+	//
+	// 旧口径的代价是：折叠两栏腾出来的那一段宽度**正文永远用不上**（宽度被钉死在
+	// 全展开时的可见宽），且折叠后正文跑到"更宽画布"的正中 —— 用户实测反馈
+	// "折叠后正文位置不对"。新口径下折叠前后面板都能给得起 800px 时，宽度一次都不
+	// 变（仍零重排）；只有"折叠前给不起、折叠后给得起"这一档才重排 —— 那是用户
+	// 明确要求的语义，不是缺陷。
 	check(strings.Contains(desk,
-		"transform: translateX(calc((var(--rail-shift-max) - var(--rail-shift, 0px)) / 2))"),
-		"W2 正文列折叠只做居中补偿平移，宽度一次不变（方向：max − shift）",
-		"补偿量为 (shift − max)/2 时符号反了，沉浸模式会把正文列推到屏幕左侧外")
+		"width: min(var(--content-max-width), calc(100% - var(--rail-shift, 0px)))") &&
+		strings.Contains(desk, ".shell-main :deep(.body-main.body-full)") &&
+		strings.Contains(desk, "width: calc(100% - var(--rail-shift, 0px))"),
+		"W2 正文列宽度 = min(舒适宽度, 可见宽)、铺满态 = 可见宽，位置恒居左（4.14.4）",
+		"宽度钉死成旧的 --note-base：折叠腾出的宽度用不上；做居中补偿：折叠后正文跑到画布正中")
+	//
+	// 【第十二轮】W2b：窄宽模式的**左移量** = max(0, 可见宽 − 面板预留 − 舒适宽)。
+	//
+	// 语义：正文右缘正好贴住信息面板左缘（面板展开时不遮正文）；放不下就靠最左。
+	// 预留必须是**常量**（不随面板开合变化），否则开合面板时正文会左右跳。
+	// 铺满态 / 分屏态必须显式归零 —— 那两档的前提"窄宽且未占满"已不成立。
+	check(strings.Contains(desk, "--panel-reserve: 348px") &&
+		strings.Contains(desk,
+			"calc(100% - var(--rail-shift, 0px) - var(--panel-reserve, 0px) - var(--content-max-width))") &&
+		strings.Contains(desk, "margin-left: 0"),
+		"W2b 窄宽模式左移 max(0, 可见宽 − 348 − 800)；铺满 / 分屏归零（4.14.4）",
+		"缺左移：面板展开必然遮住正文；按面板是否展开来算：开合面板时正文左右跳")
+	//
+	// 【第十二轮】W14：条内补偿**只走 transform**，不得用 padding / width。
+	//
+	// padding-right 是布局属性：每折叠一次三条 bar 各自重排一次，而盒子平移是
+	// 合成的、瞬时完成的 → 错开一帧就是用户实测的"变宽后抖动 / 重影"。
+	//
+	// 【第十三轮 · 否定式精确化】原来直接断言"整块里不得出现 padding-right:
+	// rail-shift"，而**分屏例外**合法地用了它（分屏要按比例瓜分可见宽，只能
+	// 靠布局属性），于是判据误伤。改为：出现时它的宿主规则必须是分屏那一条。
+	//
+	// 为什么用**逐个匹配**而不是 `strings.Index` 取第一处：1081 块里的注释
+	// （"旧写法是给三条 bar 加 padding-right…"）同样含这个串，取第一处会命中
+	// 注释、永远判红。故每处匹配都要能证明自己的宿主是分屏那条规则。
+	//
+	// 两道过滤，缺一不可：
+	//   ① `(?m)^\s+padding-right:` —— 只要**行首缩进后紧跟属性**的声明形态。
+	//      1081 块的注释里复述过旧写法（"给三条 bar 加 `padding-right: …`"，
+	//      带反引号、不在行首），不过滤会把它当成真实声明；
+	//   ② 命中处的前文必须是分屏那条规则 —— 分屏是唯一合法的例外。
+	padOK := true
+	padRe := regexp.MustCompile(`(?m)^\s+padding-right:\s*var\(--rail-shift`)
+	for _, loc := range padRe.FindAllStringIndex(desk, -1) {
+		from := loc[0] - 240
+		if from < 0 {
+			from = 0
+		}
+		if !strings.Contains(desk[from:loc[0]], "split-pane") {
+			padOK = false
+		}
+	}
+	check(strings.Contains(desk, ".shell-main :deep(.tb-row)") &&
+		strings.Contains(desk, "translateX(calc(-0.5 * var(--rail-shift, 0px)))") &&
+		strings.Contains(desk, ".shell-main :deep(.title-right)") &&
+		strings.Contains(desk, "translateX(calc(-1 * var(--rail-shift, 0px))") &&
+		padOK,
+		"W14 标题栏 / 工具栏 / 状态栏的折叠补偿走 transform，不用 padding（分屏例外除外）",
+		"padding-right 是布局属性：折叠时三条 bar 各重排一次，与盒子平移错开一帧 → 抖动 / 重影")
+	// 折叠带 160ms transform 过渡：瞬时跳变会被读成"闪了一下"。
+	// 它安全的前提是 W14（全程只有 transform 在动，没有宽度 / padding 参与）。
+	check(strings.Contains(desk, "transition: transform 160ms"),
+		"W14b 折叠走 160ms transform 过渡（不是瞬时跳变，也不碰宽度）",
+		"瞬时跳变被读成闪烁；改成过渡宽度 / padding 则每帧重排，正是第 22 条砍掉的形态")
+	//
+	// ── 【第十三轮】W16：流内元素**不得依赖盒子右缘** ──────────────────
+	//
+	// 第三栏盒子比可见区宽出 `--rail-shift`（4.14.4 固定画布），盒子右缘那一段
+	// 在屏幕外。于是任何"被 flex 推到行末"的流内元素都会偏出屏幕：
+	//   · 预览态标题 `flex: 1` 撑满整行 → 把「预览中（只读）」顶到行末；
+	//   · 状态栏 `space-between`（右段已绝对定位脱离流）→ 把「已保存」顶到行末。
+	//
+	// 这两条都是"改一个 CSS 属性就能复现、且只在特定折叠状态下可见"的错位，
+	// 人工回归极容易漏，故钉在源码级。
+	//
+	// 【第十三轮 · 否定式限定作用域】原来断言"NoteEditorView 全文不得出现
+	// space-between"，但别的容器（与折叠无关）用它完全合法，而且 m31 的
+	// stripComments **不剥 `/* */` 块注释** —— 注释里复述"原来用了
+	// space-between"也会被算进来（第 47 条踩过同一个坑）。改判 `.statusbar`
+	// 规则块本身。
+	// 判据写成**声明形态的正则**（`justify-content:` + 值）：注释里提到的
+	// `` `space-between` `` 带反引号、且不带属性名，不会被误匹配。
+	// `.statusbar` 也要锚行首：全文第一处出现是 `.editor-focus .statusbar`
+	// （聚焦态的隐藏规则），取它会拿到一条与布局无关的声明块。
+	sbBlock := cssBlock(ev, "\n.statusbar")
+	// `.title-text` 同样要锚在行首：媒体查询里还有一条缩进的
+	// `.title-input, .title-text { max-width: 768px }`（见 m33 H6 的同一处修正）。
+	check(strings.Contains(cssBlock(ev, "\n.title-text"), "flex: 0 1 auto") &&
+		!regexp.MustCompile(`justify-content:\s*space-between`).MatchString(sbBlock) &&
+		regexp.MustCompile(`justify-content:\s*flex-start`).MatchString(sbBlock),
+		"W16 流内元素不依赖盒子右缘：预览态标题 flex:0 1 auto、状态栏不用 space-between",
+		"标题 flex:1 会把「预览中（只读）」顶到盒子右缘；space-between 会把「已保存」顶出去 —— 折叠态必然偏出屏幕")
+
+	// 【第十二轮】W15：选区浮层**持续跟随锚点**（取代第十一轮的"重测一次"）。
+	check(strings.Contains(ev, "function requestAnchor()") &&
+		strings.Contains(ev, "anchorRaf = requestAnimationFrame(tick)") &&
+		strings.Contains(ev, "anchorUntil = performance.now()"),
+		"W15 选区浮层可见期间持续跟随锚点（有界 rAF 循环，非一次性重测）",
+		"只在信号到来时重测一次：160ms 过渡中途的那一帧会被抓成最终位置，浮层仍偏离")
 	check(strings.Contains(desk, ".panel-zone") &&
 		strings.Contains(desk, "transform: translateX(calc(-1 * var(--rail-shift, 0px)))"),
 		"W3 面板停靠区反向平移贴可见区右缘（折叠后不推出屏幕）",
@@ -1350,12 +1456,54 @@ func partW(root string) {
 	// 原实现必须点一下才展开。而组名旁带「›」箭头本身就是"可展开"的暗示，
 	// 行业口径（原生菜单 / Notion / Bear）都是悬停即展开。
 	// 必须同时钉 `@mouseleave` 复位：否则鼠标移出菜单后子面板还开着。
+	//
+	// 【M3 第 4 批 · UI 修复】子菜单由**手风琴（向下展开）**改为**级联（向右展开）**。
+	//
+	// 手风琴会改变菜单自身的高度，鼠标位置随之从"组名"跳到别处 —— 悬停态与目标项
+	// 一起移动，这就是"抖动"。级联是菜单控件的行业最佳实践（macOS / Windows 原生
+	// 菜单、VS Code、Notion、Bear）：子菜单浮在父项右侧，父菜单高度一动不动。
+	// 另钉翻转分支：右侧空间不足时必须翻到左边，否则子菜单被视口裁掉一半。
 	check(strings.Contains(lv, `@mouseenter="barSub = 'sort'"`) &&
 		strings.Contains(lv, `@mouseenter="barSub = 'view'"`) &&
 		strings.Contains(lv, `@mouseleave="barSub = null"`) &&
-		strings.Contains(lv, `'list-menu-parent-open': barSub === 'sort'`),
-		"W7 菜单一级项悬停即展开二级，移出复位（手风琴，不替换整个面板）",
-		"缺 mouseenter 展开或 mouseleave 复位；写成\"替换整个面板\"会在鼠标处立刻关回去、抖动")
+		strings.Contains(lv, `'list-menu-parent-open': barSub === 'sort'`) &&
+		strings.Contains(lv, `class="list-submenu"`) &&
+		strings.Contains(lv, "left: 100%") &&
+		strings.Contains(lv, "submenuFlip"),
+		"W7 菜单一级项悬停即展开二级：向**右级联**（非手风琴），移出复位、空间不足翻左",
+		"手风琴（向下展开）会改菜单自身高度 → 鼠标跳变抖动；缺 mouseleave 复位则移出后子菜单不关")
+	// W7b：菜单项名称**不得再拼接当前值**（旧实现是"排序方式  修改时间↓"）。
+	// 一行里出现两个名词，用户读不出点它会发生什么；当前值已由子菜单的 ✓ 承担，
+	// 再写一遍就是同一信息的第二处真源。
+	check(!strings.Contains(lv, "mi-hint") && !strings.Contains(lv, "sortText"),
+		"W7b 菜单项名称只写名称本身，不再拼当前值（当前项由子菜单 ✓ 承担）",
+		"把当前值拼进菜单项名称 = 同一信息的第二处真源，改一处必漏另一处")
+
+	// ── 【第十一轮】W12：折叠后重测选区坐标（浮层跟着正文走）──────────
+	//
+	// `selRect` 是 `coordsAtPos()` 的**视口坐标快照**，只在"选区变化"时更新；
+	// 折叠只改 transform、选区一个字没动 —— "选区未变则早退"的闸门正好把它
+	// 挡住，于是正文左移了、浮层停在旧坐标（用户报的"菜单不跟着正文走，
+	// 重新选一段才正常"）。判据两头钉：早退闸门要能绕过（force 参数），
+	// rail-shift 变化时要真的调用它。
+	check(strings.Contains(ev, "function syncSelectionRect(force = false)") &&
+		strings.Contains(ev, "watch(railShiftPx, () => {") &&
+		strings.Contains(ev, "syncSelectionRect(true)"),
+		"W12 折叠 / 沉浸切换后强制重测选区坐标（浮层跟随正文，不靠重新选一次）",
+		"缺 force 参数或 railShiftPx 监听：折叠后选区浮层停在旧坐标")
+
+	// ── 【第十一轮】W13：回到空态自动退出沉浸模式 ────────────────────
+	//
+	// `zenMode` 只在 `editorOpen` 为真时生效，于是在空态下**完全不可见、
+	// 也无从退出**，却仍躺在 localStorage 里 —— 下次点「新建」，两栏瞬间
+	// 一起消失（用户报的"点新建就莫名折叠"）。
+	// 【第十三轮】只钉**行为**不钉排版：`watch(editorOpen, (open) => {` 被
+	// prettier 拆成多行后判据就假红，而它守的那件事（退出笔记时清 zenMode）
+	// 一行没变。判"监听 editorOpen" 与"清 zenMode"两件事各自存在即可。
+	check(strings.Contains(sh, "editorOpen,") &&
+		strings.Contains(sh, "if (!open && zenMode.value) zenMode.value = false"),
+		"W13 离开笔记时清除 zenMode（沉浸状态不会在空态下悄悄留存）",
+		"缺这条：上一次进过沉浸模式后，再点「新建」会看到两栏莫名消失")
 
 	// ── W8：新建 → 编辑，打开已有 → 预览（两种入口语义分离）──────────
 	//
@@ -1371,10 +1519,17 @@ func partW(root string) {
 	//   ① 补写 panelContent 时还要求 `&& view`，而 `view` 只在编辑态存在 ——
 	//      预览态（默认）下这次补写**永远不执行**；
 	//   ② 换篇只 load 正文，没同步 panelContent，大纲停在上篇的内容上。
-	check(strings.Contains(ev, "if (!panelContent.value) panelContent.value = currentText()") &&
-		strings.Contains(ev, "if (outlineVisible.value) panelContent.value = n.content"),
-		"W9 大纲：预览态也补正文（不判 view），换篇同步 panelContent",
-		"判 view 会让预览态永不补正文 → 大纲恒显示\"还没有标题\"；换篇不同步则显示上一篇的标题")
+	//
+	// 【第十三轮 · 判据方向修正】这里原先钉的是**两个旧写法本身**
+	// （`if (!panelContent.value) …` 只在空时补、`if (outlineVisible.value) …`
+	// 换篇时才同步）—— 它们正是第十二轮修掉的两个 bug，判据却要求它们存在。
+	// 现改钉修好后的形状：两处都**无条件**写，不判 view、不判空。
+	check(strings.Contains(ev, "panelContent.value = currentText()") &&
+		!strings.Contains(ev, "if (!panelContent.value) panelContent.value = currentText()") &&
+		strings.Contains(ev, "panelContent.value = n.content") &&
+		!strings.Contains(ev, "if (outlineVisible.value) panelContent.value = n.content"),
+		"W9 大纲：补正文 / 换篇同步都不带守卫（预览态 view 为 null 也要生效）",
+		"带守卫会让预览态永不补正文 → 大纲恒显示\"还没有标题\"；换篇不同步则显示上一篇的标题")
 
 	// ── W10：切筛选不闪骨架屏 / 不插"加载中"行（stale-while-revalidate）──
 	var reloadBody string

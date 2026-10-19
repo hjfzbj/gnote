@@ -19,6 +19,7 @@ import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import ConnectionBar from './components/ConnectionBar.vue'
 import SearchPanel from './components/SearchPanel.vue'
+import ConflictDialog from './components/ConflictDialog.vue'
 import { type SyncStatus, subscribe, startNetworkSignals, setHandlers } from './sync/connection'
 import { installLifecycle } from './sync/lifecycle'
 import * as save from './sync/save'
@@ -150,11 +151,42 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKey)
 })
 
+/*
+ * 【第十三轮 · 修真 bug】**根级冲突弹窗此前根本没有渲染**。
+ *
+ * `save.setSaveHandlers({ conflict })` 把载荷存进了 `conflict.value`，但模板里
+ * 没有任何组件消费它，`onConflictResolve` 也从未被调用 —— 于是"不在编辑器页时
+ * 发生保存冲突"的表现是：状态栏提示冲突，点它毫无反应，冲突永远无法裁决，
+ * 那篇笔记的改动一直卡在 outbox 里。
+ *
+ * 编辑器页（NoteEditorView）是完整接线的，它有自己的 `ConflictDialog`；
+ * 本组件是**根级兜底**（列表页 / 设置页触发 flush 时走这里），故同样要渲染。
+ *
+ * 三个出口里，"保留我的修改"在编辑器页靠"以 serverVersion 为基线重试 PUT"实现，
+ * 而根级没有编辑器实例、无从重试 —— 故这里把它**退回 pending**（用户下次打开
+ * 该笔记时编辑器页会再弹一次并给出完整三选），而不是假称"已保留"。
+ */
 async function onConflictResolve(action: 'mine' | 'copy' | 'theirs'): Promise<void> {
+  const p = conflict.value
   conflict.value = null
-  if (action === 'mine') showToast('已保留你的修改')
-  else if (action === 'copy') showToast('已另存为副本')
-  else showToast('已放弃你的修改')
+  if (!p) return
+  if (action === 'mine') {
+    save.restorePendingConflict(p)
+    showToast('改动仍保存在本地，打开该笔记时会再次提示', 'info')
+    return
+  }
+  // 另存为副本：ConflictDialog 内部已用 POST /api/notes 落了一篇新笔记，
+  // 这里只负责收口（清队列快照与草稿，否则下次 flush 还会撞同一把锁）。
+  // 放弃我的修改：采用服务端内容，本地那份明确不要了，同样收口。
+  save.settleConflict(p.uid)
+  showToast(action === 'copy' ? '已另存为副本' : '已放弃你的修改', 'info')
+}
+
+/** `Esc` / 点遮罩关闭：未裁决，载荷必须还回 pending（否则再也无法打开）。 */
+function onConflictDismiss(): void {
+  const p = conflict.value
+  conflict.value = null
+  if (p && outbox.get(p.uid)) save.restorePendingConflict(p)
 }
 
 async function onEscalateCopy(): Promise<void> {
@@ -208,6 +240,13 @@ function onEscalateDownload(): void {
 
     <!-- 4.10 搜索面板：覆盖全屏的模态框，不占栏（故挂在根级）。 -->
     <SearchPanel v-if="searchOpen" @close="searchOpen = false" />
+
+    <!--
+      5.17.3 冲突弹窗的**根级兜底**：编辑器页有自己那一份（能重试 PUT），
+      这里接的是"不在编辑器页时触发 flush"的那一路。payload 为 null 时组件
+      不渲染，与 ConfirmDialog 同形态。
+    -->
+    <ConflictDialog :payload="conflict" @resolve="onConflictResolve" @close="onConflictDismiss" />
 
     <!-- 4.12 Toast：底部居中，最多 2 条堆叠，失败态带重试。 -->
     <div class="toasts" role="status" aria-live="polite">

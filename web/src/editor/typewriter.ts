@@ -19,7 +19,15 @@ export const typewriterEnabled = Facet.define<boolean, boolean>({
   static: true,
 })
 
-export function typewriterMode(enabled: Facet<boolean>): Extension {
+/*
+ * 参数**必须写全两个类型实参** `Facet<boolean, boolean>`。
+ *
+ * `Facet.define<boolean, boolean>()` 返回的是**单值** facet（第二实参 = 值类型），
+ * 而裸写 `Facet<boolean>` 时第二实参取默认 `readonly boolean[]`（多值 facet）。
+ * 二者不是同一个类型：只写 `Facet<boolean>` 会让调用处传入 `typewriterEnabled`
+ * 时报 TS2345（`boolean` 不能赋给 `readonly boolean[]`）。
+ */
+export function typewriterMode(enabled: Facet<boolean, boolean>): Extension {
   return [
     enabled.of(true),
     EditorView.updateListener.of((u) => {

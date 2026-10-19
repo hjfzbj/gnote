@@ -53,7 +53,10 @@ func partL(root string) {
 	ev := stripComments(readFile(filepath.Join(root, "web/src/views/NoteEditorView.vue")))
 	ip := stripComments(readFile(filepath.Join(root, "web/src/components/InfoPanel.vue")))
 
-	check(strings.Contains(ev, "onEditorScroll") && strings.Contains(ev, "addEventListener('scroll'"),
+	// 【第十一轮 · 判据换锚】回调函数由 `onEditorScroll` 改名为 `onOutlineScroll`
+	// —— 它现在同时服务编辑态与预览态（预览态监听 `.np-body`），"Editor" 这个名字
+	// 会误导后来者以为它只管编辑态。判定的是"监听滚动"这件事本身，故只换函数名。
+	check(strings.Contains(ev, "onOutlineScroll") && strings.Contains(ev, "addEventListener('scroll'"),
 		"J29 编辑器监听滚动以驱动大纲高亮（5.6）",
 		"不监听则大纲永远不知道当前在哪一章")
 	// J30：滚动回调 **rAF 合并 + scrollTop 早退闸**（4.14.1，方案书 1066 行明文）。
@@ -1006,11 +1009,16 @@ func partJ(root string) {
 	//   · 全仓不得复活 ≥1440 的挤压块（回归守卫）。
 	shCode := stripComments(readFile(filepath.Join(root, "web/src/components/AppShell.vue")))
 	desk := mediaBlock(shCode, "@media (min-width: 1081px)")
-	check(strings.Contains(desk, "--note-base: calc(100% - var(--rail-shift-max))") &&
+	// 【第十三轮】同 m31 W1：不钉 `--rail-shift-max` 写在哪（它已移到基础态
+	// `.shell` 上），改钉"桌面档三栏绝对定位定宽 + 第三栏平移"这件事本身。
+	check(strings.Contains(desk, ".shell-side") && strings.Contains(desk, "position: absolute") &&
+		strings.Contains(desk, ".shell-mid") && strings.Contains(desk, "width: 320px") &&
 		strings.Contains(desk, "transform: translateX(var(--rail-shift, 0px))") &&
-		strings.Contains(desk, "width: var(--note-base)"),
-		"J14 桌面档固定画布：三栏宽度定死、正文列恒宽 --note-base，折叠只改 translateX（4.14.4）",
-		"1081 块里缺 --note-base / .shell-main 平移 / 正文定宽 —— 折叠会退回 flex 重排")
+		strings.Contains(desk, "width: 100%") &&
+		strings.Contains(desk,
+			"width: min(var(--content-max-width), calc(100% - var(--rail-shift, 0px))"),
+		"J14 桌面档固定画布：第三栏盒子定死、正文列 = min(舒适宽度, 可见宽) 且居左（4.14.4）",
+		"1081 块里缺盒子定宽 / 平移 / 正文列宽度 —— 折叠会退回 flex 重排")
 	check(strings.Contains(desk, ".panel-zone") &&
 		strings.Contains(desk, "transform: translateX(calc(-1 * var(--rail-shift, 0px)))"),
 		"J14b 面板停靠区反向平移贴可见区右缘（折叠后不推出屏幕）",

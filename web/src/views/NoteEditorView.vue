@@ -30,6 +30,8 @@ import {
 } from '../sync/connection'
 import { setBackupProvider, copyContent, downloadMarkdown } from '../sync/backup'
 import { pushToast } from '../ui/toast'
+import { railShiftPx } from '../state/layout'
+import { publishNoteTitle } from '../state/noteTitle'
 import { runCommand, type CommandName } from '../editor/commands'
 import { toggleTaskLine } from '../editor/taskline'
 import ConflictDialog from '../components/ConflictDialog.vue'
@@ -97,7 +99,6 @@ import {
   SlidersHorizontal,
   Info,
   PanelLeft,
-  X,
 } from '@lucide/vue'
 
 /**
@@ -148,6 +149,7 @@ const PREVIEW_COMFORT_PX = 800
 
 /** 用户显式选择：true = 全屏铺满；false（默认）= 舒适宽度窄栏。 */
 const previewWide = ref(false)
+
 
 /**
  * 6.2 单篇笔记的完整形态。
@@ -217,6 +219,27 @@ function consumeEditIntent(): void {
 const uid = computed(() => String(route.params.uid ?? ''))
 const note = ref<NoteDTO | null>(null)
 const title = ref('')
+/**
+ * 标题输入框的**字符宽度**：跟随文字增长（4.4.2.1），上限由 CSS 的 `max-width`
+ * 按断点封顶。`size` 是 `<input>` 原生的内容宽度属性，零 JS 测量、零重排。
+ */
+const titleSize = computed(() => Math.min(60, Math.max(8, (title.value?.length ?? 0) + 2)))
+
+/*
+ * 【第十二轮】改名**立刻**同步第二栏（列表 / 卡片）。
+ *
+ * 旧行为要等下一次 reload（切筛选、刷新页面）第二栏才变，而标题栏里已经是新标题
+ * —— 同一个名字在同一屏上显示两个值，用户只会判定"没保存上"。
+ * 行业口径（Notion / Bear / Apple Notes / 语雀）都是**改名即同步列表**：
+ * 列表就在旁边看着，延迟同步等于给了两个互相矛盾的真相。
+ *
+ * 走共享 ref 而不是 reload：reload 要打一次分页请求、还会把滚动位置与
+ * 多选状态清掉，为改一个标题付这个代价不值得（列表数据本来就在内存里）。
+ * 落库仍走既有的防抖保存，与显示无关。
+ */
+watch(title, (t) => {
+  if (uid.value) publishNoteTitle(uid.value, t)
+})
 const loading = ref(true)
 const loadErr = ref('')
 
@@ -334,15 +357,27 @@ function scheduleStats(): void {
     const t = currentText()
     stats.value = { chars: charCount(t), words: wordCount(t) }
     /*
-     * 【M3 第 4 批 · 性能 · 第二轮】`panelContent` **只在信息面板可见时才更新**。
+     * 【M3 第 4 批 · 第十二轮 · 修 bug】`panelContent` **无条件更新**。
      *
-     * 它是 InfoPanel 里 `buildOutline(content)` 的输入 —— 那是全文逐行扫描 +
-     * 每行一次正则，O(n)。面板不可见时写它，等于让每个用户每 200 ms 为
-     * "可能打开大纲"付一次全文解析的代价，而这次解析的结果根本没人看。
+     * 旧写法是 `if (outlineVisible.value) panelContent.value = t`，理由是
+     * "面板不可见时不要为 buildOutline 付 O(n) 的解析代价"。但这条优化**是假的**：
      *
-     * 状态栏的字符 / 词数**不受此限**（它常驻可见，必须更新）。
+     *   · `buildOutline` 是 InfoPanel 里的 `computed`，只在 **InfoPanel 被渲染时**
+     *     才求值 —— 而 InfoPanel 的渲染条件是 `activePanel !== null`（面板可见）。
+     *     面板不可见 ⇒ 组件根本没挂载 ⇒ 写不写这个字符串，解析都**不会**发生；
+     *   · 反过来，面板可见时它**本来就该**解析 —— 这正是"大纲实时同步"的定义；
+     *   · 而 `t = currentText()` 这一行**无论如何都要执行**（状态栏字数要用），
+     *     写一次 ref 只是多一次赋值，成本可忽略。
+     *
+     * 于是这条守卫只带来了 bug，没带来任何收益：面板隐藏期间用户敲的字
+     * **不会**进 panelContent，而打开面板时又有 `if (!panelContent.value)` 这个
+     * "只在空时才补"的条件 —— 字符串非空 ⇒ 永远不刷新。表现就是用户实测的
+     * "加了 H2 / H3，大纲还是只显示原来那一条 H1"，且必须再敲一个字才突然出现。
+     *
+     * 去掉守卫后：隐藏期间照常写（免费），可见时自然是最新的。
+     * ref 赋值有相等性检查，内容没变不会触发重算，不会多跑 buildOutline。
      */
-    if (outlineVisible.value) panelContent.value = t
+    panelContent.value = t
   }, 200)
 }
 
@@ -374,6 +409,8 @@ function syncPreview(): void {
 function setContentText(text: string): void {
   if (view) {
     view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } })
+    // 第十六轮：整篇替换（如恢复历史版本）后高度树作废，重新全量测准。
+    scheduleHeightWarmUp()
   } else {
     docText = text
   }
@@ -399,15 +436,18 @@ async function load(): Promise<void> {
     metadataObj.value = normalizeMetadata(n.metadata)
     if (view) {
       view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: n.content } })
+      // 第十六轮：整篇替换后高度树全部作废，重新全量测准（颤抖 / 滚不到底）。
+      scheduleHeightWarmUp()
     }
     /*
      * 【第九轮】换篇后必须把正文同步给信息面板。
      *
-     * `panelContent` 只在面板可见时更新，且上面的 watch 只在"可见性变化"时
-     * 补一次 —— 于是"面板开着 → 点另一篇"时，大纲仍是**上一篇**的标题
-     * （上一篇没有标题时就是"这篇笔记还没有标题"，看起来像大纲坏了）。
+     * `panelContent` 曾只在面板可见时更新，于是"面板开着 → 点另一篇"时，
+     * 大纲仍是**上一篇**的标题（上一篇没有标题时就是"这篇笔记还没有标题"，
+     * 看起来像大纲坏了）。第十二轮去掉了那道守卫（见 scheduleStats），
+     * 这里无条件写一次，让换篇**当场**生效，不必等 200ms 防抖。
      */
-    if (outlineVisible.value) panelContent.value = n.content
+    panelContent.value = n.content
     scheduleStats()
     checkDraft()
     // 从搜索面板跳转进来的关键词高亮（一次性，取走即清空）。
@@ -899,8 +939,14 @@ function destroyEditor(): void {
   if (!view) return
   docText = view.state.doc.toString()
   contentRef.value = docText
+  cancelHeightWarmUp()
   // 先摘监听再销毁：scrollDOM 随实例一起销毁，留着监听只是挂着已失效的节点。
   detachOutlineTracking()
+  view.scrollDOM.removeEventListener('scroll', onEditorScrollPin)
+  if (pinRaf !== 0) {
+    window.cancelAnimationFrame(pinRaf)
+    pinRaf = 0
+  }
   view.destroy()
   view = null
   viewSeq.value++
@@ -1098,6 +1144,171 @@ function focusReplaceField(v: EditorView): void {
   })
 }
 
+/**
+ * 【第十六轮】开篇后做一次**全量高度测量**（warm-up）—— 治"滚动条颤抖 /
+ * 滚不到底"的真因。
+ *
+ * 现象：编辑态把滚动条拖到底，thumb 反复缩放；用固定滚动量（滚轮）滚，
+ * 到不了底。
+ *
+ * 实测证据（逐帧采样 `.cm-scroller` 的 scrollTop / scrollHeight）：
+ * 滚动过程中 `scrollHeight` 在 3747 → 4665 → 4128 → 5583 之间反复跳，
+ * 一帧一个值。thumb 高度 = ch×ch/sh 随之反复缩放 = **颤抖**；总高边滚
+ * 边长 = **滚不到底**。
+ *
+ * 根因：CM6 的高度树是**懒测量**的 —— 未测量的块按"文档行数 × 默认行高"
+ * 估算（`HeightOracle.heightForLine`），而本项目开着
+ * `EditorView.lineWrapping`：中文长行实际要换行 2–3 行，估算值系统性偏小
+ * 近一半。于是每滚到一批新块，总高就被修正一次，thumb 就跳一次。
+ * （这与"滚动容器是谁"无关：第十一轮前 `.body-main` 滚时同样抖，那是同
+ * 一个根因的另一种表现。）
+ *
+ * 解法：借 CM6 **自己打印前用的同一个开关**（view/dist 里的 `onPrint`）——
+ * 把 `viewState.printing` 置 true 再 `measure()`，像素视口就从"可见区"
+ * 变成"整篇 DOM"，一次 measure 把全文渲染出来并逐块测准；随后置回 false
+ * 并 `requestMeasure()`，DOM 收回到"可见区 + 1000px"，而**测到的高度留在
+ * 高度树里**（CM6 正是靠它保证往上滚不回抖）—— 此后 thumb 与 max 恒定。
+ *
+ * 前置条件（同等重要，见下方 `.cm-scroller` 的 CSS 注释）：CM6 baseTheme
+ * 比页面 CSS 晚一帧挂载，行高/字体/white-space 三连跳会触发高度树全表
+ * 重估，把 warm-up 的成果**当场作废**（实测测得 6381 后被吞回估算值
+ * 3882）。那三个属性已用项目规则提前钉死，warm-up 测到的才是留得住的。
+ *
+ * 【已知库级限制 · 不修】**距底约 10% 时滚轮会进入 CM6/Chrome 合成振荡**
+ * （1600 视口实测：st 6240→6274(+34)→6514→6754→6520(−234)→6760→6296(−464)
+ * →…→7013 到底），以及**程序化一步到底**（`scrollTop = scrollHeight` 大跳转、
+ * PageDown 连打）会被 CM6 的粘底机制在视口切换中间态 clamp（写入 3430 生效
+ * 后被拉回 1214）。根因是 CM6 measure 循环的 `scroll.scrollTop = scroll.scrollHeight`
+ * （view/dist 8264-8277）读到 DOM 重建的半塌中间态：贴底值只存在约 6ms，
+ * 且"CM6 拽离底部"与"用户主动上滚"在 scroll 事件层观测不可区分（浏览器合并
+ * 帧内滚动，只派发最终值），强行补偿会误伤用户意图。滚轮连续滚动、Ctrl+End、
+ * 慢拖 thumb 等真实主路径实测均能到底，故本项目不修、记录于此。
+ * 另记一条同族未定位项：**视口 < 1440 时点"分屏"被降级为单栏后**（出现常驻
+ * 降级提示条、编辑栏矮 32px），滚轮在距底约 500px 处被持续小修正拉回
+ * （1280 实测停 2963 / max 3462；无提示条的同宽单栏不受影响、1600 真分屏
+ * 不受影响）。触发条件窄（用户主动点了结构上不可用的按钮，且已有可见提示），
+ * 未定位到项目侧根因，暂按已知限制记录。
+ *
+ * 代价与边界：
+ *   · 一次性全量渲染。行数 ≤ `WARMUP_MAX_LINES` 才做（约几万行的规模，
+ *     全量渲染要上百毫秒，那种规模退回懒测量，即 VS Code 的行为）；
+ *   · 排在**首屏之后**（等两帧），不占用首次绘制；
+ *   · `viewState` / `measure` 是 CM6 未导出类型的内部 API，故整体包在
+ *     try/catch + 存在性判断里：将来改名就静默降级为改前的懒测量，
+ *     不影响任何功能。
+ */
+const WARMUP_MAX_LINES = 4000
+let warmUpRaf = 0
+
+function scheduleHeightWarmUp(): void {
+  if (warmUpRaf !== 0) window.cancelAnimationFrame(warmUpRaf)
+  // 等两帧：第一帧后 CM6 已完成自己的首次 measure（它的调度也在 rAF），
+  // 第二帧确保布局稳定 —— 此时全量测量不会打断首屏绘制。
+  warmUpRaf = window.requestAnimationFrame(() => {
+    warmUpRaf = window.requestAnimationFrame(() => {
+      warmUpRaf = 0
+      runHeightWarmUp()
+    })
+  })
+}
+
+function runHeightWarmUp(): void {
+  const v = view
+  if (!v) return
+  if (v.state.doc.lines > WARMUP_MAX_LINES) return
+  try {
+    const inner = v as unknown as {
+      viewState?: { printing?: boolean }
+      measure?: () => void
+    }
+    if (!inner.viewState || typeof inner.measure !== 'function') return
+    inner.viewState.printing = true
+    inner.measure()
+    inner.viewState.printing = false
+    v.requestMeasure()
+    // 全量测完后立刻钉一次：此时模型已收敛，min-height 从第一帧起就是终值。
+    pinContentHeight()
+  } catch {
+    // 内部 API 结构变化：静默降级为懒测量（改前行为），不抛给用户。
+  }
+}
+
+function cancelHeightWarmUp(): void {
+  if (warmUpRaf !== 0) {
+    window.cancelAnimationFrame(warmUpRaf)
+    warmUpRaf = 0
+  }
+}
+
+/**
+ * 【第十七轮】把 `.cm-content` 的 `min-height` 钉在 CM6 高度模型的正确值上 ——
+ * 治"编辑态滚不到底 / 靠近底部来回颤抖"的真因。
+ *
+ * 现象：滚轮滚到接近底部时被拽回数百像素，随后在底部附近振荡，稳态停在距底
+ * 约 500px 处（用户第十七轮实测复现，前几轮记录的"库级限制"不成立）。
+ *
+ * 真因链（CDP 逐帧采样 `.cm-scroller` 的 scrollTop / scrollHeight +
+ * MutationObserver + Element.prototype.scrollTop 原型级 hook 实测）：
+ *   1. CM6 只渲染视口附近的块，视口外的高度由 `BlockGapWidget`（`.cm-gap`
+ *      垫片）补，垫片高度取自高度树模型（view/dist `computeBlockGapDeco`）。
+ *   2. 视口切换的那一两帧里，**旧垫片的高度来不及重算**（实测尾垫片仍是上一
+ *      视口的 2910.8，正确值应为 2194.3），子元素总和因此瞬时偏离模型 ——
+ *      偏大（如 4867）或偏小（如 3635）都可能，各持续 1–2 帧，而模型本身
+ *      全程恒定（4142.27）。
+ *   3. 偏小的帧里 `.cm-scroller` 的 `scrollHeight` 瞬时小于
+ *      `scrollTop + clientHeight`，**浏览器同步把 scrollTop 钳制回新的 max**
+ *      （实测 3133 → 2915，恰为 3635 − 720）。垫片下一帧修正回 4150，但
+ *      scrollTop 已被钳下、不会自动回去 —— 用户继续滚就再钳一次，表现为
+ *      "颤抖 + 滚不到底"。
+ *   4. 排除项（都有实测支撑）：不是 JS 写入（原型级 hook 0 次调用）、不是
+ *      滚动锚定（全局 `overflow-anchor: none` 后拽回依旧）、不是 CM6 的
+ *      补偿分支（`scroll.scrollTop += diff` 同样 0 次）—— 是引擎对内容塌陷
+ *      的标准钳制，只能从"不让内容塌陷"这一侧修。
+ *
+ * 解法：`min-height` 把内容盒托在模型高度上。塌陷帧的子元素总和被抬回
+ * 4150.27，浏览器没有钳制的触发条件；CM6 自己在 `tile.sync` 里也会把
+ * `.cm-content` 显式设为模型高再清空（dist 3031/3041），与 min-height 天然
+ * 共存、互不覆盖。overshoot 帧（子元素多于模型）无害：max 只会瞬时变大，
+ * 不触发钳制。
+ *
+ * 实测（CDP，1280×900，45 次滚轮）：下跌帧 1 → 0，末 20 帧全部
+ * st = max = 3430 恒定；唯一残留 overshoot 帧出现在文档中部，无感。
+ *
+ * 调用点：updateListener（内容 / 模型变化）、编辑器 scroll（滚动驱动的模型
+ * 变化，另排一帧 rAF 复钉以覆盖 CM6 measure 之后那一轮）、warm-up 之后。
+ *
+ * `viewState` / `contentHeight` / `scaleY` 是 CM6 未导出内部 API，整体包在
+ * try/catch + 存在性判断里：将来改名就静默跳过，不影响任何功能（退回为本条
+ * 之前的库级表现）。
+ */
+function pinContentHeight(): void {
+  const v = view
+  if (!v) return
+  try {
+    const inner = v as unknown as {
+      viewState?: { contentHeight?: number; scaleY?: number }
+    }
+    const vs = inner.viewState
+    if (!vs || typeof vs.contentHeight !== 'number') return
+    const scale = typeof vs.scaleY === 'number' && vs.scaleY > 0 ? vs.scaleY : 1
+    const next = (vs.contentHeight / scale).toFixed(2) + 'px'
+    if (v.contentDOM.style.minHeight !== next) v.contentDOM.style.minHeight = next
+  } catch {
+    // 内部 API 结构变化：静默跳过（见函数注释末尾的降级说明）。
+  }
+}
+
+/** scroll 句柄：事件即钉 + 下一帧复钉（覆盖 CM6 measure 之后那一轮的模型变化）。 */
+let pinRaf = 0
+function onEditorScrollPin(): void {
+  pinContentHeight()
+  if (pinRaf !== 0) return
+  pinRaf = window.requestAnimationFrame(() => {
+    pinRaf = 0
+    pinContentHeight()
+  })
+}
+
 function buildEditor(): void {
   if (view || !host.value) return
   view = new EditorView({
@@ -1147,6 +1358,10 @@ function buildEditor(): void {
             if (u.docChanged) scheduleSave()
             // 5.13 快捷操作菜单：选区位置随选区变化刷新。
             syncSelectionRect()
+            // 第十七轮：内容 / 模型变化后同步钉内容高度（防"滚不到底"，
+            // 见 pinContentHeight 注释）。updateListener 与 CM6 的 measure
+            // 循环同帧同步收尾，早于本轮布局，值即终值。
+            pinContentHeight()
           },
         ),
         // 失焦即保存：只有 Ctrl+S 与 1.5 s 防抖时，用户点向别处（或直接关页面）
@@ -1254,6 +1469,13 @@ function buildEditor(): void {
   if (outlineVisible.value) attachOutlineTracking()
   else refreshActiveLine()
   viewSeq.value++
+  // 第十七轮：滚动即钉内容高度。与 outline 监听分开挂 —— 那个只在信息面板
+  // 可见时才在，而"滚不到底"与大纲开不开无关；scroll 事件的派发早于本帧
+  // 布局，在这里钉住的值本轮布局就能用上。
+  view.scrollDOM.addEventListener('scroll', onEditorScrollPin, { passive: true })
+  pinContentHeight()
+  // 第十六轮：新实例的高度树全是估算值，开篇即全量测准（见函数注释）。
+  scheduleHeightWarmUp()
 }
 
 /**
@@ -1262,7 +1484,47 @@ function buildEditor(): void {
  * 用 `coordsAtPos(to)` 取**选区末尾**而不是行首 —— 选区跨行时行首坐标在屏幕外，
  * 浮层会被定位到看不见的地方。
  */
-function syncSelectionRect(): void {
+/*
+ * 【M3 第 4 批 · 第十二轮】选区浮层的**锚点跟随**。
+ *
+ * 背景：`selRect` 是 `coordsAtPos()` 给出的**视口坐标快照**。下面这些情况里
+ * 选区一个字没动，但它在屏幕上的位置变了：
+ *   · 折叠 / 展开第一栏、第二栏（第三栏整体平移，第十二轮还带 160ms 过渡）；
+ *   · 进 / 出沉浸模式；
+ *   · 编辑器滚动、窗口缩放、正文换行（宽度变化导致的重排）。
+ * 只在"选区变化"时重测的话，浮层就会停在旧坐标 —— 用户实测的"折叠后菜单
+ * 不跟着正文走，重新选一段才正常"。
+ *
+ * 行业标准（Notion / Medium / Google Docs，以及它们底下的 Floating UI
+ * `autoUpdate`）的做法是：**浮层可见期间持续跟随锚点**。这里取它的低成本形态：
+ *
+ *   · 只在**浮层真的可见**时跑（有选区 + 在编辑态），其余时间零开销；
+ *   · 任何位移信号都只是把"截止时间"往后推，循环本身**有界**（420ms 后自停）；
+ *   · 每帧只做一次 `coordsAtPos`（一次强制布局），420ms 约 25 帧，
+ *     且只在用户正看着浮层时发生。
+ *
+ * 为什么不做"每帧无条件重测"的常驻循环：那是把一次布局读变成常驻开销，
+ * 与"性能第一"冲突；而位移信号的**到来频率**本来就很低，有界循环足够覆盖。
+ */
+let anchorRaf = 0
+let anchorUntil = 0
+
+/** 有位移信号时调用：让浮层在接下来的一小段时间内持续跟随锚点。 */
+function requestAnchor(): void {
+  if (!view || !hasSelection.value) return
+  // 420ms：160ms 的折叠过渡 + 其后可能跟随的一轮重排（换行 / CM6 重测量）。
+  anchorUntil = performance.now() + 420
+  if (anchorRaf !== 0) return
+  const tick = (): void => {
+    anchorRaf = 0
+    if (!view || !hasSelection.value) return
+    syncSelectionRect(true)
+    if (performance.now() < anchorUntil) anchorRaf = requestAnimationFrame(tick)
+  }
+  anchorRaf = requestAnimationFrame(tick)
+}
+
+function syncSelectionRect(force = false): void {
   if (!view) return
   const { from, to } = view.state.selection.main
   if (from === to) {
@@ -1293,7 +1555,7 @@ function syncSelectionRect(): void {
    * （4.13 要求每项手势都有菜单等价入口）。删了浮层等于连右键菜单一起删。
    */
   const key = `${from}:${to}`
-  if (key === lastSelKey) return
+  if (!force && key === lastSelKey) return
   lastSelKey = key
   if (selRaf !== 0) return
   selRaf = requestAnimationFrame(() => {
@@ -1305,6 +1567,25 @@ function syncSelectionRect(): void {
     if (r) selRect.value = { top: r.top, left: r.left, bottom: r.bottom }
   })
 }
+
+/*
+ * 【M3 第 4 批 · 第十一轮】折叠 / 沉浸切换后**重测选区坐标**。
+ *
+ * `selRect` 是 `coordsAtPos()` 给出的**视口坐标快照**，只在"选区变化"时更新。
+ * 而折叠左栏 / 中栏（以及进出沉浸模式）是第三栏的 `translateX` 变化 ——
+ * 选区一个字没动，`syncSelectionRect` 的"选区未变则早退"闸门就会把它挡住，
+ * 于是正文整体左移了、浮层仍停在**旧坐标**，表现为"菜单不跟着正文走，
+ * 重新选一段文字才回到正上方"（重新选 → key 变了 → 重测）。
+ *
+ * 只在这两个来源上补测：`--rail-shift` 变化与视口 resize。两者都是
+ * **低频**（不是每帧），且都有 rAF 合并，不会把 `coordsAtPos`（一次强制布局）
+ * 变成每帧开销。
+ *
+ * `force` 的作用只是绕过"选区未变则早退"——坐标得重测，选区本身没变。
+ */
+watch(railShiftPx, () => {
+  requestAnchor()
+})
 
 watch(typewriterOn, (on) => {
   if (!view) return
@@ -1395,6 +1676,31 @@ const MAIN_BUTTONS: ToolButton[] = [
   { kind: 'cmd', name: 'link', label: '链接', icon: LinkIcon, keep: true, keepCore: true },
 ]
 
+/**
+ * 【第十二轮】工具栏的**类别边界**（在其之前插一条竖线）。
+ *
+ * 索引对应 `MAIN_BUTTONS`：0–3 加粗组（加粗 / 斜体 / 删除线 / 高亮）、
+ * 4–8 块级组（标题 / 无序 / 有序 / 任务 / 引用）、9–11 行内代码组
+ * （行内代码 / 代码块 / 链接）。行业口径（Word / Google Docs / Notion）
+ * 都是"同类按钮聚成一组、组间一条 1px 竖线" —— 12 个同形图标连成一排时，
+ * 眼睛只能靠位置记忆，分组线把"找按钮"变成"先找组"。
+ */
+const MAIN_SEP_AT = new Set([4, 9])
+
+/** 一个按钮在当前档位下是否真的出现（下拉触发器恒出现）。 */
+function btnShown(b: ToolButton): boolean {
+  return b.kind === 'drop' || cmdVisible(b)
+}
+
+/**
+ * 第 `i` 个按钮前要不要竖线：**两侧都得有可见按钮**。
+ * 只判断"自己可见"会画出悬空竖线（精简档下整组被收进下拉时，线还留在那一排）。
+ */
+function showSep(i: number): boolean {
+  if (toolbarPhone.value || !MAIN_SEP_AT.has(i)) return false
+  return MAIN_BUTTONS.slice(0, i).some(btnShown) && MAIN_BUTTONS.slice(i).some(btnShown)
+}
+
 /** 4.4.2.2：进"更多"下拉的两项（使用频率显著低于前 12 个）。 */
 const MORE_BUTTONS: CmdButton[] = [
   { kind: 'cmd', name: 'image', label: '图片', icon: ImageIcon },
@@ -1414,7 +1720,6 @@ function toggleMenu(m: 'heading' | 'more'): void {
   openMenu.value = openMenu.value === m ? 'none' : m
 }
 
-const editing = computed(() => mode.value === 'edit' || mode.value === 'split')
 const toolbarDisabled = computed(() => readOnly.value || mode.value === 'preview')
 
 function onTool(name: CommandName): void {
@@ -1454,8 +1759,24 @@ const dragging = ref(false)
  * 强制同步布局；前者只在目标元素尺寸真的变了时才回调，且自带批量合并。
  * 这是观察"某个元素尺寸"的唯一正确工具。
  */
-const mainEl = ref<HTMLElement | null>(null)
-const contentWidth = ref(0)
+/*
+ * 【M3 第 4 批 · UI 修复】宽度判定换基准。
+ *
+ * 旧基准是 `.body-main` 的实测宽度。它在窄宽模式下被 `min(800px, 可用宽)` 夹住，
+ * 于是**折叠两栏腾出来的那一段永远量不到** —— 折叠后可见宽明明变大了，程序却
+ * 仍按旧的（较小的）值判定"舒适宽度不可达"，窄宽按钮继续禁用。
+ *
+ * 新基准是**分配给笔记区域的最大宽度**（= 可用宽）：
+ *
+ *     可用宽 = 盒子宽 − rail-shift
+ *
+ * 盒子宽由 ResizeObserver 量 `.body`（它在桌面端恒等于第三栏盒子 = 视口宽），
+ * rail-shift 由 AppShell 经共享 ref 写入 —— 两者都是响应式的，折叠 / 缩放窗口
+ * 都会立刻反映到可用宽上，进而决定"这一档给不给得起 800px 舒适宽度"。
+ */
+const boxWidth = ref(0)
+/** 分配给笔记区域的最大（可见）宽度。窄宽 / 铺满两档都由它推导。 */
+const availableWidth = computed(() => Math.max(0, boxWidth.value - railShiftPx.value))
 let widthObserver: ResizeObserver | null = null
 
 /**
@@ -1477,7 +1798,7 @@ const TOOLBAR_COMPACT_PX = 560
  * 因为 ≤ 840px 时容器就等于视口。
  */
 const toolbarCompact = computed(
-  () => contentWidth.value > 0 && contentWidth.value < TOOLBAR_COMPACT_PX,
+  () => availableWidth.value > 0 && availableWidth.value < TOOLBAR_COMPACT_PX,
 )
 
 /**
@@ -1492,7 +1813,7 @@ const TOOLBAR_PHONE_PX = 480
 
 /** 极简档：容器窄于 480px（手机单列，或双栏下第三列被压到极窄）。 */
 const toolbarPhone = computed(
-  () => contentWidth.value > 0 && contentWidth.value < TOOLBAR_PHONE_PX,
+  () => availableWidth.value > 0 && availableWidth.value < TOOLBAR_PHONE_PX,
 )
 
 /**
@@ -1539,28 +1860,33 @@ const moreItems = computed<CmdButton[]>(() => {
  *   · **用户显式选了全屏**；
  *   · **容器 ≤ 舒适宽度**：窄栏没有意义，自动全屏（见 PREVIEW_COMFORT_PX）。
  *
- * 最后一条按容器实测宽度判定（理由见 `contentWidth` 处）。
+ * 最后一条按容器实测宽度判定（理由见 `availableWidth` 处）。
  */
-const previewNarrow = computed(() => {
+const contentNarrow = computed(() => {
   if (mode.value === 'split') return false
   if (previewWide.value) return false
-  return contentWidth.value > PREVIEW_COMFORT_PX
+  return availableWidth.value > PREVIEW_COMFORT_PX
 })
 
 /** 窄栏当前是否"有意义"：容器必须宽于舒适宽度，否则窄栏 = 铺满。 */
-const narrowAvailable = computed(() => contentWidth.value > PREVIEW_COMFORT_PX)
+const narrowAvailable = computed(() => availableWidth.value > PREVIEW_COMFORT_PX)
 
-/** 全屏态是否生效（仅预览态可见效，供按钮高亮）。 */
-const previewFullOn = computed(() => mode.value === 'preview' && !previewNarrow.value)
+/**
+ * 铺满态是否生效（供按钮高亮）。
+ *
+ * 【M3 第 4 批 · UI 修复】编辑态同样参与 —— 宽度缩放按钮编辑 / 预览同一口径，
+ * 按钮的高亮态当然也要跟着编辑态走。只有**双栏模式**排除在外（它没有"居中窄栏"
+ * 这一档，按钮本就不生效）。
+ */
+const previewFullOn = computed(() => mode.value !== 'split' && !contentNarrow.value)
 
 /** 切换按钮的说明文案：不可用时说清为什么，而不是一个灰按钮。 */
 const widthToggleTitle = computed(() => {
-  if (mode.value === 'split') return '双栏模式下预览按栏宽铺满，无需切换'
-  if (mode.value === 'edit') return '仅预览模式可切换阅读宽度'
+  if (mode.value === 'split') return '双栏模式两栏平分宽度，无需切换'
   if (!narrowAvailable.value) {
-    return `当前可阅读宽度 ${Math.round(contentWidth.value)}px，未超过舒适宽度 ${PREVIEW_COMFORT_PX}px，已是铺满显示`
+    return `当前可用宽度 ${Math.round(availableWidth.value)}px，未超过舒适宽度 ${PREVIEW_COMFORT_PX}px，已是铺满显示`
   }
-  return previewNarrow.value ? '切换为全屏预览' : '切换为舒适宽度预览'
+  return contentNarrow.value ? '切换为全屏宽度' : '切换为舒适宽度'
 })
 
 /** 4.4.2.3：分屏只在 ≥ 1440px 可用。 */
@@ -1572,7 +1898,7 @@ const splitAvailable = computed(() => viewportWidth.value >= SPLIT_MIN_VIEWPORT_
  * 4.2 / 4.4.4：双栏自 **600px** 起（Tablet Portrait），三栏自 1081px 起。
  * 只要列表那一列在屏幕上，"返回"就是多余的 —— 用户看得见列表，点一下就回去了。
  *
- * 判定必须用**视口宽度**而不是 `contentWidth`（容器宽度）：列表列是否显示由
+ * 判定必须用**视口宽度**而不是 `availableWidth`（容器宽度）：列表列是否显示由
  * 视口断点决定，与本栏被挤到多窄无关。用容器宽度会在"双栏但本栏很窄"时
  * 误判成单栏，把返回箭头又加回来。
  */
@@ -1593,7 +1919,7 @@ function setMode(m: Mode): void {
 /** 任一侧 < 420px 时自动降级为单栏（4.4.2.3）。 */
 function checkSplitWidth(): void {
   if (mode.value !== 'split') return
-  const w = bodyEl.value?.clientWidth ?? 0
+  const w = availableWidth.value
   if (w === 0) return
   // 可用宽度 = 正文区宽 - 分隔条占位；两栏按比例分这剩下的部分。
   const avail = w - SPLIT_DIVIDER_PX
@@ -1624,6 +1950,11 @@ function onResize(): void {
 
 function doResize(): void {
   viewportWidth.value = window.innerWidth
+  /*
+   * 【第十一轮】视口变化后重测选区坐标：`selRect` 是视口坐标快照，
+   * 窗口一改，正文的位置（也常连带行宽与换行）就变了，浮层必须跟过去。
+   */
+  requestAnchor()
   if (mode.value === 'split' && !splitAvailable.value) {
     degradeNotice.value = `当前窗口宽度 ${viewportWidth.value}px 不足，已切换为单栏；≥ ${SPLIT_MIN_VIEWPORT_PX}px 可使用分屏`
     mode.value = 'edit'
@@ -1698,7 +2029,21 @@ function onDividerUp(): void {
 // `[data-line]` 节点；反向同理。用行号而不是"滚动比例"，是因为编辑区与渲染区
 // 的高度并不成比例（一个代码块源码 3 行、渲染后 20 行）。
 
-let syncLock = false
+/**
+ * 同步闸：**时间戳**而不是"布尔 + rAF 释放"。
+ *
+ * 【第十六轮】原实现是 `syncLock = true` + `requestAnimationFrame(() => syncLock = false)`。
+ * 它挡不住乒乓：程序化写 `scrollTop` 后，对侧的 scroll 事件在**下一帧才派发**
+ * （浏览器滚动事件是异步的），而 rAF 早已把锁释放 —— 于是"编辑→预览→编辑"
+ * 无限往返，两侧互相当对方的锚，且 `y: 'start'` 与用户位置每轮都有 -8px 级
+ * 偏差，**永远收敛不了**：实测双栏下滚轮滚到底被拉回中途（max=3462 停在
+ * 2963）并持续微抖，正是用户报的"双栏预览模式不稳定"。
+ *
+ * 时间戳闸覆盖"写入后 120ms 内对侧派发的所有 scroll 事件"（一帧 16ms +
+ * CM6 的 measure 调度，120ms 足够走完一次 effect 滚动）。代价：闸内用户在
+ * 对侧的输入被忽略一次 —— 120ms 相对一次连续滚动的第一帧，用户不可感知。
+ */
+let syncUntil = 0
 let syncEls: { editor: HTMLElement; preview: HTMLElement } | null = null
 
 /**
@@ -1764,7 +2109,8 @@ function scanLineNodes(pred: (node: HTMLElement) => boolean): number {
 }
 
 function editorScrolled(): void {
-  if (mode.value !== 'split' || !view || syncLock || !syncEls) return
+  if (mode.value !== 'split' || !view || syncEls === null) return
+  if (performance.now() < syncUntil) return
   const pv = syncEls.preview
   const sc = view.scrollDOM
   const r = sc.getBoundingClientRect()
@@ -1778,17 +2124,15 @@ function editorScrolled(): void {
     return Number.isFinite(ln) && ln <= line
   })
   const target = (idx === -1 ? nodes[0] : nodes[idx]) as HTMLElement
-  syncLock = true
+  syncUntil = performance.now() + 120
   const pr = pv.getBoundingClientRect()
   const tr = target.getBoundingClientRect()
   pv.scrollTop += tr.top - pr.top - 8
-  window.requestAnimationFrame(() => {
-    syncLock = false
-  })
 }
 
 function previewScrolled(): void {
-  if (mode.value !== 'split' || !view || syncLock || !syncEls) return
+  if (mode.value !== 'split' || !view || syncEls === null) return
+  if (performance.now() < syncUntil) return
   const pv = syncEls.preview
   const pr = pv.getBoundingClientRect()
   const nodes = lineNodes
@@ -1799,12 +2143,9 @@ function previewScrolled(): void {
   if (!Number.isFinite(ln)) return
   const doc = view.state.doc
   const lineNo = Math.min(Math.max(1, Math.trunc(ln)), doc.lines)
-  syncLock = true
+  syncUntil = performance.now() + 120
   view.dispatch({
     effects: EditorView.scrollIntoView(doc.line(lineNo).from, { y: 'start' }),
-  })
-  window.requestAnimationFrame(() => {
-    syncLock = false
   })
 }
 
@@ -1901,13 +2242,20 @@ onMounted(async () => {
   // （否则首屏预览会先铺满、下一帧才收成窄栏，看起来像闪了一下）。
   // 回调里丢掉 0（组件被 KeepAlive 缓存时容器会退出布局、报告 0宽）——
   // 否则切走一次再回来，预览宽度会先塌成 0 再弹回。
-  if (mainEl.value) {
-    contentWidth.value = mainEl.value.clientWidth
+  if (bodyEl.value) {
+    boxWidth.value = bodyEl.value.clientWidth
     widthObserver = new ResizeObserver((entries) => {
       const w = entries[0]?.contentRect.width ?? 0
-      if (w > 0) contentWidth.value = w
+      // 丢掉 0（KeepAlive 缓存时容器退出布局会报告 0 宽），且**只在真变时**做事：
+      // 宽度一变，CM6 会把整个高度树作废重估（换行行高全变，view/dist 里
+      // `oracle.refresh` → `HeightMap.empty().applyChanges`），懒测量的颤抖
+      // 会回来 —— 故重新做一次全量测量（第十六轮）。
+      if (w > 0 && w !== boxWidth.value) {
+        boxWidth.value = w
+        scheduleHeightWarmUp()
+      }
     })
-    widthObserver.observe(mainEl.value)
+    widthObserver.observe(bodyEl.value)
   }
   // 下面三个都要等 `note` 就绪（onMounted 里 load() 可能还没回来），
   // 故统一由下面的 watch(note) 驱动，此处不再直接调。
@@ -1985,6 +2333,11 @@ onBeforeUnmount(() => {
     window.cancelAnimationFrame(resizeRaf)
     resizeRaf = 0
   }
+  cancelHeightWarmUp()
+  if (anchorRaf !== 0) {
+    cancelAnimationFrame(anchorRaf)
+    anchorRaf = 0
+  }
   // 观察器挂在 DOM 元素上，不随组件卸载消失 —— 不断开会泄漏整棵子树。
   widthObserver?.disconnect()
   widthObserver = null
@@ -1993,8 +2346,9 @@ onBeforeUnmount(() => {
   window.removeEventListener('pointerup', onDividerUp)
   detachSync()
   stopStats()
+  // 必须在 view.destroy() **之前**：destroy 之后 scrollDOM 随之失效，
+  // 摘不掉的就是一个挂在死节点上的监听。
   detachOutlineTracking()
-  view?.scrollDOM?.removeEventListener('scroll', onEditorScroll)
   view?.destroy()
   view = null
   viewSeq.value++
@@ -2463,14 +2817,6 @@ const peekPanel = ref<PanelKind | null>(null)
 
 const activePanel = computed<PanelKind | null>(() => panel.value ?? peekPanel.value)
 
-/** 关闭：固定态与预览态一起清，否则点关闭后鼠标一移回来它又冒出来。 */
-function closePanel(): void {
-  if (panel.value !== null) {
-    togglePanelOf(panel.value)
-  }
-  peekPanel.value = null
-}
-
 /**
  * focusout 的处理：只在**焦点真的离开了整个停靠区**时才收起预览。
  *
@@ -2615,61 +2961,160 @@ function applySearchNav(): void {
 const activeLine = ref(1)
 
 /*
- * 【M3 第 4 批 · 性能】大纲高亮的滚动追踪 —— **面板不可见时完全不监听**。
+ * 【第十一轮 · 整段重写】大纲高亮 = **一个滚动监听 + 一条 rAF 合并**，
+ * 编辑 / 预览共用同一套（此前是两套，且两套都不工作）。
  *
- * 原实现有两个真实代价（4.14.1）：
- *   ① 滚动监听**无条件常驻**：用户即使从不打开大纲，每次滚动都在跑
- *      `posAtCoords`（它会触发一次强制布局），纯属白烧 CPU；
- *   ② 用 `setTimeout(100ms)` 节流：与帧不对齐，一帧内可能算多次、也可能跨帧漂移。
+ * 为什么推翻原设计（实测证据在 `scripts/ui/acc-ui11.mjs`）：
  *
- * 改法：
- *   · 监听随"信息面板是否可见"**挂上 / 摘掉**（见下方 watch）——不可见时代价为 0；
- *   · 回调用 `requestAnimationFrame` 合并：每帧至多算一次，且发生在布局干净之后；
- *   · 加 `scrollTop` 早退闸：滚动位置没变就直接返回，连布局都不触发。
+ *   ① **编辑态的监听挂在永不滚动的元素上**。CM6 此前是自动高度，真正的滚动
+ *      容器是外层的 `.body-main`；`view.scrollDOM` 的 `clientHeight ===
+ *      scrollHeight === 4150`，**一次 scroll 事件都不发**。实测编辑态从 0 滚到
+ *      100%，高亮下标恒为 -1。
+ *   ② **预览态用 IntersectionObserver 是错的**。IO 只能回答"谁进入了判定带"，
+ *      而"当前章节"是**最后一个越过阅读线的标题** —— 这是位置问题不是相交
+ *      问题。更要命的是尾部必错：最后一个章节比视口短时，它的标题**永远进
+ *      不了顶部判定带**，实测滚到底大纲停在倒数第四章不动（8 章只走到第 5 章）。
+ *
+ * 新设计（行业通例，VitePress / MDN / Typora 目录同款）：
+ *   · 阅读线 = 滚动容器顶部 + 8px；当前章节 = **最后一个顶边 ≤ 阅读线的标题**；
+ *   · 触底时直接取**最后一个标题**（tail fix，否则尾部章节永远高亮不到）；
+ *   · 每帧至多算一次（rAF），且 `scrollTop` 没变就早退；
+ *   · 面板不可见时**一个监听都不挂**。
+ *
+ * 两个形态只有"行号怎么来"不同，判定逻辑完全共用：
+ *   · 编辑 / 分屏：CM6 的 `lineBlockAtHeight`（高度树二分，O(log n)，不碰 DOM）；
+ *   · 预览：缓存标题顶边数组 + 二分（顶边只在"正文长度 / scrollHeight 变了"
+ *     才重算，图片加载导致的重排也会被 scrollHeight 变化捕获）。
  */
+/** 阅读线：滚动容器顶部再往下 8px（与 4.6 的行高口径无关，只是"已进入"的判据）。 */
+const READ_LINE_OFFSET = 8
+/**
+ * 触底哨兵行号：比任何真实行号都大 ⇒ InfoPanel 的二分必然落在**最后一个**标题。
+ *
+ * 必要性见上面的 tail fix：最后一个章节比视口短时，它的标题永远到不了阅读线，
+ * 不做这条处理就是"滚到最后三章，大纲仍停在第四章"。
+ */
+const OUTLINE_TAIL_LINE = Number.MAX_SAFE_INTEGER
+
 let activeLineRaf = 0
 /** 上一次计算时的 scrollTop：用于"位置没变就不算"这道早退闸。 */
 let lastOutlineScrollTop = -1
 let outlineListening = false
+/** 当前挂着监听的滚动容器（编辑 / 分屏 = CM6 的 scroller；预览 = `.np-body`）。 */
+let outlineScroller: HTMLElement | null = null
+
+/** 预览态：文档序的标题节点 + 它们相对滚动内容的顶边（一起缓存）。 */
+let previewHeads: HTMLElement[] = []
+let previewTops: number[] = []
+let previewKey = ''
+let fallbackOutline: ReturnType<typeof buildOutline> | null = null
+
+/**
+ * 该监听谁 —— **不能写死 `view.scrollDOM`**。
+ *
+ * 预览态下编辑器是销毁的（`view === null`），且真正滚动的是 `.np-body`；
+ * 分屏态下大纲跟的是编辑那一栏，故仍取 `view.scrollDOM`。
+ */
+function pickOutlineScroller(): HTMLElement | null {
+  if (mode.value === 'preview') return previewRef.value?.rootEl() ?? null
+  return view?.scrollDOM ?? null
+}
+
+/** 预览态：顶边缓存失效才重算（键 = 正文长度 + 滚动高度）。 */
+function ensurePreviewIndex(scroller: HTMLElement): void {
+  const key = `${contentRef.value.length}|${scroller.scrollHeight}`
+  if (key === previewKey) return
+  previewKey = key
+  previewHeads = Array.from(scroller.querySelectorAll<HTMLElement>('h1,h2,h3,h4,h5,h6'))
+  const st = scroller.scrollTop
+  const sr = scroller.getBoundingClientRect()
+  previewTops = previewHeads.map((h) => h.getBoundingClientRect().top - sr.top + st)
+}
+
+/** 预览标题 → 大纲行号。优先 `data-line`（lines.ts 给 heading_open 打了），退化按序配对。 */
+function headingToLine(index: number): number | null {
+  const el = previewHeads[index]
+  if (!el) return null
+  const dl = el.getAttribute('data-line')
+  if (dl) {
+    const n = Number.parseInt(dl, 10)
+    if (Number.isFinite(n) && n > 0) return n
+  }
+  // 退化：预览里的第 i 个标题 ↔ 大纲的第 i 项。数量不一致时宁可不高亮，
+  // 也不要高亮错（高亮错比不高亮更容易被当成 bug）。
+  fallbackOutline ??= buildOutline(contentRef.value)
+  if (fallbackOutline.length !== previewHeads.length) return null
+  return fallbackOutline[index]?.line ?? null
+}
+
+/** 预览态：阅读线之上最靠下的那个标题的下标（找不到返回 -1）。 */
+function previewActiveIndex(scroller: HTMLElement): number {
+  ensurePreviewIndex(scroller)
+  if (previewTops.length === 0) return -1
+  const y = scroller.scrollTop + READ_LINE_OFFSET
+  let lo = 0
+  let hi = previewTops.length - 1
+  let ans = -1
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    if (previewTops[mid] <= y) {
+      ans = mid
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  return ans
+}
 
 function computeActiveLine(): void {
-  if (!view) return
-  const scroller = view.scrollDOM
-  // 早退闸①：滚动位置没变就什么都不做。这是最便宜的一道闸 —— 滚动事件在惯性
-  // 滚动下每帧都来，而大多数时候行号其实没变。
+  const scroller = outlineScroller
+  if (!scroller) return
+
+  // 早退闸：滚动位置没变就什么都不做（惯性滚动下每帧都来事件，而多数时候
+  // 章节其实没变）。这是整条链路里最便宜的一道闸。
   const top = scroller.scrollTop
   if (top === lastOutlineScrollTop) return
   lastOutlineScrollTop = top
 
   /*
-   * 【M3 第 4 批 · 性能 · 第五轮·修正】`view.viewport.from` **是错的**，已改回几何定位。
+   * 触底 → 最后一个标题（tail fix，见 OUTLINE_TAIL_LINE 的说明）。
    *
-   * 第四轮之前用 `view.viewport.from` 取"可视区顶部行号"，理由是它不读几何属性。
-   * 但 `view.viewport` 是 CM6 的**渲染范围**，它在可视区之外**还包了一圈
-   * `VP.Margin = 1000` 像素的渲染余量**（@codemirror/view 的 viewstate.ts），
-   * 且这 1000px 按滚动方向 bias 分配：
-   *     静止（bias≈0） → 上方约 500px、下方约 500px
-   *     向上滚（bias<0）→ 上方最多 1000px、下方 0
-   * 于是 `viewport.from` 报的是"可视区顶部再往上 500–1000px 处"的行。
-   *
-   * 后果是**大纲高亮系统性滞后**：正文行高约 20–24px，500px ≈ 21–25 行、
-   * 1000px ≈ 42–50 行 —— 恰好是整整一到两个章节。表现为"滚过下一个标题了，
-   * 高亮还停在上一个标题上"，向上滚时更明显（滞后一屏）。
-   * 这是拿**正确性**换了一次几乎可忽略的加速：读一次 rect 是 O(1)，
-   * 而滚动回调本来就有"scrollTop 没变就早退"这道闸，每帧至多一次。
-   *
-   * 改回**几何定位**，但用 CM6 作者推荐的 `lineBlockAtHeight` 而不是
-   * `posAtCoords`：前者是在高度树上做一次二分（O(log n)），后者要经 DOM
-   * 坐标映射，贵一个量级。
-   *
-   * `lineBlockAtHeight` 接受的是**文档相对高度**（不是屏幕坐标），
-   * 故传 `rect.top - view.documentTop`（marijn 的原话："Pass rect.top -
-   * editor.documentTop"）。可视区顶部的行块必然已渲染，取到的是实测值。
+   * 容差不能只写 2px：CM6 对**尚未测量**的行块用估算高度，滚到尾部时它会边
+   * 测边把 `scrollHeight` 往上抬 —— 实测"按旧 max 滚到底"之后仍差出约 50px，
+   * 写成 2px 就判不出触底，大纲会从第 7 章倒退回第 6 章（第十一轮实测）。
+   * 取 `max(24px, 一屏的 10%)`：既覆盖重测量带来的抖动，又不会在正常滚动中
+   * 过早切换（10% 一屏 ≈ 用户已经读到最后一段）。
    */
+  const max = scroller.scrollHeight - scroller.clientHeight
+  const slack = Math.max(24, Math.round(scroller.clientHeight * 0.1))
+  if (max > 0 && top >= max - slack) {
+    activeLine.value = OUTLINE_TAIL_LINE
+    return
+  }
+
+  if (mode.value === 'preview') {
+    const i = previewActiveIndex(scroller)
+    if (i < 0) return
+    const ln = headingToLine(i)
+    if (ln !== null) activeLine.value = ln
+    return
+  }
+
+  /*
+   * 编辑 / 分屏：`lineBlockAtHeight` 是 CM6 作者在 issue 里给的标准做法 ——
+   * 高度树上做一次二分（O(log n)），比 `posAtCoords`（要经 DOM 坐标映射）贵
+   * 一个量级地省。传的是**文档相对高度**，故 `rect.top - view.documentTop`
+   * （marijn 原话："Pass rect.top - editor.documentTop"）。
+   *
+   * 不要用 `view.viewport.from` 取行号：viewport 在可视区外还包一圈 1000px
+   * 渲染余量，报的是"可视区顶部再往上 500–1000px 处"的行 —— 大纲会系统性
+   * 滞后一到两个章节（第五轮踩过，已回退）。
+   */
+  if (!view) return
   try {
-    const scroller = view.scrollDOM
     const rect = scroller.getBoundingClientRect()
-    const block = view.lineBlockAtHeight(rect.top - view.documentTop)
+    const block = view.lineBlockAtHeight(rect.top - view.documentTop + READ_LINE_OFFSET)
     const ln = view.state.doc.lineAt(block.from).number
     if (ln > 0) activeLine.value = ln
   } catch {
@@ -2677,7 +3122,9 @@ function computeActiveLine(): void {
   }
 }
 
-function onEditorScroll(): void {
+function onOutlineScroll(): void {
+  // 滚动改变选区在屏幕上的位置（也可能让它滚出可视区），浮层要跟着走。
+  requestAnchor()
   // 每帧至多一次：rAF 与帧对齐，比 setTimeout 节流更准也更省。
   if (activeLineRaf !== 0) return
   activeLineRaf = window.requestAnimationFrame(() => {
@@ -2690,23 +3137,35 @@ function onEditorScroll(): void {
 const outlineVisible = computed(() => activePanel.value === 'info')
 
 function attachOutlineTracking(): void {
-  if (!view || outlineListening) return
-  view.scrollDOM.addEventListener('scroll', onEditorScroll, { passive: true })
+  if (outlineListening) return
+  const sc = pickOutlineScroller()
+  if (!sc) return
+  outlineScroller = sc
+  sc.addEventListener('scroll', onOutlineScroll, { passive: true })
   outlineListening = true
   refreshActiveLine()
 }
 
 function detachOutlineTracking(): void {
-  if (!view || !outlineListening) return
-  view.scrollDOM.removeEventListener('scroll', onEditorScroll)
+  /*
+   * 【第十三轮】守卫**只判标志位，不判 `view`**。
+   *
+   * 原写法 `if (!view || !outlineListening) return`：预览态下 `view` 已销毁
+   * 为 null，这次调用直接返回、**标志位保持 true**。之后切回编辑态时
+   * `attachOutlineTracking` 又被 `if (..., outlineListening) return` 挡住 ——
+   * 高亮监听从此再也挂不上。
+   */
+  if (!outlineListening) return
   outlineListening = false
+  outlineScroller?.removeEventListener('scroll', onOutlineScroll)
+  outlineScroller = null
   if (activeLineRaf !== 0) {
     window.cancelAnimationFrame(activeLineRaf)
     activeLineRaf = 0
   }
 }
 
-/** 面板打开 / 切到编辑态时立刻算一次，否则要等第一次滚动才有高亮。 */
+/** 面板打开 / 切形态时立刻算一次，否则要等第一次滚动才有高亮。 */
 function refreshActiveLine(): void {
   lastOutlineScrollTop = -1 // 强制重算（早退闸要失效一次）
   computeActiveLine()
@@ -2715,8 +3174,8 @@ function refreshActiveLine(): void {
 /*
  * 可见性变化时挂 / 摘监听。
  *
- * `flush: 'post'` 让它在 DOM 更新后再跑 —— 组件刚挂载时 view 可能还没建好，
- * 同步跑会拿到 null 从而"挂了个空监听、之后再也不补"。
+ * `flush: 'post'` 让它在 DOM 更新后再跑 —— 组件刚挂载时 view / previewRef 可能
+ * 还没建好，同步跑会拿到 null 从而"挂了个空监听、之后再也不补"。
  */
 watch(
   outlineVisible,
@@ -2728,174 +3187,44 @@ watch(
     /*
      * 打开面板时要**立刻补一次正文**。
      *
-     * `panelContent` 为省 CPU 只在面板可见时更新（见 scheduleStats），于是
-     * "开了一篇笔记直接点开大纲"时它还是空串 —— 大纲会是一片空白，且要等用户
-     * 敲下一个字才出现。这是把优化做成了 bug，故这里补一次。
-     *
      * 【第九轮 · 大纲恒为空的真 bug】这里原来还要求 `&& view`，而 `view` 只在
      * **编辑态**存在 —— 预览态下编辑器是销毁的（`destroyEditor`），`view` 为
      * null，于是这次补写**永远不执行**：用户打开一篇已有标题的笔记（默认预览）、
-     * 点开信息面板，看到的是"这篇笔记还没有标题"，进编辑态敲一个字才突然出现。
+     * 点开信息面板，看到的是"这篇笔记还没有标题"。
      *
-     * `currentText()` 本身就带兜底（`view ? doc : docText || note.content`），
+     * 【第十二轮 · 大纲只剩 H1 的真 bug】这里原来还有 `if (!panelContent.value)`
+     * —— **只在空时才补**。于是第二次及以后打开面板，拿到的是**上一次**的快照：
+     * 面板隐藏期间敲的 H2 / H3 全丢了。打开面板是低频动作，无条件刷一次
+     * （一次 `doc.toString()`）完全值得。
+     *
+     * `currentText()` 自带兜底（`view ? doc : docText || note.content`），
      * 不需要调用方再判 `view`。
      */
-    if (!panelContent.value) panelContent.value = currentText()
+    panelContent.value = currentText()
     attachOutlineTracking()
   },
   { flush: 'post' },
 )
 
 /*
- * 实例重建后补挂 —— **必须 watch 响应式的 `viewSeq`，不能 watch `view`**：
- * `view` 是普通变量（非 ref），`watch(() => view, ...)` 建立不起依赖、回调永不触发，
- * 是个静默失效的空 watch。`buildEditor` 结尾已同步补挂一次，这里兜住其余重建路径。
+ * **滚动容器换了就重新挂**：切编辑 / 预览 / 分屏、以及 CM6 实例重建
+ * （换篇、`destroyEditor` 后再 `buildEditor`）—— 这四条的滚动容器都不同。
+ *
+ * 必须 watch 响应式的 `viewSeq` 而不是 `view`：`view` 是普通变量（非 ref），
+ * `watch(() => view, ...)` 建立不起依赖、回调永不触发，是个静默失效的空 watch。
+ *
+ * 注意**不要**把 `contentRef` 放进依赖：正文每敲一个字就变，那样每击键都要
+ * 摘挂一次监听。顶边缓存自己带失效键，不需要靠重挂来保证新鲜。
  */
-watch(viewSeq, () => {
+watch([() => mode.value, viewSeq], () => {
   if (!outlineVisible.value) return
-  outlineListening = false
+  detachOutlineTracking()
   attachOutlineTracking()
-})
+}, { flush: 'post' })
 
 onBeforeUnmount(() => {
   detachOutlineTracking()
-  disconnectPreviewOutline()
 })
-
-/*
- * ── 预览态的大纲高亮：`IntersectionObserver` ──
- *
- * 预览态下 DOM 里**有** `<h1>`–`<h6>`，于是完全不需要滚动监听：
- * IntersectionObserver 由浏览器在合成线程上判定相交，只在"阈值被跨越"时回调
- * 一次，**不占用主线程轮询**（4.14.1 的"零滚动监听"）。
- *
- * 编辑态不能用它 —— 那时预览组件未挂载、DOM 里没有标题节点，故编辑态仍走
- * 上面的 rAF + posAtCoords。两种形态各有最省的办法，不强行统一。
- */
-let previewObserver: IntersectionObserver | null = null
-/** 当前相交的标题（按文档序取第一个）。 */
-const visibleHeads = new Set<HTMLElement>()
-
-/*
- * 【M3 第 4 批 · 性能 · 第四轮】标题 → 文档序下标的映射。
- *
- * 原实现在每个 IO 回调里做两件 O(n) 的事：
- *   ① `for (const h of heads)` 从头扫到"第一个可见的标题"；
- *   ② `heads.indexOf(picked)` 再扫一遍。
- *
- * `heads` 是全文所有标题，长文可达数百个。而 IO 的判定带（`rootMargin` 收窄到
- * 顶部 15%）里同时可见的标题通常只有 **1–3 个** —— 也就是说，滚到第 400 个
- * 章节时，为了找出"这 1–3 个里最靠前的那个"，回调每次都要扫 400 个节点。
- * 快速滚动时 IO 回调是每帧级别的，O(n) 的就变成了每帧几百次比较。
- *
- * 改为**遍历可见集合**（1–3 个）而不是遍历全部标题：下标由本 Map 直接给出，
- * 于是每次回调是 O(可见数) 而不是 O(标题数)。
- */
-let headIndex: Map<HTMLElement, number> = new Map()
-
-function disconnectPreviewOutline(): void {
-  if (previewObserver) {
-    previewObserver.disconnect()
-    previewObserver = null
-  }
-  visibleHeads.clear()
-  headIndex.clear()
-}
-
-/*
- * 退化为"按序配对"时用的大纲快照。
- *
- * 【M3 第 4 批 · 性能 · 第二轮】**只构建一次并缓存**，不在每次回调里重算。
- *
- * 原实现在 `headingToLine` 的退化分支里直接调 `buildOutline(contentRef.value)`
- * —— 那是**全文逐行扫描 + 每行一次正则**。而 IntersectionObserver 的回调在
- * 快速滚动时会**每个标题进入/离开判定带**各触发一次，于是长文快速滚动时
- * 等价于"每秒几十次全文解析"，这是本条链路里最贵的一处浪费。
- *
- * 缓存随"预览标题集重建"一起失效即可（那时才可能不一致）。
- */
-let fallbackOutline: ReturnType<typeof buildOutline> | null = null
-
-/** 标题 → 大纲条目行号。优先用 `data-line`（5.6 已要求标题带它），退化为按序配对。 */
-function headingToLine(el: HTMLElement, index: number, total: number): number | null {
-  const dl = el.getAttribute('data-line')
-  if (dl) {
-    const n = Number.parseInt(dl, 10)
-    if (Number.isFinite(n) && n > 0) return n
-  }
-  // 退化：预览里的第 i 个标题 ↔ 大纲的第 i 项。数量不一致时这一映射不成立，
-  // 宁可不高亮也不要高亮错（高亮错比不高亮更容易被当成 bug）。
-  fallbackOutline ??= buildOutline(contentRef.value)
-  if (fallbackOutline.length !== total) return null
-  return fallbackOutline[index]?.line ?? null
-}
-
-function connectPreviewOutline(): void {
-  disconnectPreviewOutline()
-  // 标题集要重建 → 老的"按序配对"快照随之作废。
-  fallbackOutline = null
-  if (mode.value !== 'preview') return
-  const root = bodyEl.value
-  if (!root || typeof IntersectionObserver === 'undefined') return
-
-  const heads = Array.from(
-    root.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6'),
-  )
-  if (heads.length === 0) return
-  headIndex = new Map(heads.map((h, i) => [h, i]))
-
-  previewObserver = new IntersectionObserver(
-    (entries) => {
-      for (const e of entries) {
-        const el = e.target as HTMLElement
-        if (e.isIntersecting) visibleHeads.add(el)
-        else visibleHeads.delete(el)
-      }
-      /*
-       * 取文档序最靠前的那个可见标题 = 当前所在章节。
-       *
-       * 遍历 `visibleHeads`（通常 1–3 个）而不是 `heads`（全文标题数），
-       * 下标由 `headIndex` 直接给出 —— 见 `headIndex` 处的说明。
-       * `visibleHeads` 为空（停在两个标题之间）时**保持上一个值**：
-       * 归零会让高亮在滚动中反复闪没，比不动更糟。
-       */
-      let picked: HTMLElement | null = null
-      let pickedIdx = -1
-      for (const h of visibleHeads) {
-        const i = headIndex.get(h)
-        if (i === undefined) continue
-        if (pickedIdx === -1 || i < pickedIdx) {
-          picked = h
-          pickedIdx = i
-        }
-      }
-      if (!picked) return
-      const ln = headingToLine(picked, pickedIdx, heads.length)
-      if (ln !== null) activeLine.value = ln
-    },
-    {
-      root,
-      // 只看顶部一条窄带：谁进入这条带，谁就是"当前章节"。
-      rootMargin: '-8px 0px -85% 0px',
-      threshold: 0,
-    },
-  )
-  for (const h of heads) previewObserver.observe(h)
-}
-
-// 预览态的标题节点随正文 / 形态变化而重建，观察器要跟着重建。
-watch(
-  [() => mode.value, () => contentRef.value, () => outlineVisible.value],
-  () => {
-    if (!outlineVisible.value) {
-      disconnectPreviewOutline()
-      return
-    }
-    if (mode.value === 'preview') connectPreviewOutline()
-    else disconnectPreviewOutline()
-  },
-  { flush: 'post' },
-)
 
 // ── 5.6 跳转协议：`/note/:uid?line=<行号>` ──────────────────────────────
 
@@ -2976,6 +3305,22 @@ watch(
       consumeEditIntent()
     }
     /*
+     * 【第十一轮】换篇后的**编辑器存在性兜底**。
+     *
+     * `setMode('edit')` 在 mode 已经是 'edit' 时**不改变值**，`watch(mode)`
+     * 因此不触发、`buildEditor()` 不会被调用。正常情况下编辑器本就该还在
+     * （换篇不销毁编辑器是本组件的既定口径），但只要它在某个路径下丢了
+     * （宿主被卸载、KeepAlive 上限为 2 把实例挤出去…），用户看到的就是
+     * "标题能改、正文点不动"，且**没有任何报错**。
+     *
+     * 这里补一次"该有却没有就建"：成本是一次 `view` 判空（零开销），
+     * 换来的是这条静默失效路径永远不成立。
+     */
+    if (n !== o && mode.value !== 'preview' && !view) {
+      await nextTick()
+      buildEditor()
+    }
+    /*
      * 【第九轮 · 打开已有笔记一律预览】
      *
      * `mode` 是组件级状态，而 KeepAlive 复用实例 —— 上一轮停在编辑态时，
@@ -3049,6 +3394,7 @@ watch(
         v-if="mode !== 'preview'"
         v-model="title"
         class="title-input"
+        :size="titleSize"
         :readonly="readOnly"
         placeholder="无标题"
         aria-label="笔记标题"
@@ -3061,7 +3407,13 @@ watch(
         口径一致）。
       -->
       <span v-if="!readOnly && mode === 'preview'" class="ro">预览中（只读）</span>
-      <span class="grow" />
+      <!--
+        【第十二轮】右侧图标组（置顶 / 收藏 / 属性 / 信息 / 更多）单独成层。
+        理由同 `.tb-row`：折叠时它必须贴在**可见区右缘**，而可见区右缘相对
+        盒子右缘正好差一个 `--rail-shift` —— 用 `translateX(-rail)` 表达就是
+        纯 transform，不用改 `padding-right`（布局）也就不会抖。
+      -->
+      <div class="title-right">
       <!-- 4.4.2.1：收藏 / 置顶两个图标开关，当前态高亮 -->
       <button
         class="flag"
@@ -3132,6 +3484,7 @@ watch(
         版本号只在状态栏显示一处（4.4.2.4：状态栏右段版本号）。标题栏曾也放
         一个，同一信息出现两遍，用户会以为是两个不同的东西。
       -->
+      </div>
     </header>
 
     <!--
@@ -3170,6 +3523,19 @@ watch(
     <!-- 4.4.2.2 工具栏 -->
     <div class="toolbar" :class="{ 'toolbar-phone': toolbarPhone }">
       <!--
+        【M3 第 4 批 · 第十二轮】`.tb-row` 是把"整排按钮"从工具栏条里**独立出来**
+        的那一层。
+
+        它存在的唯一理由：折叠左/中栏时，第三栏盒子只做 `transform` 平移，
+        而按钮排必须**跟着可见区一起移动**。若让按钮排靠 `padding-right` 或
+        `width` 去适配可见宽，那是一次**布局变化** —— 每折叠一次整排按钮重新
+        排版，与盒子的平移错开一帧，肉眼就是"抖动 / 重影"（用户实测）。
+        换成"绝对定位 + `justify-content:center` + `translateX(-rail/2)`"后，
+        折叠**只改 transform**：零布局、零重排，且与盒子同一条合成层动画，
+        观感就是一整块平滑移动（VS Code / Notion 折叠侧栏同一观感）。
+      -->
+      <div class="tb-row">
+      <!--
         @mousedown.prevent 是手动 10a 的修复关键之一（DOM 侧）：mousedown 的默认
         动作是把焦点移到按钮上，编辑器随即失焦；失焦后 CM6 不再同步 DOM 选区，
         程序化 dispatch 的选区映射就落不到屏幕上。拦住默认动作后编辑器始终持有
@@ -3185,7 +3551,9 @@ watch(
         此前 12 个按钮 + 右侧 4 个是**固定宽度**的一排，容器一窄就整排溢出到
         屏幕外被裁掉 —— 用户看到的"右侧被屏幕截断"有一半来自这里。
       -->
-      <template v-for="b in MAIN_BUTTONS" :key="b.kind === 'drop' ? b.menu : b.name">
+      <template v-for="(b, bi) in MAIN_BUTTONS" :key="b.kind === 'drop' ? b.menu : b.name">
+        <!-- 类别之间的竖线：加粗组 / 块级组 / 行内代码组 / 插入组 / 视图保存组。 -->
+        <span v-if="showSep(bi)" class="tb-sep" />
         <button
           v-if="b.kind === 'cmd' && cmdVisible(b)"
           class="tb"
@@ -3203,7 +3571,13 @@ watch(
           菜单里的每一项自己也用 @mousedown.prevent —— 浮层里的按钮与工具栏
           按钮一样会把焦点抢走，光标同样回不去。
         -->
-        <div v-else-if="b.menu === 'heading'" class="tb-drop">
+        <!--
+          `b.kind === 'drop'` 必须**显式写在条件里**：Vue 的模板类型收窄看不懂
+          前一条 `v-if` 里的复合条件（`b.kind === 'cmd' && cmdVisible(b)`），
+          走到 `v-else-if` 时 `b` 仍可能是 `CmdButton`，而它没有 `menu` 字段
+          —— `vue-tsc` 会报 TS2339。加上 kind 判据后收窄才成立。
+        -->
+        <div v-else-if="b.kind === 'drop' && b.menu === 'heading'" class="tb-drop">
           <button
             class="tb"
             type="button"
@@ -3273,7 +3647,8 @@ watch(
         </div>
       </div>
 
-      <span class="grow" />
+      <!-- 视图 / 保存组：与前面的"插入"组用竖线分隔。 -->
+      <span v-if="!toolbarPhone" class="tb-sep" />
       <!--
         【响应式修正 · 手机档】保存按钮在容器 < 480px 时隐藏。
 
@@ -3332,9 +3707,15 @@ watch(
         <Columns2 :size="20" />
       </button>
       <!--
-        阅读宽度切换（默认窄栏居中，可切全屏）。图标表示"点下去的动作"：
-        当前是窄栏 → 显示放大（去全屏）；当前全屏 → 显示缩小（回窄栏）。
-        编辑态看不到预览、双栏态预览本就铺满，故这两种态禁用并说明原因。
+        宽度缩放（默认舒适宽度，可切铺满）。图标表示"点下去的动作"：
+        当前舒适宽度 → 显示放大（去铺满）；当前铺满 → 显示缩小（回舒适宽度）。
+
+        【M3 第 4 批 · UI 修复】**编辑态同样生效**。
+        旧实现把它限定在预览态（`mode !== 'preview'` 即禁用），而"限制行宽"这条
+        排版原则对**写作**同样成立 —— 4.6 明文"编辑与预览共用 800px"。编辑态正文
+        本来就是 800px 列，却没有按钮让它铺满，等于宽度约束在这两个态里不对称。
+        唯一不生效的是**双栏模式**：两栏按 splitRatio 平分可用宽，没有"居中窄栏"
+        这一档，按钮按下去无处发力（这是对的，保持不变）。
       -->
       <!--
         容器不够宽时窄栏与铺满长得一样，按钮按下去**没有任何可见变化**
@@ -3352,14 +3733,15 @@ watch(
         class="tb"
         type="button"
         :class="{ active: previewFullOn }"
-        :disabled="mode !== 'preview' || !narrowAvailable"
-        :aria-label="previewNarrow ? '全屏预览' : '舒适宽度预览'"
+        :disabled="mode === 'split' || !narrowAvailable"
+        :aria-label="contentNarrow ? '切换为全屏宽度' : '切换为舒适宽度'"
         :title="widthToggleTitle"
         @click="previewWide = !previewWide"
       >
-        <Maximize2 v-if="previewNarrow" :size="20" />
+        <Maximize2 v-if="contentNarrow" :size="20" />
         <Minimize2 v-else :size="20" />
       </button>
+      </div>
     </div>
 
     <p v-if="degradeNotice" class="degrade" role="status">{{ degradeNotice }}</p>
@@ -3386,19 +3768,47 @@ watch(
         布局行为"。判定用**纯 CSS 媒体查询**，不引入 resize 监听（性能优先）。
       -->
       <!--
-        `mainEl`：正文容器的宽度是"阅读宽度"判定的唯一依据
-        （理由见 script 里的 `contentWidth`）。它不含右侧面板 —— 面板在
+        正文容器的宽度由 `.body`（第三栏盒子）实测后减去 rail-shift 得出
+        （理由见 script 里的 `availableWidth`）。它不含右侧面板 —— 面板在
         ≥ 1440px 时是流内的 flex 项，容器宽度自己就被面板压掉了。
       -->
-      <div ref="mainEl" class="body-main">
-        <div v-if="loading" class="ph">加载中…</div>
+      <div class="body-main" :class="{ 'body-full': !contentNarrow }">
+        <!--
+          【M3 第 4 批 · 第十一轮】`v-if` 改为 **`loading && !note`**。
+
+          原写法是 `v-if="loading"`，而 `load()` 一进来就把 `loading` 置 true ——
+          于是**换篇时 `cm-host` 会被卸载、再由 Vue 重建一个新的空 div**。
+          CM6 的 `view` 变量却仍在（编辑器只在 mode 变化时 destroy），它持有的
+          是**已经被移出文档的旧节点** —— 界面上看到的是一个空壳 `cm-host`：
+          正文不显示、点进去也没有光标，而标题（普通 input）照常可编辑。
+          用户实测的"新建后标题能编辑、正文不能编辑，切到预览再切回才好"
+          正是这一条：切模式会走 `destroyEditor` + `buildEditor`，把 view 与
+          新 DOM 重新对上。
+
+          首次加载（`note` 为 null）才需要"加载中"占位 —— 那时本来就没有
+          编辑器可保留。换篇时 `note` 已有值，`cm-host` 必须**一次都不卸载**，
+          `load()` 里的 `view.dispatch(...)` 才灌得进去。
+
+          顺带的性能收益：少一次 CM6 宿主的卸载 + 重建，换篇不再触发整片重排。
+
+          `loadErr` 分支**保持 `!note` 之外的原样**：失败态要让错误可见优先于
+          "保住编辑器"（此时正文内容已不可信），且失败后下一步必然是重建。
+        -->
+        <div v-if="loading && !note" class="ph">加载中…</div>
         <div v-else-if="loadErr" class="ph err">加载失败：{{ loadErr }}</div>
+        <!--
+          【第十一轮】单栏预览也要带 `ref="previewRef"`：大纲高亮要靠它取真正的
+          滚动容器（`.np-body`）。此前只有分屏那一处带 ref，于是单栏预览态
+          `previewRef` 恒为 null，高亮链路拿不到滚动容器。
+          两个分支互斥（v-else-if），同一时刻只有一个组件挂载，不会互相覆盖。
+        -->
         <NotePreview
           v-else-if="mode === 'preview'"
+          ref="previewRef"
           :content="contentRef"
           :image-sizes="imageSizes"
           :disabled="readOnly"
-          :narrow="previewNarrow"
+          :narrow="contentNarrow"
           :attachment-mimes="attachmentMimes"
           @toggle-task="onToggleTask"
           @contextmenu="onPreviewContextMenu"
@@ -3444,7 +3854,7 @@ watch(
           </div>
         </div>
       </template>
-        <div v-else ref="host" class="cm-host" />
+        <div v-else ref="host" class="cm-host" :class="{ wide: !contentNarrow }" />
       </div>
 
       <!--
@@ -3470,6 +3880,7 @@ watch(
             :class="{ 'dock-on': panel === 'info' }"
             type="button"
             aria-label="大纲与信息面板（悬停预览，点击固定）"
+            :aria-pressed="panel === 'info'"
             title="大纲 / 信息面板 —— 悬停预览，点击固定"
             @mouseenter="peekPanel = 'info'"
             @focus="peekPanel = 'info'"
@@ -3482,6 +3893,7 @@ watch(
             :class="{ 'dock-on': panel === 'property' }"
             type="button"
             aria-label="属性面板（悬停预览，点击固定）"
+            :aria-pressed="panel === 'property'"
             title="属性面板 —— 悬停预览，点击固定"
             @mouseenter="peekPanel = 'property'"
             @focus="peekPanel = 'property'"
@@ -3497,16 +3909,6 @@ watch(
           :class="{ 'panel-pinned': panel !== null }"
           :aria-label="activePanel === 'property' ? '属性面板' : '信息面板'"
         >
-        <button
-          class="panel-close"
-          type="button"
-          aria-label="关闭面板"
-          title="关闭面板"
-          @click="closePanel"
-        >
-          <X :size="18" />
-        </button>
-
         <PropertyPanel
           v-if="activePanel === 'property'"
           :uid="uid"
@@ -3565,7 +3967,15 @@ watch(
           <button class="sb-btn" type="button" @click="onCopyBody">复制正文</button>
           <button class="sb-btn" type="button" @click="onDownloadBody">下载 .md</button>
         </template>
-        <span class="ver">v{{ note?.version ?? 0 }}</span>
+        <!--
+          【第十三轮】版本号**可点**（4.4.2.4 的规定："点一下跳版本历史"）。
+          此前 `onOpenVersions` 定义了却没接进模板 —— 它就是个死函数，
+          `vue-tsc` 报 TS6133 才暴露出来（tsc 不看 .vue，抓不到）。
+          版本历史页随第 5 批（M3.8）落地，此处先给明确的反馈，不留死链。
+        -->
+        <button class="ver" type="button" title="版本历史（第 5 批落地）" @click="onOpenVersions">
+          v{{ note?.version ?? 0 }}
+        </button>
       </span>
     </footer>
 
@@ -3637,6 +4047,18 @@ watch(
   height: 100%;
 }
 /*
+ * 【第十二轮】右侧图标组：基础态（移动端）`margin-left: auto` 贴右；
+ * 桌面折叠态改由 AppShell 的 `position: absolute + translateX(-rail)` 接管
+ * （见 AppShell 1081px 断点块），避免折叠时的布局变化。
+ */
+.title-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+/*
  * 【响应式修正】标题栏**必须能让内容收缩**。
  *
  * 此前它是 `display: flex` + 若干固定宽按钮，唯一的 `min-width: 0` 在标题输入
@@ -3647,6 +4069,8 @@ watch(
  */
 .titlebar {
   height: 56px;
+  /* `.title-right` 在桌面档是绝对定位（见 AppShell），这里先立好包含块。 */
+  position: relative;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -3692,32 +4116,51 @@ watch(
   }
 }
 /*
- * 标题输入框：**必须有一条可见边框**（UI-1）。
+ * 4.4.2.1 标题输入框的**框线口径**（M3 第 4 批 · 第十二轮定稿）。
  *
- * 曾做成 `border: none; background: transparent` 的"无框输入"，只有聚焦时
- * 才有虚线 outline —— 用户看到的是"屏幕上一条不知道能不能点的文字"，
- * 可编辑性完全没有视觉提示。行业惯例（Notion / 语雀 / 各 CMS）都是给输入框
- * 一条常驻描边，聚焦时再强调。
+ * 结论：**编辑态的标题没有任何框** —— 不是"细一点的框"，是**根本没有框**。
+ *
+ * 行业口径一致（Notion / Bear / Obsidian / Apple Notes / 语雀 / WordPress
+ * Gutenberg）：标题是"一段可以直接改的文字"，不是表单控件。编辑态与预览态的
+ * 标题**长得一模一样**，差别只在"能不能输入"——这个差别由光标（caret）承担，
+ * 不由边框承担。给标题画框的产品（部分 CMS 后台）是表单语汇，不是笔记语汇。
+ *
+ * 历史上这里出现过两种框，都被实测否掉，记录在此避免回潮：
+ *   · **常驻实线描边**：把"标题"读成"输入框"，与预览态的静态 <h1> 割裂
+ *     （用户原话"默认没有点击的时候，要求无任何框线"）；
+ *   · **聚焦虚线框**（第十轮，含 `padding: 0 2px` 的紧贴版）：仍是"一个框"，
+ *     用户继续判定"不符合行业标准"。故这一版连虚线一起去掉。
+ *
+ * 边框属性仍写 `1px solid transparent`（占位，不是可见框）：
+ * 聚焦时才加边框会让文字跳 1px，反复点进点出时整行在抖。
  */
 .title-input {
-  flex: 1;
-  min-width: 0;
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm);
-  background: var(--c-surface);
+  flex: 0 1 auto;
+  width: auto;
+  /*
+   * 最大宽度 = **正文内容列的净宽**（4.6：舒适宽度 800px − 左右各 16px 内边距
+   * = 768px）。行业口径：标题与正文**同属一个内容列**，两者左右边界对齐
+   * （Notion 的 title block 与 text block 等宽）。
+   *
+   * 用**固定 px** 而不是百分比：百分比会让标题框随折叠/窗口变化而改变宽度，
+   * 那是用户实测到的"标题栏抖动"的一个来源。固定值下它只在"窗口真的变了"时才变。
+   */
+  max-width: 100%;
+  border: 1px solid transparent;
+  border-radius: 0;
+  background: transparent;
   color: var(--c-text);
-  font-size: 16px;
-  padding: var(--sp-2) var(--sp-3);
+  font-size: var(--fs-16);
+  font-weight: 600;
+  line-height: var(--lh-body);
+  padding: 0 2px;
   outline: none;
-  transition: border-color var(--transition);
 }
-.title-input:focus {
-  border-color: var(--c-accent);
-}
-.title-input:read-only {
-  /* 回收站只读态（编辑 / 分屏上下文下）：边框仍在（可编辑性提示不该消失），颜色降一档。 */
-  color: var(--c-muted);
-  border-style: dashed;
+@media (min-width: 600px) {
+  .title-input,
+  .title-text {
+    max-width: 768px;
+  }
 }
 /*
  * 预览态的标题：静态文本，**不是输入框**（行业标准：阅读视图标题不可编辑）。
@@ -3727,10 +4170,24 @@ watch(
  * <h1> 语义同时服务读屏与文档大纲。
  */
 .title-text {
-  flex: 1;
+  /*
+   * 【M3 第 4 批 · 第十三轮】`flex: 1` → **`flex: 0 1 auto`**。
+   *
+   * `flex: 1` 会让标题**撑满整条 flex 行的剩余空间**，于是排在它后面的
+   * 「预览中（只读）」被顶到**盒子右缘** —— 而盒子比可见区宽出 `--rail-shift`
+   * （4.14.4 固定画布），那一段在屏幕外。全展开时 rail = 560，用户看到的
+   * 就是"预览只读模式下，『预览中（只读）』显示错位"。
+   *
+   * 改回 `0 1 auto` 后标题按内容宽排版，后续元素紧跟其后，位置由内容决定
+   * 而不再由"盒子剩余空间"决定 —— 这一条对所有折叠状态都成立，无需补偿。
+   */
+  flex: 0 1 auto;
   min-width: 0;
   margin: 0;
-  padding: var(--sp-2) var(--sp-3);
+  /* 与 `.title-input` 同一 padding：编辑 / 预览切换时标题不左右跳动。 */
+  padding: 0 2px;
+  /* 与 `.title-input` 同一上限：两态切换时标题宽度不跳。 */
+  max-width: 100%;
   font-size: var(--fs-16);
   font-weight: 600;
   line-height: var(--lh-body);
@@ -3760,13 +4217,57 @@ watch(
   color: var(--c-text);
   border-color: var(--c-border);
 }
+/*
+ * 【第十三轮】「预览中（只读）」**居中于可见区**（用户要求还原的居中方案）。
+ *
+ * 做法与工具栏按钮排 `.tb-row` 完全同一套：**脱离 flex 流 + `left: 50%` +
+ * `translateX(-50%)`**，桌面档再由 AppShell 叠加 `-rail/2` 的补偿
+ * （见 AppShell 1081 断点块里的「右缘补偿登记处」）。
+ *
+ * **为什么必须脱离 flex 流**：流内元素的位置由"盒子剩余空间"决定，而第三栏
+ * 盒子比可见区宽出 `--rail-shift`（4.14.4 固定画布）—— 折叠一改变它，
+ * 居中参照系就整个偏出去，标签被推到屏幕外（用户报的"错位"）。上一版把
+ * `.title-text` 的 `flex: 1` 去掉来躲这个坑，代价是标签紧贴标题、失去居中。
+ * 绝对定位后参照系是**整条栏**，再补一个 transform 就把中心搬回可见区中心，
+ * 与折叠状态、与标题长短都无关。
+ *
+ * 【长标题交叠】居中标签与超长标题会重叠（标题最宽 768px，可见区中心在
+ * 全展开时约 360px 处）。给一层与条同色的底，重叠时标签仍可完整阅读 ——
+ * 这比"把标签挪走"更贴近用户要的居中语义。
+ */
 .ro {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  /*
+   * `-50%` 是**自身宽度的一半**（translate 的百分比以自身为基准），
+   * 与 `left: 50%` 合成真正的居中。桌面档的 `-0.5 × rail-shift` 那一半
+   * 由 AppShell 追加，此处不写 —— 移动端没有 rail-shift，写了也恒为 0。
+   */
+  transform: translateX(-50%);
   color: var(--c-warning);
   font-size: 12px;
+  white-space: nowrap;
+  /* 与标题栏同色：长标题与其交叠时标签自己的文字仍清晰。 */
+  background: var(--c-surface);
+  padding: 0 var(--sp-1);
 }
+/* 版本号是可点的按钮（见模板处的说明）：外观仍是一行小字，不要按钮框。 */
 .ver {
   color: var(--c-muted);
   font-size: 12px;
+  background: transparent;
+  border: none;
+  padding: 0;
+  font-family: inherit;
+  cursor: pointer;
+}
+.ver:hover {
+  color: var(--c-text);
+  text-decoration: underline;
 }
 .flag {
   display: inline-flex;
@@ -3809,7 +4310,14 @@ watch(
    * `scaleX` 走合成层，不触发布局、不触发重绘 —— 4.14 的"禁止动画化布局属性"。
    * 故这里 width 恒为 100%（基准），进度由 scaleX 表达，见模板里的绑定。
    */
-  width: 100%;
+  /*
+   * 【第十三轮】基准宽度 = **可见宽**（盒子宽 − rail-shift），不是盒子宽。
+   *
+   * `scaleX` 的比例是相对自身宽度的：基准取盒子宽时，可见区只显示前
+   * (W−rail)/W，于是"传到 50%"在屏幕上看起来是 77%（W=1600 / rail=560 实测）
+   * —— 与 `.upbar` 那条被裁到可见区的底槽也对不上。
+   */
+  width: calc(100% - var(--rail-shift, 0px));
   transform-origin: left center;
   transform: scaleX(0);
   transition: transform 0.2s ease-out;
@@ -3926,10 +4434,27 @@ watch(
   height: 40px;
   display: flex;
   align-items: center;
-  gap: 4px;
   border-bottom: 1px solid var(--c-border);
   padding: 0 12px;
   position: relative;
+}
+/*
+ * 【第十二轮】按钮排：**居中** + 组间竖线。
+ *
+ * 居中：工具栏按钮少（12 个图标 + 5 个视图/保存），左对齐时右侧留一大片空，
+ * 视觉重心压在左端、与居中的正文列也不在同一个轴上。Word / Google Docs /
+ * Notion / 语雀的工具条都是居中的（或至少与内容列同轴）。
+ *
+ * 独立成 `.tb-row` 而不是直接给 `.toolbar` 加 `justify-content: center`：
+ * 折叠时这一排要整体 `translateX(-rail/2)` 才能继续居中在**可见区**，
+ * 而 `.toolbar` 自己带着 `border-bottom` —— 它一平移，分隔线也跟着跑。
+ */
+.tb-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 0;
 }
 /*
  * 【响应式修正】极简档（容器 < 480px）把间距也收一档。
@@ -3940,8 +4465,10 @@ watch(
  * 按钮**不缩小**（仍是 28px）：触控目标再小就够不着了，宁可让间距让步。
  */
 .toolbar-phone {
-  gap: 2px;
   padding: 0 8px;
+}
+.toolbar-phone .tb-row {
+  gap: 2px;
 }
 .tb {
   display: inline-flex;
@@ -4320,25 +4847,6 @@ watch(
     transform: translateX(0);
   }
 }
-.panel-close {
-  position: absolute;
-  top: var(--sp-2);
-  right: var(--sp-2);
-  z-index: 1;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  color: var(--c-muted);
-  background: transparent;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-}
-.panel-close:hover {
-  color: var(--c-text);
-  border-color: var(--c-border);
-}
 /*
  * 正文编辑区：**无外框、无圆角、无独立卡片背景**（UI-1 的反向修正）。
  *
@@ -4357,6 +4865,29 @@ watch(
  *   · 与工具栏之间给 24px（"呼吸间距"，不是无意义的空白带）；
  *   · 左右保留 16px，与预览列的 32px 一起构成"窄容器小边距、宽容器大边距"。
  */
+/*
+ * 【M3 第 4 批 · 第十一轮 · 滚动容器回归】**CM6 必须自己滚**。
+ *
+ * 此前 `.cm-host` 是**自动高度**（CM6 默认行为），于是：
+ *   · 编辑器把整篇文档一次性撑到 4000+ px，真正的滚动容器变成了外层的
+ *     `.body-main`（`overflow: auto`）；
+ *   · CM6 自己的 `.cm-scroller` 高度 == 内容高度，**永远不滚** ——
+ *     实测 `ch == sh == 4150`；
+ *   · 后果有三条，全是真 bug：
+ *       ① 大纲实时高亮的监听挂在 `view.scrollDOM` 上，**一次都不触发**
+ *          （实测编辑态滚到底，高亮下标恒为 -1）；
+ *       ② 分屏同步滚动同理失效（`attachSync` 取的也是 `view.scrollDOM`）；
+ *       ③ 分屏态下 `.split-pane` 是 `overflow: hidden`，撑高的编辑器**直接被裁掉**，
+ *          超出首屏的正文滚不到也看不着。
+ *   · 性能上更糟：CM6 的 viewport 是按"自己滚动容器的可见范围 + 1000px 余量"
+ *     算的，容器不滚 ⇒ 可见范围 = 整篇 ⇒ **整篇全部渲染**。长文（几千行）下
+ *     这是"每敲一个字都要重排整篇"的根源，也是用户实测的"滚动条颤抖 /
+ *     整屏抖动"。
+ *
+ * 改法（也是 CM6 官方用法）：给 `.cm-host` 与 `.cm-editor` 定高，让
+ * `.cm-scroller` 成为真正的滚动容器 —— 于是 CM6 只渲染可视区 + 余量，
+ * 上面 ①②③ 一并消失。
+ */
 .cm-host {
   max-width: var(--content-max-width);
   margin: 0 auto;
@@ -4364,8 +4895,63 @@ watch(
   border-radius: 0;
   background: transparent;
   overflow: hidden;
+  height: 100%;
   /* 上 24px 是与工具栏的呼吸间距；左右 16px + 内容列 800px 的既有口径。 */
   padding: var(--sp-6) var(--sp-4) var(--sp-8);
+}
+/*
+ * `:deep()` 不是可选的：`.cm-editor` / `.cm-scroller` 由 CM6 **在运行时创建**，
+ * 拿不到本组件的 scoped 属性 —— 写成 `.cm-host .cm-editor` 会被编译成
+ * `.cm-host .cm-editor[data-v-xxx]`，**一条都匹配不上**（与 4.14 记录的
+ * "跨组件结构规则必须放非 scoped 块"是同一个坑）。
+ */
+.cm-host :deep(.cm-editor) {
+  height: 100%;
+}
+/*
+ * 【第十六轮 · 颤抖/滚不到底的第一处根治】**把 CM6 baseTheme 的三个属性
+ * 提前钉死**，取值与 baseTheme 逐字相同（视觉零变化，只改生效时机）。
+ *
+ * 为什么必须钉：CM6 的 baseTheme 样式表**不是**随页面 CSS 一起到的 ——
+ * 它是 EditorView 构造后首次 measure 时才 `mount` 到 `<head>`（CDP 实测：
+ * 项目 CSS 在 t=45ms 就位，CM6 的 `<style>` 到 t=226ms 才插入）。在这约
+ * 一帧的间隙里，编辑器 DOM 已按**继承来的 body 行高（--lh-body = 1.6）**
+ * 与 body 字体排版；baseTheme 一挂载，三个属性同时跳到最终值：
+ *   · line-height  1.6 → 1.4（`.cm-scroller`）
+ *   · font-family  sans → monospace（`.cm-scroller`）
+ *   · white-space  normal → break-spaces（`.cm-lineWrapping`）
+ * 任一跳变都会让 HeightOracle 全表重估（`refresh` 的 `|ΔlineHeight| > 0.3`
+ * 或 `mustRefreshForHeights` 发现采样行高与记录不符）—— 于是 warm-up 刚
+ * 测好的全量高度被当场作废，退回"文档行数 × 默认行高"的估算，正是
+ * scrollHeight 反复跳（thumb 颤抖）、总高边滚边长（滚不到底）的来源。
+ *
+ * 本项目规则的特异性高于 baseTheme（`.cm-host[data-v-x] .cm-scroller` 是
+ * (0,3,0)，baseTheme 的 `.cm-scroller` 是 (0,1,0)），且项目 CSS 第一帧就
+ * 在位 ⇒ 这三个属性从第一帧起就是终值，**跳变不会发生**，warm-up 的成果
+ * 才留得住。
+ *
+ * 取值刻意与 baseTheme 同值而不是"设计上更想要的值"：本条的职责是消除
+ * 时序抖动，不是改编辑器排版。要改行距/字体请另起一轮，并同步改这里的
+ * 钉定值（否则两处会来回打架）。
+ */
+.cm-host :deep(.cm-scroller) {
+  overflow-y: auto;
+  overflow-x: hidden;
+  /* 滚动锚定会在 CM6 重测量时反向补偿 scrollTop，是"颤抖"的放大器。 */
+  overflow-anchor: none;
+  /* 与 baseTheme `.cm-scroller` 同值（monospace / 1.4）。 */
+  font-family: monospace;
+  line-height: 1.4;
+}
+/*
+ * 同上：`white-space` 三件套对应 baseTheme 的 `.cm-lineWrapping`。
+ * 不钉的后果不只是"折行样式晚一帧"—— normal 下中文长行不换行，懒测量
+ * 的"每行字符数"折算全错，是高度估算失真的最大单一来源。
+ */
+.cm-host :deep(.cm-content) {
+  white-space: break-spaces;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 /*
@@ -4390,9 +4976,20 @@ watch(
  * "编辑框随内容撑大"。分屏态要的是**撑满栏宽**，故必须把 auto margin
  * 清零，让 align-items:stretch 接管。
  */
+/*
+ * 铺满态（编辑模式点了宽度缩放按钮）：与预览的铺满态同一口径 ——
+ * 摘掉 `--content-max-width` 上限，侧向内边距按 4.6 的**铺满档 32px**
+ * （舒适档是每侧 16px，两档必须分清，否则切换宽度时正文左右跳动 16px）。
+ */
+.cm-host.wide {
+  max-width: none;
+  padding: var(--sp-6) var(--sp-8) var(--sp-8);
+}
 .cm-host.split-cm {
   max-width: none;
   margin: 0;
+  /* 是 column flex 的 item：不给 min-height:0 会按内容最小高度撑开、不再滚动。 */
+  min-height: 0;
   /*
    * 【M3 第 4 批 · UI 修复】分屏态同样**无框无圆角**，与单栏态同一口径。
    *
@@ -4445,7 +5042,20 @@ watch(
   height: 28px;
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  /*
+   * 【第十三轮】`space-between` → **`flex-start`**。
+   *
+   * `.st-right`（版本号 / 备份按钮）已改为绝对定位、**脱离 flex 流**，于是
+   * `space-between` 只剩两个流内项：左端「字符 · 词」、右端「已保存」——
+   * 右端就是**盒子右缘**，比可见区右缘多出 `--rail-shift`，直接被推出屏幕。
+   * 用户实测的"底下的未保存、已保存文字也是，偏了"即此。
+   *
+   * 改 `flex-start` 后两项**相邻排布**，位置由内容决定，与折叠状态无关。
+   * （VS Code 状态栏同样是"左组连续 + 右组绝对定位"的形态。）
+   */
+  justify-content: flex-start;
+  /* `.st-right` 在桌面档是绝对定位（见 AppShell），这里先立好包含块。 */
+  position: relative;
   /*
    * 【响应式修正】状态栏是固定高度的一行（`height: 28px`），窄容器下内容只能
    * 横向溢出 —— 而它下面没有滚动容器，溢出的部分直接被外壳裁掉。
@@ -4500,7 +5110,31 @@ watch(
   background: #1a1a1a;
   color: var(--c-warning);
 }
+/*
+ * 【第十三轮】保存状态（已保存 / 正在保存 / 未保存）**居中于可见区**。
+ *
+ * 与标题栏的「预览中（只读）」同一套做法（理由见 `.ro` 处的注释，此处不重复）：
+ * 脱离 flex 流 + `left: 50%` + `translateX(-50%)`，桌面档由 AppShell 追加
+ * `-rail/2` 补偿。
+ *
+ * 状态栏因此是标准的三段式（VS Code / Obsidian 同一形态）：
+ *   左段「N 字符 · N 词」流内居左 —— 盒子左缘就是可见区左缘，天然正确；
+ *   中段「已保存」**绝对定位居中**，只走 transform；
+ *   右段「版本号 / 备份出口」绝对定位贴右，补偿 `-rail`（见 AppShell）。
+ * 三段互不挤占，折叠时中 / 右两段与盒子同一条合成层动画，零重排。
+ *
+ * 【注意】`.st` 有 `v-if="!readOnly"`：只读态下它不渲染，中段为空即可，
+ * 不需要额外的占位元素（绝对定位元素本来就不占位）。
+ */
 .st {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  transform: translateX(-50%);
+  white-space: nowrap;
   transition: opacity 0.5s ease;
 }
 .st.dim {

@@ -47,7 +47,13 @@ function place(): void {
   pos.value = { left, top }
 }
 
-function onDocDown(e: MouseEvent): void {
+/*
+ * 参数类型是 **`Event` 而不是 `MouseEvent`**：这个函数同时挂在 `mousedown`
+ * 与 `resize` 上（`resize` 时菜单要重新贴边或收起），而 `resize` 的监听者
+ * 签名是 `(e: UIEvent)` —— 写 `MouseEvent` 会让 `addEventListener('resize', …)`
+ * 的类型对不上（`vue-tsc` 报 TS2769）。函数体只用到 `e.target`，`Event` 足够。
+ */
+function onDocDown(e: Event): void {
   if (!props.open) return
   if (el.value && e.target instanceof Node && el.value.contains(e.target)) return
   emit('close')

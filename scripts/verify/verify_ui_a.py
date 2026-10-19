@@ -2,9 +2,10 @@
 # -*- coding: utf-8 -*-
 """M3 第 4 批 UI 修复 —— A 组源码级检查（零第三方依赖）
 
-用法：
-    python3 verify_ui_a.py            # 在仓库根目录运行
-    GNOTE_ROOT=/path/to/gnote python3 verify_ui_a.py
+用法（脚本位置无关，仓库根目录自动推导）：
+    python3 scripts/verify/verify_ui_a.py      # 在仓库根目录运行
+    python3 verify_ui_a.py                     # 在 scripts/verify/ 下直接运行也行
+    GNOTE_ROOT=/path/to/gnote python3 scripts/verify/verify_ui_a.py
 
 退出码：0 = 全部通过，1 = 存在 FAIL
 """
@@ -12,7 +13,10 @@ import os
 import re
 import sys
 
-ROOT = os.environ.get("GNOTE_ROOT", ".")
+# 仓库根目录 = 本文件往上三级（scripts/verify/verify_ui_a.py）；可用 GNOTE_ROOT 覆盖。
+ROOT = os.environ.get("GNOTE_ROOT") or os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
 
 
 def read(rel):
@@ -135,7 +139,11 @@ MUST_HAVE = [
     ("A75 高亮随可见性挂摘",        "web/src/views/NoteEditorView.vue", "outlineVisible"),
     ("A76 rAF 合并",                "web/src/views/NoteEditorView.vue", "requestAnimationFrame"),
     ("A77 scrollTop 早退闸",        "web/src/views/NoteEditorView.vue", "lastOutlineScrollTop"),
-    ("A78 预览态 IntersectionObserver", "web/src/views/NoteEditorView.vue", "new IntersectionObserver("),
+    # 【第十一轮 · 判据换锚】预览态原先走 IntersectionObserver，已整段删除：
+    # IO 回答的是"谁进入了判定带"，而"当前章节"是位置问题（最后一个越过阅读线
+    # 的标题），且尾部章节必错。现改为与编辑态**同一个滚动监听** + 顶边缓存 +
+    # 二分，故改钉新实现的入口函数。
+    ("A78 预览态也走统一滚动监听（顶边缓存 + 二分）", "web/src/views/NoteEditorView.vue", "function previewActiveIndex("),
 
     # ── 左栏不做布局动画（第 22 条，4.14.2）──
     ("A79 三栏 contain",            "web/src/components/AppShell.vue", "contain: layout paint"),
@@ -151,11 +159,18 @@ MUST_HAVE = [
     ("A87 汉堡按钮移动端可见",      "web/src/views/NoteListView.vue", "display: inline-flex;"),
 
     # ── 大纲高亮：第二轮性能审查（第 25 / 26 / 27 条，4.14.1）──
-    ("A88 用 lineBlockAtHeight 取行号", "web/src/views/NoteEditorView.vue", "view.lineBlockAtHeight(rect.top - view.documentTop)"),
+    # 【第十一轮】阅读线 = 视口顶部 + READ_LINE_OFFSET(8px)，故传参里多了这一项。
+    ("A88 用 lineBlockAtHeight 取行号", "web/src/views/NoteEditorView.vue", "view.lineBlockAtHeight(rect.top - view.documentTop + READ_LINE_OFFSET)"),
     ("A89 高亮二分查找",            "web/src/components/InfoPanel.vue", "const mid = (lo + hi) >> 1"),
     ("A90 大纲快照缓存",            "web/src/views/NoteEditorView.vue", "fallbackOutline ??="),
-    ("A91 panelContent 按需更新",   "web/src/views/NoteEditorView.vue", "if (outlineVisible.value) panelContent.value = t"),
-    ("A92 打开面板补内容（预览态也补，不判 view）", "web/src/views/NoteEditorView.vue", "if (!panelContent.value) panelContent.value = currentText()"),
+    # 【第十三轮 · 判据方向修正】A91 / A92 原先钉的是**旧写法本身**
+    # （`if (outlineVisible.value) …` 与 `if (!panelContent.value) …`），
+    # 这两条在第十二轮已被当作 bug 修掉（守卫让面板隐藏期间的编辑不进快照、
+    # "只在空时补"让第二次打开面板拿到上一次的旧内容）。判据却还在要求它们
+    # 存在 —— 于是"修好"表现为 FAIL，"改回 bug"反而 PASS。现改钉**修好后的
+    # 形状**：两处写快照都无条件、且都不判 `view`。
+    ("A91 击键后正文无条件进快照", "web/src/views/NoteEditorView.vue", "    panelContent.value = t"),
+    ("A92 打开面板补内容（无条件、不判 view）", "web/src/views/NoteEditorView.vue", "panelContent.value = currentText()"),
 
     # ── 长列表与进度条（第 28 / 29 / 30 条，4.14.3）──
     ("A93 列表 content-visibility", "web/src/views/NoteListView.vue", "content-visibility: auto"),
@@ -198,9 +213,14 @@ MUST_HAVE = [
     # 这几项**成对**断言：只验"宽度定死"不验"补偿"，布局一定是歪的；
     # 只验补偿不验"只给窄栏"，全屏态会被推歪。
     ("A123 平移量有计算源",      "web/src/components/AppShell.vue", "railShiftPx"),
-    ("A124 第三栏宽度随屏推算",  "web/src/components/AppShell.vue", "width: calc(100% - 24px)"),
-    ("A125 内容列补偿 (max-shift)/2", "web/src/components/AppShell.vue", "calc((var(--rail-shift-max) - var(--rail-shift, 0px)) / 2)"),
-    ("A126 固定画布门槛 1081（原 1440 挤压作废）", "web/src/components/AppShell.vue", "--note-base: calc(100% - var(--rail-shift-max))"),
+    # 【第十三轮 · 按重构后的实现重钉】下面三条原先钉的是第九轮那一版实现
+    # （`width: calc(100% - 24px)` / `(max − shift) / 2` 居中补偿 / `--note-base`），
+    # 用户之后把正文列改成了「宽度 = min(舒适宽, 可见宽) + 面板预留 margin-left」
+    # 且**取消居中补偿**（正文跟可见区左缘走，折叠只做平移）。目标（零重排）
+    # 不变，达成方式变了 —— 判据钉方式，故同步换口径，不要照旧串改代码。
+    ("A124 第三栏宽度按屏幕推算（百分比，不写死像素）", "web/src/components/AppShell.vue", "    width: 100%;"),
+    ("A125 正文列宽度 = min(舒适宽, 可见宽)", "web/src/components/AppShell.vue", "width: min(var(--content-max-width), calc(100% - var(--rail-shift, 0px)))"),
+    ("A126 固定画布门槛 1081（原 1440 挤压作废）", "web/src/components/AppShell.vue", "@media (min-width: 1081px)"),
     ("A127 左栏折叠用 clip-path","web/src/components/AppShell.vue", "clip-path: inset(0 184px 0 0)"),
     ("A128 打印复位位移",        "web/src/styles/print.css", "--rail-shift: 0px !important"),
     ("A129 选区未变早退",        "web/src/views/NoteEditorView.vue", "lastSelKey"),
@@ -210,8 +230,11 @@ MUST_HAVE = [
     # ── 确认项：宽度推算 + 全屏语义（第 78 条）──────────────────────────
     # 三项**必须一起验**：只验宽度推算不验全屏语义，全屏仍是错的；
     # 只验补偿存在不验"只给窄栏"，全屏态会被推歪。
-    ("A133 宽度随屏幕推算(100%)",  "web/src/components/AppShell.vue", "width: calc(100% - 24px)"),
-    ("A134 可见宽变量",            "web/src/components/AppShell.vue", "--note-visible: var(--note-base)"),
+    ("A133 可见宽按 rail-shift 推算", "web/src/components/AppShell.vue", "calc(100% - var(--rail-shift, 0px))"),
+    # `--note-visible` 这一层别名已随重构删除（它含 100%，往下传一层会被二次
+    # 扣减，见 A135b）。可见宽现在直接由 `.body-main` 的 width 表达，
+    # 判据改钉"面板预留"那一条 —— 它是折叠后正文不越界的另一半保证。
+    ("A134 正文列为面板预留位置",   "web/src/components/AppShell.vue", "margin-left: max("),
     ("A135 全屏按可见宽铺满",      "web/src/components/AppShell.vue", ":deep(.np-body:not(.narrow)) {"),
     # 第九轮：铺满态（全屏预览）**不得再给内容列加上限**。原写法
     # `max-width: var(--note-visible)` 会二次扣减（--note-visible 含 100%，
@@ -220,7 +243,6 @@ MUST_HAVE = [
     ("A135b 铺满态不加内容列上限",   "web/src/components/AppShell.vue", ".shell-main :deep(.np-body:not(.narrow)) { max-width: none; }"),
     ("A136 补偿只给窄栏",          "web/src/components/AppShell.vue", ".np-body.narrow"),
     ("A137 分屏撤销 max-width",    "web/src/components/AppShell.vue", ".shell-main:has(.split-pane) :deep(.np-body:not(.narrow))"),
-    ("A138 击键路径无全文统计",    "web/src/views/NoteEditorView.vue", "if (outlineVisible.value) panelContent.value = t"),
 ]
 
 # (编号与描述, 相对路径, 必须已消失的字符串)
@@ -278,6 +300,12 @@ MUST_NOT_HAVE = [
     # 居中补偿误加给全屏态 → 全屏预览整体被推歪（第 78 条）
     ("A140 补偿不再无差别套 np-body", "web/src/components/AppShell.vue", ".shell-main :deep(.np-body) {"),
     ("A122 无“阈值由 420 改为 300”", "笔记软件设计方案书v69.md", "`NARROW_PX` 由 420 改为 300"),
+
+    # ── 第十三轮：面板快照的可见性守卫（A138 从 MUST_HAVE 挪到这里）────────
+    # 它原先被写在"必须存在"里，方向是反的：这条串正是第十二轮修掉的那个 bug
+    # （面板隐藏期间的编辑不进快照，打开面板又因"非空"不刷新 → 大纲停在旧状态）。
+    # 判据必须要求它**消失**。
+    ("A138 击键路径无可见性守卫", "web/src/views/NoteEditorView.vue", "if (outlineVisible.value) panelContent.value = t"),
 ]
 
 

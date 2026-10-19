@@ -40,6 +40,9 @@ export function findChrome() {
  * @param {string} [opts.cookie] auth_token 值（种 Cookie 必须在 navigate 之前）
  * @param {number} [opts.width] 初始视口宽
  * @param {number} [opts.height] 初始视口高
+ * @param {boolean} [opts.hideScrollbars] 传 `false` 则**保留真实滚动条**
+ *   （默认隐藏）。测"滚动条颤抖 / 拖不到底"这类问题时必须保留 —— 隐藏态下
+ *   `clientHeight` 不含滚动条宽，几何与用户机器不一致。
  * @returns {Promise<{send, evalJs, setViewport, shot, close}>}
  */
 export async function launch(opts = {}) {
@@ -54,7 +57,7 @@ export async function launch(opts = {}) {
       `--remote-debugging-port=${port}`,
       '--no-sandbox',
       '--disable-gpu',
-      '--hide-scrollbars',
+      ...(opts.hideScrollbars === false ? [] : ['--hide-scrollbars']),
       '--force-device-scale-factor=1',
       '--no-first-run',
       `--user-data-dir=${profile}`,

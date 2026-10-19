@@ -16,6 +16,15 @@ const SIDE = 'web/src/components/SidebarNav.vue'
 const LIST = 'web/src/views/NoteListView.vue'
 const IP = 'web/src/components/InfoPanel.vue'
 const TOK = 'web/src/styles/tokens.css'
+/** 取某条 CSS 规则的块体（从选择器到其后第一个顶格 `}`）。 */
+function block(rel, sel) {
+  const s = read(rel)
+  if (!s) return ''
+  const i = s.indexOf(sel)
+  if (i < 0) return ''
+  const j = s.indexOf('\n}', i)
+  return j < 0 ? s.slice(i) : s.slice(i, j + 2)
+}
 const IDX = 'web/index.html'
 const THEME = 'web/src/theme.ts'
 
@@ -33,7 +42,9 @@ const checks = [
   // ── 界面性能（20 / 21 / 22 / 25–30 / 37）─────────────────────────────
   ['P8  面板只动 transform',      has(ED, 'translateX(100%)')],
   ['P9  面板不挤压（绝对定位）',  has(ED, '.panel-zone {')],
-  ['P10 大纲用 lineBlockAtHeight 取行号', has(ED, 'view.lineBlockAtHeight(rect.top - view.documentTop)')],
+  // 【第十一轮 · 判据换锚】阅读线 = 视口顶部 + READ_LINE_OFFSET(8px)，
+  // 传参里多了这一项（旧锚点钉的是没有偏移量的写法）。
+  ['P10 大纲用 lineBlockAtHeight 取行号', has(ED, 'view.lineBlockAtHeight(rect.top - view.documentTop + READ_LINE_OFFSET)')],
   ['P11 高亮二分查找',            has(IP, '(lo + hi) >> 1')],
   ['P12 大纲快照缓存',            has(ED, 'fallbackOutline ??=')],
   ['P13 panelContent 按需更新',   has(ED, 'if (outlineVisible.value) panelContent.value = t')],
@@ -41,8 +52,64 @@ const checks = [
   // 编辑器已销毁（destroyEditor）、`view` 为 null，补写永远不执行 →
   // 打开一篇有标题的笔记（默认预览）点开大纲，看到的是"这篇笔记还没有标题"。
   // `currentText()` 自带兜底（view ? doc : docText || note.content），不需要调用方判 view。
-  ['P14 打开面板补内容',
-    has(ED, 'if (!panelContent.value) panelContent.value = currentText()')],
+  //
+  // 【第十二轮】再去掉 `if (!panelContent.value)` —— **只在空时才补**，于是第二次
+  // 及以后打开面板拿到的是上一次快照：面板隐藏期间敲的 H2 / H3 全丢，大纲停在
+  // "只有 H1"。打开面板是低频动作，无条件刷一次（一次 doc.toString()）完全值得。
+  //
+  // 反向那条用**行首锚定**的正则：注释里也要引用这个旧写法说明为什么删掉它，
+  // 用 `includes` 判"不含"会被自己的注释打掉。
+  // 【第十三轮】大纲：行高 28px（行业区间 26–30），且外层 padding 必须归零
+  //（旧值外层 4 + 内层 4 相乘 → 行高约 38px，一屏少看三成条目）。
+  ['P86 大纲条目行高 28px',
+    has(IP, 'padding: 4px 8px') && block(IP, '.ip-item,').includes('padding: 0;')],
+// 【第十一轮 · 用户定稿 · 判据换锚】高亮样式**只要前景色一样**。
+// 去掉的几样各有明确代价（用户原话："不要背景色和左边框那没必要，会有性能损失"）：
+//   · `background` —— 整行重绘；高亮是滚动中的高频事件，底色意味着每换一次
+//     章节就要重画一整行的像素，而前景色只重画字形；
+//   · `box-shadow: inset`（左边框）—— 同一量级的重绘，且圆角跟着 border-radius
+//     走，视觉上是一颗圆头短棒（用户实测"圆角太大"）；
+//   · `font-weight` —— 字重改变文字宽度 ⇒ 改变 flex 行内每个子项的尺寸 ⇒
+//     **每次章节切换重排一整条**，是三者里最贵的一条。
+// 【第十七轮 · 用户定稿 · 三换锚】`--c-muted`（次要说明文字的灰，相对正文色
+// 只差 3.4:1 / 2.1:1）也**不够**：用户实测"几乎区分不出来，可辨度很差"。
+// 按行业口径（Bear / VS Code 大纲 / VitePress outline：激活 = 全强度文字色，
+// 空闲 = 明显更暗的次级灰）新增专用令牌 `--c-outline`（tokens.css 三态同步），
+// 把激活/空闲对比度拉到 ≥ 4.5:1（浅色 5.0:1、深色 4.6:1，几何实测在 acc-ui11）。
+// 现在高亮**只有前景色**：激活项取 `--c-accent`，非激活项取 `--c-outline`。
+// 位移有没有回来由 P87b 行首锚定全局把守。
+// 几何实测（激活项与未激活项颜色不同且**对比度 ≥ 4.5:1**、无背景/阴影/圆角/字重）
+// 在 acc-ui11。
+['P87 大纲高亮只要前景色（位移已取消）',
+  (() => {
+    const b = block(IP, '.ip-ol.is-active')
+    // 空闲项规则用**整段文本**做锚，不能 `block(IP, '.ip-ol {')`：文件注释里
+    // 引用过旧写法 `.ip-ol { padding: 4px }`，indexOf 会先命中注释（实测）。
+    // `.ip-ol {` 后紧跟换行 + 两个空格 + color，只有真规则长这样。
+    return b.includes('color: var(--c-accent)') &&
+      has(IP, '.ip-ol {\n  color: var(--c-outline);') &&
+      !b.includes('transform') &&
+      !b.includes('background') &&
+      !b.includes('box-shadow') &&
+      !b.includes('font-weight')
+  })()],
+// 令牌三态都在（浅色 + data-theme='dark' + prefers-color-scheme 暗色）—— 少任何
+// 一态，对应主题下大纲空闲项就退回继承色，激活/空闲对比度当场失效。
+['P89 大纲令牌三态定义',
+  (() => {
+    const s = read(TOK) || ''
+    return (s.match(/--c-outline:/g) || []).length >= 3
+  })()],
+// 位移全局把守。**不能**用 `hasnt(IP, 'translateX')`：InfoPanel.vue 的注释里
+// 引用了旧写法 `transform: translateX(3px)` 说明为什么删掉它，`includes` 判
+// "不含"会被自己的注释打掉（同 P14 的教训，故用行首锚定的正则——注释行有
+// ` *   · ` 前缀，`^\s*transform` 匹配不上）。
+['P87b 大纲无位移实现（行首锚定全局）', !/^\s*transform:/m.test(read(IP) || '')],
+  // auto-reveal：只有高亮而没有"把高亮项带进视野"，长文档里等于没高亮
+  ['P88 大纲 auto-reveal',       has(IP, 'function revealActive') && has(IP, "flush: 'post'")],
+  ['P14 打开面板补内容（无条件刷新，不靠"是否为空"）',
+    has(ED, 'panelContent.value = currentText()') &&
+      !/^\s*if \(!panelContent\.value\)/m.test(ED)],
   ['P15 列表 content-visibility', has(LIST, 'content-visibility: auto')],
   ['P16 列表占位尺寸',            has(LIST, 'contain-intrinsic-size')],
   ['P17 进度条用 scaleX',         has(ED, 'transform: scaleX(')],
@@ -69,7 +136,11 @@ const checks = [
   // ── 二次审查项（33 / 36）─────────────────────────────────────────────
   ['P28 降级阈值 220',            has(LIST, 'const NARROW_PX = 220')],
   ['P29 不再 watch 非响应式 view', hasnt(ED, 'watch(\n  () => view,')],
-  ['P30 watch viewSeq',           has(ED, 'watch(viewSeq')],
+  // 【第十一轮 · 判据换锚】原先是单独的 `watch(viewSeq, …)`；现在滚动容器换了
+  // 就要重挂，切形态（编辑/预览/分屏）同样要重挂，故依赖并进同一个 watch。
+  // 仍必须 watch 响应式的 `viewSeq` 而不是 `view`：`view` 是普通变量（非 ref），
+  // `watch(() => view, ...)` 建立不起依赖、回调永不触发，是个静默失效的空 watch。
+  ['P30 watch viewSeq',           has(ED, 'watch([() => mode.value, viewSeq]')],
   ['P31 viewSeq 已声明',          has(ED, 'const viewSeq = ref(0)')],
 
   // ── 响应式溢出防御（38–40）────────────────────────────────────────────
@@ -121,14 +192,16 @@ const checks = [
   ['P45 zen 同时关抽屉',          has(SHELL, 'if (!zenMode.value) drawerOpen.value = false')],
   ['P46 面板用 dvh',              has(ED, 'max-height: 72dvh')],
   ['P47 导图高度受限',            has(IP, 'height: min(320px, 50dvh)')],
-  ['P48 IO 用索引映射',           has(ED, 'let headIndex: Map<HTMLElement, number>') &&
-                                  has(ED, 'new Map(heads.map((h, i) => [h, i]))')],
+  // 【第十一轮 · 判据换锚】IntersectionObserver 已整段删除（IO 回答"谁进入了
+  // 判定带"，而"当前章节"是位置问题，且尾部章节必错）。预览态改为与编辑态
+  // **同一个滚动监听**：顶边数组缓存 + 二分，判定逻辑完全共用。
+  ['P48 预览态顶边缓存 + 二分',   has(ED, 'previewTops') && has(ED, 'const mid = (lo + hi) >> 1')],
   ['P49 拖拽缓存矩形',            has(ED, 'dragRect') && has(ED, 'dragRaf')],
   ['P50 拖拽不再每事件读几何',    hasnt(ED, 'function onDividerMove(e: PointerEvent): void {\n  if (!dragging.value || !bodyEl.value) return')],
 
   // ── 第五轮：大纲正确性 / 长文重排 / 遮挡（54–60）──────────────────────
   ['P51 大纲不再用 viewport',     hasnt(ED, 'const vpFrom = view.viewport.from')],
-  ['P52 大纲用 lineBlockAtHeight', has(ED, 'view.lineBlockAtHeight(rect.top - view.documentTop)')],
+  ['P52 大纲用 lineBlockAtHeight', has(ED, 'view.lineBlockAtHeight(rect.top - view.documentTop + READ_LINE_OFFSET)')],
   ['P53 预览块跳过渲染',          (() => {
     const s = read('web/src/styles/markdown.css') || ''
     const i = s.indexOf('.markdown-body > * {')
@@ -146,7 +219,8 @@ const checks = [
   // 视口不变时一次都不重算。判据两头钉：新机制在（固定画布 + 反向平移），
   // 旧机制不在（没有 ≥1440 挤压块）。
   ['P58 面板恒覆盖 + 平移（挤压式作废）',
-                                 has(SHELL, '--note-base: calc(100% - var(--rail-shift-max))') &&
+                                 has(SHELL, '--rail-shift-max: 560px') &&
+                                 has(SHELL, 'width: min(var(--content-max-width), calc(100% - var(--rail-shift, 0px)))') &&
                                  has(SHELL, 'transform: translateX(calc(-1 * var(--rail-shift, 0px)))') &&
                                  hasnt(ED, '@media (min-width: 1440px)') &&
                                  hasnt(SHELL, '@media (min-width: 1440px)')],

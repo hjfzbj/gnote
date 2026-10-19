@@ -150,6 +150,20 @@ async function cutSelection(): Promise<void> {
 </script>
 
 <template>
+  <!--
+    【M3 第 4 批 · UI 修复】Teleport 到 body：选区浮层被"第三栏的 transform"推偏了。
+    *
+    * 桌面端第三栏是 `transform: translateX(var(--rail-shift))` 的固定画布
+    * （4.14.4：折叠只平移、不重排）。而**变换后的祖先会篡夺 `position: fixed`
+    * 的包含块** —— 本组件的 `position: fixed; left/top` 于是按第三栏盒子解析，
+    * 盒子左缘在 x = rail（全展开时 560px），浮层整体右移 560px。
+    * 表现与用户实测完全吻合："三栏都呈现时快捷菜单被推向右边；只有第一、第二栏
+    * 都折叠（rail-shift = 0）时才正常"。
+    *
+    * Teleport 到 body 后它不再是任何变换元素的后代，`coordsAtPos()` 给出的
+    * 视口坐标语义正好对上 —— 与 ContextMenu / ConfirmDialog 同一条既有惯例。
+    -->
+  <Teleport to="body">
   <div v-if="visible" ref="el" class="ft" :style="style" role="toolbar" aria-label="快捷操作">
     <button
       v-for="b in BUTTONS"
@@ -180,6 +194,7 @@ async function cutSelection(): Promise<void> {
       </button>
     </template>
   </div>
+  </Teleport>
 </template>
 
 <style scoped>

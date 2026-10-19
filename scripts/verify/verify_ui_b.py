@@ -4,7 +4,7 @@
 
 前置：服务已启动。
 用法：
-    GNOTE_BASE=http://127.0.0.1:8080 GNOTE_PW=你的密码 python3 verify_ui_b.py
+    GNOTE_BASE=http://127.0.0.1:8080 GNOTE_PW=你的密码 python3 scripts/verify/verify_ui_b.py
 
 会创建 3 篇标题带 [UI-TEST] 前缀的笔记，结束后自动移入回收站（不彻底删除）。
 退出码：0 = 全部通过，1 = 存在 FAIL

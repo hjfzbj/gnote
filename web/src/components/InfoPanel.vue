@@ -67,6 +67,51 @@ const outline = computed<OutlineItem[]>(() => buildOutline(props.content))
  *
  * activeLine 小于第一个标题行号时返回 -1（标题之前的导言区不高亮任何项）。
  */
+/**
+ * 【M3 第 4 批 · 第十三轮】**auto-reveal**：高亮项变化时把它滚进可视区。
+ *
+ * 行业标准（VS Code 大纲 / Typora 目录 / Obsidian outline / Notion 目录）都有
+ * 这一条 —— 只有"高亮"而没有"把高亮项带进视野"，长文档里高亮发生在列表
+ * 下半部，用户看到的是"大纲一动不动"，等于没有。
+ *
+ * 性能取舍（4.14 性能第一）：
+ *   · **只在索引变化时跑**，不是每次滚动 —— 滚动监听那一路已经由 `activeLine`
+ *     的 rAF 合并 + `scrollTop` 早退闸收敛过（见 NoteEditorView）；
+ *   · **只在真的越界时才写 `scrollTop`**。改 scrollTop 不触发重排（滚动是
+ *     合成/绘制层的事），但读 `getBoundingClientRect` 是一次强制布局 ——
+ *     故把它限制在"章节切换"这个低频事件上；
+ *   · 不用 `scrollIntoView({ behavior: 'smooth' })`：smooth 是**逐帧动画**，
+ *     且它可能连带滚动祖先容器。这里手动算差值、一次写入，等价 `block:'nearest'`。
+ */
+const bodyEl = ref<HTMLElement | null>(null)
+const olList = ref<HTMLElement | null>(null)
+
+function revealActive(i: number): void {
+  const c = bodyEl.value
+  const li = olList.value?.children[i] as HTMLElement | undefined
+  if (!c || !li) return
+  const cr = c.getBoundingClientRect()
+  const lr = li.getBoundingClientRect()
+  // 8px 呼吸：贴着边缘看不出"它已经在视野里了"。
+  const M = 8
+  if (lr.top < cr.top + M) c.scrollTop -= cr.top + M - lr.top
+  else if (lr.bottom > cr.bottom - M) c.scrollTop += lr.bottom - cr.bottom + M
+}
+
+/*
+ * 【第十轮】**声明顺序即依赖顺序**：下面这个 `watch` 必须排在
+ * `activeOutlineIndex` 的 `const` **之后**。
+ *
+ * 曾经被调到了前面 —— `const` 有暂时性死区（TDZ），watch 在声明之前读它
+ * 会抛 `ReferenceError: Cannot access 'activeOutlineIndex' before
+ * initialization`。而**生产构建下 Vue 的 logError 不 rethrow**（4.15 记录过
+ * 同一个坑）：setup 抛错只进 console.error，组件被渲染成 `<!---->` 注释占位
+ * —— 表现就是"信息面板能打开，但大纲一片空白，连『这篇笔记还没有标题』
+ * 都没有"，且构建 / typecheck / vitest 全绿，只有实跑才看得见。
+ *
+ * 故这里不改 watch 本身，只把它挪到正确的位置；若将来还要在两者之间插入
+ * 别的语句，请保持 `computed` 在前、`watch` 在后。
+ */
 const activeOutlineIndex = computed<number>(() => {
   const line = props.activeLine
   if (!line || line <= 0) return -1
@@ -97,6 +142,16 @@ const activeOutlineIndex = computed<number>(() => {
   }
   return ans
 })
+
+/*
+ * auto-reveal 的挂载（说明与顺序理由见上方 `activeOutlineIndex` 前的注释）。
+ *
+ * `flush: 'post'` —— 等 DOM 更新完再量。大纲条目数会随正文变化，
+ * 索引只有在列表重渲染之后才对得上。
+ */
+watch(activeOutlineIndex, (i) => {
+  if (i >= 0) revealActive(i)
+}, { flush: 'post' })
 
 // ── 出链 / 反链：切到该标签时才取数（首屏不为两个面板各发一次请求）──────
 
@@ -217,7 +272,14 @@ async function doRenderMindmap(): Promise<void> {
     const [lib, view] = await loadMarkmap()
     const { root } = new lib.Transformer().transform(props.content)
     destroyMindmap()
-    mm = view.Markmap.create(mmHost.value, undefined, root)
+    /*
+     * 【类型口径】markmap 的公开签名要求 `SVGElement`，但它运行时接受任意
+     * 容器并在其中自行创建 `<svg>`（实测 div 容器渲染正常，导图验收过）。
+     * 本项目必须用 div：容器高度要靠 CSS 的 `min(320px, 50dvh)` 夹住
+     * （移动端键盘弹出时小屏会溢出），而 `<svg>` 的高度表现不同。
+     * 故此处只做类型断言，**不改运行时行为**。
+     */
+    mm = view.Markmap.create(mmHost.value as unknown as SVGElement, undefined, root)
   } catch (e) {
     emit('error', e instanceof Error ? e.message : '导图渲染失败')
   } finally {
@@ -252,15 +314,15 @@ onBeforeUnmount(destroyMindmap)
       </button>
     </div>
 
-    <div class="ip-body">
+    <div ref="bodyEl" class="ip-body">
       <!-- 大纲 -->
-      <ul v-if="tab === 'outline'" class="ip-list">
+      <ul v-if="tab === 'outline'" ref="olList" class="ip-list">
         <li v-for="(o, i) in outline" :key="`${o.line}-${o.text}`" class="ip-item">
           <button
             type="button"
             class="ip-ol"
             :class="{ 'is-active': i === activeOutlineIndex }"
-            :style="{ paddingLeft: `${(o.level - 1) * 12 + 4}px` }"
+            :style="{ paddingLeft: `${(o.level - 1) * 12 + 8}px` }"
             :aria-current="i === activeOutlineIndex ? 'true' : undefined"
             @click="emit('goto-line', o.line)"
           >
@@ -354,9 +416,21 @@ onBeforeUnmount(destroyMindmap)
   margin: 0;
   padding: 0;
 }
+/*
+ * 【第十三轮】条目间距收紧到行业标准。
+ *
+ * 旧值：`.ip-item { padding: 4px 0 }` **叠加** `.ip-ol { padding: 4px }`
+ * —— 两层 padding 相乘，单条目实际上下各留 8px，行高约 38px。行业口径
+ * （VS Code 大纲 22px、Obsidian outline 26px、Notion 目录 28px、Typora 目录 28px）
+ * 都在 **26–30px** 一档，38px 明显松散，一屏能看到的条目数少三成。
+ *
+ * 新值：外层**归零**（条目之间不留额外间距，大纲是连续列表）、内层 `4px 8px`
+ * —— 行高 = 内容行高 20 + 上下 4×2 = **28px**，正落在行业区间内。
+ * 左右 8px：与层级缩进的基数一致，H1 也能有一个可点击的左内边距。
+ */
 .ip-item,
 .ip-blk {
-  padding: var(--sp-1) 0;
+  padding: 0;
 }
 .ip-ol,
 .ip-link {
@@ -366,17 +440,69 @@ onBeforeUnmount(destroyMindmap)
   width: 100%;
   text-align: left;
   font-size: var(--fs-14);
-  color: var(--c-text);
+  line-height: 20px;
   background: transparent;
   border: none;
-  padding: var(--sp-1);
+  padding: 4px 8px;
   border-radius: var(--radius-sm);
+  /*
+   * 只过渡 `color`：纯绘制属性，不触发重排。高亮是滚动中的高频事件，
+   * 任何布局属性（width / padding / margin / font）都会把它变成逐帧重排。
+   */
+  transition: color 120ms ease;
 }
-/* 5.6：当前所在章节高亮（由编辑器的滚动位置驱动，100 ms 节流）。 */
+/*
+ * 【第十七轮 · 用户定稿】大纲条目默认**次级导航灰** `--c-outline`，激活项才是
+ * 强调色 `--c-accent`。
+ *
+ * 为什么非激活不能停在 `--c-muted`：`--c-muted` 是给"正文旁的次要说明文字"调的
+ * （4.9:1 / 6.2:1 都过 AA），但它相对正文色的明度差只有 3.4:1（浅）/ 2.1:1
+ * （深）—— 用户实测"几乎区分不出来，可辨度很差"（第十七轮原话）。而
+ * `--c-accent` 与 `--c-text` 在浅色主题下同为 #1a1a1a，激活项只换这一个变量
+ * 等于没换（第十六轮原话："看不出激活时的前景色高亮"）。
+ *
+ * 行业口径（Bear / Apple Notes 侧栏、VS Code 大纲、VitePress outline）：
+ * 激活项取**全强度文字色**、空闲项取**明显更暗的次级灰** —— 目录是导航信号，
+ * "哪一项是当前项"优先于空闲项的正文级可读性。于是新增专用令牌
+ * `--c-outline`（tokens.css，与主题三态同步维护），把激活/空闲对比度拉到
+ * **≥ 4.5:1**（浅色 5.0:1、深色 4.6:1，几何实测判据在 acc-ui11）。
+ * 仍不引入彩色强调色（2.2 配色纪律）：单色系里明度就是唯一的强调轴。
+ */
+.ip-ol {
+  color: var(--c-outline);
+}
+/* 出链 / 反链两个页签没有"当前项"概念，保持正文色。 */
+.ip-link {
+  color: var(--c-text);
+}
+/*
+ * 大纲条目是**列表行**，不是卡片 —— 行高亮按行业惯例（VS Code 大纲 / Obsidian
+ * outline）就是直角，圆角会把 hover 底色切成一颗颗药丸。
+ */
+.ip-ol {
+  border-radius: 0;
+}
+/*
+ * 5.6：当前所在章节高亮（由正文滚动位置驱动）。
+ *
+ * 【第十七轮 · 用户定稿】**只要前景色一样**：激活项取强调色 `--c-accent`
+ * （浅色墨黑 / 深色近白，比 `--c-text` 还亮半档），非激活项取次级导航灰
+ * `--c-outline`（见上方 `.ip-ol` 处的说明）—— 两者对比度 ≥ 4.5:1，
+ * 是单色系里唯一既明显又合规的前景高亮手段。
+ *
+ * 去掉的几样，各有明确代价（都不是"更好看"能换回来的）：
+ *   · `transform: translateX(3px)`（位移）—— 用户实测"往右移位会误以为
+ *     层级问题"：大纲靠缩进表达 H1/H2/H3，激活项整体右移与"降了一级"
+ *     在视觉上无法区分。**取消**。
+ *   · `background` —— 整行重绘；高亮是滚动中的高频事件，底色意味着每换
+ *     一次章节重画一整行像素，而前景色只重画字形。
+ *   · `box-shadow: inset 2px 0 0`（左边框）—— 同一量级的重绘，且圆角跟着
+ *     `border-radius` 走，视觉上是一颗圆头短棒（用户实测"圆角太大"）。
+ *   · `font-weight: 600` —— 字重改变文字宽度 ⇒ 改变 flex 行内每个子项的
+ *     尺寸 ⇒ **每次章节切换重排一整条**，是几项里最贵的一条。
+ */
 .ip-ol.is-active {
   color: var(--c-accent);
-  background: var(--c-surface);
-  font-weight: 600;
 }
 
 .ip-ol:hover,

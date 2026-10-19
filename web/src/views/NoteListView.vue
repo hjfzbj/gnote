@@ -10,7 +10,8 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ChevronRight, Ellipsis, ListChecks, PanelLeft, Plus, SquareCheckBig } from '@lucide/vue'
 import { api, ApiRequestError } from '../api/client'
-import { ListFilter, ListViewMode, type ApiResponse, type NoteListItem } from '@shared/types'
+import { noteTitlePatch } from '../state/noteTitle'
+import { ListFilter, ListViewMode, type NoteListItem } from '@shared/types'
 import NoteCard from '../components/NoteCard.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import WelcomeGuide from '../components/WelcomeGuide.vue'
@@ -507,6 +508,17 @@ const menuBtnEl = ref<HTMLElement | null>(null)
 /** 菜单的 fixed 定位坐标（Teleport 到 body 后必须自己算，见模板处说明）。 */
 const menuPos = ref({ top: 0, right: 0 })
 
+/**
+ * 子菜单是否改为**向左展开**。
+ *
+ * 级联菜单的行业标准（macOS / Windows 原生菜单、VS Code、Notion）是：
+ * 默认向**右**展开，右侧空间不足时翻到左侧。`menuPos.right` 正是"菜单右缘到
+ * 视口右缘的距离"，即右侧可用空间 —— 小于子菜单宽度就必须翻，否则子菜单会
+ * 被视口裁掉一半（被裁掉的菜单项点不到，等于没有）。
+ */
+const SUBMENU_MIN_PX = 200
+const submenuFlip = computed(() => menuPos.value.right < SUBMENU_MIN_PX)
+
 function toggleBarMenu(): void {
   if (!barMenuOpen.value) {
     /*
@@ -548,11 +560,6 @@ function pickView(k: Density): void {
   setMode(k)
   barSub.value = null
 }
-
-/** 当前排序项的文案（菜单按钮上显示，让"当前怎么排"不必展开就能看到）。 */
-const sortText = computed(
-  () => SORT_OPTIONS.find((o) => o.key === sortKey.value && o.order === sortOrder.value)?.text ?? '',
-)
 
 // ── 批量操作 ────────────────────────────────────────────────────────────
 //
@@ -866,6 +873,22 @@ async function createNoteInScope(): Promise<void> {
     creating.value = false
   }
 }
+
+/*
+ * 【第十二轮】改名**立刻**反映到列表 / 卡片。
+ *
+ * 命中就改内存里那一条（`items` 里的对象本就是响应式的），不 reload：
+ * reload 要打一次分页请求，还会清掉滚动位置与多选状态 —— 为一个标题付这个
+ * 代价不值得。落库由编辑器页既有的防抖保存负责，与本处无关。
+ *
+ * 排序键是 title 时不重排：重排会让用户正在看的那一行动位置，比"顺序暂时
+ * 没更新"更干扰；下次 reload（切筛选 / 刷新）自然归位。
+ */
+watch(noteTitlePatch(), (p) => {
+  if (!p) return
+  const n = items.value.find((x) => x.uid === p.uid)
+  if (n && n.title !== p.title) n.title = p.title
+})
 
 onMounted(async () => {
   // 4.10：搜索面板的收窄 chip 默认值取自"当前列表所处的文件夹 / 标签"。
@@ -1308,77 +1331,99 @@ defineExpose({ setFilter, setScope })
             @mouseleave="barSub = null"
           >
           <!--
-            【第九轮 · hover 展开】原来必须点一下才展开子菜单，而组名旁边带
-            「›」箭头意味着"这里是可展开的"—— 行业口径（原生菜单 / Notion /
-            Bear）都是**悬停即展开**。
+            【M3 第 4 批 · UI 修复】子菜单由**向下展开（手风琴）**改为**向右级联**。
 
-            用**手风琴**（选项展开在组名下方）而不是"替换整个面板"：替身的写法
-            里，鼠标悬停处正好变成"返回"行，`mouseenter` 会立刻把子菜单关回去，
-            产生抖动。手风琴下两组始终可见，鼠标往下移就能切到另一组。
+            手风琴是"在一列里展开"，它的两个毛病在只有两项的菜单里尤其明显：
+              ① 展开 / 收起会**改变菜单自身的高度**，鼠标的位置随之从"组名"跳到
+                 别处，悬停态与目标项一起移动 —— 这就是"抖动"的来源；
+              ② 两组同时展开时菜单会突然变高一截，与其说是菜单不如说是面板。
+
+            级联（cascading submenu）是菜单控件的行业最佳实践（macOS / Windows
+            原生菜单、VS Code、Notion、Bear 全部如此）：子菜单浮在**父项右侧**，
+            父菜单的高度与布局一动不动，鼠标横向平移即可进入子项。
+
+            配套三条：
+              · 悬停 / 键盘聚焦即展开（`@mouseenter` + `@focus`），点击同样可用
+                （触屏与键盘没有 hover）；
+              · 右侧空间不足时翻到左侧（`submenuFlip`）；
+              · 整块菜单的 `@mouseleave` 复位，从父项移进子菜单不会触发
+                （子菜单是菜单的子节点，仍在区内）。
           -->
-          <button
-            class="list-menu-item list-menu-parent"
-            :class="{ 'list-menu-parent-open': barSub === 'sort' }"
-            type="button"
-            role="menuitem"
-            :aria-expanded="barSub === 'sort'"
-            @mouseenter="barSub = 'sort'"
-            @focus="barSub = 'sort'"
-            @click="barSub = barSub === 'sort' ? null : 'sort'"
-          >
-            <span class="mi-text">排序方式</span>
-            <span class="mi-hint">{{ sortText }}</span>
-            <ChevronRight :size="16" />
-          </button>
-          <!-- 二级：排序选项，当前项前打勾 -->
-          <template v-if="barSub === 'sort'">
+          <div class="list-menu-group" @mouseenter="barSub = 'sort'">
             <button
-              v-for="o in SORT_OPTIONS"
-              :key="`${o.key}-${o.order}`"
-              class="list-menu-item list-menu-sub"
+              class="list-menu-item list-menu-parent"
+              :class="{ 'list-menu-parent-open': barSub === 'sort' }"
               type="button"
-              role="menuitemradio"
-              :aria-checked="sortKey === o.key && sortOrder === o.order"
-              @click="pickSort(o)"
+              role="menuitem"
+              aria-haspopup="true"
+              :aria-expanded="barSub === 'sort'"
+              @focus="barSub = 'sort'"
+              @click="barSub = barSub === 'sort' ? null : 'sort'"
             >
-              <span class="mi-tick" aria-hidden="true">{{
-                sortKey === o.key && sortOrder === o.order ? '✓' : ''
-              }}</span>
-              <span class="mi-text">{{ o.text }}</span>
+              <span class="mi-text">排序方式</span>
+              <ChevronRight :size="16" />
             </button>
-          </template>
+            <div
+              v-if="barSub === 'sort'"
+              class="list-submenu"
+              :class="{ 'list-submenu-left': submenuFlip }"
+              role="menu"
+              aria-label="排序方式"
+            >
+              <button
+                v-for="o in SORT_OPTIONS"
+                :key="`${o.key}-${o.order}`"
+                class="list-menu-item list-menu-sub"
+                type="button"
+                role="menuitemradio"
+                :aria-checked="sortKey === o.key && sortOrder === o.order"
+                @click="pickSort(o)"
+              >
+                <span class="mi-tick" aria-hidden="true">{{
+                  sortKey === o.key && sortOrder === o.order ? '✓' : ''
+                }}</span>
+                <span class="mi-text">{{ o.text }}</span>
+              </button>
+            </div>
+          </div>
 
-          <button
-            class="list-menu-item list-menu-parent"
-            :class="{ 'list-menu-parent-open': barSub === 'view' }"
-            type="button"
-            role="menuitem"
-            :aria-expanded="barSub === 'view'"
-            @mouseenter="barSub = 'view'"
-            @focus="barSub = 'view'"
-            @click="barSub = barSub === 'view' ? null : 'view'"
-          >
-            <span class="mi-text">展示方式</span>
-            <span class="mi-hint">{{ viewMode === 'card' ? '卡片' : '列表' }}</span>
-            <ChevronRight :size="16" />
-          </button>
-          <!-- 二级：展示方式，当前项前打勾 -->
-          <template v-if="barSub === 'view'">
+          <div class="list-menu-group" @mouseenter="barSub = 'view'">
             <button
-              v-for="v in VIEW_OPTIONS"
-              :key="v.key"
-              class="list-menu-item list-menu-sub"
+              class="list-menu-item list-menu-parent"
+              :class="{ 'list-menu-parent-open': barSub === 'view' }"
               type="button"
-              role="menuitemradio"
-              :aria-checked="normalizeMode(viewMode) === v.key"
-              @click="pickView(v.key)"
+              role="menuitem"
+              aria-haspopup="true"
+              :aria-expanded="barSub === 'view'"
+              @focus="barSub = 'view'"
+              @click="barSub = barSub === 'view' ? null : 'view'"
             >
-              <span class="mi-tick" aria-hidden="true">{{
-                normalizeMode(viewMode) === v.key ? '✓' : ''
-              }}</span>
-              <span class="mi-text">{{ v.text }}</span>
+              <span class="mi-text">展示方式</span>
+              <ChevronRight :size="16" />
             </button>
-          </template>
+            <div
+              v-if="barSub === 'view'"
+              class="list-submenu"
+              :class="{ 'list-submenu-left': submenuFlip }"
+              role="menu"
+              aria-label="展示方式"
+            >
+              <button
+                v-for="v in VIEW_OPTIONS"
+                :key="v.key"
+                class="list-menu-item list-menu-sub"
+                type="button"
+                role="menuitemradio"
+                :aria-checked="normalizeMode(viewMode) === v.key"
+                @click="pickView(v.key)"
+              >
+                <span class="mi-tick" aria-hidden="true">{{
+                  normalizeMode(viewMode) === v.key ? '✓' : ''
+                }}</span>
+                <span class="mi-text">{{ v.text }}</span>
+              </button>
+            </div>
+          </div>
           </div>
           </Teleport>
         </div>
@@ -1518,7 +1563,8 @@ defineExpose({ setFilter, setScope })
           aria-hidden="true"
         >
           <div class="sk-line sk-title"></div>
-          <div v-if="effectiveMode !== 'compact'" class="sk-line sk-excerpt"></div>
+          <!-- 与 NoteCard 同口径：两种密度都有摘要行（理由见 NoteCard 处的注释）。 -->
+          <div class="sk-line sk-excerpt"></div>
           <div class="sk-line sk-meta"></div>
         </div>
       </template>
@@ -1810,18 +1856,45 @@ defineExpose({ setFilter, setScope })
 .list-menu-item:hover {
   background: var(--c-hover);
 }
-/* 父项：右侧留出箭头与当前值提示。 */
+/*
+ * 父项：名称 + 右侧「›」。
+ *
+ * 【M3 第 4 批 · UI 修复】**不再把当前值拼进菜单项名称**（旧实现是
+ * "排序方式  修改时间↓"）。菜单项的名称必须是**它自己**——把当前选中项也写进
+ * 名称，一行里就出现了两个名词，用户读不出"点这一行会发生什么"；而当前值已经
+ * 由子菜单里的「✓」承担，再写一遍是同一信息的第二处真源，改一处必漏另一处。
+ * 名称回归"排序方式"，「›」本身就是"还有下级"的行业通行暗示。
+ */
 .list-menu-parent .mi-text {
-  flex: 0 0 auto;
+  flex: 1 1 auto;
 }
-.mi-hint {
-  margin-left: auto;
-  font-size: var(--fs-12);
-  color: var(--c-muted);
-  max-width: 120px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+/*
+ * 级联子菜单：浮在父项**右侧**（`left: 100%`），垂直方向对齐父项。
+ *
+ * 定位基准是 `.list-menu-group`（`position: relative`），故子菜单的 top 自动
+ * 跟着父项走 —— 不需要 JS 量高度，也就不会因为量高度产生一次强制布局。
+ */
+.list-menu-group {
+  position: relative;
+}
+.list-submenu {
+  position: absolute;
+  left: 100%;
+  top: 0;
+  z-index: 1;
+  min-width: 180px;
+  padding: var(--sp-1);
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-2);
+  display: flex;
+  flex-direction: column;
+}
+/* 右侧空间不足 → 翻到父项左侧（判据见 script 里的 submenuFlip）。 */
+.list-submenu-left {
+  left: auto;
+  right: 100%;
 }
 /*
  * 勾选位**固定宽度**：不占位的话，未选中项的文字会比选中项左移一个字符，
@@ -1854,12 +1927,12 @@ defineExpose({ setFilter, setScope })
 }
 
 /*
- * 二级选项：比一级缩进一档（14px），并用左侧竖线标出归属 ——
- * 手风琴下两组共存，没有缩进就分不清哪些选项属于哪一组。
+ * 二级选项：勾选位 + 名称。
+ * 子菜单已经是独立的浮层（有自己的边框与阴影），不再需要"缩进 + 竖线"去表达
+ * 归属 —— 位置本身就是归属。
  */
 .list-menu-sub {
-  padding-left: calc(var(--sp-2) + 14px);
-  border-left: 2px solid transparent;
+  padding-left: var(--sp-1);
 }
 
 /*

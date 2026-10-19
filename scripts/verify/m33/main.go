@@ -1065,6 +1065,10 @@ func partF(root string) {
 	ev := stripComments(readFile(filepath.Join(root, "web/src/views/NoteEditorView.vue")))
 	tl := stripComments(readFile(filepath.Join(root, "web/src/editor/taskline.ts")))
 	cmd := stripComments(readFile(filepath.Join(root, "web/src/editor/commands.ts")))
+	// 【第十二轮】F9g 要读列表页：改名必须**立刻**同步到第二栏（同屏两个标题
+	// 会被判定"没保存上"）。注意变量作用域 —— 放在 partD 里 partF 看不到
+	// （曾因此 `declared and not used` + `undefined` 同时报出）。
+	lv2 := stripComments(readFile(filepath.Join(root, "web/src/views/NoteListView.vue")))
 
 	// ── 手动 8：离线创建首篇被守卫送去登录页 ──
 	//
@@ -1153,12 +1157,33 @@ func partF(root string) {
 		!strings.Contains(ev, "MORE_BUTTONS[0]!.icon"),
 		"F6 “更多”用横向三点图标，不再复用图片图标（手动 10b）", "")
 
-	// ── UI-1：标题输入框与正文编辑区的可见边框 ──
+	// ── UI-1：标题输入框与正文编辑区的边框 ──────────────────────────
+	//
+	// 【第十二轮 · 定稿】**编辑态标题没有任何框**。
+	//
+	// 行业口径（Notion / Bear / Obsidian / Apple Notes / 语雀 / Gutenberg）：
+	// 标题是"一段可以直接改的文字"，编辑态与预览态长得一模一样，差别由光标承担。
+	// 三版实现依次被实测否掉：常驻实线（把标题读成输入框）→ 聚焦虚线（不符合
+	// 行业标准）→ 紧贴文字的虚线（本质仍是框）。判据因此**反向**：钉"没有可见框"。
 	ti := cssBlock(ev, ".title-input")
 	cm := cssBlock(ev, ".cm-host")
-	check(strings.Contains(ti, "border: 1px solid var(--c-border)"),
-		"F7 标题输入框有常驻可见边框（UI-1）",
-		"无框输入 + 仅聚焦虚线 outline，可编辑性没有视觉提示")
+	check(strings.Contains(ti, "border: 1px solid transparent") &&
+		strings.Contains(ti, "outline: none") &&
+		strings.Contains(ti, "background: transparent") &&
+		!strings.Contains(ti, "dashed") &&
+		!strings.Contains(ev, ".title-input:hover") &&
+		!strings.Contains(ev, ".title-input:focus"),
+		"F7 编辑态标题无任何可见框（transparent 占位 + outline:none，无虚线、无 hover/focus 规则）",
+		"给标题画框=表单语汇不是笔记语汇；常驻描边/聚焦虚线/紧贴虚线三版均已被实测否掉")
+	// 标题框宽度**跟随内容增长**并按断点封顶（用户要求"确认一个最大宽度"）。
+	//
+	// 【第十二轮】最大宽度改为**正文内容列的净宽 768px**（舒适宽度 800 − 左右各 16），
+	// 且必须是**固定 px**：百分比会让标题框在折叠 / 窗口变化时改变宽度 ——
+	// 那是实测到的"标题栏抖动"的来源之一。
+	check(strings.Contains(ev, `:size="titleSize"`) &&
+		strings.Contains(ev, "max-width: 768px"),
+		"F7c 标题框宽度跟随内容增长，最大宽度 = 正文列净宽 768px（固定 px，不用百分比）",
+		"用百分比（如 min(480px,46%)）会让标题框随折叠变宽 → 标题栏抖动；写死 flex:1 则长标题挤走右侧按钮")
 	check(strings.Contains(cm, "border: 0") && strings.Contains(cm, "border-radius: 0"),
 		"F7b 正文编辑区无框无圆角（4.6 / 条目 8：焦点交给 CM6 光标 + 状态栏）",
 		"编辑区仍带外框线或圆角：用户明确要求去掉（CM6 自身不画框，写了才会有）")
@@ -1192,16 +1217,54 @@ func partF(root string) {
 	// 钉带 `return` 的比较串而不是裸串：裸串在 narrowAvailable 里还有一份，
 	// 只删 previewNarrow 里的会假绿（判据必须钉到元素本身）。
 	check(strings.Contains(ev, "PREVIEW_COMFORT_PX =") &&
-		strings.Contains(ev, "return contentWidth.value > PREVIEW_COMFORT_PX") &&
-		strings.Contains(ev, `:narrow="previewNarrow"`),
-		"F9b 容器宽度不足时自动全屏，否则按用户选择传窄栏（UI-3）",
-		"具体阈值见 G3b：必须与 tokens.css 的令牌同值")
+		strings.Contains(ev, "return availableWidth.value > PREVIEW_COMFORT_PX") &&
+		strings.Contains(ev, `:narrow="contentNarrow"`) &&
+		strings.Contains(ev, "boxWidth.value - railShiftPx.value"),
+		"F9b 可用宽度不足时自动铺满，否则按用户选择给舒适宽度（UI-3）",
+		"判定基准必须是'盒子宽 − rail-shift'（可用宽），不是 .body-main 实测宽 —— 后者被 min(800, 可用宽) 夹住，折叠腾出的宽度永远量不到")
+	// 【M3 第 4 批 · UI 修复】宽度缩放按钮**编辑态同样生效**。
+	// 旧实现 `mode !== 'preview'` 即禁用，而 4.6 明写"编辑与预览共用 800px"——
+	// 编辑态正文同样是 800px 列，却没有按钮让它铺满，两态的宽度约束不对称。
+	// 唯一不生效的是双栏模式（两栏按比例平分可用宽，没有"居中窄栏"这一档）。
+	check(strings.Contains(ev, `:disabled="mode === 'split' || !narrowAvailable"`) &&
+		strings.Contains(ev, `:class="{ wide: !contentNarrow }"`),
+		"F9e 宽度缩放按钮编辑态同样生效（双栏模式除外），编辑卡片挂铺满态标记",
+		"写成 mode !== 'preview' 就把按钮退回预览态专属，编辑态无法铺满")
 	check(strings.Contains(ev, "<Maximize2") && strings.Contains(ev, "<Minimize2") &&
 		strings.Contains(ev, "previewWide = !previewWide"),
 		"F9c 提供全屏 / 窄栏切换按钮（UI-3）", "")
 	check(strings.Contains(ev, "if (mode.value === 'split') return false"),
 		"F9d 双栏模式下预览按栏宽铺满（不套内容列上限，与分屏兼容）",
 		"分屏再套上限只会更挤，还会与分隔条拖动互相打架")
+
+	// ── 【第十二轮】F9g：改名立刻同步第二栏 ───────────────────────────
+	//
+	// 列表就在标题栏旁边：标题改了而列表不变，同一屏上同一个名字出现两个值 ——
+	// 用户只会判定"没保存上"。必须走共享 ref 改内存里那一条，**不得**靠 reload
+	// （reload 会清掉滚动位置与多选状态，为一个标题付这个代价不值得）。
+	check(strings.Contains(ev, "publishNoteTitle(uid.value, t)") &&
+		strings.Contains(lv2, "noteTitlePatch()") &&
+		strings.Contains(lv2, "n.title = p.title"),
+		"F9g 改名立刻同步列表 / 卡片（共享 ref 改内存，不 reload）",
+		"缺这条：改名后第二栏要等下次 reload 才变，同屏出现两个不同的标题")
+
+	// ── 【第十二轮】F9h：工具栏居中 + 类别间竖线 ──────────────────────
+	check(strings.Contains(ev, `class="tb-row"`) &&
+		strings.Contains(ev, "justify-content: center") &&
+		strings.Contains(ev, "showSep(bi)") &&
+		strings.Contains(ev, "MAIN_SEP_AT"),
+		"F9h 工具栏整排居中，类别之间用竖线分组（两侧都可见才画线）",
+		"12 个同形图标连成一排只能靠位置记忆；只判【自己可见】会画出悬空竖线")
+
+	// ── 【第十一轮】F9f：换篇不得卸载 CM6 宿主 ─────────────────────────
+	//
+	// `v-if="loading"` 会在换篇时把 `.cm-host` 摘掉再重建一个**新的空 div**，
+	// 而 CM6 的 `view` 只在 mode 变化时 destroy —— 于是它持有的 DOM 已被移出
+	// 文档，界面表现为"标题能改、正文点不动"，且**不报任何错**（典型的静默失效）。
+	// 判据钉"首次才显示加载态"这个唯一正确的写法。
+	check(strings.Contains(ev, `v-if="loading && !note"`),
+		"F9f 加载态只在首次显示（`loading && !note`），换篇不卸载编辑器宿主",
+		"写成 v-if=\"loading\" 会让换篇后 CM6 与新的空 div 脱钩 —— 正文不可编辑且不报错")
 
 	// ── 行为级回归测试的存在性 ──
 	//
@@ -1391,7 +1454,11 @@ func partH(root string) {
 		"用户明确要求：鼠标点击输入框不要那一圈比边框小的虚线")
 
 	// ── 问题 2：预览态标题是静态文本 ──
-	tt := cssBlock(ev, ".title-text")
+	// 【第十三轮】选择器必须锚在**行首**（`\n.title-text {`）。
+	// 裸匹配 `.title-text {` 会先命中 `@media (min-width: 600px)` 里那条缩进的
+	// `.title-input, .title-text { max-width: 768px }` —— 那一条既没有 font-weight
+	// 也没有边框，判据的两个方向同时失真（缺 600 → 红；真加了边框 → 绿）。
+	tt := cssBlock(ev, "\n.title-text")
 	check(strings.Contains(tt, "font-weight: 600") &&
 		!strings.Contains(tt, "border:") && !strings.Contains(tt, "outline"),
 		"H6 预览态标题为静态文本样式：无边框、无焦点环、不可编辑",
