@@ -4,7 +4,36 @@
  * 写死色值的直接后果：切换深色主题时那一处不会变，且没有任何报错——
  * 只能靠肉眼逐个页面找。
  *
- * 主题切换靠覆盖本文件的变量（深色/浅色/跟随系统三态），**不重复定义两套样式**。
+ * ══════════════ 主题契约（第十九轮定稿，新增主题前必读） ══════════════
+ *
+ * 一、`data-theme` 的取值空间
+ *   根元素上只出现**已解析的具体主题**（`light` / `dark`）—— "跟随系统"是用户
+ *   设置不是主题，由 theme.ts 在运行时解析（matchMedia 监听保证实时跟随）。
+ *   故每个主题在本文件里**恰好一个变量块**，不存在第二份定义。
+ *   【禁令】不得用 prefers-color-scheme 类媒体查询把整套令牌再抄一遍来表达
+ *   "跟随系统" —— 那会造成同一份深色值有两处定义，必然漂移（第十九轮前的教训：
+ *   本文件与 markdown.css 各藏着一份，改一处漏一处的风险没有任何机制能兜住）。
+ *
+ * 二、配色槽位清单（每个主题块必须**逐项全覆盖**，漏一项该主题下就有一处
+ *   继承错值，且不报错）
+ *     表面层次   --c-bg  --c-surface  --c-surface-2
+ *     文字       --c-text  --c-muted  --c-on-accent  --c-on-danger
+ *     交互       --c-accent  --c-accent-hover  --c-hover
+ *                 --c-selected  --c-selected-text  --c-selected-soft
+ *     结构       --c-border
+ *     状态       --c-success  --c-warning  --c-danger
+ *     专用功能   --c-outline（大纲空闲项）  --c-outline-active（大纲激活项）
+ *     骨架屏     --c-skeleton  --c-skeleton-hi
+ *     原生控件   color-scheme（滚动条 / select / 日期选择器 / 自动填充）
+ *   非颜色令牌（圆角 / 间距 / 字号 / 行高 / 字体 / 列宽 / 层级 / 阴影 / 过渡）
+ *   与主题无关，只定义在 :root，主题块不覆盖。
+ *
+ * 三、新增一个主题的步骤（只有两步，其余由既有机制覆盖）
+ *     ① 本文件加一个 `:root[data-theme='<id>'] { … }` 块，覆盖上面全部槽位；
+ *     ② theme.ts 的 `THEMES` 注册表加一条（label / themeColor / dark）。
+ *   后端 `preferences.theme` 的枚举（internal/services/prefStore.go）加同值；
+ *   Shiki 代码高亮按需在 markdown.css 加对应主题块（双主题变量机制不变）。
+ *   第 ① 步的完整性由 check_p.mjs 的 P90 自动把关（槽位缺失即 FAIL）。
  */
 
 :root {
@@ -201,8 +230,13 @@
 /* 深色主题：只覆盖变量，不重复定义样式（4.6 主题一行）。
  *
  * 【黑白配色】深色是浅色的**明度反转**，不是"浅色主题的蓝灰换个方向"：
- * 基底 #0e0e0e（近黑而非深蓝）、表面 #171717、文字 #ededed（近白）、
- * 强调色转白 —— 与浅色同一套无色相灰阶，只把明度轴翻过来。 */
+ * 基底 #1a1a1a（近黑而非深蓝）、表面 #212121、文字 #e8e8e8（近白）、
+ * 强调色转白 —— 与浅色同一套无色相灰阶，只把明度轴翻过来。
+ *
+ * 【第十九轮】"跟随系统"不再由本文件用 @media 表达：theme.ts 在运行时把
+ * system 解析成 dark / light 后写进 data-theme，故本块是深色的**唯一**定义。
+ * 系统主题变化时 theme.ts 的 matchMedia 监听会重跑 apply 换肤，无需刷新。
+ */
 :root[data-theme='dark'] {
   --c-text: #e8e8e8;
   --c-muted: #a0a0a0;
@@ -230,41 +264,6 @@
   --c-on-accent: #1a1a1a;
   --c-on-danger: #1a1a1a;
   color-scheme: dark;
-}
-
-/* 跟随系统：仅在未显式指定 data-theme 时生效。
- * 写成 @media 而不是 JS 判定，避免首屏闪白（JS 执行前 CSS 已生效）。 */
-@media (prefers-color-scheme: dark) {
-  /*
-   * 【M3 第 4 批】显式写 `data-theme='system'`，不再用 `:not([data-theme='light'])`
-   * 反推：后者在 `data-theme` 缺失（首屏内联脚本尚未执行 / 被禁用）时也会命中，
-   * 与"缺失时应按浅色渲染"的预期相反。三态各自有明确选择器，状态空间封闭。
-   */
-  :root[data-theme='system'],
-  :root:not([data-theme]) {
-    --c-text: #e8e8e8;
-    --c-muted: #a0a0a0;
-    --c-accent: #f2f2f2;
-    --c-outline: #949494;
-    --c-outline-active: #79b8ff;
-    --c-accent-hover: #ffffff;
-    --c-success: #7fb69a;
-    --c-warning: #d0a95c;
-    --c-danger: #e5837c;
-    --c-border: #333333;
-    --c-surface: #212121;
-    --c-surface-2: #2a2a2a;
-    --c-bg: #1a1a1a;
-    --c-hover: #2c2c2c;
-    --c-skeleton: #262626;
-    --c-skeleton-hi: #303030;
-    --c-selected: #e8e8e8;
-    --c-selected-text: #1a1a1a;
-    --c-selected-soft: #333333;
-    --c-on-accent: #1a1a1a;
-    --c-on-danger: #1a1a1a;
-    color-scheme: dark;
-  }
 }
 
 /* 4.6 + 4.13：prefers-reduced-motion 下关闭位移与缩放动画。

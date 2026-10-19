@@ -94,14 +94,49 @@ const checks = [
       !b.includes('box-shadow') &&
       !b.includes('font-weight')
   })()],
-// 两个令牌的三态都在（浅色 + data-theme='dark' + prefers-color-scheme 暗色）——
-// 少任何一态，对应主题下大纲激活/空闲就退回继承色，对比度当场失效。
-['P89 大纲令牌三态定义',
+// 【第十九轮】`system` 不再是主题，CSS 里深色只剩**一份**定义（:root 浅色默认 +
+// data-theme='dark'），故两个大纲令牌各恰好定义 2 次。写成 === 2 而不是 ≥3：
+// 多出来的那一份就是"又给 system 抄了一套"，正是本册要防的漂移。
+['P89 大纲令牌每主题恰好一份定义',
   (() => {
     const s = read(TOK) || ''
-    return (s.match(/--c-outline:/g) || []).length >= 3 &&
-      (s.match(/--c-outline-active:/g) || []).length >= 3
+    return (s.match(/--c-outline:/g) || []).length === 2 &&
+      (s.match(/--c-outline-active:/g) || []).length === 2
   })()],
+// 【第十九轮】主题架构护栏（用户原话："前期架构没有搭好，后期不方便新增主题，
+// 那就麻烦大了"）。两条硬约束，保证"新增主题 = 加一个变量块 + 注册表加一条"：
+//   ① 槽位完整性 —— 深色块必须覆盖 :root 里的**每一个 --c-* 槽位**。漏一项，
+//      该主题下就有一处继承错值，且不报错（只能肉眼逐页找）；
+//   ② 单一定义 —— 不得再用 prefers-color-scheme 媒体查询把整套令牌抄第二遍
+//      （第十九轮前的教训：tokens.css 与 markdown.css 各藏一份深色，改一处漏
+//      一处，没有任何机制兜得住）。system 由 theme.ts 解析后写进 data-theme。
+['P90 主题槽位完整性（深色块覆盖全部 --c-* 槽位）',
+  (() => {
+    const s = read(TOK)
+    if (!s) return false
+    const cut = (sel) => {
+      const i = s.indexOf(sel)
+      if (i < 0) return ''
+      const j = s.indexOf('\n}', i)
+      return j < 0 ? s.slice(i) : s.slice(i, j)
+    }
+    const slots = (text) => new Set((text.match(/--c-[a-z0-9-]+:/g) || []).map((x) => x.slice(0, -1)))
+    const rootSlots = slots(cut('\n:root {'))
+    const darkSlots = slots(cut(":root[data-theme='dark'] {"))
+    if (rootSlots.size === 0 || darkSlots.size === 0) return false
+    for (const k of rootSlots) if (!darkSlots.has(k)) return false
+    // color-scheme 也是槽位（原生滚动条 / select / 日期选择器跟随它）。
+    return cut(":root[data-theme='dark'] {").includes('color-scheme:')
+  })()],
+['P91 system 只做设置不做主题（CSS 无第二份令牌）',
+  hasnt(TOK, '@media (prefers-color-scheme') &&
+    hasnt('web/src/styles/markdown.css', '@media (prefers-color-scheme') &&
+    // theme.ts：注册表 + 运行时解析 + data-theme 只写解析后的具体主题。
+    has(THEME, 'export const THEMES') &&
+    has(THEME, 'function resolveSetting') &&
+    has(THEME, "root.setAttribute('data-theme', id)") &&
+    // 首屏内联脚本同口径（FOUC 防护不能落在另一套逻辑上）。
+    has(IDX, "root.setAttribute('data-theme', dark ? 'dark' : 'light')")],
 // 位移全局把守。**不能**用 `hasnt(IP, 'translateX')`：InfoPanel.vue 的注释里
 // 引用了旧写法 `transform: translateX(3px)` 说明为什么删掉它，`includes` 判
 // "不含"会被自己的注释打掉（同 P14 的教训，故用行首锚定的正则——注释行有

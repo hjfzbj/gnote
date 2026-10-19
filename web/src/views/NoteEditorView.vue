@@ -2030,7 +2030,7 @@ function onDividerUp(): void {
 // 的高度并不成比例（一个代码块源码 3 行、渲染后 20 行）。
 
 /**
- * 同步闸：**时间戳**而不是"布尔 + rAF 释放"。
+ * 同步闸：**来源标记 + 时间戳**。
  *
  * 【第十六轮】原实现是 `syncLock = true` + `requestAnimationFrame(() => syncLock = false)`。
  * 它挡不住乒乓：程序化写 `scrollTop` 后，对侧的 scroll 事件在**下一帧才派发**
@@ -2039,11 +2039,18 @@ function onDividerUp(): void {
  * 偏差，**永远收敛不了**：实测双栏下滚轮滚到底被拉回中途（max=3462 停在
  * 2963）并持续微抖，正是用户报的"双栏预览模式不稳定"。
  *
+ * 【第十九轮】再补一层：布尔闸会把**同侧连续滚动**一起挡掉（写入后 120ms 内
+ * 用户继续滚也不更新，预览滞后最多 8 帧）。改为记录 `syncSource`：只有"对侧
+ * 回显"被抑制，同侧事件一律放行 —— 回显（我们写出来的那次滚动）仍被挡住，
+ * 乒乓不会回来，而连续滚动不再有可见滞后。
+ *
  * 时间戳闸覆盖"写入后 120ms 内对侧派发的所有 scroll 事件"（一帧 16ms +
- * CM6 的 measure 调度，120ms 足够走完一次 effect 滚动）。代价：闸内用户在
- * 对侧的输入被忽略一次 —— 120ms 相对一次连续滚动的第一帧，用户不可感知。
+ * CM6 的 measure 调度，120ms 足够走完一次同步写入）。代价：闸内用户在对侧的
+ * 输入被忽略一次 —— 120ms 相对一次连续滚动的第一帧，用户不可感知。
  */
 let syncUntil = 0
+/** 最后一次写入方：'editor' | 'preview'。只用于抑制对侧回显。 */
+let syncSource = ''
 let syncEls: { editor: HTMLElement; preview: HTMLElement } | null = null
 
 /**
@@ -2108,53 +2115,168 @@ function scanLineNodes(pred: (node: HTMLElement) => boolean): number {
   return hit
 }
 
+/**
+ * 第十九轮：**源映射插值同步**（行业标准做法，替换原"节点锚定阶跃"）。
+ *
+ * 旧实现的问题（用户报"编辑区滚动时预览区的内容没有跟着动"）：它只在编辑器
+ * 顶部行跨过某个 `[data-line]` 节点边界时，才把该节点**整体对齐**到预览顶部
+ * —— 锚点之间预览**完全静止**，跨锚点时**整段跳**。实测 1600 档：编辑器从
+ * 0 滚到 2400px，预览只在 59 与 661 两档之间跳了两次，中途纹丝不动。
+ * 根因是锚点密度远低于滚动粒度（一篇 160 行的笔记只有 16 个 data-line 节点）。
+ *
+ * 行业口径（VS Code markdown preview 的 source-map 同步、Markdown Preview
+ * Enhanced、mdsync 同款）：以源码行 ↔ 渲染元素做**分段线性插值**——
+ *   · 编辑器视口顶落在源行 L：找预览里 L 前后的两个锚点块 B、A；
+ *   · frac = (编辑器视口顶的文档高 − B 的文档高) / (A − B)；
+ *   · 预览位置 = pB + frac × (pA − pB)（pX = 节点在预览内容里的顶边）。
+ * 锚点处严格对齐、锚点之间连续跟随，两端（编辑器顶 ↔ 预览顶、编辑器底 ↔
+ * 预览底）由虚拟锚点兜住。代价是每次同步多两次高度树查询（O(log n)，
+ * 不碰 DOM），比原来的阶跃实现还便宜 —— 原来每次都用 `posAtCoords`
+ * （要走 DOM 坐标映射，CM6 作者明确比 `lineBlockAtHeight` 贵一个量级）。
+ *
+ * 文档坐标 ↔ scrollTop 的关系是**实测**出来的（第十九轮探针，勿凭感觉改）：
+ * `documentTop = 滚动容器客户区顶 − scrollTop + 上内边距`，故
+ * "视口顶部的文档高" = `scrollTop − documentPadding.top`，反过来
+ * 要把文档高 y 放到视口顶部就是 `scrollTop = y + documentPadding.top`。
+ */
+/** 节点在滚动内容里的顶边（与 scrollTop 同一坐标系）。 */
+function nodeContentTop(el: HTMLElement, pv: HTMLElement, pvTop: number): number {
+  return el.getBoundingClientRect().top - pvTop + pv.scrollTop
+}
+
+/** 源行号 → 该行所在块顶边的**文档高度**（高度树二分，O(log n)）。 */
+function lineDocTop(v: NonNullable<typeof view>, lineNo: number): number {
+  const n = Math.min(Math.max(1, Math.trunc(lineNo)), v.state.doc.lines)
+  return v.lineBlockAt(v.state.doc.line(n).from).top
+}
+
+function syncEditorToPreview(): void {
+  const v = view
+  const pv = syncEls?.preview
+  if (!v || !pv) return
+  const sc = v.scrollDOM
+  const pvRect = pv.getBoundingClientRect()
+  const pvTop = pvRect.top
+  const pvMax = pv.scrollHeight - pv.clientHeight
+  // 视口顶部对应的文档高度（ clamp 防 −padding 的负值）。
+  const yTop = Math.max(0, sc.scrollTop - v.documentPadding.top)
+  const nodes = lineNodes
+
+  if (nodes.length === 0) {
+    // 没有任何 data-line 锚点（理论上不会）：退化为比例同步兜底，
+    // 至少"大体跟着动"，好过完全不动。
+    const stMax = sc.scrollHeight - sc.clientHeight
+    pv.scrollTop = stMax > 0 ? (sc.scrollTop / stMax) * pvMax : 0
+    return
+  }
+
+  // 视口顶部所在块 → 源行号（与大纲高亮同一条链路，不另起一套）。
+  const block = v.lineBlockAtHeight(yTop)
+  const line = v.state.doc.lineAt(block.from).number
+  const idx = scanLineNodes((el) => Number(el.getAttribute('data-line')) <= line)
+  const B = idx === -1 ? null : nodes[idx]!
+  const A = idx + 1 < nodes.length ? nodes[idx + 1]! : null
+
+  const yB = B ? lineDocTop(v, Number(B.getAttribute('data-line'))) : 0
+  const pB = B ? nodeContentTop(B, pv, pvTop) : 0
+  let yA: number
+  let pA: number
+  if (A) {
+    yA = lineDocTop(v, Number(A.getAttribute('data-line')))
+    pA = nodeContentTop(A, pv, pvTop)
+  } else {
+    // 尾虚拟锚点：编辑器滚到底 ↔ 预览滚到底（否则最后一章永远对不齐）。
+    yA = sc.scrollHeight - sc.clientHeight
+    pA = pvMax
+  }
+  const span = yA - yB
+  const frac = span > 0 ? Math.min(1, Math.max(0, (yTop - yB) / span)) : 1
+  pv.scrollTop = Math.max(0, Math.min(pB + frac * (pA - pB), pvMax))
+  syncUntil = performance.now() + 120
+  syncSource = 'editor'
+}
+
+function syncPreviewToEditor(): void {
+  const v = view
+  const pv = syncEls?.preview
+  if (!v || !pv) return
+  const sc = v.scrollDOM
+  const pvRect = pv.getBoundingClientRect()
+  const pvTop = pvRect.top
+  const stMax = sc.scrollHeight - sc.clientHeight
+  const yP = pv.scrollTop
+  const nodes = lineNodes
+
+  if (nodes.length === 0) {
+    const pvMax = pv.scrollHeight - pv.clientHeight
+    sc.scrollTop = pvMax > 0 ? (yP / pvMax) * stMax : 0
+    syncUntil = performance.now() + 120
+    syncSource = 'preview'
+    return
+  }
+
+  const idx = scanLineNodes((el) => nodeContentTop(el, pv, pvTop) <= yP)
+  const B = idx === -1 ? null : nodes[idx]!
+  const A = idx + 1 < nodes.length ? nodes[idx + 1]! : null
+
+  const pB = B ? nodeContentTop(B, pv, pvTop) : 0
+  const pA = A ? nodeContentTop(A, pv, pvTop) : pv.scrollHeight - pv.clientHeight
+  const yB = B ? lineDocTop(v, Number(B.getAttribute('data-line'))) : 0
+  const yA = A ? lineDocTop(v, Number(A.getAttribute('data-line'))) : stMax
+  const span = pA - pB
+  const frac = span > 0 ? Math.min(1, Math.max(0, (yP - pB) / span)) : 1
+  // 手动写 scrollTop，**不用 scrollIntoView effect**：effect 滚动会被 CM6 的
+  // 粘底机制在视口切换中间态 clamp（第十七轮实测 3430→1214），且会连动编辑器
+  // 外的祖先容器。公式 = 目标文档高 + 上内边距（第十九轮探针实测）。
+  sc.scrollTop = Math.max(0, Math.min(yB + frac * (yA - yB) + v.documentPadding.top, stMax))
+  syncUntil = performance.now() + 120
+  syncSource = 'preview'
+}
+
+/**
+ * 同步写入合并到**一帧一次**。
+ *
+ * 滚动事件每帧可来多次（尤其触控板/惯性），而每次同步要读 4 个 rect + 3 次
+ * 高度树查询。合并后一帧最多一份读写，且读全部先于写，不会在回调里反复
+ * 触发同步布局。代价是预览比编辑器晚至多一帧（16ms），不可感知。
+ */
+let syncRaf = 0
+let syncDir: 'editor' | 'preview' = 'editor'
+function scheduleSync(dir: 'editor' | 'preview'): void {
+  syncDir = dir
+  if (syncRaf !== 0) return
+  syncRaf = window.requestAnimationFrame(() => {
+    syncRaf = 0
+    if (syncDir === 'editor') syncEditorToPreview()
+    else syncPreviewToEditor()
+  })
+}
+
 function editorScrolled(): void {
   if (mode.value !== 'split' || !view || syncEls === null) return
-  if (performance.now() < syncUntil) return
-  const pv = syncEls.preview
-  const sc = view.scrollDOM
-  const r = sc.getBoundingClientRect()
-  const pos = view.posAtCoords({ x: r.left + 4, y: r.top + 4 }, false)
-  if (pos == null) return
-  const line = view.state.doc.lineAt(pos).number
-  const nodes = lineNodes
-  if (nodes.length === 0) return
-  const idx = scanLineNodes((el) => {
-    const ln = Number(el.getAttribute('data-line'))
-    return Number.isFinite(ln) && ln <= line
-  })
-  const target = (idx === -1 ? nodes[0] : nodes[idx]) as HTMLElement
-  syncUntil = performance.now() + 120
-  const pr = pv.getBoundingClientRect()
-  const tr = target.getBoundingClientRect()
-  pv.scrollTop += tr.top - pr.top - 8
+  // 只抑制"对侧回显"：刚被预览拖动过就不回写（乒乓），自己连续滚动一律放行。
+  if (performance.now() < syncUntil && syncSource === 'preview') return
+  scheduleSync('editor')
 }
 
 function previewScrolled(): void {
   if (mode.value !== 'split' || !view || syncEls === null) return
-  if (performance.now() < syncUntil) return
-  const pv = syncEls.preview
-  const pr = pv.getBoundingClientRect()
-  const nodes = lineNodes
-  const idx = scanLineNodes((el) => el.getBoundingClientRect().top <= pr.top + 8)
-  if (idx === -1) return
-  const best = nodes[idx] as HTMLElement
-  const ln = Number(best.getAttribute('data-line'))
-  if (!Number.isFinite(ln)) return
-  const doc = view.state.doc
-  const lineNo = Math.min(Math.max(1, Math.trunc(ln)), doc.lines)
-  syncUntil = performance.now() + 120
-  view.dispatch({
-    effects: EditorView.scrollIntoView(doc.line(lineNo).from, { y: 'start' }),
-  })
+  if (performance.now() < syncUntil && syncSource === 'editor') return
+  scheduleSync('preview')
 }
 
 function detachSync(): void {
+  if (syncRaf !== 0) {
+    window.cancelAnimationFrame(syncRaf)
+    syncRaf = 0
+  }
   if (!syncEls) return
   syncEls.editor.removeEventListener('scroll', editorScrolled)
   syncEls.preview.removeEventListener('scroll', previewScrolled)
   syncEls = null
   lineNodes = []
+  syncSource = ''
+  syncUntil = 0
 }
 
 /** 预览渲染完成后再挂：此时 `[data-line]` 节点才存在。 */
@@ -2951,6 +3073,13 @@ function gotoLine(line: number): void {
  *     DOM 坐标**精确校正**一次。仍取不到（极端情况）就保留估算位置，
  *     不再重试 —— 点击跳转是低频事件，两段内必须收敛，不能拖成动画。
  * 全程只写 `scrollTop`：不触发重排，不连动祖先，不依赖 effect 机制。
+ *
+ * 【第十九轮】第一段公式按探针实测结果修正。`documentTop` 的语义是"文档顶
+ * 边的**屏幕坐标**"（= 容器客户区顶 − scrollTop + 上内边距，见 CM6 源码
+ * `get documentTop()`），所以旧式 `block.top - documentTop` 混用了两种坐标系，
+ * 偏差恰为 `scrollTop − 容器顶`，最大可达数千 px（实测 522px，落在第 53 行
+ * 而非目标第 30 行）—— 之前全靠第二段兜回来的。正确换算（实测 titleTop=3）：
+ *     要把文档高 y 放到视口顶部 ⇔ scrollTop = y + documentPadding.top
  */
 function revealEditorLine(ln: number): void {
   if (!view) return
@@ -2962,7 +3091,7 @@ function revealEditorLine(ln: number): void {
   try {
     const pos = view.state.doc.line(ln).from
     const block = view.lineBlockAt(pos)
-    scroller.scrollTop = clampTop(block.top - view.documentTop - JUMP_MARGIN_PX)
+    scroller.scrollTop = clampTop(block.top + view.documentPadding.top - JUMP_MARGIN_PX)
   } catch {
     return // 文档尚未布局：等滚动监听按真实位置补（activeLine 已立即高亮）
   }

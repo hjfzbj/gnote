@@ -539,16 +539,6 @@
   text-decoration: var(--shiki-dark-text-decoration);
 }
 
-/* 跟随系统：与 tokens.css 的三态选择器同一口径（显式 system，不用 :not 反推）。 */
-@media (prefers-color-scheme: dark) {
-  :root[data-theme='system'] .markdown-body .shiki,
-  :root[data-theme='system'] .markdown-body .shiki span,
-  :root:not([data-theme]) .markdown-body .shiki,
-  :root:not([data-theme]) .markdown-body .shiki span {
-    color: var(--shiki-dark);
-    background-color: var(--shiki-dark-bg);
-    font-style: var(--shiki-dark-font-style);
-    font-weight: var(--shiki-dark-font-weight);
-    text-decoration: var(--shiki-dark-text-decoration);
-  }
-}
+/* 跟随系统：与 tokens.css 同一口径 —— system 由 theme.ts 解析成具体主题后
+ * 写进 data-theme，故这里**不需要** @media 再复制一份深色规则（第十九轮：
+ * 两份深色定义必然漂移，且没有任何机制能兜住）。 */
