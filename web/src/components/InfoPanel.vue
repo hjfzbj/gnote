@@ -323,10 +323,10 @@ onBeforeUnmount(destroyMindmap)
             class="ip-ol"
             :class="{ 'is-active': i === activeOutlineIndex }"
             :style="{ paddingLeft: `${(o.level - 1) * 12 + 8}px` }"
+            :data-line="o.line"
             :aria-current="i === activeOutlineIndex ? 'true' : undefined"
             @click="emit('goto-line', o.line)"
           >
-            <span class="ip-lv">H{{ o.level }}</span>
             <span class="ip-tx">{{ o.text || '（无标题文本）' }}</span>
           </button>
         </li>
@@ -452,21 +452,21 @@ onBeforeUnmount(destroyMindmap)
   transition: color 120ms ease;
 }
 /*
- * 【第十七轮 · 用户定稿】大纲条目默认**次级导航灰** `--c-outline`，激活项才是
- * 强调色 `--c-accent`。
+ * 【第十八轮 · 用户定稿 · 再修订】大纲条目默认**次级导航灰** `--c-outline`，
+ * 激活项取**链接蓝** `--c-outline-active`（不再是 `--c-accent`）。
+ *
+ * 第十七轮把激活/空闲的明度差拉到 5.0:1 后，用户复测仍"辨识度不够"——墨黑 vs
+ * 中灰只差一个明度轴。目录是**导航信号**，"哪一项是当前项"要在扫视半秒内命中，
+ * 行业主流（GitHub / VitePress / MDN 的 outline 与侧边导航）一律给激活项上
+ * **链接蓝**：色相差是比明度差更快的识别通道。这是 4.6"彩色配额 = 一处
+ * （danger）"纪律的定向放宽 —— 激活蓝与 danger 的暗朱红同属**功能色**
+ * （表达状态而非装饰），且都只出现在小面积文字上。
  *
  * 为什么非激活不能停在 `--c-muted`：`--c-muted` 是给"正文旁的次要说明文字"调的
  * （4.9:1 / 6.2:1 都过 AA），但它相对正文色的明度差只有 3.4:1（浅）/ 2.1:1
- * （深）—— 用户实测"几乎区分不出来，可辨度很差"（第十七轮原话）。而
- * `--c-accent` 与 `--c-text` 在浅色主题下同为 #1a1a1a，激活项只换这一个变量
- * 等于没换（第十六轮原话："看不出激活时的前景色高亮"）。
- *
- * 行业口径（Bear / Apple Notes 侧栏、VS Code 大纲、VitePress outline）：
- * 激活项取**全强度文字色**、空闲项取**明显更暗的次级灰** —— 目录是导航信号，
- * "哪一项是当前项"优先于空闲项的正文级可读性。于是新增专用令牌
- * `--c-outline`（tokens.css，与主题三态同步维护），把激活/空闲对比度拉到
- * **≥ 4.5:1**（浅色 5.0:1、深色 4.6:1，几何实测判据在 acc-ui11）。
- * 仍不引入彩色强调色（2.2 配色纪律）：单色系里明度就是唯一的强调轴。
+ * （深）—— 与激活项放在一起时用户实测"几乎区分不出来，可辨度很差"
+ * （第十七轮原话）。故用专用令牌 `--c-outline`（tokens.css，与主题三态同步
+ * 维护）；激活/空闲两色对面板底色均 ≥ 4.5:1，几何实测判据在 acc-ui11。
  */
 .ip-ol {
   color: var(--c-outline);
@@ -485,10 +485,9 @@ onBeforeUnmount(destroyMindmap)
 /*
  * 5.6：当前所在章节高亮（由正文滚动位置驱动）。
  *
- * 【第十七轮 · 用户定稿】**只要前景色一样**：激活项取强调色 `--c-accent`
- * （浅色墨黑 / 深色近白，比 `--c-text` 还亮半档），非激活项取次级导航灰
- * `--c-outline`（见上方 `.ip-ol` 处的说明）—— 两者对比度 ≥ 4.5:1，
- * 是单色系里唯一既明显又合规的前景高亮手段。
+ * 【第十七轮定稿、第十八轮再修订】**只要前景色一样**：激活项取**链接蓝**
+ * `--c-outline-active`，非激活项取次级导航灰 `--c-outline`（见上方 `.ip-ol`
+ * 处的说明）—— 色相差 + 明度差双通道，两色对面板底色均 ≥ 4.5:1。
  *
  * 去掉的几样，各有明确代价（都不是"更好看"能换回来的）：
  *   · `transform: translateX(3px)`（位移）—— 用户实测"往右移位会误以为
@@ -502,17 +501,12 @@ onBeforeUnmount(destroyMindmap)
  *     尺寸 ⇒ **每次章节切换重排一整条**，是几项里最贵的一条。
  */
 .ip-ol.is-active {
-  color: var(--c-accent);
+  color: var(--c-outline-active);
 }
 
 .ip-ol:hover,
 .ip-link:hover {
   background: var(--c-bg);
-}
-.ip-lv {
-  flex: 0 0 auto;
-  font-size: var(--fs-12);
-  color: var(--c-muted);
 }
 .ip-tx {
   overflow: hidden;

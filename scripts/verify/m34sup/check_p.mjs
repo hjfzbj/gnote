@@ -71,34 +71,36 @@ const checks = [
 //     走，视觉上是一颗圆头短棒（用户实测"圆角太大"）；
 //   · `font-weight` —— 字重改变文字宽度 ⇒ 改变 flex 行内每个子项的尺寸 ⇒
 //     **每次章节切换重排一整条**，是三者里最贵的一条。
-// 【第十七轮 · 用户定稿 · 三换锚】`--c-muted`（次要说明文字的灰，相对正文色
-// 只差 3.4:1 / 2.1:1）也**不够**：用户实测"几乎区分不出来，可辨度很差"。
-// 按行业口径（Bear / VS Code 大纲 / VitePress outline：激活 = 全强度文字色，
-// 空闲 = 明显更暗的次级灰）新增专用令牌 `--c-outline`（tokens.css 三态同步），
-// 把激活/空闲对比度拉到 ≥ 4.5:1（浅色 5.0:1、深色 4.6:1，几何实测在 acc-ui11）。
-// 现在高亮**只有前景色**：激活项取 `--c-accent`，非激活项取 `--c-outline`。
-// 位移有没有回来由 P87b 行首锚定全局把守。
-// 几何实测（激活项与未激活项颜色不同且**对比度 ≥ 4.5:1**、无背景/阴影/圆角/字重）
-// 在 acc-ui11。
+// 【第十八轮 · 用户定稿 · 四换锚】墨黑 vs 中灰只差一个明度轴，第十七轮拉到
+// 5.0:1 后用户复测仍"辨识度不够"。激活项改**链接蓝** `--c-outline-active`
+// （行业主流口径：GitHub / VitePress / MDN 的 outline 激活项都是链接蓝 ——
+// 色相差是比明度差更快的识别通道）。这是 4.6"彩色配额 = 一处（danger）"
+// 纪律的定向放宽：激活蓝与 danger 同属**功能色**（表达状态而非装饰），
+// 小面积文字专用，收口时删令牌 + 改回 `--c-accent` 即可。
+// 现在高亮**只有前景色**：激活项取 `--c-outline-active`，非激活项取
+// `--c-outline`。位移有没有回来由 P87b 行首锚定全局把守。
+// 几何实测（激活/空闲两色对面板底色均 **对比度 ≥ 4.5:1**、无背景/阴影/圆角/
+// 字重）在 acc-ui11。
 ['P87 大纲高亮只要前景色（位移已取消）',
   (() => {
     const b = block(IP, '.ip-ol.is-active')
     // 空闲项规则用**整段文本**做锚，不能 `block(IP, '.ip-ol {')`：文件注释里
     // 引用过旧写法 `.ip-ol { padding: 4px }`，indexOf 会先命中注释（实测）。
     // `.ip-ol {` 后紧跟换行 + 两个空格 + color，只有真规则长这样。
-    return b.includes('color: var(--c-accent)') &&
+    return b.includes('color: var(--c-outline-active)') &&
       has(IP, '.ip-ol {\n  color: var(--c-outline);') &&
       !b.includes('transform') &&
       !b.includes('background') &&
       !b.includes('box-shadow') &&
       !b.includes('font-weight')
   })()],
-// 令牌三态都在（浅色 + data-theme='dark' + prefers-color-scheme 暗色）—— 少任何
-// 一态，对应主题下大纲空闲项就退回继承色，激活/空闲对比度当场失效。
+// 两个令牌的三态都在（浅色 + data-theme='dark' + prefers-color-scheme 暗色）——
+// 少任何一态，对应主题下大纲激活/空闲就退回继承色，对比度当场失效。
 ['P89 大纲令牌三态定义',
   (() => {
     const s = read(TOK) || ''
-    return (s.match(/--c-outline:/g) || []).length >= 3
+    return (s.match(/--c-outline:/g) || []).length >= 3 &&
+      (s.match(/--c-outline-active:/g) || []).length >= 3
   })()],
 // 位移全局把守。**不能**用 `hasnt(IP, 'translateX')`：InfoPanel.vue 的注释里
 // 引用了旧写法 `transform: translateX(3px)` 说明为什么删掉它，`includes` 判

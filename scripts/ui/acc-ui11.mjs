@@ -1,5 +1,8 @@
 // 第十一轮验收：大纲**实时高亮**（编辑态 + 预览态）必须真的跟着正文滚动走。
 // 第十六轮扩：**分屏（双栏）模式** + warm-up 的 scrollHeight 恒定 / 一次到底。
+// 第十七轮扩：block-gap 垫片滞后根治（pinContentHeight）+ WCAG 对比度判据。
+// 第十八轮扩：激活色改链接蓝（对面板底 ≥ 4.5:1）、条目去 H 前缀、
+//             点击立即高亮、跳转定位（标题落视口顶部区域）。
 //
 // 判据（几何实测，不靠源码字符串）：
 //   1. 预览态：滚动正文 → `.ip-ol.is-active` 的下标**单调不减**，且从 0 走到末尾附近；
@@ -7,12 +10,16 @@
 //   3. 分屏态：同上（高亮跟随**编辑栏**滚动，故滚 `.cm-scroller`）；
 //   4. 编辑侧（edit/split）：静置时 scrollHeight 恒定；滚轮连续滚动能到底
 //      （治"滚动条颤抖 / 滚不到底"三因：CM6 懒测量 + baseTheme 迟到 +
-//      block-gap 垫片滞后导致内容瞬时塌陷被浏览器钳制，见 NoteEditorView 的
-//      warm-up、`.cm-scroller` 钉定与 pinContentHeight 注释。程序化一步到底
-//      会被 CM6 粘底机制在视口切换中间态 clamp，属库级限制，判据层 SKIP）；
-//   5. 高亮样式：只要前景色（激活 `--c-accent`、空闲 `--c-outline`，对比度
-//      ≥ 4.5:1），无位移 / 背景 / inset 阴影 / 圆角 / 字重变化；
-//   6. 全程无 console.error。
+//      block-gap 垫片滞后，见 NoteEditorView 的 warm-up、`.cm-scroller` 钉定与
+//      pinContentHeight 注释。程序化一步到底会被 CM6 粘底机制在视口切换中间态
+//      clamp，属库级限制，判据层 SKIP）；
+//   5. 高亮样式：只要前景色（激活 `--c-outline-active`、空闲 `--c-outline`），
+//      **两色各自对面板底色 ≥ 4.5:1**（WCAG 1.4.3，不是激活 vs 空闲互比），
+//      无位移 / 背景 / inset 阴影 / 圆角 / 字重变化；
+//   6. 条目无 H1/H2 前缀（层级靠缩进表达）；
+//   7. 点击条目**立即高亮**（不等滚动）+ 跳转后目标标题落在**视口顶部区域**
+//      （行业 JUMP_MARGIN 口径，第十八轮重写 gotoLine 后新增）；
+//   8. 全程无 console.error。
 //
 // 为什么必须实跑：`view.scrollDOM` / `.body` 这类"以为的滚动容器"与真正的滚动
 // 容器不一致时，源码级判据全绿而功能完全失效（第十一轮实测正是如此）。
@@ -321,15 +328,16 @@ for (const mode of ['preview', 'edit', 'split']) {
   }
 
   /*
-   * 【样式】第十七轮用户定稿：**只要前景色**（激活项 `--c-accent`、空闲项
-   * `--c-outline`），位移 / 背景色 / inset 阴影全部取消 —— 位移会被误读成
+   * 【样式】第十八轮用户定稿：**只要前景色**（激活项链接蓝 `--c-outline-active`、
+   * 空闲项 `--c-outline`），位移 / 背景色 / inset 阴影全部取消 —— 位移会被误读成
    * 层级（大纲靠缩进表达 H1/H2/H3），背景与阴影都是整行重绘，而高亮是滚动
    * 中的高频事件。
-   * 配色判据是**对比度**而不是"某个色值"或 naive 亮度差：`--c-muted` 时代
-   * 激活/空闲只有 3.4:1（浅）/ 2.1:1（深），用户实测"几乎区分不出来"；
-   * 第十七轮按行业 TOC 口径（Bear / VS Code 大纲 / VitePress：激活 = 全强度
-   * 文字色，空闲 = 明显更暗的次级灰）新增 `--c-outline` 令牌，判据升级为
-   * WCAG 相对亮度对比度 **≥ 4.5:1**（对称公式，深色主题下激活更亮也成立）。
+   * 配色判据是**文字对面板底色的 WCAG 对比度**（不是激活 vs 空闲的相互对比，
+   * 也不是 naive 亮度差）：WCAG 1.4.3 要求的是"文字 vs 背景"，激活蓝 #0969da
+   * 对面板底 #ffffff 应 ≥ 4.5:1，空闲灰 #8a8a8a 同样。第十七轮把判据写成
+   * "激活 vs 空闲相互对比"是**假绿温床**——两个前景色互比再高，也不保证它们
+   * 谁都读得清。旧判据的 0.2126R+0.7152G+0.0722B 还是无 gamma 近似式，暗部
+   * 被严重高估，#6e6e6e vs #1a1a1a 会算出接近 10:1 的假绿（实际 3.4:1）。
    */
   const st = await cdp.evalJs(`(function(){
     var act = document.querySelector('.ip-ol.is-active');
@@ -338,24 +346,33 @@ for (const mode of ['preview', 'edit', 'split']) {
     var c = getComputedStyle(act), o = others.length ? getComputedStyle(others[0]) : null;
     // 零反斜杠解析：模板字符串里 \d \( 会被 JS 当成无效转义而吃掉反斜杠，
     // 曾导致正则变成 /rgba?((d+), (d+), (d+)/ 而 SyntaxError（第十六轮实测）。
-    // gamma 校正的 WCAG 相对亮度：旧判据的 0.2126R+0.7152G+0.0722B 是近似式，
-    // 暗部被严重高估，#6e6e6e vs #1a1a1a 会算出接近 10:1 的假绿（实际 3.4:1）。
+    // gamma 校正的 WCAG 相对亮度（标准公式，勿简化）。
     function relLum(rgb){
       var p = (rgb || '').replace(/[a-z()]/gi, '').split(',');
       if (p.length < 3) return -1;
       function ch(v){ v = (+v) / 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4) }
       return 0.2126 * ch(p[0]) + 0.7152 * ch(p[1]) + 0.0722 * ch(p[2]);
     }
-    var la = relLum(c.color), lo = o ? relLum(o.color) : -1;
-    var contrast = -1;
-    if (la >= 0 && lo >= 0) {
-      var hi = Math.max(la, lo), low = Math.min(la, lo);
-      contrast = (hi + 0.05) / (low + 0.05);
+    // 沿祖先链找第一层不透明背景：面板自身可能就是透明的，文字真正垫在
+    // 哪个底色上，WCAG 就算对哪个底的对比度。
+    function panelBg(){
+      var e = act;
+      while (e && e !== document.documentElement) {
+        var s = getComputedStyle(e);
+        if (s.backgroundColor && s.backgroundColor !== 'rgba(0, 0, 0, 0)' && s.backgroundColor !== 'transparent') return s.backgroundColor;
+        e = e.parentElement;
+      }
+      return getComputedStyle(document.body).backgroundColor;
     }
+    var lb = relLum(panelBg());
+    var la = relLum(c.color), lo = o ? relLum(o.color) : -1;
+    function ratio(l){ return l >= 0 && lb >= 0 ? (Math.max(l, lb) + 0.05) / (Math.min(l, lb) + 0.05) : -1 }
     return {
       bg: c.backgroundColor, shadow: c.boxShadow, tf: c.transform,
       radius: c.borderRadius, color: c.color, weight: c.fontWeight,
-      otherColor: o ? o.color : null, contrast: contrast
+      otherColor: o ? o.color : null,
+      panelBg: panelBg(),
+      actVsBg: ratio(la), idleVsBg: ratio(lo)
     };
   })()`)
   if (!st) {
@@ -368,10 +385,104 @@ for (const mode of ['preview', 'edit', 'split']) {
     step(`${mode}：高亮不改字重（字重会触发重排）`, st.weight === '400' || st.weight === 'normal', `weight=${st.weight}`)
     step(`${mode}：激活项前景色与未激活项不同`, !!st.otherColor && st.color !== st.otherColor, `active=${st.color} other=${st.otherColor}`)
     step(
-      `${mode}：激活/空闲前景色对比度 ≥ 4.5:1（行业 TOC 口径）`,
-      st.contrast >= 4.5,
-      `active=${st.color} other=${st.otherColor} contrast=${st.contrast >= 0 ? st.contrast.toFixed(2) : 'N/A'}`,
+      `${mode}：激活色对面板底色对比度 ≥ 4.5:1（WCAG 1.4.3）`,
+      st.actVsBg >= 4.5,
+      `active=${st.color} on=${st.panelBg} ratio=${st.actVsBg >= 0 ? st.actVsBg.toFixed(2) : 'N/A'}`,
     )
+    step(
+      `${mode}：空闲色对面板底色对比度 ≥ 4.5:1（WCAG 1.4.3）`,
+      st.idleVsBg >= 4.5,
+      `idle=${st.otherColor} on=${st.panelBg} ratio=${st.idleVsBg >= 0 ? st.idleVsBg.toFixed(2) : 'N/A'}`,
+    )
+  }
+
+  /*
+   * 【第十八轮 · 问题 1】大纲条目**不带 H1/H2/H3 前缀**（用户定稿：只要标题
+   * 文本）。层级由缩进表达（`paddingLeft` 与 level 挂钩），文字前缀既冗余又
+   * 在窄栏里挤压标题。判据：DOM 里没有 `.ip-lv` 节点，且没有任何条目文本
+   * 以 `H` + 数字开头。
+   */
+  const lv = await cdp.evalJs(`(function(){
+    var bad = Array.from(document.querySelectorAll('.ip-ol')).filter(function(e){
+      return /^H\\d/.test((e.querySelector('.ip-tx')||{}).textContent || '');
+    });
+    return { lvNodes: document.querySelectorAll('.ip-lv').length, prefixed: bad.length };
+  })()`)
+  step(
+    `${mode}：大纲条目无 H1/H2 前缀（层级靠缩进表达）`,
+    lv.lvNodes === 0 && lv.prefixed === 0,
+    `ipLv=${lv.lvNodes} prefixed=${lv.prefixed}`,
+  )
+
+  /*
+   * 【第十八轮 · 问题 3+4】点击大纲条目：**立即高亮** + **跳转定位**。
+   *
+   * 问题 3：旧实现的高亮只由滚动监听驱动，点击后要等正文真的滚起来才亮
+   * （用户原话："点击条目后没有立即高亮，要等滚动触发才高亮"）。判据：
+   * 点击后**不做任何等待**立即读高亮下标，必须已经等于被点击项。
+   *
+   * 问题 4：旧实现编辑态走 CM6 的 scrollIntoView effect（连动祖先 + 被粘底
+   * 机制 clamp，实测"极不稳定、基本定位跳不到"），预览态走
+   * `scrollIntoView({block:'center'})`（连动祖先且标题落屏幕中央，非行业
+   * 口径）。新实现两处都改**手动算 scrollTop 一次写入**，目标标题落在视口
+   * 顶部 + JUMP_MARGIN_PX(24)。判据：跳转收敛后，目标标题节点顶边相对滚动
+   * 容器顶部 ∈ [0, 一屏高的 60%]（落在视口上半部；贴顶 24px 是设计值，
+   * 60% 是覆盖"标题在可视区"这一用户诉求的宽松上界）。
+   *
+   * 编辑态用标题文本找 `.cm-line`（CM6 不给 DOM 打行号）；预览态直接拿
+   * `[data-line]` 节点。标题文本 8 个章节互异，匹配无歧义。
+   */
+  {
+    const target = await cdp.evalJs(`(function(){
+      var items = Array.from(document.querySelectorAll('.ip-ol'));
+      if (!items.length) return null;
+      var i = 0;
+      var t = (items[i].querySelector('.ip-tx')||{}).textContent || '';
+      return { i: i, line: Number(items[i].getAttribute('data-line')) || 0, text: t };
+    })()`)
+    if (!target) {
+      step(`${mode}：点击跳转（取大纲条目）`, false, '大纲无条目')
+    } else {
+      // 先离开当前位置（滚到 60%），保证"跳走"是可观测的。
+      await cdp.evalJs(`(function(){
+        var e = document.querySelector('${sel}');
+        if (e) e.scrollTop = Math.round((e.scrollHeight - e.clientHeight) * 0.6);
+      })()`)
+      await sleep(350)
+      const beforeIdx = await activeIndex()
+      await cdp.evalJs(`(function(){
+        var items = document.querySelectorAll('.ip-ol');
+        items[0].click();
+      })()`)
+      // 立即读（不等滚动）：Vue 事件处理器同步改 activeLine，类名在 nextTick
+      // （microtask）就落好了，两次 CDP 往返之间必然已过。
+      const clickIdx = await activeIndex()
+      step(
+        `${mode}：点击大纲条目立即高亮（不等滚动）`,
+        clickIdx === 0,
+        `before=${beforeIdx} afterClick=${clickIdx}`,
+      )
+      await sleep(700)
+      // 跳转收敛后量目标标题的几何位置。
+      const geo = await cdp.evalJs(`(function(){
+        var sc = document.querySelector('${sel}');
+        if (!sc) return null;
+        var cr = sc.getBoundingClientRect();
+        var el = null;
+        var nodes = Array.from(sc.querySelectorAll('${mode === 'preview' ? 'h1,h2,h3,h4,h5,h6,[data-line]' : '.cm-line'}'));
+        for (var n of nodes) {
+          if ((n.textContent||'').indexOf(${JSON.stringify(target.text)}) >= 0) { el = n; break }
+        }
+        if (!el) return null;
+        var r = el.getBoundingClientRect();
+        return { top: Math.round(r.top - cr.top), ch: Math.round(cr.height), st: Math.round(sc.scrollTop) };
+      })()`)
+      step(
+        `${mode}：点击跳转后目标标题落在视口顶部区域（行业 JUMP_MARGIN 口径）`,
+        !!geo && geo.top >= -8 && geo.top <= Math.round(geo.ch * 0.6),
+        `titleTop=${geo ? geo.top : 'N/A'} viewportH=${geo ? geo.ch : 'N/A'} st=${geo ? geo.st : 'N/A'}`,
+      )
+    }
   }
 
   /*

@@ -2892,29 +2892,119 @@ function onPanelSaved(msg: string): void {
 // ── 4.4.3.2 大纲点击 → 跳到对应行 ──────────────────────────────────────
 
 /**
+ * 【第十八轮 · 用户定稿】跳转后标题落在视口**顶部**的呼吸位（px）。
+ *
+ * 行业口径（VS Code revealLine / VitePress / MDN 大纲跳转）：目标标题停在
+ * 视口顶部附近，而不是屏幕中间 —— 用户点击目录是"去看这一章开头"，标题
+ * 置顶后正文从头铺下来，与翻书翻到一章的开头一致。旧实现用
+ * `scrollIntoView({ y: 'center' })` / `block: 'center'`，标题落在屏幕中央，
+ * 上方还留半屏上一章的内容，行业产品没有这么做的。
+ */
+const JUMP_MARGIN_PX = 24
+
+/**
  * 跳到本篇第 N 行（1-based，与 `data-line` 同基准）。
  *
- * 编辑 / 分屏：直接把光标设到该行行首（CM6 的 `line(n).from`）。
- * 仅预览：编辑器没挂载，改为滚动预览区里对应的 `[data-line="N"]` 节点。
- * 两种都做，否则"在预览态点大纲没反应"会被当成大纲坏了。
+ * 编辑 / 分屏：光标设到该行行首 + 滚动容器手动定位（见 `revealEditorLine`）。
+ * 仅预览：滚动预览区 `.np-body`，让对应 `[data-line="N"]` 节点到视口顶部
+ * （见 `revealPreviewLine`）。
+ *
+ * **立即高亮**（第十八轮）：进来先把 `activeLine` 置为目标行 —— 大纲高亮
+ * 此前只由滚动监听驱动，点击后要等正文真的滚起来才亮，用户看到的是
+ * "点了没反应，滚一下才亮"。点击是明确的用户意图，应当立即反馈；
+ * 随后滚动监听会按真实位置重算，值一致时高亮不变（跟实际位置走）。
  */
 function gotoLine(line: number): void {
   const n = Math.max(1, line)
+  activeLine.value = n
+  // 立即高亮之后开一道抑制窗：挡住跳转重排中间态把高亮改掉（问题 3）。
+  jumpSuppressUntil = performance.now() + 300
   if (view && (mode.value === 'edit' || mode.value === 'split')) {
     const total = view.state.doc.lines
     const ln = Math.min(n, total)
     const pos = view.state.doc.line(ln).from
-    view.dispatch({
-      selection: { anchor: pos },
-      effects: EditorView.scrollIntoView(pos, { y: 'center' }),
-    })
+    view.dispatch({ selection: { anchor: pos } })
     view.focus()
+    revealEditorLine(ln)
     return
   }
-  const root = previewRef.value?.rootEl()
-  if (!root) return
-  const el = root.querySelector<HTMLElement>(`[data-line="${n}"]`)
-  if (el) el.scrollIntoView({ block: 'center' })
+  revealPreviewLine(n)
+}
+
+/**
+ * 【第十八轮 · 重写】编辑态跳转定位：**手动算 scrollTop，不走 CM6 的
+ * scrollIntoView effect**。
+ *
+ * 为什么废弃 `EditorView.scrollIntoView(pos, { y: 'center' })`（实测三宗罪）：
+ *   ① CM6 作者亲认 scrollIntoView effect 走 `scrollRectIntoView`，会连动
+ *      **编辑器之外的祖先滚动容器**（discuss.codemirror.net/t/editor-starts-
+ *      partially-scrolled-down/7567）—— 长文跳转时整页跟着晃；
+ *   ② 它与 CM6 的粘底机制在视口切换中间态互相 clamp，实测"跳到第五章人
+ *      停在第二章"（3430→1214），正是用户报的"极不稳定、基本定位跳不到"；
+ *   ③ y:'center' 本身也不是行业 TOC 口径（见 JUMP_MARGIN_PX）。
+ *
+ * 现在的做法是行业成熟路线（"用编辑器自身的坐标系统手动滚"）：
+ *   · 第一段：`view.lineBlockAt(pos)` 在高度树上二分（O(log n)，不强制
+ *     布局），拿目标行的文档相对顶边，一次写入 `scrollTop`。未测量的行
+ *     块这时给的是**估算值**，先落个八九不离十；
+ *   · 第二段：双 rAF 后 CM6 已渲出新视口，`view.coordsAtPos(pos)` 拿真实
+ *     DOM 坐标**精确校正**一次。仍取不到（极端情况）就保留估算位置，
+ *     不再重试 —— 点击跳转是低频事件，两段内必须收敛，不能拖成动画。
+ * 全程只写 `scrollTop`：不触发重排，不连动祖先，不依赖 effect 机制。
+ */
+function revealEditorLine(ln: number): void {
+  if (!view) return
+  const scroller = view.scrollDOM
+  const clampTop = (v: number): number => {
+    const max = scroller.scrollHeight - scroller.clientHeight
+    return Math.max(0, Math.min(v, max > 0 ? max : 0))
+  }
+  try {
+    const pos = view.state.doc.line(ln).from
+    const block = view.lineBlockAt(pos)
+    scroller.scrollTop = clampTop(block.top - view.documentTop - JUMP_MARGIN_PX)
+  } catch {
+    return // 文档尚未布局：等滚动监听按真实位置补（activeLine 已立即高亮）
+  }
+  window.requestAnimationFrame(() => {
+    if (!view) return
+    window.requestAnimationFrame(() => {
+      if (!view) return
+      try {
+        const pos = view.state.doc.line(ln).from
+        const rect = view.coordsAtPos(pos)
+        if (!rect) return
+        const sr = scroller.getBoundingClientRect()
+        scroller.scrollTop = clampTop(rect.top - sr.top + scroller.scrollTop - JUMP_MARGIN_PX)
+      } catch {
+        /* 保留第一段的估算位置：点击跳转允许 ±一屏误差，不允许卡死 */
+      }
+    })
+  })
+}
+
+/**
+ * 【第十八轮 · 重写】预览态跳转定位：手动 `block:'start'` 一次写入。
+ *
+ * 为什么废弃 `el.scrollIntoView({ block: 'center' })`：① 原生 API 会连动
+ * 一切可滚祖先（项目里 `.np-body` 之外还有多层容器），行业 TOC 的做法就是
+ * 手动算差值只滚目标容器；② `block: 'center'` 不是行业口径（标题应到视口
+ * 顶部，见 JUMP_MARGIN_PX）；③ 手动写 `scrollTop` 不触发重排、无动画竞态，
+ * 跳转结果可预期（判据层直接可断言）。
+ *
+ * `.np-body` 就是真正的滚动容器（`pickOutlineScroller` 同源），目标节点取
+ * `[data-line="N"]`；找不到（lines.ts 没打上行的极端情况）时退回
+ * `scrollIntoView` 保底，至少"有反应"。
+ */
+function revealPreviewLine(n: number): void {
+  const scroller = previewRef.value?.rootEl()
+  if (!scroller) return
+  const el = scroller.querySelector<HTMLElement>(`[data-line="${n}"]`)
+  if (!el) return
+  const sr = scroller.getBoundingClientRect()
+  const max = scroller.scrollHeight - scroller.clientHeight
+  const target = el.getBoundingClientRect().top - sr.top + scroller.scrollTop - JUMP_MARGIN_PX
+  scroller.scrollTop = Math.max(0, Math.min(target, max > 0 ? max : 0))
 }
 
 /** 信息面板里点另一篇笔记：直接换路由（编辑器随 uid 重新加载）。 */
@@ -2999,6 +3089,21 @@ const OUTLINE_TAIL_LINE = Number.MAX_SAFE_INTEGER
 let activeLineRaf = 0
 /** 上一次计算时的 scrollTop：用于"位置没变就不算"这道早退闸。 */
 let lastOutlineScrollTop = -1
+/**
+ * 【第十八轮】**跳转抑制窗**（时间戳，与第十六轮分屏 `syncUntil` 同模式）。
+ *
+ * 点击大纲跳转时，CM6 的 measure / 锚点补偿在随后几十毫秒里还会写好几次
+ * `scrollTop`（视口切换的重排中间态）。滚动监听若照常重算，会按**跳转中间
+ * 态**的位置算出错误行，把刚点击的高亮改掉 —— 实测编辑态点击第 0 章，
+ * `activeLine` 被中间态改成第 3 章所在行（acc-ui11 抓到 afterClick=3）。
+ * 预览态没有 CM6 故不受影响，但两模式用同一道闸更稳。
+ *
+ * 窗内一律不重算（高亮稳定保持在用户点击项）；窗外第一次 scroll 按真实
+ * 位置算 —— 跳转已收敛，算出来就是目标章节，值一致、无跳变。
+ * 300ms 覆盖"双 rAF 校正（≈32ms）+ CM6 后续 measure 收敛"的全过程；
+ * 真人在窗内立刻反滚是小概率，代价仅是丢一次高亮更新，下次滚动即恢复。
+ */
+let jumpSuppressUntil = 0
 let outlineListening = false
 /** 当前挂着监听的滚动容器（编辑 / 分屏 = CM6 的 scroller；预览 = `.np-body`）。 */
 let outlineScroller: HTMLElement | null = null
@@ -3068,6 +3173,8 @@ function previewActiveIndex(scroller: HTMLElement): number {
 }
 
 function computeActiveLine(): void {
+  // 跳转抑制窗内不重算（见 jumpSuppressUntil 声明处：挡住 CM6 重排中间态）。
+  if (performance.now() < jumpSuppressUntil) return
   const scroller = outlineScroller
   if (!scroller) return
 
