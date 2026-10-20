@@ -56,11 +56,14 @@ def haystack(src, rel):
 
 # (编号与描述, 相对路径, 应当存在的字符串)
 MUST_HAVE = [
-    # ── 配色：黑白中性灰阶 ──
-    ("A1  强调色为墨黑",            "web/src/styles/tokens.css", "--c-accent: #1a1a1a"),
-    ("A2  正文为近黑",              "web/src/styles/tokens.css", "--c-text: #1a1a1a"),
-    ("A3  深色主题为明度反转",      "web/src/styles/tokens.css", "--c-bg: #1a1a1a"),
-    ("A4  有成片选中用的浅底",      "web/src/styles/tokens.css", "--c-selected-soft"),
+    # ── 配色：六套主题（3 浅 + 3 深，第二十轮重构）──
+    # 第十九轮前的"黑白中性灰阶"是用户早期随口提的约束，本版起作废：
+    # 三套浅色取 Notion / GitHub Primer / Bear 三口径，三套深色同族反转。
+    # 每条钉一套的**标志值**（六套全量 WCAG 验算见 docs §24 与 check_p P90）。
+    ("A1  六套主题变量块（midnight 块在）", "web/src/styles/tokens.css", ":root[data-theme='midnight']"),
+    ("A2  浅色默认主题 paper 正文",     "web/src/styles/tokens.css", "--c-text: #37352f"),
+    ("A3  深色默认主题 graphite-dark 底", "web/src/styles/tokens.css", "--c-bg: #191919"),
+    ("A4  有成片选中用的浅底",          "web/src/styles/tokens.css", "--c-selected-soft"),
 
     # ── 中间栏顶部：删重复 chip、收菜单 ──
     ("A5  有当前视图名",            "web/src/views/NoteListView.vue", "list-title"),
@@ -100,7 +103,9 @@ MUST_HAVE = [
     # ── on-accent：深色主题下按钮文字不可见（第 16 条）──
     ("A36 on-accent 令牌",          "web/src/styles/tokens.css", "--c-on-accent"),
     ("A37 on-danger 令牌",          "web/src/styles/tokens.css", "--c-on-danger"),
-    ("A38 深色下 on-accent 转黑",   "web/src/styles/tokens.css", "--c-on-accent: #1a1a1a"),
+    # 第二十轮：三套深色的强调色都是**亮色**（明度反转），on-accent 一律转深
+    # （#101010 / #0d1117 / #211e1a，逐套验算 ≥ 4.5:1）。此处钉 graphite-dark 值。
+    ("A38 深色下 on-accent 转黑",   "web/src/styles/tokens.css", "--c-on-accent: #101010"),
 
     # ── 文件夹树任意层级（第 14 条）──
     ("A39 文件夹展平渲染",          "web/src/components/SidebarNav.vue", "flatFolders"),
@@ -115,15 +120,17 @@ MUST_HAVE = [
     # ── 点快速访问清高亮（第 17 条）──
     ("A45 快速访问清标签高亮",      "web/src/components/SidebarNav.vue", "activeTagName.value = ''"),
 
-    # ── 主题系统（第 19 / 23 条，4.6.1）──
+    # ── 主题系统（第 19 / 23 条，4.6.1；第二十轮重构为 6 套 + 三偏好）──
     ("A59 主题模块",                "web/src/theme.ts", "export function setTheme("),
-    ("A60 主题循环切换",            "web/src/theme.ts", "export function cycleTheme("),
+    # 第十九轮的"循环切换"（cycleTheme）随主题变 6 套而作废：6 选 1 是选择，
+    # 不是循环；入口并入设置窗体。改钉跟随系统三偏好模型的写入函数。
+    ("A60 跟随系统深浅偏好写入",     "web/src/theme.ts", "export function setThemeDark("),
     ("A61 首屏免闪白内联脚本",      "web/index.html", "data-theme"),
     ("A62 浅色 color-scheme",       "web/src/styles/tokens.css", "color-scheme: light"),
     ("A63 深色 color-scheme",       "web/src/styles/tokens.css", "color-scheme: dark"),
-    ("A64 深色底非纯黑",            "web/src/styles/tokens.css", "--c-bg: #1a1a1a"),
-    ("A65 深色正文非纯白",          "web/src/styles/tokens.css", "--c-text: #e8e8e8"),
-    ("A66 浅色正文非纯黑",          "web/src/styles/tokens.css", "--c-text: #1a1a1a"),
+    ("A64 THEMES 注册表六套",       "web/src/theme.ts", "export const THEMES"),
+    ("A65 深色正文非纯白",          "web/src/styles/tokens.css", "--c-text: #e9e9e9"),
+    ("A66 midnight 主题正文",       "web/src/styles/tokens.css", "--c-text: #e6edf3"),
     ("A67 动态 theme-color",        "web/src/theme.ts", "theme-color"),
     ("A68 Shiki 双主题变量",        "web/src/markdown/phase2.ts", "defaultColor: false"),
     ("A69 Shiki 变量取值规则",      "web/src/styles/markdown.css", "var(--shiki-dark)"),
@@ -243,6 +250,13 @@ MUST_HAVE = [
     ("A135b 铺满态不加内容列上限",   "web/src/components/AppShell.vue", ".shell-main :deep(.np-body:not(.narrow)) { max-width: none; }"),
     ("A136 补偿只给窄栏",          "web/src/components/AppShell.vue", ".np-body.narrow"),
     ("A137 分屏撤销 max-width",    "web/src/components/AppShell.vue", ".shell-main:has(.split-pane) :deep(.np-body:not(.narrow))"),
+
+    # ── 第二十轮：主题体系 6 套 + 设置窗体（4.4.1 ④ / 4.6.1）──────────────
+    ("A142 设置窗体含跟随系统开关", "web/src/components/SettingsDialog.vue", 'role="switch"'),
+    ("A143 主题缩略卡（选中态可辨）", "web/src/components/ThemeCard.vue", "aria-pressed"),
+    ("A144 AppShell 挂载设置窗体",  "web/src/components/AppShell.vue", "SettingsDialog"),
+    ("A146 后端主题枚举含六套 id",  "internal/services/prefStore.go", '"espresso"'),
+    ("A147 迁移 004 补新偏好默认值", "internal/db/migrations/004_theme_palettes.sql", "theme_light"),
 ]
 
 # (编号与描述, 相对路径, 必须已消失的字符串)
@@ -306,6 +320,13 @@ MUST_NOT_HAVE = [
     # （面板隐藏期间的编辑不进快照，打开面板又因"非空"不刷新 → 大纲停在旧状态）。
     # 判据必须要求它**消失**。
     ("A138 击键路径无可见性守卫", "web/src/views/NoteEditorView.vue", "if (outlineVisible.value) panelContent.value = t"),
+
+    # ── 第二十轮：旧两态主题体系残留（照它们改代码 = 回退已重构的实现）──────
+    # data-theme 的取值空间恰好是 6 个 id；'dark' / 'light' 作为**主题 id** 已
+    # 作废（第十九轮起 system 就是设置不是主题，第二十轮起具体主题是 6 套）。
+    ("A141 深色主题无纯黑底",       "web/src/styles/tokens.css", "--c-bg: #000000"),
+    ("A145 侧栏无主题循环按钮",     "web/src/components/SidebarNav.vue", "cycleTheme"),
+    ("A148 tokens.css 无旧 dark 主题块", "web/src/styles/tokens.css", "data-theme='dark'"),
 ]
 
 

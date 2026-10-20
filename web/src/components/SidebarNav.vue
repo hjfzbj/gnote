@@ -48,18 +48,14 @@ import {
   Inbox,
   ListChecks,
   Network,
-  Moon,
   PanelLeftClose,
   Plus,
   Settings,
   Star,
-  Sun,
   Tags,
   Trash,
 } from '@lucide/vue'
 import { api, ApiRequestError } from '../api/client'
-// 4.6.1 主题
-import { cycleTheme, resolvedTheme, themeLabel } from '../theme'
 import ConfirmDialog from './ConfirmDialog.vue'
 import ContextMenu from './ContextMenu.vue'
 import PickerDialog from './PickerDialog.vue'
@@ -75,7 +71,8 @@ const emit = defineEmits<{
    * `'settings'` 必须**显式列进联合类型**：模板里"设置"按钮 emit 的就是它，
    * 漏了这一项时 `vue-tsc` 报 TS2345。而运行时它照样派发，父组件的 handler
    * 类型里没有这个分支 —— 这就是"点了没反应"最难查的一种（类型与运行不一致）。
-   * 设置页随第 5 批（M3.8）落地，这里先把类型补齐，届时父组件加分支即可。
+   * 【第二十轮】父组件（AppShell）现在打开设置窗体（SettingsDialog），
+   * 主题选择等偏好在该窗体里完成。
    */
   (e: 'navigate', key: QuickKey | ViewKey | 'pinned' | 'settings'): void
   /** 选中文件夹 / 标签 → 收窄列表。传 null 表示回到"全部"。 */
@@ -1007,39 +1004,21 @@ watch(tree, (t) => {
         用户以为进设置页，结果是自己的筛选被清掉了。
 
         与上方"视图"分组同一口径：用 `pending` 标记 + 点击给 Toast。
+
+        【第二十轮】"设置"按钮**不再是纯占位**：点击由 AppShell 打开**设置
+        窗体**（SettingsDialog，含主题选择，见 4.6.1）。原第一栏的"主题循环
+        切换"按钮按用户要求**并入设置窗体**（主题从 2 套变 6 套后，循环切换
+        这种交互本身也不再适用 —— 6 选 1 属于选择，不属于循环）。
       -->
       <div v-if="showLabels" class="side-heatmap" aria-label="写作热图迷你">
         <Flame :size="16" class="side-ico" />
         <span>写作热图</span>
       </div>
-      <!--
-        4.6.1：主题切换（浅色 → 深色 → 跟随系统 循环）。
-
-        落点在底部段、与"设置"并列：设置页本身属 M3.10（第 6 批），届时本入口
-        并入设置页；在那之前它必须**常驻可见**（4.4.1 第 12 条同一口径：主操作
-        不得只有隐藏入口）。
-
-        图标随**当前实际呈现**的主题变（跟随系统时显示系统算出来的那个），
-        而不是随设置值变 —— 否则选了"跟随系统"后图标永远停在太阳，用户无法
-        从图标判断现在到底是浅是深。
-      -->
       <button
         class="side-item"
         :class="{ 'side-item-icon': !showLabels }"
         type="button"
-        :aria-label="`主题：${themeLabel}，点击切换`"
-        :title="`主题：${themeLabel}（点击切换）`"
-        @click="cycleTheme()"
-      >
-        <Sun v-if="resolvedTheme === 'light'" :size="18" class="side-ico" />
-        <Moon v-else :size="18" class="side-ico" />
-        <span v-if="showLabels" class="side-text">{{ themeLabel }}</span>
-      </button>
-      <button
-        class="side-item"
-        :class="{ 'side-item-icon': !showLabels }"
-        type="button"
-        title="设置（第 5 批 M3.8 落地）"
+        title="设置（主题等偏好）"
         @click="emit('navigate', 'settings')"
       >
         <Settings :size="18" class="side-ico" />

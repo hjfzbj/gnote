@@ -30,6 +30,7 @@ import { ChevronRight } from '@lucide/vue'
 import { railShiftPx as railShiftState } from '../state/layout'
 import NoteListView from '../views/NoteListView.vue'
 import SidebarNav from './SidebarNav.vue'
+import SettingsDialog from './SettingsDialog.vue'
 import { api, ApiRequestError } from '../api/client'
 import { pushToast } from '../ui/toast'
 import { ListFilter } from '@shared/types'
@@ -51,7 +52,11 @@ const LS_PINNED = 'ui:sidebar-pinned'
  */
 const LS_ZEN = 'ui:zen-mode'
 
-// `settings` 是 4.4.1 ④ 的底部固定项，页面本身随 M3.8（第 5 批）落地。
+// `settings` 是 4.4.1 ④ 的底部固定项：【第二十轮】起它打开**设置窗体**
+// （SettingsDialog，模态），不再是 toast 占位。窗体由本组件持有开合状态 ——
+// 它是 App 级界面（将来快捷键 / 工具栏都可能打开它），挂在布局容器上，
+// 不挂在 SidebarNav 上（侧边栏在 ≤1080px 是抽屉，模态的 Teleport 虽然能
+// 绕过包含块问题，但开合状态属于整个 shell 而不是某一栏）。
 type NavKey =
   | 'today' | 'inbox' | 'all' | 'favorite' | 'pinned' | 'archived' | 'trash'
   | 'tasks' | 'kanban' | 'calendar' | 'graph'
@@ -66,6 +71,8 @@ const drawerOpen = ref(false)
 /** 沉浸模式：只显示编辑区。窄屏（≤ 1080px）不启用（那里本来就是单列）。 */
 const zenMode = ref(false)
 const listRef = ref<InstanceType<typeof NoteListView> | null>(null)
+/** 设置窗体开合（4.4.1 ④ / 4.6.1，第二十轮落地）。 */
+const settingsOpen = ref(false)
 
 /** 右侧视图容器当前是否承载编辑器（决定窄屏显示哪一栏）。 */
 const editorOpen = computed(() => route.path.startsWith('/note/'))
@@ -290,6 +297,12 @@ watch(
 async function onNavigate(key: NavKey): Promise<void> {
   closeDrawer()
   switch (key) {
+    case 'settings':
+      // 4.6.1：打开设置窗体（主题选择在其中）。关抽屉先 —— 抽屉形态下
+      // （≤1080px）侧边栏盖在内容上，不关的话窗体虽然能开，视觉上像是
+      // "抽屉还开着"，且抽屉的遮罩会压在模态遮罩下面显得多一层。
+      settingsOpen.value = true
+      return
     case 'all':
       listRef.value?.setFilter(ListFilter.ALL)
       return
@@ -337,7 +350,6 @@ function labelOf(key: NavKey): string {
     tasks: '任务视图',
     kanban: '看板视图',
     calendar: '日历视图',
-    settings: '设置页',
     graph: '图谱视图',
   }
   return map[key] ?? '该视图'
@@ -456,6 +468,10 @@ onBeforeUnmount(() => {
         </KeepAlive>
       </router-view>
     </div>
+
+    <!-- 4.4.1 ④ / 4.6.1：设置窗体（模态，Teleport 到 body）。开合状态由
+         本组件持有；主题等偏好改动即时生效并写回服务端（theme.ts）。 -->
+    <SettingsDialog :open="settingsOpen" @close="settingsOpen = false" />
   </div>
 </template>
 

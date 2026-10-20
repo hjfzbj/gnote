@@ -520,6 +520,13 @@
  *
  * 选择器要覆盖到 `span`：Shiki 把变量写在每个 token 的 span 上，而 `.shiki`
  * 根元素的背景变量来自 `--shiki-*-bg`。
+ *
+ * 【第二十轮】深色族选择器从 `:root[data-theme='dark']` 改为 **`:root.dark`**：
+ * theme.ts 对三套深色主题一律挂 `class="dark"`（族标记），于是新增深色主题
+ * **自动继承**本规则、无需改 CSS；浅色三套不挂该类，走默认的 light 变量。
+ * 代码高亮按浅 / 深两族取值（github-light / github-dark）而不是六套各一套：
+ * 与 VS Code 同口径 —— 编辑器配色主题独立于界面颜色主题，且不为预览缩略图
+ * 付出六份 Shiki 主题的加载体积。
  */
 .markdown-body .shiki,
 .markdown-body .shiki span {
@@ -530,8 +537,8 @@
   text-decoration: var(--shiki-light-text-decoration);
 }
 
-:root[data-theme='dark'] .markdown-body .shiki,
-:root[data-theme='dark'] .markdown-body .shiki span {
+:root.dark .markdown-body .shiki,
+:root.dark .markdown-body .shiki span {
   color: var(--shiki-dark);
   background-color: var(--shiki-dark-bg);
   font-style: var(--shiki-dark-font-style);

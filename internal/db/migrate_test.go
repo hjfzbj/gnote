@@ -61,7 +61,9 @@ var wantPreferences = map[string]string{
 	"keybindings":             "{}",
 	"list_view_mode":          "card",
 	"kanban_group_by":         "tag",
-	"theme":                   "light",
+	"theme":                   "paper",
+	"theme_light":             "paper",
+	"theme_dark":              "graphite-dark",
 	"editor_font_size":        "16",
 	"timezone":                "Asia/Shanghai",
 }
@@ -76,8 +78,8 @@ func TestOpenWithMigrationsOnEmptyDir(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	if got := mustVersion(t, ctx, st.DB); got != 3 {
-		t.Errorf("user_version = %d, want 3", got)
+	if got := mustVersion(t, ctx, st.DB); got != 4 {
+		t.Errorf("user_version = %d, want 4", got)
 	}
 
 	for _, name := range wantTables {
@@ -146,8 +148,8 @@ func TestMigrateUpgradeKeepsDataAndBacksUp(t *testing.T) {
 		t.Fatalf("升级失败: %v", err)
 	}
 
-	if got := mustVersion(t, ctx, d2); got != 3 {
-		t.Errorf("升级后 user_version = %d, want 3", got)
+	if got := mustVersion(t, ctx, d2); got != 4 {
+		t.Errorf("升级后 user_version = %d, want 4", got)
 	}
 	var title string
 	if err := d2.QueryRowContext(ctx, "SELECT title FROM notes WHERE uid='uid-old-0001'").Scan(&title); err != nil {

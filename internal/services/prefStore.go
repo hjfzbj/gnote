@@ -24,23 +24,17 @@ import (
 
 // ── 白名单 ───────────────────────────────────────────────────────────
 
-// prefKeys 是 5.16 的白名单：key → 校验与归一化函数。
+// 主题三偏好（第二十轮主题体系重构，方案书 4.6.1）。
 //
-// 校验函数把**已经取出的字符串**归一化为待入库的规范串；返回 error 即 400。
-//
-// 【审查修正 M2.6-F4｜白名单必须是 5.16 那张表的**全部 18 项**，不是"本批用到的 10 项"】
-// 5.16 的表格标题就是「`GET/PUT /api/preferences` 的 key 白名单」，表里有 16 行。
-// 初版只放了本批 5.7 / 5.8 直接依赖的 10 项，漏了
-// history_max_versions / history_dedup_minutes / trash_retain_days /
-// attachment_retain_days / backup_enabled / backup_interval_hours /
-// backup_retain_count / backup_dir 八项 —— 后果是这些**白名单内的** key 会被
-// 400 INVALID_ARGUMENT 拒绝，与 5.16 直接冲突（且要到 M2.10 备份落地才暴露）。
-// 白名单的正确性不取决于"现在谁用它"，取决于表里写了什么，故按全表补齐。
-//
-// 反之，`inbox_folder_id`（系统内部值）与 `daily_stats_retain_days`（5.8.2 的清理
-// 天数，7.4 有默认值但未列入 5.16 表）**不在**白名单内，读写都不放行。
+// 模型对齐 VS Code：`theme` 是当前设置（6 个主题 id 或 system 跟随系统）；
+// `theme_light` / `theme_dark` 是"跟随系统"时按 OS 深浅选用的那一对
+// （VS Code 的 workbench.preferredLightColorTheme / preferredDarkColorTheme）。
+// 三者的 id 集合必须与前端 web/src/theme.ts 的 THEMES 注册表一致 ——
+// 前端是唯一真源，这里是它的服务端镜像，改一处必须改另一处。
 var prefKeys = map[string]func(string) (string, error){
-	"theme":                  enumPref("theme", "light", "dark", "system"),
+	"theme":                  enumPref("theme", "paper", "graphite", "sand", "graphite-dark", "midnight", "espresso", "system"),
+	"theme_light":            enumPref("theme_light", "paper", "graphite", "sand"),
+	"theme_dark":             enumPref("theme_dark", "graphite-dark", "midnight", "espresso"),
 	"list_view_mode":         enumPref("list_view_mode", "card", "list", "compact"),
 	"kanban_group_by":        kanbanGroupByPref,
 	"keybindings":            keybindingsPref,

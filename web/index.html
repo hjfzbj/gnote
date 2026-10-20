@@ -13,33 +13,58 @@
       必须在 <head> 内**同步**执行，且要在任何样式生效之前 —— 深色用户每次刷新
       先闪一下浅色，是深色模式最刺眼的缺陷，而唯一的解法就是在首帧之前把主题定好。
 
-      只做一件事：读 localStorage 镜象 → 写 `data-theme` / `class` / `theme-color`。
-      真源仍在服务端 preferences（跨设备同步），由应用启动后异步对齐。
+      只做一件事：读三个 localStorage 镜象 key（设置 + 跟随系统的浅/深偏好）→
+      写 `data-theme` / `class` / `theme-color`。真源仍在服务端 preferences
+      （跨设备同步），由应用启动后异步对齐。
 
-      【第十九轮】与 theme.ts 同口径：`data-theme` 只写**已解析**的具体主题
-      （`system` 在这里就解析成 light / dark），CSS 因此不需要为 system 再复制
-      一整套深色令牌。运行时系统主题再变由 theme.ts 的 matchMedia 监听接管。
+      【第二十轮】与 theme.ts 同口径：`data-theme` 只写**已解析**的具体主题
+      （6 个 id 之一）。本脚本内的 id 清单与 theme-color 映射是 theme.ts 注册表
+      的**同步副本**（内联脚本无法 import 模块，这是 FOUC 的固有代价；
+      check_p 的 P91 逐 id 把守两份不漂移）。第十九轮前的旧镜象值
+      `light` / `dark` 在此映射为 paper / graphite-dark。
 
       用 try/catch 包住：隐私模式下 localStorage 可能抛异常，此时什么都不做，
-      CSS 会走"无 data-theme → 浅色"的默认分支，界面照常可用。
+      CSS 会走"无 data-theme → paper（:root 默认）"的分支，界面照常可用。
     -->
     <script>
       ;(function () {
         try {
-          var v = localStorage.getItem('ui:theme')
-          if (v !== 'light' && v !== 'dark' && v !== 'system') v = 'system'
-          var dark =
-            v === 'dark' ||
-            (v === 'system' &&
-              window.matchMedia &&
-              window.matchMedia('(prefers-color-scheme: dark)').matches)
+          var IDS = ['paper', 'graphite', 'sand', 'graphite-dark', 'midnight', 'espresso']
+          var LIGHT = ['paper', 'graphite', 'sand']
+          var DARK = ['graphite-dark', 'midnight', 'espresso']
+          var COLORS = {
+            paper: '#f7f6f3',
+            graphite: '#ffffff',
+            sand: '#f6f1e7',
+            'graphite-dark': '#191919',
+            midnight: '#0d1117',
+            espresso: '#211e1a',
+          }
+          function oneOf(v, list) {
+            return list.indexOf(v) >= 0 ? v : null
+          }
+          var setting = localStorage.getItem('ui:theme')
+          // 旧值兼容（第十九轮前 light/dark 是具体主题 id）。
+          if (setting === 'light') setting = 'paper'
+          if (setting === 'dark') setting = 'graphite-dark'
+          if (setting !== 'system' && !oneOf(setting, IDS)) setting = 'system'
+          var sysDark =
+            window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+          var id
+          if (setting === 'system') {
+            var pair = sysDark ? localStorage.getItem('ui:theme-dark') : localStorage.getItem('ui:theme-light')
+            id = oneOf(pair, sysDark ? DARK : LIGHT) || (sysDark ? 'graphite-dark' : 'paper')
+          } else {
+            id = setting
+          }
+          var dark = DARK.indexOf(id) >= 0
           var root = document.documentElement
-          root.setAttribute('data-theme', dark ? 'dark' : 'light')
+          root.setAttribute('data-theme', id)
           if (dark) root.classList.add('dark')
           var meta = document.querySelector('meta[name="theme-color"]')
-          if (meta) meta.setAttribute('content', dark ? '#1a1a1a' : '#fafafa')
+          if (meta) meta.setAttribute('content', COLORS[id])
         } catch (e) {
-          /* 读不到就用默认浅色，不阻断渲染 */
+          /* 读不到就用默认浅色（paper），不阻断渲染 */
         }
       })()
     </script>

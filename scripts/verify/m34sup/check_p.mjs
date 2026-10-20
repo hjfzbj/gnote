@@ -32,7 +32,15 @@ const checks = [
   // ── 主题系统（19 / 23）──────────────────────────────────────────────
   ['P1  主题模块存在',            has(THEME, 'data-theme')],
   ['P2  color-scheme 同步',       has(THEME, 'colorScheme') || has(TOK, 'color-scheme')],
-  ['P3  深色变量块',              has(TOK, "data-theme='dark'")],
+  ['P3  六套主题变量块', (() => {
+    // 第二十轮：:root = paper（浅色默认，无属性选择器），其余五套各一个属性块。
+    // paper 的身份靠 :root 里的正文色钉住（它的标志值 #37352f）。
+    const s = read(TOK)
+    if (!s) return false
+    return ["data-theme='graphite'", "data-theme='sand'", "data-theme='graphite-dark'",
+      "data-theme='midnight'", "data-theme='espresso'"].every((x) => s.includes(x)) &&
+      s.includes('--c-text: #37352f')
+  })()],
   ['P4  首屏免闪白内联脚本',      has(IDX, 'data-theme')],
   ['P5  theme-color 不再写死',    hasnt(IDX, 'name="theme-color" content="#ffffff"')],
   ['P6  Shiki 双主题一次生成',    has('web/src/markdown/phase2.ts', 'defaultColor: false')],
@@ -94,23 +102,24 @@ const checks = [
       !b.includes('box-shadow') &&
       !b.includes('font-weight')
   })()],
-// 【第十九轮】`system` 不再是主题，CSS 里深色只剩**一份**定义（:root 浅色默认 +
-// data-theme='dark'），故两个大纲令牌各恰好定义 2 次。写成 === 2 而不是 ≥3：
-// 多出来的那一份就是"又给 system 抄了一套"，正是本册要防的漂移。
+// 【第二十轮】6 套主题（:root 默认块 + 5 个属性块），故两个大纲令牌各恰好
+// 定义 6 次。写成 === 6 而不是 ≥7：多出来的那一份就是"又抄了一套"，正是
+// 本册要防的漂移（第十九轮前的教训：tokens.css 与 markdown.css 各藏一份）。
 ['P89 大纲令牌每主题恰好一份定义',
   (() => {
     const s = read(TOK) || ''
-    return (s.match(/--c-outline:/g) || []).length === 2 &&
-      (s.match(/--c-outline-active:/g) || []).length === 2
+    return (s.match(/--c-outline:/g) || []).length === 6 &&
+      (s.match(/--c-outline-active:/g) || []).length === 6
   })()],
-// 【第十九轮】主题架构护栏（用户原话："前期架构没有搭好，后期不方便新增主题，
-// 那就麻烦大了"）。两条硬约束，保证"新增主题 = 加一个变量块 + 注册表加一条"：
-//   ① 槽位完整性 —— 深色块必须覆盖 :root 里的**每一个 --c-* 槽位**。漏一项，
-//      该主题下就有一处继承错值，且不报错（只能肉眼逐页找）；
+// 【第十九轮 → 第二十轮演进】主题架构护栏（用户原话："前期架构没有搭好，
+// 后期不方便新增主题，那就麻烦大了"）。两条硬约束，保证"新增主题 = 加一个
+// 变量块 + 注册表加一条 + 后端枚举加一个值"：
+//   ① 槽位完整性 —— **每个主题块**必须覆盖 :root 里的**每一个 --c-* 槽位**。
+//      漏一项，该主题下就有一处继承错值，且不报错（只能肉眼逐页找）；
 //   ② 单一定义 —— 不得再用 prefers-color-scheme 媒体查询把整套令牌抄第二遍
 //      （第十九轮前的教训：tokens.css 与 markdown.css 各藏一份深色，改一处漏
 //      一处，没有任何机制兜得住）。system 由 theme.ts 解析后写进 data-theme。
-['P90 主题槽位完整性（深色块覆盖全部 --c-* 槽位）',
+['P90 主题槽位完整性（每个主题块覆盖全部 --c-* 槽位）',
   (() => {
     const s = read(TOK)
     if (!s) return false
@@ -122,21 +131,91 @@ const checks = [
     }
     const slots = (text) => new Set((text.match(/--c-[a-z0-9-]+:/g) || []).map((x) => x.slice(0, -1)))
     const rootSlots = slots(cut('\n:root {'))
-    const darkSlots = slots(cut(":root[data-theme='dark'] {"))
-    if (rootSlots.size === 0 || darkSlots.size === 0) return false
-    for (const k of rootSlots) if (!darkSlots.has(k)) return false
-    // color-scheme 也是槽位（原生滚动条 / select / 日期选择器跟随它）。
-    return cut(":root[data-theme='dark'] {").includes('color-scheme:')
+    if (rootSlots.size === 0) return false
+    // :root 自身即 paper（默认浅色）的块；其余五套各一个属性块，逐块校验。
+    const SEL = [":root[data-theme='graphite'] {", ":root[data-theme='sand'] {",
+      ":root[data-theme='graphite-dark'] {", ":root[data-theme='midnight'] {",
+      ":root[data-theme='espresso'] {"]
+    for (const sel of SEL) {
+      const b = cut(sel)
+      const bs = slots(b)
+      if (bs.size === 0) return false
+      for (const k of rootSlots) if (!bs.has(k)) return false
+      // color-scheme 也是槽位（原生滚动条 / select / 日期选择器跟随它）。
+      if (!b.includes('color-scheme:')) return false
+    }
+    return true
   })()],
 ['P91 system 只做设置不做主题（CSS 无第二份令牌）',
   hasnt(TOK, '@media (prefers-color-scheme') &&
-    hasnt('web/src/styles/markdown.css', '@media (prefers-color-scheme') &&
-    // theme.ts：注册表 + 运行时解析 + data-theme 只写解析后的具体主题。
-    has(THEME, 'export const THEMES') &&
-    has(THEME, 'function resolveSetting') &&
-    has(THEME, "root.setAttribute('data-theme', id)") &&
-    // 首屏内联脚本同口径（FOUC 防护不能落在另一套逻辑上）。
-    has(IDX, "root.setAttribute('data-theme', dark ? 'dark' : 'light')")],
+  hasnt('web/src/styles/markdown.css', '@media (prefers-color-scheme') &&
+  // theme.ts：注册表 + 运行时解析 + data-theme 只写解析后的具体主题。
+  has(THEME, 'export const THEMES') &&
+  has(THEME, 'function resolveSetting') &&
+  has(THEME, "root.setAttribute('data-theme', id)") &&
+  // 首屏内联脚本同口径（FOUC 防护不能落在另一套逻辑上）：7 态设置
+  // （6 个主题 id + system）必须逐个出现在 index.html —— 漏一个该主题
+  // 首屏就走兜底分支；三个镜象 key 同理。
+  ['paper', 'graphite', 'sand', 'graphite-dark', 'midnight', 'espresso', 'system']
+    .every((v) => has(IDX, `'${v}'`)) &&
+  has(IDX, 'ui:theme-light') && has(IDX, 'ui:theme-dark')],
+// 【第二十轮】注册表六套 + 三偏好模型（VS Code preferredLight/Dark 同款）：
+// theme（6 id + system）/ theme_light（3 浅）/ theme_dark（3 深）。
+['P92 THEMES 注册表六套且元信息完整',
+  (() => {
+    const s = read(THEME)
+    if (!s) return false
+    const ids = ['paper', 'graphite', 'sand', 'graphite-dark', 'midnight', 'espresso']
+    // 每套一条：id 为键（带连字符的 id 在对象字面量里带引号）+ label + themeColor
+    // + preview 五色。themeColor / preview 各恰好 6 处（preview 的锚点带引号，
+    // 避开 Record 类型声明里那行 `preview: { bg: string; … }`）。
+    return ids.every((id) => s.includes(`${id}: {`) || s.includes(`'${id}': {`)) &&
+      (s.match(/label: '/g) || []).length === 6 &&
+      (s.match(/themeColor: '/g) || []).length === 6 &&
+      (s.match(/preview: \{ bg: '/g) || []).length === 6
+  })()],
+// 【第二十轮】跟随系统 = 三偏好：前端 theme.ts 有 theme_light / theme_dark，
+// 后端 prefStore 白名单与迁移 004 同步（漏一处：跟随系统在服务端存不进去，
+// 换设备后偏好丢失）。
+['P93 跟随系统三偏好贯通前后端',
+  has(THEME, 'theme_light') && has(THEME, 'theme_dark') &&
+  has('internal/services/prefStore.go', '"theme_light"') &&
+  has('internal/services/prefStore.go', '"theme_dark"') &&
+  has('internal/db/migrations/004_theme_palettes.sql', 'theme_light') &&
+  has('internal/db/migrations/004_theme_palettes.sql', "'graphite-dark'")],
+// 【第二十轮】设置窗体落地（4.4.1 ④ / 4.6.1）：左分类导航 + 跟随系统开关 +
+// 主题缩略卡，AppShell 持有开合并挂载；第一栏的循环切换按钮已并入
+// （cycleTheme 随之删除 —— 6 选 1 是选择，不是循环）。
+['P94 设置窗体落地（主题选择在内）',
+  has('web/src/components/SettingsDialog.vue', 'class="st-switch"') &&
+  has('web/src/components/SettingsDialog.vue', 'role="switch"') &&
+  has('web/src/components/SettingsDialog.vue', 'ThemeCard') &&
+  has('web/src/components/ThemeCard.vue', 'aria-pressed') &&
+  has(SHELL, 'SettingsDialog') && has(SHELL, 'settingsOpen') &&
+  hasnt(SIDE, 'cycleTheme')],
+// 【第二十轮】主题预览色与 tokens.css 不漂移：注册表 preview 的每个 hex 都
+// 必须出现在 tokens.css 里。漂移的后果不是报错，是"用户按预览卡选了主题，
+// 实际界面长得不一样"（图文不符），且没有任何机制能自然兜住。
+['P95 主题预览色与 tokens.css 一致',
+  (() => {
+    const s = read(THEME); const t = read(TOK)
+    if (!s || !t) return false
+    // 逐套取 preview 的五个 hex（label 带引号，避开 Record 类型声明那行；
+    // 键名后的可选引号是给 'graphite-dark' 这类带连字符 id 的 —— 对象字面量
+    // 里它们写作 'graphite-dark': {，[\w-]+ 后面先吃到一个引号才是冒号）。
+    const entries = [...s.matchAll(/([\w-]+)'?:\s*\{\s*label: '[^']*'[\s\S]*?preview:\s*\{([^}]*)\}/g)]
+    if (entries.length !== 6) return false
+    return entries.every(([, , prev]) => {
+      const hexes = [...prev.matchAll(/#[0-9a-f]{6}/g)].map((m) => m[0])
+      return hexes.length === 5 && hexes.every((h) => t.includes(h))
+    })
+  })()],
+// 【第二十轮】Shiki 深色规则按**族**分流（:root.dark）：三套深色主题共用一条
+// 规则，新增深色主题自动继承、无需改 CSS。若退回按 id 逐套写，三套就得三条，
+// 漏一套的后果是"那套主题下代码块还是浅色"且不报错。
+['P96 Shiki 深色规则按族分流',
+  has('web/src/styles/markdown.css', ':root.dark .markdown-body .shiki') &&
+  hasnt('web/src/styles/markdown.css', ":root[data-theme='midnight'] .markdown-body .shiki")],
 // 位移全局把守。**不能**用 `hasnt(IP, 'translateX')`：InfoPanel.vue 的注释里
 // 引用了旧写法 `transform: translateX(3px)` 说明为什么删掉它，`includes` 判
 // "不含"会被自己的注释打掉（同 P14 的教训，故用行首锚定的正则——注释行有
@@ -280,9 +359,10 @@ const checks = [
   // ── 第六轮：按基线 diff 逐项补齐的覆盖缺口（61–70）────────────────────
   ['P64 启动时同步服务端主题',  has('web/src/main.ts', 'syncThemeFromServer()') &&
                                   has('web/src/theme.ts', 'syncThemeFromServer')],
-  ['P65 主题镜象持久化',        has('web/src/theme.ts', 'function readMirror') &&
+  ['P65 主题镜象持久化',        has('web/src/theme.ts', 'function readSettingMirror') &&
                                   has('web/src/theme.ts', 'function writeMirror')],
-  ['P66 主题值白名单校验',      has('web/src/theme.ts', 'function isTheme')],
+  ['P66 主题值白名单校验',      has('web/src/theme.ts', 'function isThemeId') &&
+                                  has('web/src/theme.ts', 'function isThemeSetting')],
   ['P67 tagPrefix 解析入口',    has('internal/handlers/noteHandler.go', 'Query("tagPrefix")')],
   ['P68 游标三分支前置置顶',    (() => {
     const s = read('internal/services/cursor.go') || ''
