@@ -153,20 +153,20 @@ onBeforeUnmount(() => {
 .dialog {
   background: var(--c-surface);
   border: 1px solid var(--c-border);
-  border-radius: 8px;
-  padding: 20px;
+  border-radius: var(--radius-md);
+  padding: var(--sp-6);
   width: min(880px, 92vw);
   max-height: 84vh;
   overflow: auto;
 }
 .title {
   margin: 0 0 4px;
-  font-size: 16px;
+  font-size: var(--fs-16);
 }
 .hint {
   margin: 0 0 12px;
   color: var(--c-muted);
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 .cols {
   display: grid;
@@ -174,7 +174,7 @@ onBeforeUnmount(() => {
   gap: 12px;
 }
 .col-head {
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
   margin-bottom: 4px;
 }
@@ -184,9 +184,9 @@ onBeforeUnmount(() => {
   overflow: auto;
   background: var(--c-bg);
   border: 1px solid var(--c-border);
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   padding: 8px;
-  font-size: 12px;
+  font-size: var(--fs-12);
   white-space: pre-wrap;
 }
 .acts {
@@ -199,10 +199,15 @@ onBeforeUnmount(() => {
   border: 1px solid var(--c-border);
   background: transparent;
   color: var(--c-text);
-  border-radius: 4px;
-  padding: 6px 12px;
+  /* 动作按钮：形状/高度/字号一律走令牌（4.6 + --tap-min 唯一来源） */
+  min-height: var(--tap-min);
+  padding: 0 var(--sp-4);
+  border-radius: var(--radius-sm);
   cursor: pointer;
-  font-size: 13px;
+  font-size: var(--fs-14);
+}
+.btn:hover {
+  background: var(--c-hover);
 }
 .btn.primary {
   border-color: var(--c-accent);
@@ -216,6 +221,6 @@ onBeforeUnmount(() => {
 .warn {
   margin: 12px 0 0;
   color: var(--c-danger);
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 </style>

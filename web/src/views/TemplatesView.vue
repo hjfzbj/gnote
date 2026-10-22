@@ -293,7 +293,7 @@ function insertVariable(v: string): void {
 }
 .tp-head h1 {
   margin: 0;
-  font-size: 18px;
+  font-size: var(--fs-18);
   color: var(--c-text);
 }
 .tp-new {
@@ -303,10 +303,10 @@ function insertVariable(v: string): void {
   min-height: var(--tap-min);
   padding: 0 12px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-surface);
   color: var(--c-text);
-  font-size: 14px;
+  font-size: var(--fs-14);
   cursor: pointer;
 }
 .tp-new:hover {
@@ -315,11 +315,11 @@ function insertVariable(v: string): void {
 }
 .tp-error {
   color: var(--c-danger);
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 .tp-loading {
   color: var(--c-muted);
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 
 .tp-body {
@@ -336,7 +336,7 @@ function insertVariable(v: string): void {
 }
 .tp-list {
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-md, 12px);
+  border-radius: var(--radius-md);
   background: var(--c-surface);
   overflow-y: auto;
   padding: 8px;
@@ -356,11 +356,11 @@ function insertVariable(v: string): void {
   gap: 6px;
   padding: 8px 10px;
   border: 1px solid transparent;
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: transparent;
   text-align: left;
   cursor: pointer;
-  font-size: 14px;
+  font-size: var(--fs-14);
   color: var(--c-text);
 }
 .tp-item:hover {
@@ -382,7 +382,7 @@ function insertVariable(v: string): void {
   padding: 1px 6px;
   border: 1px solid var(--c-border);
   border-radius: 999px;
-  font-size: 11px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
 }
 
@@ -394,7 +394,7 @@ function insertVariable(v: string): void {
   overflow-y: auto;
   padding: 16px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-md, 12px);
+  border-radius: var(--radius-md);
   background: var(--c-surface);
 }
 .tp-title {
@@ -402,14 +402,14 @@ function insertVariable(v: string): void {
   align-items: center;
   gap: 8px;
   margin: 0;
-  font-size: 16px;
+  font-size: var(--fs-16);
   color: var(--c-text);
 }
 .tp-field {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  font-size: 13px;
+  font-size: var(--fs-14);
   color: var(--c-muted);
 }
 .tp-field input,
@@ -417,10 +417,10 @@ function insertVariable(v: string): void {
   min-height: var(--tap-min);
   padding: 8px 10px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-bg);
   color: var(--c-text);
-  font-size: 14px;
+  font-size: var(--fs-14);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   resize: vertical;
 }
@@ -430,11 +430,11 @@ function insertVariable(v: string): void {
   min-height: 120px;
   padding: 12px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-bg);
   color: var(--c-text);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 13px;
+  font-size: var(--fs-14);
   line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-word;
@@ -447,7 +447,7 @@ function insertVariable(v: string): void {
   gap: 6px;
 }
 .tp-vars-label {
-  font-size: 13px;
+  font-size: var(--fs-14);
   color: var(--c-muted);
 }
 .tp-var {
@@ -458,7 +458,7 @@ function insertVariable(v: string): void {
   background: var(--c-surface);
   color: var(--c-accent);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12px;
+  font-size: var(--fs-12);
   cursor: pointer;
 }
 .tp-var:hover {
@@ -472,10 +472,10 @@ function insertVariable(v: string): void {
   min-height: var(--tap-min);
   padding: 0 14px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-surface);
   color: var(--c-text);
-  font-size: 14px;
+  font-size: var(--fs-14);
   cursor: pointer;
 }
 .tp-btn.primary {
@@ -493,7 +493,7 @@ function insertVariable(v: string): void {
 }
 .tp-hint {
   color: var(--c-muted);
-  font-size: 14px;
+  font-size: var(--fs-14);
 }
 
 /*

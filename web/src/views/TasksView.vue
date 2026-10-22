@@ -669,7 +669,7 @@ async function onCardToggle(t: TaskItem): Promise<void> {
  */
 .tv-title {
   margin: 0;
-  font-size: 18px;
+  font-size: var(--fs-18);
   font-weight: 600;
   color: var(--c-text);
 }
@@ -678,14 +678,14 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 13px;
+  font-size: var(--fs-14);
   color: var(--c-muted);
 }
 .tv-groupby select {
   min-height: var(--tap-min);
   padding: 0 8px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-surface);
   color: var(--c-text);
 }
@@ -703,7 +703,7 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   border-radius: 999px;
   background: var(--c-surface);
   color: var(--c-muted);
-  font-size: 13px;
+  font-size: var(--fs-14);
   cursor: pointer;
 }
 .tv-filter button.on {
@@ -715,21 +715,21 @@ async function onCardToggle(t: TaskItem): Promise<void> {
 .tv-error {
   margin: 8px 16px;
   color: var(--c-danger);
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 .tv-loading {
   margin: 8px 16px;
   color: var(--c-muted);
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 .tv-banner {
   margin: 8px 16px;
   padding: 8px 12px;
   border: 1px solid var(--c-warning);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-surface);
   color: var(--c-text);
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 
 .tv-group {
@@ -737,7 +737,7 @@ async function onCardToggle(t: TaskItem): Promise<void> {
 }
 .tv-group h2 {
   margin: 8px 0;
-  font-size: 13px;
+  font-size: var(--fs-14);
   font-weight: 600;
   color: var(--c-muted);
 }
@@ -753,7 +753,7 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
 }
 .tv-list li:hover {
   background: var(--c-hover);
@@ -793,7 +793,7 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   background: transparent;
   text-align: left;
   cursor: pointer;
-  font-size: 14px;
+  font-size: var(--fs-14);
   color: var(--c-text);
 }
 .tv-text.done .tv-task-text {
@@ -804,7 +804,7 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   word-break: break-word;
 }
 .tv-note {
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
 }
 
@@ -815,7 +815,7 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   min-height: var(--tap-min);
   padding: 0 14px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-surface);
   color: var(--c-text);
   cursor: pointer;
@@ -830,12 +830,12 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   flex: 1 1 auto;
   padding: 48px 16px;
   color: var(--c-muted);
-  font-size: 14px;
+  font-size: var(--fs-14);
 }
 .tv-empty code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   background: var(--c-surface-2);
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   padding: 1px 5px;
 }
 /*
@@ -865,7 +865,7 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   align-items: center;
   gap: 6px;
   margin: 0;
-  font-size: 13px;
+  font-size: var(--fs-14);
   font-weight: 600;
   color: var(--c-text);
 }
@@ -889,7 +889,7 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   min-height: 48px;
   padding: 8px;
   border: 1px dashed transparent;
-  border-radius: var(--radius-md, 12px);
+  border-radius: var(--radius-md);
   background: var(--c-surface-2);
   overflow-y: auto;
   min-height: 0;
@@ -904,7 +904,7 @@ async function onCardToggle(t: TaskItem): Promise<void> {
 .tv-zone-hint {
   margin: 0;
   padding: 4px 2px;
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
 }
 .tv-col-list {
@@ -923,7 +923,7 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   gap: 4px;
   padding: 8px 8px 8px 4px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-surface);
   /* 4.3.6：卡片本体允许浏览器正常横向滚动看板；拖拽只由把手发起。 */
   touch-action: auto;
@@ -937,14 +937,14 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   background: transparent;
   padding: 0;
   text-align: left;
-  font-size: 14px;
+  font-size: var(--fs-14);
   color: var(--c-text);
   cursor: pointer;
   word-break: break-word;
 }
 .tv-card-note {
   grid-column: 2;
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
 }
 .tv-grip {
@@ -955,7 +955,7 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   width: var(--tap-min);
   height: var(--tap-min);
   border: 0;
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--c-muted);
   cursor: grab;
@@ -974,7 +974,7 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   width: var(--tap-min);
   height: var(--tap-min);
   border: 0;
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--c-muted);
   cursor: pointer;
@@ -991,11 +991,11 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   padding: 6px 10px;
   transform: translate(-50%, -120%);
   border: 1px solid var(--c-accent);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-surface);
   box-shadow: var(--shadow-2, 0 8px 24px rgba(0, 0, 0, 0.18));
   color: var(--c-text);
-  font-size: 13px;
+  font-size: var(--fs-14);
   pointer-events: none;
   overflow: hidden;
   text-overflow: ellipsis;

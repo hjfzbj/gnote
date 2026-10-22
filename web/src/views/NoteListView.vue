@@ -2184,7 +2184,7 @@ defineExpose({ setFilter, setScope, createNoteInScope, createFromTemplate })
   color: var(--c-text);
   background: var(--c-surface);
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-lg, 12px);
+  border-radius: var(--radius-lg);
   box-shadow: var(--shadow-2);
 }
 

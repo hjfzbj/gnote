@@ -118,7 +118,7 @@ function onDownload(): void {
   flex-direction: column;
   gap: 6px;
   padding: 6px 16px;
-  font-size: 13px;
+  font-size: var(--fs-14);
   /* deferred / error 一律常驻不淡出（4.4.2.4） */
 }
 .conn-row {
@@ -138,7 +138,7 @@ function onDownload(): void {
   border: none;
   background: transparent;
   color: inherit;
-  font-size: 13px;
+  font-size: var(--fs-14);
   padding: 0;
   cursor: pointer;
   text-align: left;
@@ -151,10 +151,20 @@ function onDownload(): void {
   border: 1px solid currentColor;
   background: transparent;
   color: inherit;
-  border-radius: 4px;
-  padding: 2px 8px;
+  border-radius: var(--radius-xs);
+  /*
+   * 状态条里的紧凑动作（重试 / 重连）。状态条本身只有 6px 纵向内边距，
+   * 套 --tap-min（36/48）会把整条撑成一屏高的横幅，因此钉在
+   * WCAG 2.2 AA 2.5.8 的 24×24 下限——与 `.shell-rail` 的 24px 例外同口径。
+   */
+  min-height: 24px;
+  min-width: 24px;
+  padding: 2px var(--sp-2);
   cursor: pointer;
-  font-size: 12px;
+  font-size: var(--fs-12);
+}
+.conn-btn:hover {
+  background: var(--c-hover);
 }
 .conn-list {
   list-style: none;
@@ -178,7 +188,7 @@ function onDownload(): void {
 .conn-empty {
   margin: 0;
   padding-left: 4px;
-  font-size: 12px;
+  font-size: var(--fs-12);
   opacity: 0.85;
 }
 </style>

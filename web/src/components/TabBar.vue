@@ -384,7 +384,7 @@ function onMenuSelect(key: string): void {
   height: var(--tap-min);
   padding: 0;
   border: 0;
-  border-radius: 3px;
+  border-radius: var(--radius-xs);
   background: transparent;
   color: var(--c-muted);
   cursor: pointer;

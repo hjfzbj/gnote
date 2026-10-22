@@ -1681,6 +1681,45 @@ function focusReplaceField(v: EditorView): void {
 const WARMUP_MAX_LINES = 4000
 let warmUpRaf = 0
 
+/**
+ * 高度模型是否已是**实测真值**（全量测量成功）。
+ *
+ * 「精确」的判据不是"跑过 warm-up"，而是 warm-up 里那条内部 API 真的可用：
+ * `viewState.printing` / `view.measure` 将来改名，`measureAllNow()` 会返回
+ * false，此处保持 false —— `pinContentHeight` 就不写 `max-height`
+ * （否则拿估算值封顶会把真实正文裁掉）。
+ */
+let heightModelExact = false
+
+/** `max-height` 相对模型高度的余量：吸收子像素与行高取整，避免切掉末行。 */
+const CONTENT_H_CAP_SLACK_PX = 16
+
+/**
+ * 借 CM6 自己的 `viewState.printing` 开关做一次**全量测量**（内部 API，
+ * 全程 try/catch；不可用则返回 false，调用方静默降级）。
+ *
+ * 打印态下像素视口从"可见区"变成"整篇 DOM"，一次 measure 把全文渲染出来
+ * 并逐块测准；随后置回 false 并把测到的高度留在高度树里。
+ */
+function measureAllNow(): boolean {
+  const v = view
+  if (!v) return false
+  try {
+    const inner = v as unknown as {
+      viewState?: { printing?: boolean }
+      measure?: () => void
+    }
+    if (!inner.viewState || typeof inner.measure !== 'function') return false
+    inner.viewState.printing = true
+    inner.measure()
+    inner.viewState.printing = false
+    v.requestMeasure()
+    return true
+  } catch {
+    return false
+  }
+}
+
 function scheduleHeightWarmUp(): void {
   if (warmUpRaf !== 0) window.cancelAnimationFrame(warmUpRaf)
   // 等两帧：第一帧后 CM6 已完成自己的首次 measure（它的调度也在 rAF），
@@ -1696,22 +1735,19 @@ function scheduleHeightWarmUp(): void {
 function runHeightWarmUp(): void {
   const v = view
   if (!v) return
-  if (v.state.doc.lines > WARMUP_MAX_LINES) return
-  try {
-    const inner = v as unknown as {
-      viewState?: { printing?: boolean }
-      measure?: () => void
-    }
-    if (!inner.viewState || typeof inner.measure !== 'function') return
-    inner.viewState.printing = true
-    inner.measure()
-    inner.viewState.printing = false
-    v.requestMeasure()
-    // 全量测完后立刻钉一次：此时模型已收敛，min-height 从第一帧起就是终值。
+  if (v.state.doc.lines > WARMUP_MAX_LINES) {
+    // 超上限：不测量、不封顶（模型是估值，封顶会裁正文）。
+    heightModelExact = false
     pinContentHeight()
-  } catch {
-    // 内部 API 结构变化：静默降级为懒测量（改前行为），不抛给用户。
+    return
   }
+  /*
+   * 【第三十轮】warm-up 成不成功直接决定 `pinContentHeight` 敢不敢写
+   * `max-height`（见 heightModelExact 注释）：成功 = 模型是实测真值。
+   */
+  heightModelExact = measureAllNow()
+  // 全量测完后立刻钉一次：此时模型已收敛，min/max-height 从第一帧起就是终值。
+  pinContentHeight()
 }
 
 function cancelHeightWarmUp(): void {
@@ -1772,8 +1808,24 @@ function pinContentHeight(): void {
     const vs = inner.viewState
     if (!vs || typeof vs.contentHeight !== 'number') return
     const scale = typeof vs.scaleY === 'number' && vs.scaleY > 0 ? vs.scaleY : 1
-    const next = (vs.contentHeight / scale).toFixed(2) + 'px'
+    const px = vs.contentHeight / scale
+    const next = px.toFixed(2) + 'px'
     if (v.contentDOM.style.minHeight !== next) v.contentDOM.style.minHeight = next
+    /*
+     * 【第三十轮】同时**封顶**（配合 `.cm-content { overflow: clip }`）。
+     *
+     * `min-height` 只托住"垫片偏小"的那一帧；"新行先插入、垫片后收缩"的那一帧
+     * 是**偏大**（实测 +671px ≈ 一屏），`min-height` 挡不住 —— 盒子照涨、
+     * `.cm-scroller` 的 scrollHeight 跟着变、原生滚动条拇指就跳一下。
+     * 两条一起写，盒子在两个方向上都钉死在模型值上，scrollHeight 恒定。
+     *
+     * 只在 `heightModelExact`（warm-up 成功 = 模型是实测真值）时封顶：
+     * 长文（超 WARMUP_MAX_LINES）走懒测量、模型是估值，封顶会裁掉真实正文，
+     * 故此时清空 max-height，退回改前行为。
+     * `CAP_SLACK_PX` 吸收子像素/行高取整误差，避免最后一行被切掉一两像素。
+     */
+    const cap = heightModelExact ? (px + CONTENT_H_CAP_SLACK_PX).toFixed(2) + 'px' : ''
+    if (v.contentDOM.style.maxHeight !== cap) v.contentDOM.style.maxHeight = cap
   } catch {
     // 内部 API 结构变化：静默跳过（见函数注释末尾的降级说明）。
   }
@@ -1781,17 +1833,22 @@ function pinContentHeight(): void {
 
 /** scroll 句柄：事件即钉 + 下一帧复钉（覆盖 CM6 measure 之后那一轮的模型变化）。 */
 let pinRaf = 0
-function onEditorScrollPin(): void {
-  pinContentHeight()
+function scheduleContentHeightPin(): void {
   if (pinRaf !== 0) return
   pinRaf = window.requestAnimationFrame(() => {
     pinRaf = 0
     pinContentHeight()
   })
 }
+function onEditorScrollPin(): void {
+  pinContentHeight()
+  scheduleContentHeightPin()
+}
 
 function buildEditor(): void {
   if (view || !host.value) return
+  // 换篇 = 换高度模型：封顶资格要重新由本轮的 warm-up 授予。
+  heightModelExact = false
   view = new EditorView({
     parent: host.value,
     state: EditorState.create({
@@ -1865,6 +1922,13 @@ function buildEditor(): void {
             // 见 pinContentHeight 注释）。updateListener 与 CM6 的 measure
             // 循环同帧同步收尾，早于本轮布局，值即终值。
             pinContentHeight()
+            /*
+             * 【第三十轮】`docChanged` 这一拍模型还没重新测量，而 max-height
+             * 若停在旧值会把**新插入的行裁掉**（`overflow: clip` 会真的裁）。
+             * 排一拍复钉：CM6 的 measure 也在 rAF 里、且先于本次注册，
+             * 故这一拍拿到的是测量后的模型值。
+             */
+            if (u.docChanged) scheduleContentHeightPin()
           },
         ),
         // 失焦即保存：只有 Ctrl+S 与 1.5 s 防抖时，用户点向别处（或直接关页面）
@@ -3675,15 +3739,54 @@ function onPanelSaved(msg: string): void {
 // ── 4.4.3.2 大纲点击 → 跳到对应行 ──────────────────────────────────────
 
 /**
- * 【第十八轮 · 用户定稿】跳转后标题落在视口**顶部**的呼吸位（px）。
+ * 跳转后标题与视口顶部的间距（px）。
  *
- * 行业口径（VS Code revealLine / VitePress / MDN 大纲跳转）：目标标题停在
- * 视口顶部附近，而不是屏幕中间 —— 用户点击目录是"去看这一章开头"，标题
- * 置顶后正文从头铺下来，与翻书翻到一章的开头一致。旧实现用
- * `scrollIntoView({ y: 'center' })` / `block: 'center'`，标题落在屏幕中央，
- * 上方还留半屏上一章的内容，行业产品没有这么做的。
+ * 【第二十九轮】**24 → 0：标题必须贴顶。**
+ *
+ * 行业口径（Notion / 语雀 / Typora / VS Code 的目录跳转）都是"标题落在视口
+ * 第一行"：点目录的语义是"从这一章的开头往下读"。旧值 24 的后果实测可见 ——
+ * 目标标题上方仍露出上一段的末行（用户报"还残留有上一段落文字的一小部分"）。
+ * 标题自身的 `margin-top` 仍在（它在 border box 之外，会被滚出视口），
+ * 呼吸位由排版本身承担，不占滚动偏移。
  */
-const JUMP_MARGIN_PX = 24
+const JUMP_MARGIN_PX = 0
+
+/**
+ * 点击大纲时的行号校正。
+ *
+ * 大纲由 `panelContent` 驱动，而它挂在 **200 ms 的字数防抖**上（4.4.2.4 口径）。
+ * 于是在"刚敲完字 / 刚回车"的 200 ms 内点击大纲，条目携带的仍是**旧行号**：
+ *   · 行号已越过文档末尾时 `view.state.doc.line(ln)` 直接抛异常（旧实现被
+ *     `catch` 吞掉 → 表现为"点了完全没反应，再点一次才行"）；
+ *   · 行号还合法但已偏移时，跳到的是上一段/下一段（"偶尔跳偏"）。
+ *
+ * 用条目的**标题文本**校正到最近的同名 ATX 标题：行号对得上就不做任何事
+ * （零成本），对不上才扫一遍（点击是低频事件，O(n) 可接受）。
+ */
+function resolveOutlineLine(line: number, text?: string): number {
+  const v = view
+  if (!v) return line
+  const total = v.state.doc.lines
+  const target = Math.min(Math.max(1, line), total)
+  if (!text) return target
+  const headingText = (ln: number): string | null => {
+    const m = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$/.exec(v.state.doc.line(ln).text)
+    if (!m) return null
+    return (m[2] ?? '').trim().replace(/[ \t]+#+[ \t]*$/, '')
+  }
+  if (headingText(target) === text) return target
+  let best = -1
+  let bestDist = Number.POSITIVE_INFINITY
+  for (let ln = 1; ln <= total; ln++) {
+    if (headingText(ln) !== text) continue
+    const d = Math.abs(ln - target)
+    if (d < bestDist) {
+      best = ln
+      bestDist = d
+    }
+  }
+  return best > 0 ? best : target
+}
 
 /**
  * 跳到本篇第 N 行（1-based，与 `data-line` 同基准）。
@@ -3697,8 +3800,8 @@ const JUMP_MARGIN_PX = 24
  * "点了没反应，滚一下才亮"。点击是明确的用户意图，应当立即反馈；
  * 随后滚动监听会按真实位置重算，值一致时高亮不变（跟实际位置走）。
  */
-function gotoLine(line: number): void {
-  const n = Math.max(1, line)
+function gotoLine(line: number, text?: string): void {
+  const n = resolveOutlineLine(Math.max(1, line), text)
   activeLine.value = n
   // 立即高亮之后开一道抑制窗：挡住跳转重排中间态把高亮改掉（问题 3）。
   jumpSuppressUntil = performance.now() + 300
@@ -3707,94 +3810,212 @@ function gotoLine(line: number): void {
     const ln = Math.min(n, total)
     const pos = view.state.doc.line(ln).from
     view.dispatch({ selection: { anchor: pos } })
-    view.focus()
+    /*
+     * 【第三十轮 · 顺序修正】先定位、后聚焦。
+     *
+     * `view.focus()` 会把 DOM 焦点交给 contenteditable，浏览器随即执行一次
+     * "把光标滚进视野"的原生滚动 —— 而光标这时已经移到**目标行**（屏幕外）。
+     * 原顺序是 focus 在前、写 scrollTop 在后，两者有可能落在同一帧里互相
+     * 覆盖（表现就是"点了没跳到，再点一次才对"）。先写 scrollTop 让光标
+     * 已经落在视口顶部，聚焦时的原生滚动就是空操作。
+     */
     revealEditorLine(ln)
+    view.focus()
     return
   }
   revealPreviewLine(n)
 }
 
 /**
- * 【第十八轮 · 重写】编辑态跳转定位：**手动算 scrollTop，不走 CM6 的
- * scrollIntoView effect**。
+ * 【第十八轮 · 重写 / 第二十九轮 · 收敛】编辑态跳转定位。
  *
- * 为什么废弃 `EditorView.scrollIntoView(pos, { y: 'center' })`（实测三宗罪）：
- *   ① CM6 作者亲认 scrollIntoView effect 走 `scrollRectIntoView`，会连动
- *      **编辑器之外的祖先滚动容器**（discuss.codemirror.net/t/editor-starts-
- *      partially-scrolled-down/7567）—— 长文跳转时整页跟着晃；
- *   ② 它与 CM6 的粘底机制在视口切换中间态互相 clamp，实测"跳到第五章人
- *      停在第二章"（3430→1214），正是用户报的"极不稳定、基本定位跳不到"；
- *   ③ y:'center' 本身也不是行业 TOC 口径（见 JUMP_MARGIN_PX）。
+ * 为什么不用 `EditorView.scrollIntoView` effect（保留第十八轮的结论）：
+ *   ① 它走 `scrollRectIntoView`，会把**所有可滚祖先**一起滚（长文跳转时整页晃）；
+ *   ② y:'center' 不是目录口径（标题必须贴顶，见 JUMP_MARGIN_PX）。
  *
- * 现在的做法是行业成熟路线（"用编辑器自身的坐标系统手动滚"）：
- *   · 第一段：`view.lineBlockAt(pos)` 在高度树上二分（O(log n)，不强制
- *     布局），拿目标行的文档相对顶边，一次写入 `scrollTop`。未测量的行
- *     块这时给的是**估算值**，先落个八九不离十；
- *   · 第二段：双 rAF 后 CM6 已渲出新视口，`view.coordsAtPos(pos)` 拿真实
- *     DOM 坐标**精确校正**一次。仍取不到（极端情况）就保留估算位置，
- *     不再重试 —— 点击跳转是低频事件，两段内必须收敛，不能拖成动画。
- * 全程只写 `scrollTop`：不触发重排，不连动祖先，不依赖 effect 机制。
+ * 为什么**不再用 `coordsAtPos` 做二次校正**（第二十九轮实测定性）：
+ *   `coordsAtPos` 读的是 CM6 **上一次 measure 的缓存**。写完 `scrollTop` 后
+ *   若 CM6 的 measure 循环还没跑（大文档跳远时经常如此），它返回的是**旧视口**
+ *   的坐标，而校正公式 `rect.top - 容器顶 + scrollTop` 会把这次滚动**重复计入**
+ *   一次 —— 实测第一次点击落到 29068（目标 4436）、再点一次才对。这就是用户
+ *   报的"部分情况要点两次"的根因。
  *
- * 【第十九轮】第一段公式按探针实测结果修正。`documentTop` 的语义是"文档顶
- * 边的**屏幕坐标**"（= 容器客户区顶 − scrollTop + 上内边距，见 CM6 源码
- * `get documentTop()`），所以旧式 `block.top - documentTop` 混用了两种坐标系，
- * 偏差恰为 `scrollTop − 容器顶`，最大可达数千 px（实测 522px，落在第 53 行
- * 而非目标第 30 行）—— 之前全靠第二段兜回来的。正确换算（实测 titleTop=3）：
- *     要把文档高 y 放到视口顶部 ⇔ scrollTop = y + documentPadding.top
+ * 现在的口径（也是 VS Code / Obsidian 一类编辑器 reveal 的通行做法）：
+ *   · **主定位只信高度模型**：`lineBlockAt(pos).top + documentPadding.top`。
+ *     模型在开篇 warm-up（≤4000 行全量测量）后就是真值，一次写入即精确；
+ *   · **落点校验只信 DOM**：两帧后用 `.cm-line` 的 `getBoundingClientRect`
+ *     （强制最新布局）量一次，偏差 > 1px 才补一次；
+ *   · 目标仍未渲染（说明模型对这一区域是估值）时，重读模型再写一次 ——
+ *     视口切换后 CM6 会把刚测到的真实行高反馈回模型，第二次即收敛。
+ *     最多 3 次，且都在 click 后的头几帧内完成，不会拖成动画。
+ *
+ * 不写 `scroll-behavior: smooth`：目录跳转是一次性定位，动画会让"点完立刻
+ * 读"的判据拿到中间态（且长文平滑滚动要几百毫秒）。
  */
+function clampEditorScroll(v: number): number {
+  const sc = view?.scrollDOM
+  if (!sc) return 0
+  const max = sc.scrollHeight - sc.clientHeight
+  return Math.max(0, Math.min(v, max > 0 ? max : 0))
+}
+
+/** 在**已渲染**的行里找 pos 所在行的 DOM（找不到说明该行还没进渲染窗口）。 */
+function renderedLineEl(v: NonNullable<typeof view>, pos: number): HTMLElement | null {
+  const want = v.state.doc.lineAt(pos).number
+  const lines = v.contentDOM.querySelectorAll<HTMLElement>('.cm-line')
+  for (const el of Array.from(lines)) {
+    try {
+      if (v.state.doc.lineAt(v.posAtDOM(el, 0)).number === want) return el
+    } catch {
+      /* widget / 非正文节点：跳过 */
+    }
+  }
+  return null
+}
+
 function revealEditorLine(ln: number): void {
-  if (!view) return
-  const scroller = view.scrollDOM
-  const clampTop = (v: number): number => {
-    const max = scroller.scrollHeight - scroller.clientHeight
-    return Math.max(0, Math.min(v, max > 0 ? max : 0))
+  const v = view
+  if (!v) return
+  const total = v.state.doc.lines
+  const pos = v.state.doc.line(Math.min(Math.max(1, ln), total)).from
+  const writeModelTop = (): void => {
+    v.scrollDOM.scrollTop = clampEditorScroll(
+      v.lineBlockAt(pos).top + v.documentPadding.top - JUMP_MARGIN_PX,
+    )
   }
   try {
-    const pos = view.state.doc.line(ln).from
-    const block = view.lineBlockAt(pos)
-    scroller.scrollTop = clampTop(block.top + view.documentPadding.top - JUMP_MARGIN_PX)
+    writeModelTop()
   } catch {
     return // 文档尚未布局：等滚动监听按真实位置补（activeLine 已立即高亮）
   }
-  window.requestAnimationFrame(() => {
-    if (!view) return
+  /*
+   * 【第三十轮 · 收敛加固】三段式：
+   *   ① 模型写一次（上面 writeModelTop）；
+   *   ② 逐帧校验：DOM 已渲染就按矩形差补，补完继续看（差值归零即停）；
+   *   ③ 目标压根没进渲染窗口 ⇒ 模型对那一段还是**估值**。前两次先重读模型；
+   *      仍不行就做一次全量测量（`measureAllNow`，把估值换成真值），此后
+   *      必定一次到位。全量测量只在"已经点了一次还没到"的兜底路径上发生，
+   *      且限 ≤ 20000 行，不会把点击拖成卡顿。
+   * 上限 8 拍（约 260ms）：真实笔记里第 2–3 拍就收敛，多出来的只兜极端情况。
+   */
+  const MAX_SETTLE_ATTEMPTS = 8
+  let forcedFullMeasure = false
+  const settle = (attempt: number): void => {
+    if (attempt > MAX_SETTLE_ATTEMPTS) return
     window.requestAnimationFrame(() => {
-      if (!view) return
-      try {
-        const pos = view.state.doc.line(ln).from
-        const rect = view.coordsAtPos(pos)
-        if (!rect) return
-        const sr = scroller.getBoundingClientRect()
-        scroller.scrollTop = clampTop(rect.top - sr.top + scroller.scrollTop - JUMP_MARGIN_PX)
-      } catch {
-        /* 保留第一段的估算位置：点击跳转允许 ±一屏误差，不允许卡死 */
+      window.requestAnimationFrame(() => {
+        if (view !== v) return
+        // 让 CM6 在这一拍把新视口量完，渲染与模型才会同拍（公开 API）。
+        v.requestMeasure()
+        const el = renderedLineEl(v, pos)
+        if (el) {
+          const sr = v.scrollDOM.getBoundingClientRect()
+          const delta = el.getBoundingClientRect().top - sr.top - JUMP_MARGIN_PX
+          /*
+           * 【第三十轮 · 合理性闸门】刚打完字那拍 `.cm-line` 的 DOM 还是**旧的**
+           * （CM6 的 measure 还没跑），`posAtDOM` 会把新位置映射到旧节点上，
+           * 量出来的 delta 能有两万多像素 —— 实测写入序列
+           * `[69460, 97904, 69460]`：先跳到文末再跳回来，用户看到的是闪一下。
+           * 单次 reveal 的合法修正不会超过一屏（超过就说明该行根本没渲染，
+           * 应该走下面的模型路径），故超阈值时不写、下一拍重试。
+           */
+          if (Math.abs(delta) <= v.scrollDOM.clientHeight) {
+            if (Math.abs(delta) > 1) {
+              v.scrollDOM.scrollTop = clampEditorScroll(v.scrollDOM.scrollTop + delta)
+            }
+            return
+          }
+        }
+        if (!forcedFullMeasure && attempt >= 1 && v.state.doc.lines <= 20000) {
+          forcedFullMeasure = true
+          if (measureAllNow()) heightModelExact = true
+        }
+        // 目标还没渲染：模型可能已随视口切换细化，重算一次。
+        const want = v.lineBlockAt(pos).top + v.documentPadding.top - JUMP_MARGIN_PX
+        // 同一条闸门的模型侧：模型若与当前差出三屏以上，说明模型还没跟上
+        // （刚改完文档 / 该区域仍是估值），这一拍不写、交给下一拍，避免来回弹。
+        // 注意首拍的"合法远跳"由 settle 之前的 writeModelTop 完成，不经此处。
+        if (Math.abs(want - v.scrollDOM.scrollTop) > v.scrollDOM.clientHeight * 3) {
+          settle(attempt + 1)
+          return
+        }
+        if (Math.abs(want - v.scrollDOM.scrollTop) > 1) {
+          v.scrollDOM.scrollTop = clampEditorScroll(want)
+        }
+        settle(attempt + 1)
+      })
+    })
+  }
+  settle(0)
+}
+
+/**
+ * 【第二十九轮 · 重写】预览态跳转定位。
+ *
+ * 为什么参数对、落点却总差几十到上百 px（第二十九轮实测定性）：
+ * `markdown.css` 给 `.markdown-body > *` 加了 `content-visibility: auto` +
+ * `contain-intrinsic-size: auto 88px`（长文性能：屏幕外块不参与布局）。
+ * 于是**屏幕外每一块都按 88px 估值**，真实高度可能是 22px（代码行）也可能是
+ * 300px（长段落/表格）。滚动到任意位置时，途经的块才被真正布局，上方高度
+ * 随之变化 —— 目标标题就被顶偏了。实测同一篇文档：估值总高 34437，
+ * 真实总高 30168，偏差 4269px；标题落点误差 −135 ~ +149px。
+ *
+ * 正确做法（Chromium 官方对 anchor + content-visibility 的建议同款）：
+ *   ① 跳转期间**临时取消跳过**（`.jump-measure`），强制一次布局拿到真实偏移；
+ *   ② 写入 scrollTop；下一帧恢复（`contain-intrinsic-size: auto` 会记住已布局
+ *      过的真实高度，滚动锚定把目标钉在顶部）；
+ *   ③ 再量一次做最后校正（此时目标已在视口内，测量是精确的）。
+ *
+ * 找不到目标节点 = 预览还在渲染（`renderWithMath` + Shiki 是异步的），
+ * 记下待办由 `@rendered` 回调补跳 —— 旧实现直接 return，用户必须点第二次。
+ */
+let pendingPreviewJump: number | null = null
+
+function revealPreviewLine(n: number, attempt = 0): void {
+  const scroller = previewRef.value?.rootEl()
+  if (!scroller) return
+  const el = scroller.querySelector<HTMLElement>(`[data-line="${n}"]`)
+  if (!el) {
+    pendingPreviewJump = n
+    return
+  }
+  pendingPreviewJump = null
+  const sr = scroller.getBoundingClientRect()
+  scroller.classList.add('jump-measure')
+  // 强制布局：让所有块的 contain-intrinsic-size 估值换成真实高度。
+  void scroller.scrollHeight
+  const max = scroller.scrollHeight - scroller.clientHeight
+  const target = el.getBoundingClientRect().top - sr.top + scroller.scrollTop - JUMP_MARGIN_PX
+  scroller.scrollTop = Math.max(0, Math.min(target, max > 0 ? max : 0))
+  window.requestAnimationFrame(() => {
+    scroller.classList.remove('jump-measure')
+    window.requestAnimationFrame(() => {
+      // 恢复后高度可能被重新估值；以最新 DOM 为准再补一次（只在偏差 > 1px 时）。
+      const sr2 = scroller.getBoundingClientRect()
+      const delta = el.getBoundingClientRect().top - sr2.top - JUMP_MARGIN_PX
+      if (Math.abs(delta) <= 1) return
+      const max2 = scroller.scrollHeight - scroller.clientHeight
+      scroller.scrollTop = Math.max(0, Math.min(scroller.scrollTop + delta, max2 > 0 ? max2 : 0))
+      if (attempt < 2) {
+        window.requestAnimationFrame(() => {
+          const sr3 = scroller.getBoundingClientRect()
+          if (Math.abs(el.getBoundingClientRect().top - sr3.top - JUMP_MARGIN_PX) > 1) {
+            revealPreviewLine(n, attempt + 1)
+          }
+        })
       }
     })
   })
 }
 
-/**
- * 【第十八轮 · 重写】预览态跳转定位：手动 `block:'start'` 一次写入。
- *
- * 为什么废弃 `el.scrollIntoView({ block: 'center' })`：① 原生 API 会连动
- * 一切可滚祖先（项目里 `.np-body` 之外还有多层容器），行业 TOC 的做法就是
- * 手动算差值只滚目标容器；② `block: 'center'` 不是行业口径（标题应到视口
- * 顶部，见 JUMP_MARGIN_PX）；③ 手动写 `scrollTop` 不触发重排、无动画竞态，
- * 跳转结果可预期（判据层直接可断言）。
- *
- * `.np-body` 就是真正的滚动容器（`pickOutlineScroller` 同源），目标节点取
- * `[data-line="N"]`；找不到（lines.ts 没打上行的极端情况）时退回
- * `scrollIntoView` 保底，至少"有反应"。
- */
-function revealPreviewLine(n: number): void {
-  const scroller = previewRef.value?.rootEl()
-  if (!scroller) return
-  const el = scroller.querySelector<HTMLElement>(`[data-line="${n}"]`)
-  if (!el) return
-  const sr = scroller.getBoundingClientRect()
-  const max = scroller.scrollHeight - scroller.clientHeight
-  const target = el.getBoundingClientRect().top - sr.top + scroller.scrollTop - JUMP_MARGIN_PX
-  scroller.scrollTop = Math.max(0, Math.min(target, max > 0 ? max : 0))
+/** 预览渲染完成：补做渲染前就请求过的跳转（见 `pendingPreviewJump`）。 */
+function onPreviewRendered(): void {
+  attachSync()
+  if (pendingPreviewJump !== null) {
+    const n = pendingPreviewJump
+    pendingPreviewJump = null
+    revealPreviewLine(n)
+  }
 }
 
 /** 信息面板里点另一篇笔记：直接换路由（编辑器随 uid 重新加载）。 */
@@ -4547,7 +4768,7 @@ watch(
           @mousedown.prevent
           @click="onTool((b as CmdButton).name)"
         >
-          <component :is="b.icon" :size="20" />
+          <component :is="b.icon" :size="18" />
         </button>
         <!--
           标题下拉（第七轮）：仍然是第 5 个按钮位，点开才有 H1–H4。
@@ -4573,7 +4794,7 @@ watch(
             @mousedown.prevent
             @click="toggleMenu('heading')"
           >
-            <component :is="b.icon" :size="20" />
+            <component :is="b.icon" :size="18" />
           </button>
           <div v-if="openMenu === 'heading' && !toolbarDisabled" class="tb-menu">
             <button
@@ -4584,7 +4805,7 @@ watch(
               @mousedown.prevent
               @click="onTool(hb.name)"
             >
-              <component :is="hb.icon" :size="20" />
+              <component :is="hb.icon" :size="18" />
               <span>{{ hb.label }}</span>
             </button>
           </div>
@@ -4613,7 +4834,7 @@ watch(
             "更多"用横向三点（Ellipsis）—— 行业标准的"还有更多"语义。
             曾复用图片图标（MORE_BUTTONS[0]），用户以为点是插图片（手动 10b）。
           -->
-          <Ellipsis :size="20" />
+          <Ellipsis :size="18" />
         </button>
         <div v-if="openMenu === 'more' && !toolbarDisabled" class="tb-menu">
           <button
@@ -4624,7 +4845,7 @@ watch(
             @mousedown.prevent
             @click="onTool(b.name)"
           >
-            <component :is="b.icon" :size="20" />
+            <component :is="b.icon" :size="18" />
             <span>{{ b.label }}</span>
           </button>
         </div>
@@ -4650,7 +4871,7 @@ watch(
         @mousedown.prevent
         @click="doSave(true)"
       >
-        <Save :size="20" />
+        <Save :size="18" />
       </button>
       <button
         class="tb"
@@ -4660,7 +4881,7 @@ watch(
         title="编辑"
         @click="setMode('edit')"
       >
-        <Pencil :size="20" />
+        <Pencil :size="18" />
       </button>
       <button
         class="tb"
@@ -4670,7 +4891,7 @@ watch(
         title="预览"
         @click="setMode('preview')"
       >
-        <Eye :size="20" />
+        <Eye :size="18" />
       </button>
       <!--
         【响应式修正 · 手机档】分屏按钮在容器 < 480px 时隐藏：分屏的前提是
@@ -4687,7 +4908,7 @@ watch(
         :title="splitAvailable ? '分屏（≥1440px）' : '分屏需窗口 ≥1440px'"
         @click="setMode('split')"
       >
-        <Columns2 :size="20" />
+        <Columns2 :size="18" />
       </button>
       <!--
         宽度缩放（默认舒适宽度，可切铺满）。图标表示"点下去的动作"：
@@ -4721,8 +4942,8 @@ watch(
         :title="widthToggleTitle"
         @click="previewWide = !previewWide"
       >
-        <Maximize2 v-if="contentNarrow" :size="20" />
-        <Minimize2 v-else :size="20" />
+        <Maximize2 v-if="contentNarrow" :size="18" />
+        <Minimize2 v-else :size="18" />
       </button>
       </div>
     </div>
@@ -4794,6 +5015,7 @@ watch(
           :narrow="contentNarrow"
           :attachment-mimes="attachmentMimes"
           @toggle-task="onToggleTask"
+          @rendered="onPreviewRendered"
           @contextmenu="onPreviewContextMenu"
           @pointerdown="onWakeChrome"
         />
@@ -4997,7 +5219,7 @@ watch(
           :title="p.label"
           @click="onPreviewTool(p.key)"
         >
-          <component :is="p.icon" :size="20" />
+          <component :is="p.icon" :size="18" />
         </button>
       </template>
       <template v-else>
@@ -5011,7 +5233,7 @@ watch(
           :disabled="toolbarDisabled"
           @click="onTool(c.name)"
         >
-          <component :is="c.icon" :size="20" />
+          <component :is="c.icon" :size="18" />
         </button>
       </template>
       <!--
@@ -5026,7 +5248,7 @@ watch(
         title="更多"
         @click="sheet = sheet === 'more' ? null : 'more'"
       >
-        <Ellipsis :size="20" />
+        <Ellipsis :size="18" />
       </button>
     </div>
 
@@ -5221,7 +5443,7 @@ watch(
   border: 1px solid transparent;
   background: transparent;
   color: var(--c-muted);
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   cursor: pointer;
   padding: 0;
 }
@@ -5338,7 +5560,7 @@ watch(
   border: 1px solid transparent;
   background: transparent;
   color: var(--c-muted);
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   cursor: pointer;
 }
 .back:hover {
@@ -5377,7 +5599,7 @@ watch(
    */
   transform: translateX(-50%);
   color: var(--c-warning);
-  font-size: 12px;
+  font-size: var(--fs-12);
   white-space: nowrap;
   /*
    * 【第二十八轮】**不再垫底色**。
@@ -5414,7 +5636,7 @@ watch(
 /* 版本号是可点的按钮（见模板处的说明）：外观仍是一行小字，不要按钮框。 */
 .ver {
   color: var(--c-muted);
-  font-size: 12px;
+  font-size: var(--fs-12);
   background: transparent;
   border: none;
   padding: 0;
@@ -5447,7 +5669,7 @@ watch(
   border: 1px solid transparent;
   background: transparent;
   color: var(--c-muted);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   cursor: pointer;
   padding: 0;
 }
@@ -5458,11 +5680,20 @@ watch(
 .flag {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  /*
+   * 【第二十九轮】**触摸目标回归 4.5**：原实现是 `padding: 4px` + 20px 图标
+   * = 28×28 的盒子，只有桌面档下限（36）的 78%，鼠标点得中、触屏点不准。
+   * 与 .tb / .back / .dock-btn 统一取 `--tap-min`，图标仍 20px（标题栏这一组
+   * 同档，不与工具栏的 18 混）。
+   */
+  width: var(--tap-min);
+  height: var(--tap-min);
   border: 1px solid transparent;
   background: transparent;
   color: var(--c-muted);
-  border-radius: 4px;
-  padding: 4px;
+  border-radius: var(--radius-md);
+  padding: 0;
   cursor: pointer;
 }
 .flag.on {
@@ -5579,7 +5810,7 @@ watch(
   color: inherit;
   font: inherit;
   padding: 2px 10px;
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   cursor: pointer;
 }
 .ro-bar .ro-btn.danger {
@@ -5729,7 +5960,7 @@ watch(
   border-radius: var(--radius-sm);
   background: var(--c-surface);
   color: var(--c-text);
-  font-size: var(--fs-13);
+  font-size: var(--fs-14);
   cursor: pointer;
 }
 .ed-more:disabled {
@@ -5820,7 +6051,7 @@ watch(
   border: 1px solid transparent;
   background: transparent;
   color: var(--c-muted);
-  border-radius: 4px;
+  border-radius: var(--radius-md);
   cursor: pointer;
 }
 .tb:hover:not(:disabled) {
@@ -5855,16 +6086,18 @@ watch(
 }
 .tb-menu {
   position: absolute;
-  top: calc(100% + 4px);
+  top: calc(100% + var(--sp-1));
   right: 0;
   z-index: 30;
   display: flex;
   flex-direction: column;
+  gap: 2px;
   background: var(--c-surface);
   border: 1px solid var(--c-border);
-  border-radius: 4px;
-  padding: 4px;
-  min-width: 140px;
+  border-radius: var(--radius-md);
+  padding: var(--sp-1);
+  min-width: 168px;
+  box-shadow: var(--shadow-2);
   /*
    * 【响应式修正】菜单在窄容器下会收进全部六个格式命令（见 `moreItems`），
    * 项数从 2 涨到 8；不设上限时它能长过视口高度，末尾几项在屏幕外点不到。
@@ -5876,22 +6109,25 @@ watch(
 .tb-menu-item {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--sp-2);
   border: none;
   background: transparent;
   color: var(--c-text);
-  padding: 6px 8px;
-  border-radius: 4px;
+  padding: var(--sp-2) 10px;
+  border-radius: var(--radius-xs);
   cursor: pointer;
-  font-size: 13px;
+  font-size: var(--fs-14);
+  line-height: 20px;
+  text-align: left;
+  white-space: nowrap;
 }
 .tb-menu-item:hover {
-  background: var(--c-bg);
+  background: var(--c-hover);
 }
 .degrade {
   margin: 0;
   padding: 6px 12px;
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--c-warning);
   background: var(--c-surface);
   border-bottom: 1px solid var(--c-border);
@@ -5948,15 +6184,24 @@ watch(
   min-width: 0;
   overflow: auto;
   /*
-   * 【M3 第 4 批 · UI 修复】正文区用**表面色**（白）铺底，与外围的页面底色
-   * （浅灰）划分开。
+   * 【M3 第 4 批 · UI 修复】正文区铺底色。
    *
-   * 编辑框去掉自己的卡片背景之后，"写作区"的边界要由**这一层**承担 ——
-   * 否则正文与工具栏、状态栏之间没有任何视觉分界，正文像是浮在灰底上。
-   * 这也让"侧栏 / 列表 = 浅灰，写作区 = 白"成为稳定的层次规则，
-   * 与 Apple Notes / Bear 的"导航灰、纸张白"同一做法。
+   * 【第二十九轮 · 用户实测"编辑框/预览框看不出边界"】改的是**层次关系**，
+   * 不是给正文加框：
+   *   · 外层（本层）= 画布色 `--c-bg`（paper 下 #f7f6f3 的暖白），
+   *     内容是**一列纸面** `--c-surface`（#ffffff）；
+   *   · 纸面列由 `.cm-host` / `.np-body` 自己的 max-width 决定 —— 栏宽
+   *     ≤ 800px 时它铺满，看不出接缝（这时"无边界"是正确的：整栏都是正文）；
+   *     栏宽 > 800px 时两侧自然出现一条画布色留白，边界由**明度差**表达。
+   *
+   * 为什么仍不加边框 / 圆角 / 阴影（4.6「正文编辑区视觉」明文）：
+   * Notion / Typora / Obsidian / 语雀的正文列都是无框的 —— 正文外面再套一圈
+   * 描边是"框中框"，视觉权重会从内容转到边框上。纸面感由底色承担，够了。
+   *
+   * 这也让"侧栏 / 列表 = 画布，正文 = 纸面"重新成立（4.6 明度朝内容递增），
+   * 而第三栏与第二栏仍能分辨（工具栏 / 状态栏是 surface，正文沟槽是 bg）。
    */
-  background: var(--c-surface);
+  background: var(--c-bg);
 }
 /*
  * 【M3 第 4 批 · 性能】**右侧停靠区**：面板恒为覆盖式，永不进入布局流。
@@ -6236,7 +6481,11 @@ watch(
   margin: 0 auto;
   border: 0;
   border-radius: 0;
-  background: transparent;
+  /*
+   * 纸面：与 `.body-main` 的画布色形成一层明度差（见 .body-main 注释）。
+   * 栏宽 ≤ 800 时本盒铺满，色差不可见；> 800 时两侧留白就是"纸的边"。
+   */
+  background: var(--c-surface);
   overflow: hidden;
   height: 100%;
   /* 上 24px 是与工具栏的呼吸间距；左右 16px + 内容列 800px 的既有口径。 */
@@ -6295,6 +6544,25 @@ watch(
   white-space: break-spaces;
   word-break: break-word;
   overflow-wrap: anywhere;
+  /*
+   * 【第三十轮 · 治"滚动条抖一下"】把子元素的瞬时溢出**挡在滚动区之外**。
+   *
+   * 实测根因（CDP 逐帧采样，1600 视口、562 行已暖机文档）：
+   *   · 帧 N：nL=23、lineSum=717、gapSum=97847 ⇒ sum=98564、sh=98572（模型值）；
+   *   · 帧 N+1：CM6 先把新渲染的 21 行插进来（nL=44、lineSum=1388，+671），
+   *     **底部 BlockGap 垫片要到下一帧才收缩**（gapSum 仍是 97847）；
+   *   · 于是这 1–2 帧内容比模型高出 671px（≈ 一屏），原生滚动条按新
+   *     scrollHeight 重算拇指 ⇒ 拇指位置跳一下；下一帧垫片收缩后又跳回来。
+   * `min-height`（pinContentHeight，第十七轮）只兜"偏小"方向，对"偏大"无效：
+   * 子元素和超过 min-height 时盒子照涨。
+   *
+   * 修法：盒子高度钉死（见 pinContentHeight 新增的 max-height）+
+   * 本条的 `overflow: clip` 阻止溢出向 `.cm-scroller` 传播。
+   * 只在**高度模型是精确值**时才钉 max-height，所以不会裁到正文：
+   * 模型不精确（超 warm-up 上限的长文）时不写 max-height，此处退化为
+   * 普通可溢出盒子，行为与改前一致。
+   */
+  overflow: clip;
 }
 
 /*
@@ -6416,7 +6684,7 @@ watch(
   gap: var(--sp-2);
   border-top: 1px solid var(--c-border);
   padding: 0 12px;
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
   overflow: hidden;
   white-space: nowrap;
@@ -6435,10 +6703,10 @@ watch(
   border: 1px solid var(--c-danger);
   background: transparent;
   color: var(--c-danger);
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   padding: 1px 8px;
   cursor: pointer;
-  font-size: 12px;
+  font-size: var(--fs-12);
 }
 .draft-bar {
   display: flex;
@@ -6450,16 +6718,16 @@ watch(
   padding: 8px 12px;
   background: var(--c-warning);
   color: #1a1a1a;
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 .dbtn {
   border: 1px solid currentColor;
   background: transparent;
   color: inherit;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   padding: 2px 10px;
   cursor: pointer;
-  font-size: 12px;
+  font-size: var(--fs-12);
 }
 .dbtn.primary {
   background: #1a1a1a;

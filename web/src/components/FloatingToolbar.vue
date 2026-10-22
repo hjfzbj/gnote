@@ -11,7 +11,18 @@
 //
 // 按钮**只复用 editor/commands.ts 已定义的命令**，不新增渲染逻辑（4.4.2.2）。
 
-import { computed, ref, watch } from 'vue'
+import { computed, ref, watch, type Component } from 'vue'
+import {
+  Bold,
+  Code,
+  Copy,
+  Heading2,
+  Highlighter,
+  Italic,
+  Link,
+  Scissors,
+  SquareSplitVertical,
+} from '@lucide/vue'
 import type { EditorView } from '@codemirror/view'
 import { runCommand, type CommandName } from '../editor/commands'
 
@@ -28,14 +39,23 @@ const props = defineProps<{
   readOnly?: boolean
 }>()
 
-/** 5.13：按钮固定六项 —— 加粗 / 斜体 / 高亮 / 链接 / 行内代码 / 标题。 */
-const BUTTONS: { name: CommandName; text: string; title: string }[] = [
-  { name: 'bold', text: 'B', title: '加粗' },
-  { name: 'italic', text: 'I', title: '斜体' },
-  { name: 'highlight', text: 'H', title: '高亮' },
-  { name: 'link', text: '🔗', title: '链接' },
-  { name: 'inlineCode', text: '<>', title: '行内代码' },
-  { name: 'heading2', text: 'H2', title: '二级标题' },
+/**
+ * 5.13：按钮固定六项 —— 加粗 / 斜体 / 高亮 / 链接 / 行内代码 / 标题。
+ *
+ * 【第二十九轮 · 控件层】原来是 B / I / H / 🔗 / <> / H2 六个**字符**按钮：
+ *   · 字号 12、按钮 36×36，字符在盒子里显得又小又散；
+ *   · 🔗 是 emoji —— 与全站 lucide 线性图标不是一套语言，深浅主题下还会
+ *     自带彩色（在纸白主题里是一块突兀的蓝）。
+ * 改为 16px lucide 图标 + `title`/`aria-label`（图标本身 aria-hidden，
+ * 与工具栏同一口径），可读性由形状承担，尺寸回归 4.6 的主档。
+ */
+const BUTTONS: { name: CommandName; text: string; title: string; icon: Component }[] = [
+  { name: 'bold', text: '加粗', title: '加粗', icon: Bold },
+  { name: 'italic', text: '斜体', title: '斜体', icon: Italic },
+  { name: 'highlight', text: '高亮', title: '高亮', icon: Highlighter },
+  { name: 'link', text: '链接', title: '链接', icon: Link },
+  { name: 'inlineCode', text: '行内代码', title: '行内代码', icon: Code },
+  { name: 'heading2', text: '二级标题', title: '二级标题', icon: Heading2 },
 ]
 
 const el = ref<HTMLElement | null>(null)
@@ -168,20 +188,21 @@ async function cutSelection(): Promise<void> {
     <button
       v-for="b in BUTTONS"
       :key="b.name"
-      class="ft-btn"
+      class="ft-btn ft-icon"
       type="button"
       :title="b.title"
+      :aria-label="b.title"
       @mousedown.prevent="apply(b.name)"
     >
-      {{ b.text }}
+      <component :is="b.icon" :size="16" aria-hidden="true" />
     </button>
     <!-- 4.4.3.1：与六项格式化命令分隔开 —— 前者改格式，后者动剪贴板。 -->
     <span class="ft-sep" aria-hidden="true"></span>
-    <button class="ft-btn" type="button" title="复制" @mousedown.prevent="copySelection()">
-      复制
+    <button class="ft-btn" type="button" title="复制" aria-label="复制" @mousedown.prevent="copySelection()">
+      <Copy :size="16" aria-hidden="true" /><span>复制</span>
     </button>
-    <button class="ft-btn" type="button" title="剪贴" @mousedown.prevent="cutSelection()">
-      剪贴
+    <button class="ft-btn" type="button" title="剪贴" aria-label="剪贴" @mousedown.prevent="cutSelection()">
+      <Scissors :size="16" aria-hidden="true" /><span>剪贴</span>
     </button>
     <!--
       与剪贴隔开：前两组改的是格式与剪贴板，拆分是**笔记级**写操作。
@@ -189,8 +210,14 @@ async function cutSelection(): Promise<void> {
     -->
     <template v-if="!readOnly">
       <span class="ft-sep" aria-hidden="true"></span>
-      <button class="ft-btn" type="button" title="将选中段落拆分为新笔记" @mousedown.prevent="emit('split')">
-        拆分
+      <button
+        class="ft-btn"
+        type="button"
+        title="将选中段落拆分为新笔记"
+        aria-label="将选中段落拆分为新笔记"
+        @mousedown.prevent="emit('split')"
+      >
+        <SquareSplitVertical :size="16" aria-hidden="true" /><span>拆分</span>
       </button>
     </template>
   </div>
@@ -198,37 +225,63 @@ async function cutSelection(): Promise<void> {
 </template>
 
 <style scoped>
+/*
+ * 选区浮层的密度口径（第二十九轮）：
+ *   · 容器 padding 4px、按钮高 36（4.5 的桌面下限，不缩）、图标 16；
+ *   · 文字型按钮 14px（原 12px 在 36px 高按钮里明显偏小），左右 10px；
+ *   · 圆角 8 / 阴影取 `--shadow-2` —— 浮层必须与背景拉开层级（4.6 只把阴影
+ *     留给浮层），原来写死的 `0 4px 14px` 在深色主题下是一团黑。
+ *   · 分组线 16px 高，与 36px 按钮居中对齐。
+ */
 .ft {
   position: fixed;
   z-index: 350;
   display: flex;
   align-items: center;
   gap: 2px;
-  padding: 3px;
+  padding: var(--sp-1);
   background: var(--c-surface);
   border: 1px solid var(--c-border);
-  border-radius: 6px;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-2);
 }
 .ft-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   border: 0;
   background: transparent;
   color: var(--c-text);
-  border-radius: 4px;
-  min-width: var(--tap-min);
+  border-radius: var(--radius-xs);
   height: var(--tap-min);
-  font-size: 12px;
+  min-width: var(--tap-min);
+  padding: 0 10px;
+  font-size: var(--fs-14);
+  line-height: 1.4;
+  white-space: nowrap;
   cursor: pointer;
-  padding: 0 6px;
+}
+.ft-icon {
+  padding: 0;
 }
 .ft-btn:hover {
-  background: var(--c-hover, var(--c-border));
+  background: var(--c-hover);
+}
+.ft-btn:active {
+  background: var(--c-surface-2);
 }
 /* 4.4.3.1：格式化命令与剪贴板动作之间的分组线。 */
 .ft-sep {
+  flex: 0 0 auto;
   width: 1px;
   height: 16px;
-  margin: 0 2px;
+  margin: 0 var(--sp-1);
   background: var(--c-border);
+}
+@media (prefers-reduced-motion: reduce) {
+  .ft-btn {
+    transition: none;
+  }
 }
 </style>

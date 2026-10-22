@@ -48,6 +48,22 @@
   contain-intrinsic-size: auto 88px;
 }
 
+/*
+ * 【第二十九轮】大纲跳转期间**临时取消跳过**。
+ *
+ * `content-visibility: auto` 让屏幕外块只按 `contain-intrinsic-size` 的 88px
+ * 占位。滚动到第 30 章时，途经的块才被真正布局、上方高度随之变化 ——
+ * 目标标题因此被顶偏（实测同一篇文档估值总高 34437 / 真实总高 30168，
+ * 落点误差 −135 ~ +149px）。跳转前加这个类 → 强制一次完整布局拿到真实偏移
+ * → 写入 scrollTop → 下一帧移除；`auto` 关键字会记住已布局过的真实高度，
+ * 移除后不会再退回 88px。
+ *
+ * 只由 `revealPreviewLine` 在点击瞬间加/摘，常驻态仍是跳过模式（性能不变）。
+ */
+.markdown-body.jump-measure > * {
+  content-visibility: visible;
+}
+
 .markdown-body > *:first-child {
   margin-top: 0;
 }
@@ -406,10 +422,10 @@
   align-items: center;
   justify-content: center;
   border: 1px solid rgba(255, 255, 255, 0.35);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: rgba(0, 0, 0, 0.45);
   color: #fff;
-  font-size: 24px;
+  font-size: var(--fs-24);
   line-height: 1;
   cursor: pointer;
 }
@@ -446,7 +462,7 @@
 .pdf-viewer {
   margin: 16px 0;
   border: 1px solid var(--c-border);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   overflow: hidden;
   background: var(--c-surface);
 }
@@ -476,7 +492,7 @@
   min-height: 32px;
   padding: 0 12px;
   border: 1px solid var(--c-border);
-  border-radius: 6px;
+  border-radius: var(--radius-xs);
   color: var(--c-text);
   font-size: var(--fs-14);
   text-decoration: none;

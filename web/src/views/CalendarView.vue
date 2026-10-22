@@ -212,7 +212,7 @@ async function createToday(): Promise<void> {
 }
 .cal-head h1 {
   margin: 0;
-  font-size: 18px;
+  font-size: var(--fs-18);
   font-weight: 600;
   color: var(--c-text);
   min-width: 7em;
@@ -225,7 +225,7 @@ async function createToday(): Promise<void> {
   width: var(--tap-min);
   height: var(--tap-min);
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-surface);
   color: var(--c-text);
   cursor: pointer;
@@ -238,12 +238,12 @@ async function createToday(): Promise<void> {
 .cal-error {
   margin: 8px 0 0;
   color: var(--c-danger);
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 .cal-loading {
   margin: 8px 0 0;
   color: var(--c-muted);
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 
 .cal-grid {
@@ -255,7 +255,7 @@ async function createToday(): Promise<void> {
 }
 .cal-wd {
   text-align: center;
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
   padding: 4px 0;
 }
@@ -267,7 +267,7 @@ async function createToday(): Promise<void> {
   min-height: 72px;
   padding: 6px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-surface);
   color: var(--c-text);
   cursor: pointer;
@@ -284,11 +284,11 @@ async function createToday(): Promise<void> {
   border-color: var(--c-accent);
 }
 .cal-day {
-  font-size: 13px;
+  font-size: var(--fs-14);
   font-weight: 600;
 }
 .cal-title {
-  font-size: 11px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -296,7 +296,7 @@ async function createToday(): Promise<void> {
   max-width: 100%;
 }
 .cal-words {
-  font-size: 11px;
+  font-size: var(--fs-12);
   color: var(--c-accent);
 }
 
@@ -313,21 +313,21 @@ async function createToday(): Promise<void> {
   gap: 12px;
   padding: 24px 0;
   color: var(--c-muted);
-  font-size: 14px;
+  font-size: var(--fs-14);
 }
 .cal-primary {
   min-height: var(--tap-min);
   padding: 0 16px;
   border: 0;
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-accent);
   color: var(--c-on-accent);
-  font-size: 14px;
+  font-size: var(--fs-14);
   cursor: pointer;
 }
 .cal-hint {
   margin: 12px 0 0;
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
 }
 

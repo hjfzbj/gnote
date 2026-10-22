@@ -133,15 +133,15 @@ function level(words: number): number {
   flex-wrap: wrap;
 }
 .ws-label {
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
 }
 .ws-words {
-  font-size: 18px;
+  font-size: var(--fs-18);
   color: var(--c-text);
 }
 .ws-goal {
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
 }
 .ws-bar {
@@ -156,7 +156,7 @@ function level(words: number): number {
   background: var(--c-accent);
 }
 .ws-streak {
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
 }
 .ws-heat {

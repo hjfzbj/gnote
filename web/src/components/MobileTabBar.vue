@@ -254,7 +254,7 @@ function gotoTasks(): void {
   border: 0;
   background: transparent;
   color: var(--c-muted);
-  font-size: 11px;
+  font-size: var(--fs-12);
   cursor: pointer;
 }
 .mtb-btn:active {
@@ -273,7 +273,7 @@ function gotoTasks(): void {
   font-weight: 600;
 }
 .mtb-txt {
-  font-size: 11px;
+  font-size: var(--fs-12);
 }
 
 /*

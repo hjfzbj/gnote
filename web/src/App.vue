@@ -446,7 +446,7 @@ function onEscalateDownload(): void {
 .esc-dialog {
   background: var(--c-surface);
   border: 1px solid var(--c-border);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   padding: 20px;
   width: min(520px, 92vw);
 }
@@ -464,10 +464,10 @@ function onEscalateDownload(): void {
   border: 1px solid var(--c-border);
   background: transparent;
   color: var(--c-text);
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   padding: 6px 12px;
   cursor: pointer;
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 .toasts {
   position: fixed;
@@ -486,9 +486,9 @@ function onEscalateDownload(): void {
   gap: 12px;
   background: var(--c-surface);
   border: 1px solid var(--c-border);
-  border-radius: 6px;
+  border-radius: var(--radius-xs);
   padding: 8px 12px;
-  font-size: 13px;
+  font-size: var(--fs-14);
   max-width: 80vw;
 }
 .toast-error {
@@ -502,10 +502,10 @@ function onEscalateDownload(): void {
   border: 1px solid currentColor;
   background: transparent;
   color: inherit;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   padding: 1px 8px;
   cursor: pointer;
-  font-size: 12px;
+  font-size: var(--fs-12);
 }
 /*
  * 4.12：撤销动作要**看得出来是动作**，不是又一条灰文案。

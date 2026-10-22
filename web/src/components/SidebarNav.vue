@@ -1267,8 +1267,8 @@ watch(tree, (t) => {
   border: 1px solid transparent;
   background: transparent;
   color: var(--c-muted);
-  border-radius: var(--radius-sm, 4px);
-  font-size: 13px;
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-14);
   cursor: pointer;
   padding: 0;
 }
@@ -1333,7 +1333,7 @@ watch(tree, (t) => {
 }
 .side-title {
   margin: 8px 8px 4px;
-  font-size: 11px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
   letter-spacing: 0.04em;
 }
@@ -1393,10 +1393,10 @@ watch(tree, (t) => {
   border: 0;
   background: transparent;
   color: var(--c-text);
-  border-radius: 6px;
+  border-radius: var(--radius-xs);
   padding: 8px 10px;
   min-height: var(--tap-min);
-  font-size: 13px;
+  font-size: var(--fs-14);
   cursor: pointer;
   text-align: left;
 }
@@ -1435,11 +1435,11 @@ watch(tree, (t) => {
 }
 .side-caret {
   flex: 0 0 auto;
-  width: 14px;
+  width: 16px;
   border: 0;
   background: transparent;
   color: var(--c-muted);
-  font-size: 10px;
+  font-size: var(--fs-12);
   cursor: pointer;
   padding: 0;
 }
@@ -1454,12 +1454,12 @@ watch(tree, (t) => {
 }
 .side-count {
   flex: 0 0 auto;
-  font-size: 11px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
 }
 .side-empty {
   margin: 4px 10px;
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
 }
 .side-foot {

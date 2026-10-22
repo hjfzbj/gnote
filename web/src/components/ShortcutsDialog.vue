@@ -311,7 +311,7 @@ const actionIds = ACTION_IDS
   margin-bottom: 10px;
   border: 1px dashed var(--c-accent);
   border-radius: var(--radius-sm);
-  font-size: var(--fs-13);
+  font-size: var(--fs-14);
   color: var(--c-text);
 }
 .sc-rec-combo {

@@ -138,7 +138,7 @@ function confirm(): void {
 .pick {
   background: var(--c-surface);
   border: 1px solid var(--c-border);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   width: min(420px, 92vw);
   /*
    * 【第五轮】`70dvh`：移动端地址栏 / 软键盘会改变可视高度，`vh` 按大视口取值，
@@ -148,11 +148,11 @@ function confirm(): void {
   max-height: 70dvh;
   display: flex;
   flex-direction: column;
-  padding: 16px;
+  padding: var(--sp-4);
 }
 .pick-title {
-  margin: 0 0 10px;
-  font-size: 14px;
+  margin: 0 0 var(--sp-2);
+  font-size: var(--fs-14);
 }
 .pick-list {
   list-style: none;
@@ -166,10 +166,11 @@ function confirm(): void {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 7px 6px;
-  border-radius: 4px;
+  padding: var(--sp-2);
+  min-height: 32px;
+  border-radius: var(--radius-xs);
   cursor: pointer;
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 .pick-item:hover {
   background: var(--c-hover, var(--c-border));
@@ -181,7 +182,7 @@ function confirm(): void {
 }
 .pick-empty {
   color: var(--c-muted);
-  font-size: 13px;
+  font-size: var(--fs-14);
   padding: 8px 6px;
 }
 .pick-acts {
@@ -194,11 +195,11 @@ function confirm(): void {
   border: 1px solid var(--c-border);
   background: transparent;
   color: var(--c-text);
-  border-radius: 6px;
+  border-radius: var(--radius-xs);
   padding: 6px 14px;
   min-height: var(--tap-min);
   cursor: pointer;
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 .pick-primary:disabled {
   opacity: 0.5;

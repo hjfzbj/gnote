@@ -166,14 +166,14 @@ const open = computed(() => props.payload !== null)
 }
 
 .cd-box {
-  width: min(420px, 100%);
+  width: min(440px, 100%);
   /*
    * 【M3 第 4 批 · 响应式 · 第五轮】补**高度上限 + 内部滚动**。
    *
    * 遮罩是 `position: fixed; inset: 0` + `align-items: center`。内容一旦高于视口
    * （详情文案长、或手机横屏 844×390 这种矮视口），盒子会**同时向上和向下溢出**，
    * 而遮罩没有滚动能力 —— 溢出部分是**点不到的**。确认按钮正好在最下面，
-   * 于是用户看得到"确定"却点不到，只能杀掉页面。
+   * 于是用户看到"确定"却点不到，只能杀掉页面。
    *
    * 用 `dvh` 而不是 `vh`：移动端地址栏收放 / 软键盘弹出时 `vh` 取值偏大，
    * 正是"底部一截点不到"的成因（与右键菜单同一处教训）。扣掉遮罩 16px 内边距。
@@ -181,23 +181,26 @@ const open = computed(() => props.payload !== null)
   max-height: calc(100dvh - 32px);
   overflow-y: auto;
   overscroll-behavior: contain;
-  background: var(--c-bg);
+  /* 【第二十九轮】对话框是**表面**（paper 下纯白），不是画布：原来用 --c-bg
+     会让它在纸白主题里是一块灰板，与全站"浮层=白纸"的语言相反。 */
+  background: var(--c-surface);
   border: 1px solid var(--c-border);
-  border-radius: 10px;
-  padding: 20px;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  border-radius: var(--radius-lg);
+  padding: var(--sp-6);
+  box-shadow: var(--shadow-3);
 }
 
 .cd-title {
-  margin: 0 0 8px;
-  font-size: 16px;
+  margin: 0 0 var(--sp-2);
+  font-size: var(--fs-16);
+  line-height: var(--lh-heading);
   font-weight: 600;
   color: var(--c-text);
 }
 
 .cd-detail {
-  margin: 0 0 20px;
-  font-size: 13px;
+  margin: 0 0 var(--sp-6);
+  font-size: var(--fs-14);
   line-height: 1.7;
   color: var(--c-muted);
   white-space: pre-line;
@@ -206,24 +209,33 @@ const open = computed(() => props.payload !== null)
 .cd-actions {
   display: flex;
   justify-content: flex-end;
-  gap: 8px;
+  gap: var(--sp-2);
 }
 
 .cd-btn {
   min-height: var(--tap-min);
-  padding: 0 16px;
+  padding: 0 var(--sp-4);
   border: 1px solid var(--c-border);
-  border-radius: 6px;
+  border-radius: var(--radius-md);
   background: var(--c-surface);
   color: var(--c-text);
-  font-size: 13px;
+  font-size: var(--fs-14);
   cursor: pointer;
+  transition:
+    background-color var(--transition),
+    border-color var(--transition);
+}
+.cd-btn:hover {
+  background: var(--c-hover);
 }
 
 .cd-btn.is-danger {
   background: var(--c-danger);
   border-color: var(--c-danger);
   color: var(--c-on-danger);
+}
+.cd-btn.is-danger:hover {
+  background: color-mix(in srgb, var(--c-danger) 88%, black);
 }
 
 /* 4.13：按钮等非文本控件走全局 :focus-visible 的强调色环（由 tokens.css 统一）。 */

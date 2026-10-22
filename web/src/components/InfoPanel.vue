@@ -51,8 +51,14 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  /** 跳到本篇第 N 行（1-based，与 data-line 同基准）。 */
-  (e: 'goto-line', line: number): void
+  /**
+   * 跳到本篇第 N 行（1-based，与 data-line 同基准）。
+   *
+   * `text` / `level` 一并回传：大纲比正文晚一拍（`content` 走 200 ms 防抖），
+   * 点击时行号可能已经偏了。父级用标题文本把行号校正到最近的同名标题，
+   * 否则会"点了没反应 / 跳到上一段"（第二十九轮）。
+   */
+  (e: 'goto-line', line: number, text: string, level: number): void
   /**
    * 打开另一篇笔记。`line` 可选 —— **只有反链上下文能带**：
    * 反链的 contexts[].line 命中行就在被打开的那篇里（5.6 跳转协议）；
@@ -387,7 +393,7 @@ onBeforeUnmount(destroyMindmap)
             :style="{ paddingLeft: `${(o.level - 1) * 12 + 8}px` }"
             :data-line="o.line"
             :aria-current="i === activeOutlineIndex ? 'true' : undefined"
-            @click="emit('goto-line', o.line)"
+            @click="emit('goto-line', o.line, o.text, o.level)"
           >
             <span class="ip-tx">{{ o.text || '（无标题文本）' }}</span>
           </button>

@@ -131,20 +131,20 @@ function onKeydown(e: KeyboardEvent): void {
 }
 .qc-dialog {
   width: min(480px, calc(100vw - 48px));
-  padding: 20px;
+  padding: var(--sp-6);
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-md, 12px);
+  border-radius: var(--radius-md);
   background: var(--c-surface);
   box-shadow: var(--shadow-3, 0 16px 48px rgba(0, 0, 0, 0.24));
 }
 .qc-dialog h2 {
   margin: 0 0 4px;
-  font-size: 16px;
+  font-size: var(--fs-16);
   color: var(--c-text);
 }
 .qc-desc {
   margin: 0 0 16px;
-  font-size: 13px;
+  font-size: var(--fs-14);
   color: var(--c-muted);
 }
 .qc-field {
@@ -152,7 +152,7 @@ function onKeydown(e: KeyboardEvent): void {
   flex-direction: column;
   gap: 4px;
   margin-bottom: 12px;
-  font-size: 13px;
+  font-size: var(--fs-14);
   color: var(--c-muted);
 }
 .qc-field input,
@@ -160,10 +160,10 @@ function onKeydown(e: KeyboardEvent): void {
   min-height: var(--tap-min);
   padding: 8px 10px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-bg);
   color: var(--c-text);
-  font-size: 14px;
+  font-size: var(--fs-14);
   resize: vertical;
 }
 .qc-acts {
@@ -175,10 +175,10 @@ function onKeydown(e: KeyboardEvent): void {
   min-height: var(--tap-min);
   padding: 0 14px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-surface);
   color: var(--c-text);
-  font-size: 14px;
+  font-size: var(--fs-14);
   cursor: pointer;
 }
 .qc-btn.primary {
@@ -192,15 +192,15 @@ function onKeydown(e: KeyboardEvent): void {
 }
 .qc-hint {
   margin: 12px 0 0;
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
 }
 .qc-hint kbd,
 .qc-desc kbd {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 11px;
+  font-size: var(--fs-12);
   border: 1px solid var(--c-border);
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   padding: 0 4px;
   background: var(--c-surface-2);
 }

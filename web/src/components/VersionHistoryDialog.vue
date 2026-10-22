@@ -302,7 +302,7 @@ async function doRestore(): Promise<void> {
   width: min(880px, calc(100vw - 48px));
   height: min(640px, calc(100vh - 48px));
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-md, 12px);
+  border-radius: var(--radius-md);
   background: var(--c-surface);
   box-shadow: var(--shadow-3, 0 16px 48px rgba(0, 0, 0, 0.24));
   overflow: hidden;
@@ -314,12 +314,12 @@ async function doRestore(): Promise<void> {
 }
 .vh-head h2 {
   margin: 0;
-  font-size: 16px;
+  font-size: var(--fs-16);
   color: var(--c-text);
 }
 .vh-retain {
   margin: 4px 0 0;
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
 }
 .vh-close {
@@ -329,7 +329,7 @@ async function doRestore(): Promise<void> {
   width: var(--tap-min);
   height: var(--tap-min);
   border: 0;
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--c-muted);
   cursor: pointer;
@@ -371,7 +371,7 @@ async function doRestore(): Promise<void> {
   align-items: flex-start;
   padding: 8px 10px;
   border: 1px solid transparent;
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: transparent;
   text-align: left;
   cursor: pointer;
@@ -384,7 +384,7 @@ async function doRestore(): Promise<void> {
   background: var(--c-selected-soft);
 }
 .vh-item-title {
-  font-size: 13px;
+  font-size: var(--fs-14);
   color: var(--c-text);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -392,7 +392,7 @@ async function doRestore(): Promise<void> {
   max-width: 100%;
 }
 .vh-item-meta {
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
 }
 .vh-more {
@@ -402,10 +402,10 @@ async function doRestore(): Promise<void> {
   min-height: var(--tap-min);
   padding: 0 12px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-surface);
   color: var(--c-text);
-  font-size: 13px;
+  font-size: var(--fs-14);
   cursor: pointer;
 }
 
@@ -420,7 +420,7 @@ async function doRestore(): Promise<void> {
   gap: 8px;
   padding: 10px 16px;
   border-bottom: 1px solid var(--c-border);
-  font-size: 13px;
+  font-size: var(--fs-14);
   color: var(--c-muted);
 }
 .vh-arrow {
@@ -430,20 +430,20 @@ async function doRestore(): Promise<void> {
   margin: 8px 16px 0;
   padding: 6px 10px;
   border: 1px solid var(--c-warning);
-  border-radius: var(--radius-sm, 8px);
-  font-size: 12px;
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-12);
   color: var(--c-text);
 }
 .vh-error {
   margin: 8px 16px;
   color: var(--c-danger);
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 .vh-loading,
 .vh-hint {
   margin: 8px 16px;
   color: var(--c-muted);
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 .vh-diff-scroll {
   flex: 1 1 auto;
@@ -455,7 +455,7 @@ async function doRestore(): Promise<void> {
   width: 100%;
   border-collapse: collapse;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12px;
+  font-size: var(--fs-12);
   line-height: 1.5;
 }
 .vh-table td {
@@ -491,10 +491,10 @@ async function doRestore(): Promise<void> {
   min-height: var(--tap-min);
   padding: 0 14px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-surface);
   color: var(--c-text);
-  font-size: 14px;
+  font-size: var(--fs-14);
   cursor: pointer;
 }
 .vh-btn.primary {
@@ -511,18 +511,18 @@ async function doRestore(): Promise<void> {
   width: min(420px, calc(100vw - 48px));
   padding: 20px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-md, 12px);
+  border-radius: var(--radius-md);
   background: var(--c-surface);
   box-shadow: var(--shadow-3, 0 16px 48px rgba(0, 0, 0, 0.24));
 }
 .vh-confirm h3 {
   margin: 0 0 8px;
-  font-size: 16px;
+  font-size: var(--fs-16);
   color: var(--c-text);
 }
 .vh-confirm p {
   margin: 0 0 16px;
-  font-size: 14px;
+  font-size: var(--fs-14);
   color: var(--c-muted);
 }
 .vh-confirm-acts {

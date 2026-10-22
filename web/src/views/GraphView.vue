@@ -265,19 +265,19 @@ onBeforeUnmount(() => {
   margin: 8px 16px 0;
   padding: 6px 12px;
   border: 1px solid var(--c-warning);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   color: var(--c-text);
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 .gv-error {
   margin: 8px 16px;
   color: var(--c-danger);
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 .gv-loading {
   margin: 8px 16px;
   color: var(--c-muted);
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 .gv-empty {
   display: flex;
@@ -285,7 +285,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   color: var(--c-muted);
-  font-size: 14px;
+  font-size: var(--fs-14);
 }
 .gv-host {
   flex: 1 1 auto;

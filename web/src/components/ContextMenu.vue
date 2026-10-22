@@ -137,13 +137,14 @@ function pick(item: MenuItem): void {
   max-height: calc(100dvh - 16px);
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 4px;
+  padding: var(--sp-1);
   background: var(--c-surface);
   border: 1px solid var(--c-border);
-  border-radius: 6px;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-2);
   display: flex;
   flex-direction: column;
+  gap: 1px;
 }
 .ctx-item {
   display: block;
@@ -152,9 +153,10 @@ function pick(item: MenuItem): void {
   background: transparent;
   color: var(--c-text);
   text-align: left;
-  padding: 7px 10px;
-  border-radius: 4px;
-  font-size: 13px;
+  padding: 6px 10px;
+  border-radius: var(--radius-xs);
+  font-size: var(--fs-14);
+  line-height: 20px;
   min-height: var(--tap-min);
   cursor: pointer;
   white-space: nowrap;
@@ -163,7 +165,7 @@ function pick(item: MenuItem): void {
   text-overflow: ellipsis;
 }
 .ctx-item:hover {
-  background: var(--c-hover, var(--c-border));
+  background: var(--c-hover);
 }
 .ctx-danger {
   color: var(--c-danger);

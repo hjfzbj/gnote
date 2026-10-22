@@ -1167,7 +1167,7 @@ function goto(path: string): void {
   background: var(--c-surface);
   color: var(--c-muted);
   border-radius: var(--radius-sm);
-  font-size: var(--fs-13);
+  font-size: var(--fs-14);
   cursor: pointer;
 }
 .st-seg-btn.is-on {
@@ -1275,7 +1275,7 @@ function goto(path: string): void {
   font-size: var(--fs-12);
   color: var(--c-muted);
   border: 1px solid var(--c-border);
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   padding: 1px 8px;
 }
 .st-key-tag {
@@ -1291,7 +1291,7 @@ function goto(path: string): void {
   background: var(--c-surface);
   color: var(--c-text);
   border-radius: var(--radius-sm);
-  font-size: var(--fs-13);
+  font-size: var(--fs-14);
   cursor: pointer;
 }
 .st-btn:hover {
@@ -1324,7 +1324,7 @@ function goto(path: string): void {
 }
 .st-confirm-text {
   margin: 0 0 12px;
-  font-size: var(--fs-13);
+  font-size: var(--fs-14);
   line-height: 1.7;
   color: var(--c-text);
 }

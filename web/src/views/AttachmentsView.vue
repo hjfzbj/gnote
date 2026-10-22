@@ -321,26 +321,26 @@ onBeforeUnmount(() => {
 }
 .at-head h1 {
   margin: 0;
-  font-size: 18px;
+  font-size: var(--fs-18);
   color: var(--c-text);
 }
 .at-total {
   margin: 4px 0 0;
-  font-size: 13px;
+  font-size: var(--fs-14);
   color: var(--c-muted);
 }
 .at-error {
   color: var(--c-danger);
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 .at-loading {
   color: var(--c-muted);
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 .at-section {
   padding: 16px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-md, 12px);
+  border-radius: var(--radius-md);
   background: var(--c-surface);
 }
 .at-sec-head {
@@ -351,17 +351,17 @@ onBeforeUnmount(() => {
 }
 .at-section h2 {
   margin: 0 0 8px;
-  font-size: 16px;
+  font-size: var(--fs-16);
   color: var(--c-text);
 }
 .at-purge {
   min-height: var(--tap-min);
   padding: 0 12px;
   border: 1px solid var(--c-danger);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-surface);
   color: var(--c-danger);
-  font-size: 13px;
+  font-size: var(--fs-14);
   cursor: pointer;
 }
 .at-purge:hover {
@@ -370,12 +370,12 @@ onBeforeUnmount(() => {
 }
 .at-note {
   margin: 0 0 8px;
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
 }
 .at-empty {
   margin: 8px 0;
-  font-size: 14px;
+  font-size: var(--fs-14);
   color: var(--c-muted);
 }
 .at-list {
@@ -392,13 +392,13 @@ onBeforeUnmount(() => {
   gap: 10px;
   padding: 6px 8px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
 }
 .at-thumb {
   width: 40px;
   height: 40px;
   flex: 0 0 auto;
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   object-fit: cover;
   background: var(--c-surface-2);
 }
@@ -406,13 +406,13 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 10px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
 }
 .at-name {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 14px;
+  font-size: var(--fs-14);
   color: var(--c-text);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -420,17 +420,17 @@ onBeforeUnmount(() => {
 }
 .at-meta {
   flex: 0 0 auto;
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
 }
 .at-act {
   min-height: var(--tap-min);
   padding: 0 10px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-surface);
   color: var(--c-text);
-  font-size: 13px;
+  font-size: var(--fs-14);
   cursor: pointer;
 }
 .at-act:hover {
@@ -459,7 +459,7 @@ onBeforeUnmount(() => {
   width: min(440px, 100%);
   padding: 20px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-md, 12px);
+  border-radius: var(--radius-md);
   background: var(--c-surface);
   box-shadow: var(--shadow-3, 0 16px 48px rgba(0, 0, 0, 0.24));
   /* 矮视口 / 长结果列表时按钮必须可点（与 ConfirmDialog 同一条教训）。 */
@@ -469,30 +469,30 @@ onBeforeUnmount(() => {
 }
 .at-dialog h2 {
   margin: 0 0 8px;
-  font-size: 16px;
+  font-size: var(--fs-16);
   color: var(--c-text);
 }
 .at-dialog p {
   margin: 0 0 12px;
-  font-size: 14px;
+  font-size: var(--fs-14);
   color: var(--c-muted);
 }
 .at-dlg-desc {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 .at-dlg-hint {
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 .at-search {
   width: 100%;
   min-height: var(--tap-min);
   padding: 0 10px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-bg);
   color: var(--c-text);
-  font-size: 14px;
+  font-size: var(--fs-14);
   margin-bottom: 8px;
 }
 .at-hits {
@@ -510,10 +510,10 @@ onBeforeUnmount(() => {
   min-height: var(--tap-min);
   padding: 0 10px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-surface);
   color: var(--c-text);
-  font-size: 14px;
+  font-size: var(--fs-14);
   text-align: left;
   cursor: pointer;
 }
@@ -530,10 +530,10 @@ onBeforeUnmount(() => {
   min-height: var(--tap-min);
   padding: 0 14px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-surface);
   color: var(--c-text);
-  font-size: 14px;
+  font-size: var(--fs-14);
   cursor: pointer;
 }
 

@@ -329,7 +329,7 @@ const title = computed(() => props.note.title || '未命名')
   align-items: center;
   justify-content: center;
   border: 0;
-  font-size: 13px;
+  font-size: var(--fs-14);
   color: #fff;
   background: var(--c-accent);
   cursor: pointer;

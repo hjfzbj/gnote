@@ -252,7 +252,7 @@ async function onConfirm(): Promise<void> {
 }
 .tr-h1 {
   margin: 0;
-  font-size: 18px;
+  font-size: var(--fs-18);
   color: var(--c-text);
 }
 @media (min-width: 600px) {
@@ -264,17 +264,17 @@ async function onConfirm(): Promise<void> {
 }
 .tr-note {
   margin: 0;
-  font-size: 13px;
+  font-size: var(--fs-14);
   color: var(--c-muted);
 }
 .tr-empty-btn {
   min-height: var(--tap-min);
   padding: 0 12px;
   border: 1px solid var(--c-danger);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-surface);
   color: var(--c-danger);
-  font-size: 13px;
+  font-size: var(--fs-14);
   cursor: pointer;
 }
 .tr-empty-btn:hover {
@@ -285,12 +285,12 @@ async function onConfirm(): Promise<void> {
 .tr-error {
   margin: 8px 16px;
   color: var(--c-danger);
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 .tr-loading {
   margin: 8px 16px;
   color: var(--c-muted);
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 .tr-empty {
   display: flex;
@@ -298,7 +298,7 @@ async function onConfirm(): Promise<void> {
   align-items: center;
   justify-content: center;
   color: var(--c-muted);
-  font-size: 14px;
+  font-size: var(--fs-14);
 }
 
 .tr-list {
@@ -317,7 +317,7 @@ async function onConfirm(): Promise<void> {
   gap: 12px;
   padding: 10px 12px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-md, 12px);
+  border-radius: var(--radius-md);
   background: var(--c-surface);
 }
 .tr-main {
@@ -334,16 +334,16 @@ async function onConfirm(): Promise<void> {
   padding: 0;
 }
 .tr-title {
-  font-size: 14px;
+  font-size: var(--fs-14);
   font-weight: 600;
   color: var(--c-text);
 }
 .tr-meta {
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
 }
 .tr-excerpt {
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -362,10 +362,10 @@ async function onConfirm(): Promise<void> {
   min-height: var(--tap-min);
   padding: 0 10px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-surface);
   color: var(--c-text);
-  font-size: 13px;
+  font-size: var(--fs-14);
   cursor: pointer;
 }
 .tr-act:hover {
@@ -384,7 +384,7 @@ async function onConfirm(): Promise<void> {
   min-height: var(--tap-min);
   padding: 0 14px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-surface);
   color: var(--c-text);
   cursor: pointer;

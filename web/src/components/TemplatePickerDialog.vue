@@ -134,7 +134,7 @@ function onKeydown(e: KeyboardEvent): void {
   width: min(640px, calc(100vw - 48px));
   height: min(480px, calc(100vh - 48px));
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-md, 12px);
+  border-radius: var(--radius-md);
   background: var(--c-surface);
   box-shadow: var(--shadow-3, 0 16px 48px rgba(0, 0, 0, 0.24));
   overflow: hidden;
@@ -146,12 +146,12 @@ function onKeydown(e: KeyboardEvent): void {
 }
 .tp-head h2 {
   margin: 0;
-  font-size: 16px;
+  font-size: var(--fs-16);
   color: var(--c-text);
 }
 .tp-where {
   margin: 4px 0 0;
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
 }
 .tp-close {
@@ -196,10 +196,10 @@ function onKeydown(e: KeyboardEvent): void {
   width: 100%;
   padding: 8px 10px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--radius-xs);
   background: transparent;
   color: var(--c-text);
-  font-size: 13px;
+  font-size: var(--fs-14);
   text-align: left;
   cursor: pointer;
 }
@@ -219,10 +219,10 @@ function onKeydown(e: KeyboardEvent): void {
 }
 .tp-badge {
   flex: 0 0 auto;
-  font-size: 11px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
   border: 1px solid var(--c-border);
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   padding: 0 4px;
 }
 .tp-preview {
@@ -234,7 +234,7 @@ function onKeydown(e: KeyboardEvent): void {
 .tp-pre {
   margin: 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12px;
+  font-size: var(--fs-12);
   line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-word;
@@ -242,7 +242,7 @@ function onKeydown(e: KeyboardEvent): void {
 }
 .tp-hint,
 .tp-error {
-  font-size: 13px;
+  font-size: var(--fs-14);
   color: var(--c-muted);
 }
 .tp-error {
@@ -260,10 +260,10 @@ function onKeydown(e: KeyboardEvent): void {
   min-height: var(--tap-min);
   padding: 0 14px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-surface);
   color: var(--c-text);
-  font-size: 14px;
+  font-size: var(--fs-14);
   cursor: pointer;
 }
 .tp-btn.primary {

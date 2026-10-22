@@ -237,6 +237,8 @@ defineExpose({ rootEl })
   flex-direction: column;
   min-height: 0;
   height: 100%;
+  /* 画布色：正文列之外的留白（预览态的"纸边"）。见 NoteEditorView .body-main。 */
+  background: var(--c-bg);
 }
 .np-warn {
   /*
@@ -252,6 +254,11 @@ defineExpose({ rootEl })
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  /*
+   * 纸面：正文列自己是 surface（铺满态时就是整栏白，看不出接缝；
+   * 舒适宽度档时两侧露出 .np 的画布色，形成纸边 —— 不加边框，见 4.6）。
+   */
+  background: var(--c-surface);
   /*
    * 铺满态（全屏预览 / 分屏预览）的上下左右内边距。
    *

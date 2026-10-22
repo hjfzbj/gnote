@@ -13,6 +13,7 @@
 //  ⑤ 任务状态**只存服务端内存**（5.11.2）：进程重启后轮询得到 404，
 //     此时明确提示"任务已丢失（服务可能重启过），请重新导入"。
 import { computed, onBeforeUnmount, ref } from 'vue'
+import { ChevronDown } from '@lucide/vue'
 import { api, ApiRequestError } from '../api/client'
 import type { ImportJob } from '@shared/types'
 import { pushToast } from '../ui/toast'
@@ -221,11 +222,17 @@ async function doExport(): Promise<void> {
 
 <template>
   <main class="tr" aria-label="导入导出">
-    <h1>导入 / 导出</h1>
+    <header class="tr-head">
+      <h1>导入 / 导出</h1>
+      <p class="tr-sub">在本地 ZIP 与本系统之间搬运笔记；导入完成后会重建全文索引。</p>
+    </header>
 
     <!-- ── 导入 ─────────────────────────────────────────────────────── -->
-    <section class="tr-card" aria-label="导入">
-      <h2>导入</h2>
+    <section class="tr-card" aria-labelledby="tr-import-h">
+      <div class="tr-card-head">
+        <h2 id="tr-import-h">导入</h2>
+        <span v-if="files.length > 0" class="tr-chip">已选 {{ files.length }} 个文件</span>
+      </div>
       <p class="tr-desc">支持本系统导出的 ZIP 包，或散装的 <code>.md</code> 文件。单次上限 2000 个文件。</p>
       <!--
         【第二十五轮】文件选择改为**有样式的按钮 + 隐藏的 input**。
@@ -254,24 +261,41 @@ async function doExport(): Promise<void> {
         <span v-if="files.length > 0" class="tr-files">已选 {{ files.length }} 个文件</span>
         <span v-else class="tr-files tr-files-none">未选择文件</span>
       </div>
-      <div class="tr-row tr-opts">
-        <label>
-          资源策略
-          <select v-model="assetPolicy">
-            <option value="import">import（下载外链图片并转为本地附件）</option>
-            <option value="local">local（保留本地相对路径引用）</option>
-            <option value="keep">keep（保留外链原样）</option>
-          </select>
+
+      <!--
+        【第二十九轮 · 控件层重做】两个下拉收进统一的字段网格：
+        标签在上、控件在下（横排是宽屏特权），下拉用 `appearance: none` +
+        主题色 chevron —— 原生箭头在不同系统上形状/内边距都不同，与
+        `--c-border` 的控件语言对不上（用户实测"下拉框太丑"）。
+        选项文案同时收短：长括号说明移到字段下方的提示行，避免撑破控件。
+      -->
+      <div class="tr-grid">
+        <label class="tr-field">
+          <span class="tr-label">资源策略</span>
+          <span class="tr-select-wrap">
+            <select v-model="assetPolicy" class="tr-select">
+              <option value="import">下载并转为本地附件</option>
+              <option value="local">保留本地相对路径</option>
+              <option value="keep">保留外链原样</option>
+            </select>
+            <ChevronDown class="tr-chevron" :size="16" aria-hidden="true" />
+          </span>
+          <span class="tr-hint">import 会下载外链图片；local / keep 不下载</span>
         </label>
-        <label>
-          第三方语法转换
-          <select v-model="cleanup">
-            <option :value="true">on（转换 Frontmatter / [[wiki]] / #tag）</option>
-            <option :value="false">off（保持原样）</option>
-          </select>
+        <label class="tr-field">
+          <span class="tr-label">第三方语法转换</span>
+          <span class="tr-select-wrap">
+            <select v-model="cleanup" class="tr-select">
+              <option :value="true">开启</option>
+              <option :value="false">关闭</option>
+            </select>
+            <ChevronDown class="tr-chevron" :size="16" aria-hidden="true" />
+          </span>
+          <span class="tr-hint">转换 Frontmatter / [[wiki]] / #tag</span>
         </label>
       </div>
-      <div class="tr-row">
+
+      <div class="tr-actions">
         <button type="button" class="tr-btn primary" :disabled="submitting || files.length === 0" @click="submitImport">
           {{ submitting ? '提交中…' : '开始导入' }}
         </button>
@@ -280,18 +304,16 @@ async function doExport(): Promise<void> {
 
       <!-- 进度区（5.11.3.5 阶段文案）。 -->
       <div v-if="job" class="tr-progress" role="status" aria-live="polite">
-        <p class="tr-phase">{{ progressText }}</p>
+        <div class="tr-progress-head">
+          <p class="tr-phase">{{ progressText }}</p>
+          <span v-if="job.progress.percent !== null" class="tr-percent">{{ job.progress.percent }}%</span>
+        </div>
         <div v-if="job.progress.percent !== null" class="tr-bar">
           <div class="tr-bar-inner" :style="{ width: job.progress.percent + '%' }" />
         </div>
-        <button
-          v-if="job.status !== 'done' && job.status !== 'failed' && job.status !== 'cancelled'"
-          type="button"
-          class="tr-btn"
-          @click="cancelImport"
-        >
-          取消导入
-        </button>
+        <div v-if="job.status !== 'done' && job.status !== 'failed' && job.status !== 'cancelled'" class="tr-actions">
+          <button type="button" class="tr-btn" @click="cancelImport">取消导入</button>
+        </div>
 
         <!-- 结果报告（5.11.3.6）。 -->
         <template v-if="job.status === 'done' || job.status === 'failed' || job.status === 'cancelled'">
@@ -331,45 +353,60 @@ async function doExport(): Promise<void> {
     </section>
 
     <!-- ── 导出 ─────────────────────────────────────────────────────── -->
-    <section class="tr-card" aria-label="导出">
-      <h2>导出</h2>
+    <section class="tr-card" aria-labelledby="tr-export-h">
+      <div class="tr-card-head">
+        <h2 id="tr-export-h">导出</h2>
+      </div>
       <p class="tr-desc">
         导出为 ZIP 包（含 <code>notes/</code> + <code>attachments/</code> + <code>metadata.json</code>）。
         <code>folder</code> 范围<strong>递归包含全部子孙文件夹</strong>；一律排除回收站笔记，默认包含归档笔记。
         超过 10,000 篇时建议按文件夹分批。
       </p>
-      <div class="tr-row tr-opts">
-        <label>
-          范围
-          <select v-model="exportScope">
-            <option value="all">全部</option>
-            <option value="folder">某文件夹</option>
-            <option value="tag">某标签</option>
-          </select>
+      <div class="tr-grid">
+        <label class="tr-field">
+          <span class="tr-label">范围</span>
+          <span class="tr-select-wrap">
+            <select v-model="exportScope" class="tr-select">
+              <option value="all">全部笔记</option>
+              <option value="folder">某个文件夹</option>
+              <option value="tag">某个标签</option>
+            </select>
+            <ChevronDown class="tr-chevron" :size="16" aria-hidden="true" />
+          </span>
         </label>
-        <label v-if="exportScope === 'folder'">
-          文件夹
-          <select v-model="scopeId">
-            <option value="">请选择</option>
-            <option v-for="f in folders" :key="f.id" :value="String(f.id)">{{ f.name }}</option>
-          </select>
+        <label v-if="exportScope === 'folder'" class="tr-field">
+          <span class="tr-label">文件夹</span>
+          <span class="tr-select-wrap">
+            <select v-model="scopeId" class="tr-select">
+              <option value="">请选择</option>
+              <option v-for="f in folders" :key="f.id" :value="String(f.id)">{{ f.name }}</option>
+            </select>
+            <ChevronDown class="tr-chevron" :size="16" aria-hidden="true" />
+          </span>
         </label>
-        <label v-else-if="exportScope === 'tag'">
-          标签
-          <select v-model="scopeId">
-            <option value="">请选择</option>
-            <option v-for="t in tags" :key="t.id" :value="String(t.id)">{{ t.name }}</option>
-          </select>
+        <label v-else-if="exportScope === 'tag'" class="tr-field">
+          <span class="tr-label">标签</span>
+          <span class="tr-select-wrap">
+            <select v-model="scopeId" class="tr-select">
+              <option value="">请选择</option>
+              <option v-for="t in tags" :key="t.id" :value="String(t.id)">{{ t.name }}</option>
+            </select>
+            <ChevronDown class="tr-chevron" :size="16" aria-hidden="true" />
+          </span>
         </label>
-        <label>
-          模式
-          <select v-model="exportMode">
-            <option value="archive">archive（原样正文 + 附件打包，用于备份 / 回导本系统）</option>
-            <option value="portable">portable（图片改相对路径，可用 Typora / Obsidian 直接打开）</option>
-          </select>
+        <label class="tr-field">
+          <span class="tr-label">打包模式</span>
+          <span class="tr-select-wrap">
+            <select v-model="exportMode" class="tr-select">
+              <option value="archive">备份包（archive）</option>
+              <option value="portable">便携包（portable）</option>
+            </select>
+            <ChevronDown class="tr-chevron" :size="16" aria-hidden="true" />
+          </span>
+          <span class="tr-hint">portable 把图片改为相对路径，可被 Typora / Obsidian 直接打开</span>
         </label>
       </div>
-      <div class="tr-row">
+      <div class="tr-actions">
         <button type="button" class="tr-btn primary" @click="doExport">导出 ZIP</button>
       </div>
       <p class="tr-note">单篇 <code>.md</code> 下载在编辑器标题栏「更多」菜单里（纯前端，不含附件）。</p>
@@ -378,88 +415,197 @@ async function doExport(): Promise<void> {
 </template>
 
 <style scoped>
+/*
+ * 版式口径（第二十九轮）：这是**设置类页面**，不是阅读页。
+ *   · 内容列封顶 920px —— 表单/按钮铺到 1600px 会把「标签—控件」拉成
+ *     一条横线，眼动距离过长（GitHub / Linear 的设置页同一做法）；
+ *   · 字号只用 4.6 的阶梯：页标题 20、卡片标题 16、正文/控件 14、说明 12。
+ *     原实现混用 13 / 12 / 18 / 16 四档且 13 不在阶梯内；
+ *   · 按钮只有两级：primary（实心强调色）/ 默认（描边）。原实现里
+ *     「开始导入 / 导出 ZIP」是实心、「选择文件 / 取消 / 导出 CSV」是描边，
+ *     但缺 hover / active / focus 的成对定义，看起来像"颜色各不相同"。
+ */
 .tr {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  align-items: center;
+  gap: var(--sp-4);
   min-height: 0;
   height: 100%;
   overflow-y: auto;
-  padding: 16px;
+  padding: var(--sp-4);
+  background: var(--c-bg);
+}
+.tr > * {
+  width: 100%;
+  max-width: 920px;
+}
+@media (min-width: 721px) {
+  .tr {
+    padding: var(--sp-6);
+    gap: var(--sp-6);
+  }
+}
+.tr-head {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
 }
 .tr h1 {
   margin: 0;
-  font-size: 18px;
+  font-size: var(--fs-20);
+  line-height: var(--lh-heading);
+  font-weight: 600;
   color: var(--c-text);
 }
-.tr-card {
-  padding: 16px;
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-md, 12px);
-  background: var(--c-surface);
-}
-.tr-card h2 {
-  margin: 0 0 8px;
-  font-size: 16px;
-  color: var(--c-text);
-}
-.tr-desc {
-  margin: 0 0 12px;
-  font-size: 13px;
+.tr-sub {
+  margin: 0;
+  font-size: var(--fs-14);
+  line-height: var(--lh-body);
   color: var(--c-muted);
 }
-.tr-desc code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+.tr-card {
+  padding: var(--sp-4);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-lg);
+  background: var(--c-surface);
+}
+@media (min-width: 721px) {
+  .tr-card {
+    padding: var(--sp-6);
+  }
+}
+.tr-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  margin-bottom: var(--sp-2);
+}
+.tr-card h2 {
+  margin: 0;
+  font-size: var(--fs-16);
+  line-height: var(--lh-heading);
+  font-weight: 600;
+  color: var(--c-text);
+}
+.tr-chip {
+  flex: 0 0 auto;
+  padding: 2px var(--sp-2);
+  font-size: var(--fs-12);
+  color: var(--c-text);
   background: var(--c-surface-2);
-  border-radius: 4px;
+  border-radius: 999px;
+}
+.tr-desc {
+  margin: 0 0 var(--sp-4);
+  font-size: var(--fs-14);
+  line-height: var(--lh-body);
+  color: var(--c-muted);
+}
+.tr-desc code,
+.tr-note code {
   padding: 1px 5px;
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+  background: var(--c-surface-2);
+  border-radius: var(--radius-xs);
 }
 .tr-row {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: var(--sp-3);
   flex-wrap: wrap;
-  margin-bottom: 12px;
+  margin-bottom: var(--sp-4);
 }
 /*
  * 【第二十七轮 · 移动优先】基础态（窄屏）：**标签在上、控件在下**。
- *
- * 原来写的是 `display: inline-flex` 横排，390px 下"第三方语法转换"被挤成两行、
- * "资源策略"竖排折字（实机截图可见）。横排只在宽屏给得起宽度，故把它放进
- * ≥600px 的增强块，基础态一律竖排 —— 与 4.1 的移动优先方向一致。
+ * 横排只在宽屏给得起宽度，故放进 ≥600px 的增强块。
  */
-.tr-opts label {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 6px;
-  width: 100%;
-  font-size: 13px;
-  color: var(--c-muted);
-}
-.tr-opts select {
-  min-height: var(--tap-min);
-  padding: 0 8px;
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
-  background: var(--c-bg);
-  color: var(--c-text);
-  font-size: 13px;
-  /* 窄屏铺满标签宽（竖排时右侧不留一条空白）；宽屏再收到 320（见下方增强块）。 */
-  max-width: none;
+.tr-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-4);
+  margin-bottom: var(--sp-4);
 }
 @media (min-width: 600px) {
-  .tr-opts label {
-    flex-direction: row;
-    align-items: center;
-    width: auto;
-  }
-  .tr-opts select {
-    max-width: 320px;
+  .tr-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: var(--sp-4);
+    row-gap: var(--sp-4);
   }
 }
+.tr-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.tr-label {
+  font-size: var(--fs-12);
+  line-height: 1.5;
+  color: var(--c-muted);
+}
+.tr-select-wrap {
+  position: relative;
+  display: block;
+  min-width: 0;
+}
+/*
+ * 下拉：原生控件只保留交互，外观全部由主题令牌接管。
+ * `appearance: none` 去掉系统箭头（Windows 上是一条凸起的灰按钮），
+ * 再用同色 chevron 补一个可预期的指示符；`color-scheme` 已由 tokens.css
+ * 按主题写死，展开后的原生列表也会跟随深浅色。
+ */
+.tr-select {
+  width: 100%;
+  min-height: var(--tap-min);
+  padding: 0 36px 0 var(--sp-3);
+  font-size: var(--fs-14);
+  color: var(--c-text);
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  appearance: none;
+  -webkit-appearance: none;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  transition:
+    border-color var(--transition),
+    background-color var(--transition);
+}
+.tr-select:hover {
+  border-color: color-mix(in srgb, var(--c-muted) 45%, var(--c-border));
+}
+.tr-select:focus {
+  border-color: var(--c-accent);
+}
+.tr-select:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.tr-chevron {
+  position: absolute;
+  right: var(--sp-3);
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--c-muted);
+  pointer-events: none;
+}
+.tr-hint {
+  font-size: var(--fs-12);
+  line-height: 1.5;
+  color: var(--c-muted);
+}
+.tr-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin-top: var(--sp-1);
+}
 .tr-files {
-  font-size: 13px;
+  font-size: var(--fs-14);
   color: var(--c-muted);
 }
 .tr-files-none {
@@ -470,113 +616,153 @@ async function doExport(): Promise<void> {
   display: none;
 }
 .tr-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
   min-height: var(--tap-min);
-  padding: 0 14px;
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
-  background: var(--c-surface);
+  padding: 0 var(--sp-4);
+  font-size: var(--fs-14);
+  line-height: 1.4;
   color: var(--c-text);
-  font-size: 14px;
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
   cursor: pointer;
+  transition:
+    background-color var(--transition),
+    border-color var(--transition),
+    color var(--transition);
+}
+.tr-btn:hover:not(:disabled) {
+  background: var(--c-hover);
+}
+.tr-btn:active:not(:disabled) {
+  background: var(--c-surface-2);
 }
 .tr-btn.primary {
-  border-color: var(--c-accent);
-  background: var(--c-accent);
   color: var(--c-on-accent);
+  background: var(--c-accent);
+  border-color: var(--c-accent);
+}
+.tr-btn.primary:hover:not(:disabled) {
+  background: var(--c-accent-hover);
+  border-color: var(--c-accent-hover);
+}
+.tr-btn.primary:active:not(:disabled) {
+  background: var(--c-accent);
 }
 .tr-btn:disabled {
-  opacity: 0.6;
+  opacity: 0.5;
   cursor: default;
 }
 .tr-note {
-  margin: 8px 0 0;
-  font-size: 12px;
+  margin: var(--sp-3) 0 0;
+  font-size: var(--fs-12);
+  line-height: 1.6;
   color: var(--c-muted);
-}
-.tr-note code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  background: var(--c-surface-2);
-  border-radius: 4px;
-  padding: 1px 5px;
 }
 
 .tr-progress {
-  margin-top: 12px;
-  padding: 12px;
+  margin-top: var(--sp-4);
+  padding: var(--sp-4);
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-bg);
 }
+.tr-progress-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  margin-bottom: var(--sp-2);
+}
 .tr-phase {
-  margin: 0 0 8px;
-  font-size: 14px;
+  margin: 0;
+  font-size: var(--fs-14);
+  line-height: var(--lh-body);
   color: var(--c-text);
+}
+.tr-percent {
+  font-size: var(--fs-12);
+  color: var(--c-muted);
+  font-variant-numeric: tabular-nums;
 }
 .tr-bar {
   height: 6px;
   border-radius: 999px;
   background: var(--c-surface-2);
   overflow: hidden;
-  margin-bottom: 12px;
+  margin-bottom: var(--sp-3);
 }
 .tr-bar-inner {
   height: 100%;
   background: var(--c-accent);
+  transition: width 200ms ease-out;
 }
 .tr-error {
-  margin: 8px 0;
+  margin: var(--sp-2) 0;
   color: var(--c-danger);
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 .tr-report h3 {
-  margin: 12px 0 6px;
-  font-size: 14px;
+  margin: var(--sp-4) 0 var(--sp-2);
+  font-size: var(--fs-14);
+  font-weight: 600;
   color: var(--c-text);
 }
 .tr-report p {
   margin: 0 0 6px;
-  font-size: 13px;
+  font-size: var(--fs-14);
+  line-height: var(--lh-body);
   color: var(--c-muted);
 }
 .tr-table {
   width: 100%;
   border-collapse: collapse;
-  margin: 8px 0;
-  font-size: 12px;
+  margin: var(--sp-2) 0 var(--sp-3);
+  font-size: var(--fs-14);
 }
 .tr-table caption {
+  padding: var(--sp-1) 0;
+  font-size: var(--fs-12);
   text-align: left;
-  padding: 4px 0;
   color: var(--c-muted);
-  font-size: 12px;
 }
 .tr-table th,
 .tr-table td {
-  border: 1px solid var(--c-border);
-  padding: 4px 8px;
+  padding: var(--sp-2) var(--sp-3);
   text-align: left;
   color: var(--c-text);
+  border-bottom: 1px solid var(--c-border);
 }
 .tr-table th {
-  background: var(--c-surface-2);
   font-weight: 600;
+  background: var(--c-surface-2);
+}
+.tr-table tr:last-child td {
+  border-bottom: 0;
 }
 .tr-url {
   max-width: 240px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
+  font-size: 0.92em;
 }
 .tr-warnings {
-  margin: 8px 0 0;
+  margin: var(--sp-2) 0 0;
   padding-left: 20px;
-  font-size: 12px;
+  font-size: var(--fs-12);
+  line-height: 1.7;
   color: var(--c-warning);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .tr-btn {
+  .tr-btn,
+  .tr-select,
+  .tr-bar-inner {
     transition: none;
   }
 }

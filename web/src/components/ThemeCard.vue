@@ -79,7 +79,7 @@ const emit = defineEmits<{
   display: flex;
   height: 64px;
   border: 1px solid var(--c-border);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   overflow: hidden;
 }
 .tc-swatch-side {

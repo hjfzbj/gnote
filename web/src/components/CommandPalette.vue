@@ -503,7 +503,7 @@ const searchBusy = computed(() => searching.value)
 }
 .cp-empty {
   padding: 16px 10px;
-  font-size: var(--fs-13);
+  font-size: var(--fs-14);
   color: var(--c-muted);
 }
 .cp-item {
@@ -536,7 +536,7 @@ const searchBusy = computed(() => searching.value)
   font-size: var(--fs-12);
   color: var(--c-muted);
   border: 1px solid var(--c-border);
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   padding: 1px 6px;
 }
 .cp-enter {

@@ -380,7 +380,7 @@ function viewNotes(t: TagItem): void {
 }
 .tg-head h1 {
   margin: 0;
-  font-size: 18px;
+  font-size: var(--fs-18);
   color: var(--c-text);
 }
 .tg-new {
@@ -390,10 +390,10 @@ function viewNotes(t: TagItem): void {
   min-height: var(--tap-min);
   padding: 0 12px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-surface);
   color: var(--c-text);
-  font-size: 14px;
+  font-size: var(--fs-14);
   cursor: pointer;
 }
 .tg-new:hover {
@@ -403,11 +403,11 @@ function viewNotes(t: TagItem): void {
 
 .tg-error {
   color: var(--c-danger);
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 .tg-loading {
   color: var(--c-muted);
-  font-size: 13px;
+  font-size: var(--fs-14);
 }
 
 .tg-list {
@@ -426,7 +426,7 @@ function viewNotes(t: TagItem): void {
   gap: 10px;
   padding: 8px 12px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-surface);
 }
 .tg-dot {
@@ -438,14 +438,14 @@ function viewNotes(t: TagItem): void {
 .tg-name {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 14px;
+  font-size: var(--fs-14);
   color: var(--c-text);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .tg-count {
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
 }
 .tg-acts {
@@ -456,10 +456,10 @@ function viewNotes(t: TagItem): void {
   min-height: var(--tap-min);
   padding: 0 10px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-surface);
   color: var(--c-text);
-  font-size: 13px;
+  font-size: var(--fs-14);
   cursor: pointer;
 }
 .tg-act:hover {
@@ -474,7 +474,7 @@ function viewNotes(t: TagItem): void {
   padding: 24px 0;
   text-align: center;
   color: var(--c-muted);
-  font-size: 14px;
+  font-size: var(--fs-14);
 }
 
 .tg-mask {
@@ -492,7 +492,7 @@ function viewNotes(t: TagItem): void {
   width: min(400px, 100%);
   padding: 20px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-md, 12px);
+  border-radius: var(--radius-md);
   background: var(--c-surface);
   box-shadow: var(--shadow-3, 0 16px 48px rgba(0, 0, 0, 0.24));
   /* 矮视口时按钮必须可点（与 ConfirmDialog 同一条教训）。 */
@@ -502,7 +502,7 @@ function viewNotes(t: TagItem): void {
 }
 .tg-dialog h2 {
   margin: 0 0 12px;
-  font-size: 16px;
+  font-size: var(--fs-16);
   color: var(--c-text);
 }
 .tg-field {
@@ -510,17 +510,17 @@ function viewNotes(t: TagItem): void {
   flex-direction: column;
   gap: 4px;
   margin-bottom: 12px;
-  font-size: 13px;
+  font-size: var(--fs-14);
   color: var(--c-muted);
 }
 .tg-field input {
   min-height: var(--tap-min);
   padding: 0 10px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-bg);
   color: var(--c-text);
-  font-size: 14px;
+  font-size: var(--fs-14);
 }
 .tg-colors {
   display: flex;
@@ -532,7 +532,7 @@ function viewNotes(t: TagItem): void {
 }
 .tg-colors legend {
   padding: 0;
-  font-size: 13px;
+  font-size: var(--fs-14);
   color: var(--c-muted);
 }
 .tg-swatch {
@@ -554,10 +554,10 @@ function viewNotes(t: TagItem): void {
   min-height: var(--tap-min);
   padding: 0 14px;
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-sm);
   background: var(--c-surface);
   color: var(--c-text);
-  font-size: 14px;
+  font-size: var(--fs-14);
   cursor: pointer;
 }
 .tg-btn.primary {
