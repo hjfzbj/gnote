@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -588,12 +589,54 @@ type importSource struct {
 	zf          *os.File
 }
 
+// safeZipName 校验导入包内条目名的合法性（5.11.3.3 + 第 10 章「路径穿越」）。
+//
+// 口径与 `importAssets.resolveRelative` 完全一致：**判定「规范化后是否越出包根」，
+// 而不是禁止 `..` 这个字符序列**。后者会把 `notes/a.md` 里合法上跳的
+// `../attachments/x.png` 一并拒掉 —— 而 5.11.1 的 portable 模式正是把附件链接
+// 写成 `../attachments/<uid>.<ext>`，按字面拒绝会让**本系统自己导出的包回不了导**
+// （图片全部退化成"包内未找到"）。判定"是否越出"而非"是否含 `..`"也是 OWASP
+// 路径穿越防护的通行做法：后者既误伤合法相对路径，也挡不住符号链接等其它逃逸手段。
+//
+// 拒绝三类：空名、绝对路径（`/` 开头或含 Windows 盘符）、规范化后仍以 `..` 开头的逃逸名。
+func safeZipName(name string) (string, error) {
+	n := strings.TrimSpace(name)
+	if n == "" {
+		return "", errors.New("空条目名")
+	}
+	// ZIP 规范规定条目名用 `/`；Windows 产出的包可能带 `\`，先归一化。
+	if strings.Contains(n, "\\") {
+		n = strings.ReplaceAll(n, "\\", "/")
+	}
+	if strings.HasPrefix(n, "/") {
+		return "", errors.New("条目名不允许越出包内目录")
+	}
+	// Windows 盘符（`C:/` 或 `C:`）：path.Clean 认不出它是绝对路径。
+	if len(n) >= 2 && n[1] == ':' {
+		return "", errors.New("条目名不允许越出包内目录")
+	}
+	clean := path.Clean(n)
+	if clean == ".." || strings.HasPrefix(clean, "../") || clean == "/" {
+		return "", errors.New("条目名不允许越出包内目录")
+	}
+	return clean, nil
+}
+
 func (s *importSource) Open(name string) (io.ReadCloser, int64, error) {
 	if s.zr == nil {
 		return nil, 0, fmt.Errorf("不是 ZIP 包")
 	}
+	// 5.11.3.3：先规范化再匹配。非法名一律拒绝，绝不让未校验的名字进到 f.Open()。
+	want, err := safeZipName(name)
+	if err != nil {
+		return nil, 0, err
+	}
 	for _, f := range s.zr.File {
-		if f.Name == name {
+		got, err := safeZipName(f.Name)
+		if err != nil {
+			continue // 跳过包内的非法条目
+		}
+		if got == want {
 			rc, err := f.Open()
 			return rc, int64(f.UncompressedSize64), err
 		}
@@ -678,10 +721,16 @@ func loadImportSource(p ImportParams) (*importSource, error) {
 			if e.FileInfo().IsDir() {
 				continue
 			}
-			if !strings.EqualFold(filepath.Ext(e.Name), ".md") {
+			// 5.11.3.3：条目名先过安全校验，非法条目（绝对路径 / 逃逸出包根）直接跳过，
+			// 不进入待导入清单。
+			nm, err := safeZipName(e.Name)
+			if err != nil {
 				continue
 			}
-			names = append(names, e.Name)
+			if !strings.EqualFold(filepath.Ext(nm), ".md") {
+				continue
+			}
+			names = append(names, nm)
 		}
 		sort.Strings(names)
 		for _, name := range names {

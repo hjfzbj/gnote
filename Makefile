@@ -2,7 +2,7 @@
 #
 # 三个目标职责不同，不要混用：
 #   make build-local  前端构建 + 只编本机平台一个二进制（日常开发与验收用）
-#   make build        前端构建 + 六平台交叉编译（仅发布时用，11.2.2）
+#   make build        前端构建 + 六平台交叉编译 + 打包发布压缩档（仅发布时用，11.2.2 / 11.2.3）
 #   make dev          前端 dev server（Go 侧在 M2.0 之前不参与）
 #
 # 构建顺序不可颠倒：//go:embed all:web/dist 在编译期读目录，缺 web/dist 则 go build
@@ -11,12 +11,16 @@
 WEB_DIR  := web
 DIST_DIR := $(WEB_DIR)/dist
 BIN      := notes-server
+DIST_SRC := scripts/dist
 
 ifeq ($(OS),Windows_NT)
 	EXE := .exe
 else
 	EXE :=
 endif
+
+# 六平台目标矩阵（11.2.2）：GOOS/GOARCH -> 压缩包名与二进制名
+PLATFORMS := windows/amd64 windows/arm64 linux/amd64 linux/arm64 darwin/arm64 darwin/amd64
 
 .PHONY: all build build-local dev dist-fallback clean test
 
@@ -35,17 +39,28 @@ build-local: dist-fallback
 	cd $(WEB_DIR) && npm run build
 	CGO_ENABLED=0 go build -ldflags="-s -w" -o $(BIN)$(EXE) ./cmd/server
 
-# ---- 六平台交叉编译（仅发布时用，11.2.2） ----
+# ---- 六平台交叉编译 + 打包发布压缩档（仅发布时用，11.2.2 / 11.2.3） ----
+# 每个平台：建临时目录 -> 拷贝二进制 + 4 个随包文件 -> zip -> 清理临时目录
 build: dist-fallback
 	cd $(WEB_DIR) && npm run build
-	mkdir -p dist
-	@for t in windows/amd64 windows/arm64 linux/amd64 linux/arm64 darwin/arm64 darwin/amd64; do \
+	@rm -rf dist
+	@mkdir -p dist
+	@for t in $(PLATFORMS); do \
 		GOOS=$${t%/*}; GOARCH=$${t#*/}; \
-		out="dist/$(BIN)-$$GOOS-$$GOARCH"; \
-		if [ "$$GOOS" = "windows" ]; then out="$$out.exe"; fi; \
-		echo "building $$out"; \
+		bin="$(BIN)-$$GOOS-$$GOARCH"; \
+		if [ "$$GOOS" = "windows" ]; then bin="$$bin.exe"; fi; \
+		echo "building $$bin"; \
 		GOOS=$$GOOS GOARCH=$$GOARCH CGO_ENABLED=0 \
-			go build -ldflags="-s -w" -o "$$out" ./cmd/server || exit 1; \
+			go build -ldflags="-s -w" -o "dist/$$bin" ./cmd/server || exit 1; \
+		echo "packing dist/$(BIN)-$$GOOS-$$GOARCH.zip"; \
+		rm -rf "dist/.pkgtmp" && mkdir -p "dist/.pkgtmp"; \
+		cp "dist/$$bin" "dist/.pkgtmp/$$bin"; \
+		cp "$(DIST_SRC)/start.bat" "dist/.pkgtmp/start.bat"; \
+		cp "$(DIST_SRC)/start.sh" "dist/.pkgtmp/start.sh"; \
+		cp "$(DIST_SRC)/README.txt" "dist/.pkgtmp/README.txt"; \
+		cp "notes-server.env.example" "dist/.pkgtmp/notes-server.env.example"; \
+		cd dist/.pkgtmp && zip -q -r "../$(BIN)-$$GOOS-$$GOARCH.zip" "$$bin" "notes-server.env.example" start.bat start.sh README.txt && cd ../..; \
+		rm -rf "dist/.pkgtmp"; \
 	done
 
 # ---- 前端 dev server（M3.1 起配合后端联调） ----

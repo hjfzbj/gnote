@@ -43,7 +43,16 @@ docs/M2.2_M2.3_M2.7_验证步骤.md`、`docs/M2.4_M2.5_验证步骤.md`**（均�
 
 **不要误以为能实时同步。** 也不存在 WebSocket 推送（14.7 已排除）。
 
-## 四、构建与运行（13 章 / 15.3）
+## 四、数据迁移（11.5）
+
+迁移前先备份，迁移后先校验。顺序不可颠倒——迁移是最容易把"还能用的库"变成"用不了的库"的操作，而它发生在用户主动折腾的时候，此时最需要一份刚验证过的备份。
+
+1. **迁移前先备份**：按 5.12.3 执行一次 `POST /api/backup` 并确认 `lastBackupOk = true`，再动数据目录。
+2. **迁移后先校验**：在新机器上确认 `quick_check` 通过。
+3. **迁移操作**：复制 `DATA_DIR` 整个目录（含 `notes.db`、`uploads/`），保持 `JWT_SECRET` 不变。恢复备份时**务必删除 `-wal` 与 `-shm` 文件**。
+4. **目标位置不得是网络文件系统**：把 `DATA_DIR` 放到 NAS 的 SMB/NFS 挂载点上，WAL 的并发语义不成立，损坏只是时间问题。启动时已有检测并阻断（5.12.5）。
+
+## 五、构建与运行（13 章 / 15.3）
 
 构建顺序不可颠倒：`npm run build` 必须先于 `go build`（`//go:embed` 在编译期读目录，缺 `web/dist` 则编译直接失败）。`make build-local` / `make build` / `scripts/build.sh` 已内置 13.1.4 的兜底两步（建目录 + 写占位 `index.html`），Windows 用原始命令时需自行先建 `web/dist`。
 
@@ -62,7 +71,7 @@ go build -ldflags="-s -w" -o notes-server.exe ./cmd/server
 
 新机器恢复依赖：`go mod download` 与 `cd web && npm ci`（注意是 `ci` 不是 `install`，后者会按 `^` 解析并改动 lock，见 13.1.1）。
 
-## 五、跑 M0 烟囱测试（2.5）
+## 六、跑 M0 烟囱测试（2.5）
 
 ```bash
 node scripts/spikes/run-all.mjs          # 全部 Go 侧 + Vite 8 烟囱（2.5，退出码即凭证）
@@ -75,7 +84,7 @@ golangci-lint run ./...                  # 2.5「Go 1.27.1」赌注要求的工�
 
 **未完成项**：目标机 HTTPS 下载（2.5）是手工项，必须在**实际部署的机器上**执行，不是开发机。
 
-## 六、目录结构
+## 七、目录结构
 
 见方案书第十三章。要点：
 
@@ -86,7 +95,7 @@ golangci-lint run ./...                  # 2.5「Go 1.27.1」赌注要求的工�
 - `shared/` 前后端共用的口径真源（`types.ts` / `count.ts` / `keys.ts`，12 章手动同步）
 - `scripts/spikes/` M0 一次性烟囱、`scripts/bench/` 性能基准、`scripts/acceptance/` 黑盒验收
 
-## 七、M0 实测结论（2.5 回填，详见方案书 2.5 表）
+## 八、M0 实测结论（2.5 回填，详见方案书 2.5 表）
 
 已完成并回填的关键结论：
 

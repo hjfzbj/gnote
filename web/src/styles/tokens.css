@@ -600,3 +600,28 @@ textarea:focus-visible,
 svg[aria-hidden='true'] {
   pointer-events: none;
 }
+
+/*
+ * 4.13 skip link（跳到主内容）—— WCAG 2.4.1「绕过区块」。
+ *
+ * 移出视口用 `left: -9999px` 而**不用** `display:none` / `visibility:hidden`：
+ * 后两者会把元素从可聚焦序列里摘掉，键盘用户永远 Tab 不到，skip link 就白做了。
+ * 聚焦时拉回视口左上角，并给足对比度与 z-index（它必须盖在所有栏之上）。
+ */
+.skip-link {
+  position: fixed;
+  top: var(--sp-2);
+  left: -9999px;
+  z-index: 9999;
+  padding: var(--sp-2) var(--sp-4);
+  font-size: var(--fs-14);
+  color: var(--c-bg);
+  background: var(--c-accent);
+  border-radius: var(--radius-sm);
+  text-decoration: none;
+}
+.skip-link:focus-visible {
+  left: var(--sp-2);
+  outline: 2px solid var(--c-text);
+  outline-offset: 2px;
+}

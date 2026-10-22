@@ -274,6 +274,20 @@ function onEscalateDownload(): void {
 
 <template>
   <div class="app">
+    <!--
+      4.13 无障碍：skip link（跳到主内容）。
+
+      键盘与读屏用户进入页面后，Tab 的第一站是连接状态条与随后的整片导航；
+      要走到正文得按十几次 Tab，**每一页都要重按一遍**。skip link 是 WAI-ARIA
+      与 WCAG 2.4.1（绕过区块）的标准解法，且实现成本只有一个锚点。
+
+      平时用 `.skip-link` 移出视口（**不用 `display:none` 也不用 `visibility:hidden`**
+      —— 两者都会把它从可聚焦元素里摘掉，键盘永远 Tab 不到）；聚焦时用
+      `:focus-visible` 把它拉回视口左上角。样式在 tokens.css 的全局块里，
+      与本组件的 scoped 样式分开。
+    -->
+    <a class="skip-link" href="#main-content">跳到主内容</a>
+
     <ConnectionBar :status="status" />
 
     <!--
@@ -306,7 +320,7 @@ function onEscalateDownload(): void {
       100% 高度的底部）被挤出可视区，表现为"黄条一出现，状态栏就空白了"。
       必须用 flex 列容器让视图区吃掉剩余高度。
     -->
-    <div class="app-main">
+    <div id="main-content" class="app-main" tabindex="-1">
       <router-view />
     </div>
 

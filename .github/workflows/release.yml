@@ -1,0 +1,182 @@
+# 六平台矩阵构建 + 依赖漏洞扫描（11.2.2、13.1.3、第 10 章「依赖漏洞」）。
+#
+# 定位：**发布门禁**，不是每次推送都跑的 CI。三个 job 各有分工：
+#   build  —— 六平台交叉编译并打包（matrix），产出可下载的 zip
+#   audit  —— govulncheck + npm audit，高危阻断（第 10 章：依赖漏洞高危阻断合并）
+#   lint   —— gofmt / go vet / vue-tsc 三条静态检查（15.3.4 的门禁）
+#
+# 触发时机刻意选 push tag 而非 push：矩阵构建一次要跑六个平台，
+# 每次提交都跑既慢又费配额，而它的产物（发布包）只在打 tag 时才有意义。
+# 依赖漏洞扫描则要常跑 —— 漏洞是随时间新增的，与代码是否改动无关。
+
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+  # 每周一扫一次依赖：漏洞库在更新，上周干净不等于这周干净。
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  # ── 六平台矩阵构建（11.2.2）────────────────────────────────
+  build:
+    name: build ${{ matrix.goos }}-${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false # 一个平台失败不该掩盖其它平台的结果
+      matrix:
+        include:
+          - { goos: windows, goarch: amd64, ext: '.exe' }
+          - { goos: windows, goarch: arm64, ext: '.exe' }
+          - { goos: linux,   goarch: amd64, ext: '' }
+          - { goos: linux,   goarch: arm64, ext: '' }
+          - { goos: darwin,  goarch: arm64, ext: '' }
+          - { goos: darwin,  goarch: amd64, ext: '' }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # web/dist 兜底两步（13.1.4）：//go:embed all:web/dist 在编译期读目录，
+      # 缺 dist 则 go build 直接失败。Makefile 的 build-local 目标里也有同样两步，
+      # 这里单独写一遍是因为 CI 只调 make build（发布目标），不走 build-local。
+      - name: 前端构建
+        run: |
+          cd web
+          npm ci
+          npm run build
+          mkdir -p dist
+          [ -f dist/index.html ] || printf '<!doctype html>\n<title>notes</title>\n<p>web/dist placeholder</p>\n' > dist/index.html
+
+      - name: 交叉编译
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          EXT: ${{ matrix.ext }}
+          CGO_ENABLED: '0'
+        run: |
+          BIN="notes-server-${GOOS}-${GOARCH}${EXT}"
+          go build -ldflags="-s -w" -o "dist/$BIN" ./cmd/server
+          echo "BIN=$BIN" >> "$GITHUB_ENV"
+        # 产物名与压缩包同名（11.2.2）：notes-server-<goos>-<goarch>[.exe]
+      - name: 组装发布包
+        run: |
+          BIN="notes-server-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}"
+          PKG="notes-server-${{ matrix.goos }}-${{ matrix.goarch }}"
+          mkdir -p "stage/$PKG"
+          cp "dist/$BIN" "stage/$PKG/"
+          cp notes-server.env.example "stage/$PKG/"
+          cp scripts/dist/start.bat "stage/$PKG/"
+          cp scripts/dist/start.sh  "stage/$PKG/"
+          cp scripts/dist/README.txt "stage/$PKG/"
+          chmod +x "stage/$PKG/start.sh" "stage/$PKG/$BIN"
+          (cd stage && zip -r "../$PKG.zip" "$PKG")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notes-server-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: notes-server-${{ matrix.goos }}-${{ matrix.goarch }}.zip
+
+  # ── 依赖漏洞扫描（第 10 章：高危阻断合并）──────────────────
+  audit:
+    name: dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # govulncheck 只报**实际可达**的漏洞调用链，比 go list -m all 的噪音少得多。
+      # 它不一定预装在 runner 上，故显式安装。
+      - name: govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+
+      # npm audit：--audit-level=high 只让高危及以上失败（第 10 章口径）。
+      # 中低危仍会打印，但不阻断 —— 否则前端传递依赖的告警会把发布卡死。
+      - name: npm audit
+        run: |
+          cd web
+          npm ci
+          npm audit --audit-level=high
+
+  # ── 前后端类型同步（12 章 + 13 章「结构补充约定」+ 验收 B）────────────
+  #
+  # 12 章把 `internal/shared/types.go` 与 `shared/types.ts` 定为手工同步，
+  # 13 章随即要求"CI 加一条检查：对关键枚举（错误码 / status / action）
+  # 比对两侧常量集合是否一致，不一致即失败"，15 章 12 节的验收 B 则是
+  # "故意改一侧枚举常量 → CI 失败"。三者是同一条要求的三种表述。
+  #
+  # 检查落在 `scripts/verify/m31` 的 A 组（它本就是 12 章判据的承载者），
+  # 不另写一份比对脚本 —— 两份实现会各自漂移，那正是本节要防的事。
+  # m31 是**源码级 + 产物级**判据（读文件与构建产物），不需要起服务。
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # m31 的 E 组要读构建产物（9.5 首屏 gzip、11.1 SPA 回退），
+      # 故必须先构建；缺 dist 时 E0 会直接判失败（不静默跳过）。
+      - name: 前端构建
+        run: |
+          cd web
+          npm ci
+          npm run build
+
+      - name: 前后端类型同步与源码级黑盒验收（m31）
+        run: go run ./scripts/verify/m31
+
+  # ── 静态检查（15.3.4 的门禁）───────────────────────────────
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # gofmt -l 有输出即代表有文件未格式化 → 失败。
+      - name: gofmt
+        run: |
+          out="$(gofmt -l .)"
+          [ -z "$out" ] || { echo "以下文件未 gofmt："; echo "$out"; exit 1; }
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: vue-tsc typecheck
+        run: |
+          cd web
+          npm ci
+          npm run typecheck

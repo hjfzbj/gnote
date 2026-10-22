@@ -60,6 +60,15 @@ const emit = defineEmits<{
    */
   (e: 'open-note', uid: string, line?: number): void
   (e: 'error', message: string): void
+  /**
+   * 【第三轮专项审查】**大纲是否真的在屏幕上**。
+   *
+   * `activePanel === 'info'` 只能说明信息面板开着，但面板有四个标签
+   * （大纲 / 出链 / 反向链接 / 思维导图）—— 停在"出链"时大纲一个像素都没渲染，
+   * 父级却仍在每帧跑 `computeActiveLine`。父级拿不到组件内部的 `tab`，
+   * 故由本组件在标签变化时主动上报。
+   */
+  (e: 'outline-visible', visible: boolean): void
 }>()
 
 const tab = ref<Tab>('outline')
@@ -78,8 +87,36 @@ watch(
   },
 )
 
+/*
+ * 把"大纲是否可见"告诉父级（声明处有完整理由）。
+ *
+ * `immediate: true` 是必要的：面板刚打开时若停在"出链"，父级必须立刻知道
+ * "不要挂滚动监听"，否则要等用户切一次标签才生效 —— 而默认标签就是大纲，
+ * 最常见的情形其实是"打开即为可见"，这次上报让父级无需猜初值。
+ */
+watch(
+  tab,
+  (v) => emit('outline-visible', v === 'outline'),
+  { immediate: true },
+)
+
 // ── 大纲 ──────────────────────────────────────────────────────────────
-const outline = computed<OutlineItem[]>(() => buildOutline(props.content))
+
+/*
+ * 【第三轮专项审查】大纲的解析与查找**只在"大纲"标签被选中时发生**。
+ *
+ * 原实现无条件 `buildOutline(props.content)`，而 `outline` 又被
+ * `activeOutlineIndex` 依赖、后者被一个 `watch` 订阅 —— Vue 会在依赖变化时
+ * **立即求值**被 watch 的 computed，所以哪怕停在"出链"标签，每敲一次字
+ * （`panelContent` 每 200 ms 更新）也要全文扫一遍标题树，滚动时每帧还要再
+ * 二分一次。停在这个标签的用户根本看不到大纲，却一直在为它付费。
+ *
+ * 非大纲标签时返回空数组：短路掉 `props.content` 的读取后，这个 computed 的
+ * 依赖就只剩 `tab` 本身 —— 敲字不再让它失效，解析也自然不发生。
+ */
+const outline = computed<OutlineItem[]>(() =>
+  tab.value === 'outline' ? buildOutline(props.content) : [],
+)
 
 /**
  * 5.6：当前所在的标题索引 —— **最后一个行号 ≤ activeLine 的标题**。
@@ -136,6 +173,8 @@ function revealActive(i: number): void {
  * 别的语句，请保持 `computed` 在前、`watch` 在后。
  */
 const activeOutlineIndex = computed<number>(() => {
+  // 非大纲标签：不高亮、不二分、也不触发 auto-reveal（与 `outline` 的门控同源）。
+  if (tab.value !== 'outline') return -1
   const line = props.activeLine
   if (!line || line <= 0) return -1
 

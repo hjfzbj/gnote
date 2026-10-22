@@ -3,6 +3,7 @@
 package routes
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"io/fs"
@@ -51,6 +52,10 @@ func New(d Deps) *gin.Engine {
 
 	r.Use(gin.Logger(), gin.Recovery())
 
+	// 第 10 章 CSP（M4.2 收紧为 nonce）。必须**早于**所有业务路由，
+	// 且要在 Recovery 之后 —— panic 时 Recovery 已写好响应，再设头无意义。
+	r.Use(middleware.CSP())
+
 	authH := handlers.NewAuthHandler(d.DB, d.Secret, d.Cfg.CookieDomain, d.Cfg.CookieSecure)
 	folderH := handlers.NewFolderHandler(d.DB)
 	tmplH := handlers.NewTemplateHandler(d.DB)
@@ -63,6 +68,8 @@ func New(d Deps) *gin.Engine {
 	dailyH := handlers.NewDailyNoteHandler(d.DB)
 	statH := handlers.NewStatsHandler(d.DB)
 	prefH := handlers.NewPrefHandler(d.DB)
+	// 9.7 运行期自检（M4.1）：管理员可见，挂在需鉴权的 api 组内。
+	healthH := handlers.NewHealthHandler(d.DB, d.Cfg)
 	attachH := handlers.NewAttachmentHandler(d.DB, d.Cfg.DataDir)
 	// 5.12 备份：需要 cfg（取 DATA_DIR 与展开 backup_dir 占位符）
 	backupH := handlers.NewBackupHandler(d.DB, d.Cfg)
@@ -226,6 +233,12 @@ func New(d Deps) *gin.Engine {
 		api.GET("/preferences", prefH.Get)
 		api.PUT("/preferences", prefH.Update)
 
+		// ── 9.7 运行期自检（M4.1）─────────────────────────────────
+		//
+		// 管理员可见 ⇒ 挂在 api 组内（已过 Auth），不放 authPub。
+		// 只读运行期状态，无副作用，GET 即可。
+		api.GET("/health", healthH.Health)
+
 		// ── 6.4 搜索与图谱 ────────────────────────────────────────
 		api.GET("/search", searchH.Search)
 		api.GET("/graph", linkH.Graph)
@@ -285,6 +298,14 @@ func serveSPA(c *gin.Context, dist fs.FS) {
 	} else {
 		cleaned = cleaned[1:] // 去掉前导 '/'
 	}
+
+	// 第 10 章 CSP：index.html 里的两个 <script> 带 nonce 占位符，
+	// 必须在返回前替换成**本次请求**的 nonce（固定 nonce 等于没有 CSP）。
+	// 因此入口页不走 http.ServeFileFS —— 它直接透传文件，没有替换的机会。
+	if cleaned == "index.html" {
+		serveIndexWithNonce(c, dist)
+		return
+	}
 	if f, err := dist.Open(cleaned); err == nil {
 		_ = f.Close()
 		setCacheControl(c, cleaned)
@@ -306,4 +327,42 @@ func setCacheControl(c *gin.Context, name string) {
 	default:
 		c.Header("Cache-Control", "no-cache")
 	}
+}
+
+// serveIndexWithNonce 返回替换过 nonce 的 index.html。
+//
+// 与 serveSPA 的直接透传分支唯一的区别就是这一次替换；缓存头与 MIME 保持一致
+// （index.html 恒 no-cache，见 11.1）。
+//
+// 替换失败（读不到文件 / 占位符缺失）时**回退到直接透传**而不是报错：
+// 入口页打不开是"整个应用不可用"，而"这一帧没有 CSP"只是防护减弱一级。
+// 但要点名记日志 —— 静默降级是最难排查的一类失效。
+func serveIndexWithNonce(c *gin.Context, dist fs.FS) {
+	raw, err := fs.ReadFile(dist, "index.html")
+	if err != nil {
+		http.ServeFileFS(c.Writer, c.Request, dist, "index.html")
+		return
+	}
+	/*
+	 * `gin.Context.Get` 返回 **(value, exists)** 两个值，不能在其结果上直接做
+	 * 类型断言（`c.Get(k).(string)` 是"多值出现在单值上下文"，编译不过）。
+	 * 必须先接住两个返回值，再对 value 断言。
+	 *
+	 * `exists` 也一并判：key 不存在与"存了但类型不对"最终走向同一种降级，
+	 * 但分开写能让排查时一眼看出是 CSP 中间件没挂、还是挂了却没设值。
+	 */
+	v, exists := c.Get(middleware.CtxNonceKey)
+	nonceStr, _ := v.(string)
+	if !exists || nonceStr == "" {
+		// 拿不到 nonce（如 CSP 中间件未挂载）就原样返回，
+		// 页面上的占位符属性会被浏览器当作无效 nonce 忽略 —— 不会白屏，只是没 CSP。
+		c.Header("Cache-Control", "no-cache")
+		_, _ = c.Writer.Write(raw)
+		return
+	}
+	out := bytes.ReplaceAll(raw,
+		[]byte(middleware.NoncePlaceholder), []byte(nonceStr))
+	c.Header("Content-Type", "text/html; charset=utf-8")
+	c.Header("Cache-Control", "no-cache")
+	_, _ = c.Writer.Write(out)
 }

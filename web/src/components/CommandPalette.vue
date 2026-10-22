@@ -78,6 +78,26 @@ const COMMANDS: Command[] = [
   { id: 'editor.typewriter', text: '打字机模式', hint: '光标行保持居中', combo: 'Alt+Shift+Z', needsNote: true },
   // ── 4.7：命令面板必须提供"导出 PDF"，否则打印路径被 Ctrl+P 吃掉后无路可走 ──
   { id: 'editor.exportPdf', text: '导出 PDF', hint: 'window.print()', needsNote: true },
+  /*
+   * ── 5.13「表格内编辑增强」：命令面板提供「新增列 / 删除行」──
+   *
+   * 方案书 3750 行明文要求入口就在命令面板，这是两条命令的**权威入口**。
+   *
+   * 【第三轮 · 桌面入口缺失】此前只有移动端底部抽屉能点到，桌面端无处可触 ——
+   * 违反 4.10「桌面入口 + 移动入口，无『已实现但无处可点』」。
+   *
+   * **为什么不做成"常驻按钮"而是命令面板条目**（行业对照）：
+   *   · Notion / Google Docs / Typora / VS Code 都不把表格**结构**命令放进主
+   *     工具栏 —— 它们在右键菜单或命令面板里，只在表格上下文中出现；
+   *   · Obsidian 的 Advanced Tables 走命令面板常驻，非表格上下文时执行会给
+   *     一条通知而不是静默失败；
+   *   · 本项目 4.4.2.2 已把"更多"下拉钉死为图片 / 表格两项，塞进上下文相关
+   *     的结构命令会在非表格时变成一排死按钮。
+   * 故取"命令面板常驻 + 上下文感知反馈"：常驻保证可发现性与键盘可达，
+   * 光标不在表格内时由编辑器页回一条 Toast（见 NoteEditorView）。
+   */
+  { id: 'editor.tableAddColumn', text: '表格：新增列', hint: '光标需位于表格单元格内', needsNote: true },
+  { id: 'editor.tableRemoveRow', text: '表格：删除行', hint: '光标需位于表格单元格内', needsNote: true },
   { id: 'shortcuts', text: '快捷键参考', hint: '查看与自定义键位', combo: 'Ctrl+/' },
 ]
 

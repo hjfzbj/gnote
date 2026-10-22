@@ -16,7 +16,7 @@
 // `hotkeys-js` 之类的库带来的是依赖与它们自己的匹配语义（对 `Alt+←`、
 // `Ctrl+/` 这类写法支持不一），自己写 40 行就够，且与后端校验规则同源。
 
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import { api } from '../api/client'
 
 /** 5.13.1 键位表的 14 个动作。 */
@@ -220,6 +220,47 @@ export async function loadKeybindings(): Promise<void> {
 /** 当前生效的键位（自定义优先，缺失回落默认）。 */
 export function bindingFor(action: ActionId): string {
   return custom.value[action] ?? DEFAULT_BINDINGS[action]
+}
+
+/**
+ * 键位串 → **CodeMirror 6 的 key 格式**。
+ *
+ * 两套语法不同，必须显式转换，否则自定义键位在编辑器内不生效：
+ *   · 修饰键：本项目用 `Ctrl`，CM6 用 `Mod`（`Mod` = Mac 上的 `Cmd`、其它平台的 `Ctrl`，
+ *     正是"Ctrl 在 Mac 上对应 Cmd"的平台惯例，与浏览器默认一致）；
+ *   · 分隔符：本项目 `+`，CM6 `-`；
+ *   · 键名：**字母必须小写** —— CM6 匹配的是 `e.key` 原值，按 f 时是 `'f'`，
+ *     写成 `Mod-F` 只在按下 Shift+F 时才命中。
+ *
+ * `parseCombo` 已经把 `ArrowLeft` 归一成 `Left`、`' '` 归一成 `Space`，
+ * 与 CM6 的键名表一致，故这里不必再处理。
+ *
+ * 解析失败返回 null（调用方应回落默认键位，而不是绑一个空串 —— 空串会被
+ * CM6 当成"匹配任意键"，后果比不绑严重得多）。
+ */
+export function comboToCM6(comboText: string): string | null {
+  const c = parseCombo(comboText)
+  if (!c) return null
+  const parts: string[] = []
+  // `Ctrl` → `Mod`；`Meta`（Cmd）保持 `Meta`；`Alt` / `Shift` 直转。
+  if (c.ctrl) parts.push('Mod')
+  if (c.meta) parts.push('Meta')
+  if (c.alt) parts.push('Alt')
+  if (c.shift) parts.push('Shift')
+  const key = c.key.length === 1 ? c.key.toLowerCase() : c.key
+  return [...parts, key].join('-')
+}
+
+/**
+ * 订阅键位变更。**编辑器内键位必须靠它才能随设置页的改动即时生效** ——
+ * CM6 的 keymap 是在 `EditorState.create` 时静态装配的，不 reconfigure 的话
+ * 用户改完键位要重开笔记才生效，表现为"改了没反应"。
+ *
+ * 返回一个取消订阅函数，由调用方在卸载时调用。
+ */
+export function onBindingsChange(fn: () => void): () => void {
+  const stop = watch(custom, fn, { deep: true })
+  return stop
 }
 
 export function isCustomized(action: ActionId): boolean {

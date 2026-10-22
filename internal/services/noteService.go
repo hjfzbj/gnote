@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"notes/internal/apierr"
+	"notes/internal/db"
 )
 
 // 本文件是 5.2（笔记核心功能）的 services 层实现。
@@ -162,6 +164,11 @@ func sortColumn(s ListSort) string {
 // 多取一条判断是否还有下一页：len(items) == limit+1 时截断并把最后一条
 // （即被截断的那条的前一条）作为游标。
 func ListNotes(ctx context.Context, d *sql.DB, p ListParams) ([]NoteListItem, *string, error) {
+	// 9.7 运行期自检：列表是 9.2 明列的热路径（1 万行列表面 P95 < 50 ms），整段计一次时。
+	// `ListSort` 是**命名**字符串类型（`type ListSort string`），与无类型常量
+	// 相加的结果是 `ListSort` 而非 `string`，不能直接传给 `stmt string` 形参
+	// （两个都是命名类型，不满足"至少一个非命名"的可赋值条件）。显式转换。
+	defer db.NoteSlowQuery(time.Now(), "notes/list", "LIST notes sort="+string(p.Sort))
 	spec := sortSpecOf(p.Sort)
 	cur, ae := DecodeCursor(p.Cursor, spec)
 	if ae != nil {

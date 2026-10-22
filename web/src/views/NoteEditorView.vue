@@ -15,7 +15,7 @@ import {
 } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Annotation, Compartment, EditorState } from '@codemirror/state'
-import { EditorView, keymap, type ViewUpdate } from '@codemirror/view'
+import { EditorView, keymap, type KeyBinding, type ViewUpdate } from '@codemirror/view'
 import { history, historyKeymap, defaultKeymap } from '@codemirror/commands'
 import { markdown } from '@codemirror/lang-markdown'
 import { api, ApiRequestError, classifyFetchError } from '../api/client'
@@ -35,6 +35,20 @@ import { railShiftPx } from '../state/layout'
 import { generateUid as uidGenerate } from '../state/uid'
 import { publishNoteTitle } from '../state/noteTitle'
 import { runCommand, type CommandName } from '../editor/commands'
+// 5.13.1 键位体系：编辑器内四个动作读它，不再硬编码（审查修正 M4）。
+import {
+  bindingFor,
+  comboToCM6,
+  onBindingsChange,
+  DEFAULT_BINDINGS,
+} from '../composables/useKeybindings'
+// 5.13「表格内编辑增强」（M4.6）：Tab / Shift+Tab / Enter，命令面板提供
+// 「新增列 / 删除行」。仅作用于管道表格单元格内，其余位置原样放行。
+import {
+  tableEditorKeymap,
+  tableCommands,
+  runTableCommand,
+} from '../editor/tableEdit'
 import { toggleTaskLine } from '../editor/taskline'
 import ConflictDialog from '../components/ConflictDialog.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
@@ -1134,6 +1148,11 @@ function destroyEditor(): void {
     window.cancelAnimationFrame(pinRaf)
     pinRaf = 0
   }
+  // 键位变更订阅随编辑器一起销毁（避免重复订阅与闭包泄漏）。
+  if (stopBindingsWatch) {
+    stopBindingsWatch()
+    stopBindingsWatch = null
+  }
   view.destroy()
   view = null
   viewSeq.value++
@@ -1154,6 +1173,61 @@ const focusMode = ref(false)
 const typewriterOn = ref(false)
 /** 打字机模式的装载位：便于按 5.13.2「关闭时完全卸载」做 reconfigure。 */
 const typewriterCompartment = new Compartment()
+
+/**
+ * 5.13.1 四个编辑器内动作（findInNote / replaceInNote / focusMode / typewriter）的装载位。
+ *
+ * 【审查修正 M4】这四项原为**硬编码**的 `Mod-f` / `Mod-h` / `Alt-z` / `Alt-Shift-z`，
+ * 与 `preferences.keybindings` 完全脱节：用户在设置页改了键位，编辑器内仍是旧键。
+ * 用 Compartment 装载后，改键位即时生效，不必重开笔记。
+ */
+const keybindingsCompartment = new Compartment()
+
+/**
+ * 四个编辑器内动作 → CM6 KeyBinding 数组，**每次都重读**当前生效的键位。
+ *
+ * 键位串（如 `Ctrl+F`）由 `comboToCM6` 转成 CM6 格式（如 `Mod-f`）；
+ * 解析失败时回落 `DEFAULT_BINDINGS` 的默认值 —— **绝不绑空串**：
+ * CM6 会把空 key 当成"匹配任意键"，后果比不绑严重得多。
+ */
+function editorActionKeymap(): KeyBinding[] {
+  const bind = (
+    action: 'findInNote' | 'replaceInNote' | 'focusMode' | 'typewriter',
+    fallback: string,
+    run: KeyBinding['run'],
+  ): KeyBinding => {
+    // 自定义值解析不出时回落默认：宁可用默认键，也不绑一个非法键。
+    const key = comboToCM6(bindingFor(action)) ?? comboToCM6(fallback) ?? fallback
+    return { key, run } as KeyBinding
+  }
+  return [
+    // 【CM6 6.x 无独立替换面板】`SearchPanel` 在非只读状态下始终渲染替换行
+    // （replace 输入框 + replace / replace all 两个按钮），`openSearchPanel` 打开的
+    // 就是这一个面板 —— 两个快捷键的差别只在**焦点落在哪个输入框**。
+    bind('findInNote', DEFAULT_BINDINGS.findInNote, (v) => {
+      openSearchPanel(v)
+      return true
+    }),
+    bind('replaceInNote', DEFAULT_BINDINGS.replaceInNote, (v) => {
+      openSearchPanel(v)
+      focusReplaceField(v)
+      return true
+    }),
+    // focusMode = Alt+Z（`F11` 是浏览器保留键，JS 不可拦截）。
+    bind('focusMode', DEFAULT_BINDINGS.focusMode, () => {
+      toggleFocusMode()
+      return true
+    }),
+    // 打字机模式（5.13.2）。设置页的图形化开关调用同一个 `toggleTypewriter`。
+    bind('typewriter', DEFAULT_BINDINGS.typewriter, () => {
+      toggleTypewriter()
+      return true
+    }),
+  ]
+}
+
+/** 键位变更订阅的取消函数（编辑器销毁时一并退订）。 */
+let stopBindingsWatch: (() => void) | null = null
 
 /** 选区浮层（5.13 快捷操作菜单 / 4.4.3.1 编辑器选区右键菜单）的状态。 */
 const selRect = ref<{ top: number; left: number; bottom: number } | null>(null)
@@ -1200,7 +1274,7 @@ const MOBILE_TOOLS: { name: CommandName; label: string; icon: unknown }[] = [
 ]
 
 /** "更多"底部抽屉：其余格式命令 + 移动端被省略的状态栏信息。 */
-const MOBILE_MORE: { name: CommandName | 'copyAll'; label: string }[] = [
+const MOBILE_MORE: { name: CommandName | 'copyAll' | 'tableAddColumn' | 'tableRemoveRow'; label: string }[] = [
   { name: 'strike', label: '删除线' },
   { name: 'quote', label: '引用' },
   { name: 'inlineCode', label: '行内代码' },
@@ -1211,6 +1285,14 @@ const MOBILE_MORE: { name: CommandName | 'copyAll'; label: string }[] = [
   { name: 'heading3', label: '三级标题' },
   { name: 'heading4', label: '四级标题' },
   { name: 'table', label: '表格' },
+  /*
+   * 5.13「表格内编辑增强」：命令面板提供「新增列 / 删除行」。
+   *
+   * 标签取自 `tableEdit.ts` 的 `tableCommands`，**不在本表再抄一份** ——
+   * 抄一份就是两处真源，改一处漏一处（第六轮实机测试踩过同一类坑：三处各抄
+   * 一份样式块，改聚焦反馈时只改了 LoginView，设置密码页就没有蓝框）。
+   */
+  ...tableCommands.map((c) => ({ name: c.name, label: c.label })),
   { name: 'copyAll', label: '复制全文' },
 ]
 
@@ -1246,9 +1328,16 @@ function onPreviewTool(key: 'edit' | 'copyAll' | 'pdf'): void {
 /** 底部抽屉当前打开的内容：null = 关。 */
 const sheet = ref<null | 'more' | 'info'>(null)
 
-function onSheetTool(c: { name: CommandName | 'copyAll' }): void {
+function onSheetTool(
+  c: { name: CommandName | 'copyAll' | 'tableAddColumn' | 'tableRemoveRow' },
+): void {
   if (c.name === 'copyAll') {
     void onCopyBody()
+    return
+  }
+  // 5.13「表格内编辑增强」：新增列 / 删除行走表格专用分发。
+  if (c.name === 'tableAddColumn' || c.name === 'tableRemoveRow') {
+    onTableCommand(c.name)
     return
   }
   onTool(c.name)
@@ -1303,6 +1392,12 @@ function onEditorCommand(e: Event): void {
     case 'editor.exportPdf':
       // 4.7：`Ctrl+P` 被命令面板占用后，导出 PDF 的唯一键盘路径就是这里。
       void onMoreSelect('pdf')
+      return
+    case 'editor.tableAddColumn':
+      onTableCommand('tableAddColumn')
+      return
+    case 'editor.tableRemoveRow':
+      onTableCommand('tableRemoveRow')
       return
     case 'info': {
       const t = d.tab
@@ -1703,23 +1798,14 @@ function buildEditor(): void {
       doc: docText || (note.value?.content ?? ''),
       extensions: [
         history(),
-        keymap.of([
-          ...defaultKeymap,
-          ...historyKeymap,
-          // 5.13.1：`Ctrl+F` 查找、`Ctrl+H` 替换。
-          // 【CM6 6.x 无独立替换面板】`SearchPanel` 在**非只读**状态下始终渲染替换行
-          // （replace 输入框 + replace / replace all 两个按钮），`openSearchPanel`
-          // 打开的就是这一个面板 —— 两个快捷键的差别只在**焦点落在哪个输入框**。
-          { key: 'Mod-f', run: (v) => { openSearchPanel(v); return true } },
-          { key: 'Mod-h', run: (v) => { openSearchPanel(v); focusReplaceField(v); return true } },
-          // 5.13.1：`focusMode` = `Alt+Z`（`F11` 是浏览器保留键，不可用）。
-          { key: 'Alt-z', run: () => { toggleFocusMode(); return true } },
-          // 5.13.2：打字机模式。`Alt+Shift+Z` —— 5.13.1 原表未列该动作的键位
-          // （表中只有 `focusMode`），故在 5.13.1 补一行，使 4.7 的 C 判据
-          // "键位表与 5.13 逐条一致"仍然成立。设置页的图形化开关随 M3.10（4.9）
-          // 落地时调用同一个 `toggleTypewriter`。
-          { key: 'Alt-Shift-z', run: () => { toggleTypewriter(); return true } },
-        ]),
+        // 静态键位：CM6 默认键、历史（撤销/重做）、5.13 表格编辑。
+        // 这三类不含用户可改项，故不需要 reconfigure。
+        keymap.of([...defaultKeymap, ...historyKeymap, ...tableEditorKeymap]),
+        // 5.13.1 的四个编辑器内动作装在 **Compartment** 里（与打字机模式同一手法）：
+        // CM6 的 keymap 在 `EditorState.create` 时静态装配，不 reconfigure 的话
+        // 用户在设置页改完键位要重开笔记才生效 —— 表现为"改了没反应"。
+        // 键位变更由 `onBindingsChange` 订阅后即时 reconfigure。
+        keybindingsCompartment.of(keymap.of(editorActionKeymap())),
         /*
          * 5.4「跳转后关键词高亮」依赖它：`setSearchQuery` 是 `search()` 扩展
          * 里的 StateEffect，没有这个扩展就没人处理它 —— 从搜索结果跳进来
@@ -1757,6 +1843,24 @@ function buildEditor(): void {
             }
             // 5.13 快捷操作菜单：选区位置随选区变化刷新。
             syncSelectionRect()
+            /*
+             * 【第三轮专项审查】**正文变了也要重算大纲高亮**，不能只靠滚动。
+             *
+             * 旧实现只有滚动这一个触发源，于是"在可视区里敲字"永远不会更新
+             * 高亮：光标在可视区中部时 CM6 不需要滚动，`scrollTop` 不变，
+             * `computeActiveLine` 的早退闸直接返回。而在阅读线**上方**插入
+             * 内容时（回车、粘贴一段），阅读线处的行号整体后移，高亮却仍停
+             * 在旧行号上 —— 用户看到的是"我已经在第五章了，大纲还亮着第四章"。
+             *
+             * 与行业口径的对齐：Typora / Obsidian / Notion 的目录跟滚动，
+             * VS Code 的大纲跟光标；本项目按 5.6 取"阅读线"这一条，就应当
+             * 在**任何会改变阅读线内容的时刻**重算，而不只是滚动时刻。
+             *
+             * 成本可控：rAF 合帧后每帧至多一次，单次是 `lineBlockAtHeight`
+             * 的一次 O(log n) 二分 + 一次 O(log n) 的大纲二分；且只在
+             * `outlineVisible` 时才排（面板不可见为零成本，与滚动监听同一口径）。
+             */
+            if (u.docChanged) scheduleActiveLineRefresh()
             // 第十七轮：内容 / 模型变化后同步钉内容高度（防"滚不到底"，
             // 见 pinContentHeight 注释）。updateListener 与 CM6 的 measure
             // 循环同帧同步收尾，早于本轮布局，值即终值。
@@ -1997,6 +2101,18 @@ watch(typewriterOn, (on) => {
   })
 })
 
+// 5.13.1：键位在设置页被改动后，**当前打开的编辑器**也要立刻跟着变。
+//
+// 订阅是全局的（键位是跨设备同步的 preferences），故用 `stopBindingsWatch`
+// 记下取消函数，在编辑器销毁时退订；编辑器不存在时 dispatch 直接早退，
+// 不会因"键位先于编辑器加载"而报错。
+stopBindingsWatch = onBindingsChange(() => {
+  if (!view) return
+  view.dispatch({
+    effects: keybindingsCompartment.reconfigure(keymap.of(editorActionKeymap())),
+  })
+})
+
 // ── 4.4.2.2 工具栏 ────────────────────────────────────────────────────
 //
 // 桌面端常驻 12 个（4.4.2.2 原文顺序），图片与表格进"更多"下拉。
@@ -2132,6 +2248,52 @@ function onTool(name: CommandName): void {
   dirty.value = true
   markDirty()
   if (!autoPaused) armTimer()
+}
+
+/**
+ * 5.13「表格内编辑增强」的命令面板分发。
+ *
+ * 与 `onTool` 同构：表格结构被改后正文已变，必须走 `scheduleSave` 落草稿
+ * （否则改动只在内存里，关页面就丢 —— 5.17.0 原则 3「绝不静默丢弃」）。
+ * 两条命令都返回 false 表示光标不在表格内，此时不置脏、不重启定时器，
+ * 行为与 Tab / Enter 放行默认逻辑一致。
+ */
+function onTableCommand(name: 'tableAddColumn' | 'tableRemoveRow'): void {
+  openMenu.value = 'none'
+  const label = name === 'tableAddColumn' ? '新增列' : '删除行'
+  if (!view) {
+    /*
+     * 预览态编辑器实例是销毁的（`view === null`），命令无从施力。
+     * 4.12：不可用要给明确反馈，不能静默无反应 —— 静默失败会被当成 bug。
+     */
+    pushToast(`请先切到编辑模式再${label}`, 'info')
+    return
+  }
+  if (readOnly.value) {
+    // 4.10：只读态不提供任何编辑入口；走到这里说明入口未屏蔽，仍要明确拒绝。
+    pushToast('回收站中的笔记只读', 'info')
+    return
+  }
+  const ok = runTableCommand(view, name)
+  if (!ok) {
+    /*
+     * 光标不在表格单元格内。这是 Obsidian Advanced Tables 的口径：
+     * 命令可用但上下文不符时给一条通知，而不是什么都不发生 ——
+     * 否则用户会反复点、以为功能坏了。
+     */
+    pushToast(`光标需位于表格单元格内才能${label}`, 'info')
+    return
+  }
+  syncPreview()
+  scheduleStats()
+  dirty.value = true
+  markDirty()
+  if (autoPaused) {
+    // 5.17.2：暂停期间停的是发请求，不是落盘（见 scheduleSave 同口径）。
+    outbox.updateContent(uid.value, title.value, currentText())
+    return
+  }
+  armTimer()
 }
 
 // ── 4.4.2.3 分屏 ──────────────────────────────────────────────────────
@@ -3740,6 +3902,8 @@ let outlineScroller: HTMLElement | null = null
 let previewHeads: HTMLElement[] = []
 let previewTops: number[] = []
 let previewKey = ''
+/** 缓存对应的滚动容器（见 `ensurePreviewIndex`：容器换了必须重建）。 */
+let previewScrollerEl: HTMLElement | null = null
 let fallbackOutline: ReturnType<typeof buildOutline> | null = null
 
 /**
@@ -3753,11 +3917,25 @@ function pickOutlineScroller(): HTMLElement | null {
   return view?.scrollDOM ?? null
 }
 
-/** 预览态：顶边缓存失效才重算（键 = 正文长度 + 滚动高度）。 */
+/** 预览态：顶边缓存失效才重算（键 = 滚动容器身份 + 正文长度 + 滚动高度）。 */
 function ensurePreviewIndex(scroller: HTMLElement): void {
   const key = `${contentRef.value.length}|${scroller.scrollHeight}`
-  if (key === previewKey) return
+  /*
+   * 【第三轮专项审查】缓存必须把**滚动容器本身**也算进失效判据。
+   *
+   * 旧键只有"正文长度 + scrollHeight"，两者都是**数字**，而完全不同的两篇
+   * 笔记可以撞出同一对数字；更常见的是：预览 → 编辑 → 预览，预览 DOM 整体
+   * 重挂载，`activeLine` 却仍指向**已脱离文档**的旧节点集合 —— 对脱离文档
+   * 的元素调 `getBoundingClientRect()` 一律返回 0，二分因此恒命中第 0 项，
+   * 表现为"大纲永远高亮在第一个标题"，且只有滚动到 scrollHeight 变化时才
+   * 自己恢复。容器身份是唯一不会撞车的判据。
+   */
+  const scrollerChanged = scroller !== previewScrollerEl
+  if (!scrollerChanged && key === previewKey) return
   previewKey = key
+  previewScrollerEl = scroller
+  // 退化用的大纲与 DOM 同源，必须一起失效。
+  fallbackOutline = null
   previewHeads = Array.from(scroller.querySelectorAll<HTMLElement>('h1,h2,h3,h4,h5,h6'))
   const st = scroller.scrollTop
   const sr = scroller.getBoundingClientRect()
@@ -3860,16 +4038,47 @@ function computeActiveLine(): void {
 function onOutlineScroll(): void {
   // 滚动改变选区在屏幕上的位置（也可能让它滚出可视区），浮层要跟着走。
   requestAnchor()
-  // 每帧至多一次：rAF 与帧对齐，比 setTimeout 节流更准也更省。
+  scheduleActiveLineRefresh()
+}
+
+/**
+ * 排一次 `computeActiveLine`（rAF 合帧，每帧至多一次）。
+ *
+ * 与滚动共用同一个 rAF 闸门，故"一边滚一边打字"也只算一次。
+ * 面板不可见时直接返回 —— 与 `attachOutlineTracking` 的"不可见零成本"同源。
+ */
+function scheduleActiveLineRefresh(): void {
+  if (!outlineVisible.value) return
   if (activeLineRaf !== 0) return
   activeLineRaf = window.requestAnimationFrame(() => {
     activeLineRaf = 0
+    // 早退闸比的是 scrollTop，而正文变化时 scrollTop 往往没动 ——
+    // 不强制失效一次，这次重算会被那道闸挡掉（等于没排）。
+    lastOutlineScrollTop = -1
     computeActiveLine()
   })
 }
 
 /** 信息面板（大纲）当前是否可见 —— 不可见就一个监听都不挂。 */
-const outlineVisible = computed(() => activePanel.value === 'info')
+/*
+ * 【第三轮专项审查】大纲同步的可见性判据**必须落到"大纲那个标签"**，
+ * 不能停在"信息面板开着"。
+ *
+ * 信息面板有四个标签（大纲 / 出链 / 反向链接 / 思维导图）。原判据
+ * `activePanel === 'info'` 只认面板不认标签 —— 用户停在"出链"时，大纲一个
+ * 像素都没渲染，滚动监听却照挂、`computeActiveLine` 照跑（每帧一次
+ * `lineBlockAtHeight` + 一次二分）。这正是"不可见就零成本"该覆盖的场景。
+ *
+ * 组件内部的 `tab` 父级拿不到，故由 InfoPanel 通过 `outline-visible` 事件
+ * 上报（声明处有完整理由）；初值取 `true` 与组件的默认标签一致，这样
+ * 挂载时的那次 `immediate` 上报是**无变化的赋值**，不会引发动荡。
+ */
+const outlineTabOn = ref(true)
+const outlineVisible = computed(() => activePanel.value === 'info' && outlineTabOn.value)
+
+function onOutlineVisible(v: boolean): void {
+  outlineTabOn.value = v
+}
 
 function attachOutlineTracking(): void {
   if (outlineListening) return
@@ -4709,6 +4918,7 @@ watch(
           :active-tab="infoTab"
           @goto-line="gotoLine"
           @open-note="openNote"
+          @outline-visible="onOutlineVisible"
           @error="onPanelError"
         />
         </aside>
@@ -4855,12 +5065,22 @@ watch(
           :active-tab="infoTab"
           @goto-line="gotoLine"
           @open-note="openNote"
+          @outline-visible="onOutlineVisible"
           @error="onPanelError"
         />
       </div>
     </div>
 
-    <div v-if="draftPrompt" class="draft-bar" role="status">
+    <!--
+      5.13 / 4.12 草稿恢复提示（M4.6 增强）。
+
+      `aria-live="polite"` 是这里唯一真正的增量：提示条是**异步出现**的
+      （进笔记后由 checkDraft 异步判定），读屏用户若没有 live region，
+      界面上多出一条他永远听不到 —— 提示等于不存在。
+      它**不是模态**，故不给 role="alertdialog"、也不抢焦点：
+      草稿提示不该打断正在输入的用户（4.12 的焦点陷阱要求只针对模态框）。
+    -->
+    <div v-if="draftPrompt" class="draft-bar" role="status" aria-live="polite">
       <span>{{
         draftPrompt.isNew ? '检测到未保存的新笔记，是否创建？' : '检测到未保存的草稿，是否恢复？'
       }}</span>

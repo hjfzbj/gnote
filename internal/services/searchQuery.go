@@ -9,8 +9,10 @@ import (
 	"context"
 	"database/sql"
 	"strings"
+	"time"
 
 	"notes/internal/apierr"
+	"notes/internal/db"
 )
 
 // SearchMaxOffset 是 3.3 给搜索端点的 offset 硬上限。
@@ -54,6 +56,8 @@ type SearchResult struct {
 
 // Search 执行全文检索。
 func Search(ctx context.Context, d *sql.DB, p SearchParams) (*SearchResult, error) {
+	// 9.7 运行期自检：搜索是 9.2 明列的热路径，整段计一次时（含 count 与 list 两趟）。
+	defer db.NoteSlowQuery(time.Now(), "search", "SEARCH "+p.Q)
 	if p.FolderID != nil && p.TagID != nil {
 		return nil, apierr.New(apierr.InvalidArgument, "folderId 与 tagId 不可同时传入")
 	}

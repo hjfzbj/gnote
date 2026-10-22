@@ -187,6 +187,20 @@ func run() error {
 			"并删除 -wal 与 -shm 后重启。数据目录：%s", res, cfg.DataDir)
 	}
 
+	// 9.7 运行期自检：容量告警（库 > 3 GB 或笔记 > 50,000）。
+	//
+	// 只打印、不阻断 —— 越界仍能正常使用，只是提醒该归档与备份了。
+	// 放在 quick_check 之后、业务初始化之前：库若已损坏，前面已经 return，
+	// 不会走到这里去读一个坏库的统计。
+	var noteCount int64
+	if err := store.DB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM notes WHERE deleted_at IS NULL`).Scan(&noteCount); err == nil {
+		dbBytes, _ := db.FileSizes(db.DBPathOf(cfg.DataDir))
+		if w := db.CapacityWarning(dbBytes, noteCount); w != "" {
+			log.Printf("[capacity] %s", w)
+		}
+	}
+
 	// 5.15.3：四份内置模板在首次启动写入（按 name 判重，幂等）。
 	now := services.NowISO()
 	if err := services.EnsureBuiltinTemplates(ctx, store.DB, now); err != nil {

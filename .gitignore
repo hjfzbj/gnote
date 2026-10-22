@@ -30,11 +30,29 @@ desktop.ini
 # AI 辅助工具的专属目录（会话、索引、记忆等本地状态）
 # 故意不根锚定：这类工具可能在工作区任意层级生成同名目录（同 uploads/ backups/ 的处理）
 # 见 13.1.2 补录条目
+# 13.1.2 明文：这是**判定口径**而非逐项枚举 —— 将来换用别的 AI 工具，其专属目录按同一口径加入
 .workbuddy/
 .codebuddy/
 .trae/
 .cursor/
 .claude/
+.codex/
+.gemini/
+.windsurf/
+.aider/
+.continue/
+.copilot/
+
+# 构建工具缓存（Vite dev server / Vitest 在本机生成的依赖预构建与测试缓存）
+# 与 node_modules/ 同源：都是本机可重建物，入库会造成跨平台 diff
+.vite/
+.vitest/
+
+# 补丁与源码包产物（补丁一律生成在源码目录之外，此行为防御性兜底）
+# 注意：只忽略 *.patch，不得写 notes-server* —— 会误伤 notes-server.env.example（13.1.2 第 1 条）
+*.patch
+*.tar.gz
+*.tgz
 
 # 临时、日志、覆盖率
 /tmp/
