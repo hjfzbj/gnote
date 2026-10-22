@@ -212,10 +212,28 @@ async function switchMode(m: Mode): Promise<void> {
  * 只靠 onMounted 会"点了没反应"。
  */
 function applyViewQuery(): void {
+  /*
+   * 【第二十八轮 · 真 bug】**缺省必须落到列表**，"认得出才切"是错的。
+   *
+   * 原实现逐个比对 `v === 'kanban' || v === 'calendar' || v === 'list'`，
+   * 三个都不等就**什么都不做**。而侧边栏「任务」入口 push 的是**裸**
+   * `/tasks`（AppShell：`case 'tasks': router.push({ path: '/tasks' })`）——
+   * `route.query.view` 为 `undefined`，一个分支都命中不了，于是：
+   *
+   *   看板 → 再点「任务」→ URL 变成 /tasks（无 query）→ 本函数静默返回
+   *   → 第三栏仍旧是看板，且侧边栏高亮已经跳到「任务」（高亮由路由推导）。
+   *   两处指示互相打架，用户看到的就是"切不回任务"。
+   *
+   * 对照看板入口：它 push 的是 `/tasks?view=kanban`，有 query 才能命中 ——
+   * 所以"点看板能过去、点任务回不来"，单向失效，正是这个 asymmetry 的症状。
+   *
+   * 修法是**把缺省值显式化**：`view` 缺失或无法识别一律按列表，而不是
+   * "不认识就不动"。语义上「任务」入口表达的本来就是列表模式，裸 `/tasks`
+   * 就该等于 `?view=list`。
+   */
   const v = route.query.view
-  if (v === 'kanban' || v === 'calendar' || v === 'list') {
-    if (mode.value !== v) void switchMode(v)
-  }
+  const target: Mode = v === 'kanban' || v === 'calendar' ? v : 'list'
+  if (mode.value !== target) void switchMode(target)
 }
 watch(() => route.query.view, applyViewQuery)
 

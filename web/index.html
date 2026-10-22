@@ -6,7 +6,11 @@
     <title>Notes</title>
     <link rel="manifest" href="/manifest.json" />
     <link rel="apple-touch-icon" href="/icons/192.png" />
-    <meta name="theme-color" content="#fafafa" />
+    <!-- 【第二十八轮】静态默认值改为纸白的 #f7f6f3：无 data-theme 时 CSS 走的
+         就是 paper（:root 默认块），这里写 #fafafa 会让移动端状态栏与界面
+         底色差一档暖度，是"首屏一闪不同色"的来源。运行时由下方脚本按实际
+         主题改写，此处只负责脚本执行前那一帧。 -->
+    <meta name="theme-color" content="#f7f6f3" />
     <!--
       第 10 章 CSP（M4.2）：本页两个 <script> 的 nonce 属性是**占位符**
       `__CSP_NONCE__`，由服务端在返回前替换成本次请求的随机值

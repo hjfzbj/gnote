@@ -140,14 +140,32 @@
    *   · 暖近黑正文 #37352f（Notion text-primary，不是纯黑 —— 白底纯黑的
    *     对比过于尖锐，长文阅读有光晕 / 眩目感，这是 Bear / Typora / 语雀
    *     与 Notion 的共同取值）；
-   *   · 交互蓝 #0b6bcb（Notion accent-hover 档）：取它而不是更亮的
-   *     #2383e2，是为了白字按钮过 WCAG AA（5.3:1）；
+   *   · 交互蓝 #0a65c2（Notion accent-hover 档，第二十八轮由 #0b6bcb 压深）：
+   *     取蓝系而不是更亮的 #2383e2 是为了白字按钮过 AA；压深一档是因为
+   *     #0b6bcb 对 --c-surface-2（最暗表面）只有 4.39:1，差 0.11 掉出 AA。
+   *     现值对三个表面 4.78 / 5.32 / 5.75，白字铺其上 5.75；
    *   · 结构靠发丝线（#e9e9e7）与明度分层，不靠阴影。
-   * 对比度（验算全量见文件头）：正文 15.3:1、次要 5.1:1、危险 5.4:1。
+   * 对比度（第二十八轮按 gamma 校正公式**实算重填**；原文 15.3 / 5.1 / 5.4
+   * 是早期口径留下的数字，与当前取值对不上）：
+   *   正文 #37352f —— 对 bg 11.35、对 surface 12.26、对 surface-2 10.20
+   *   次要 #65645e —— 4.94 / 5.49 / 5.94（三面均 ≥ AA 4.5）
+   *   危险 #c9202b —— 4.69 / 5.22 / 5.64；白字铺其上 5.64
+   *   交互蓝 #0a65c2 —— 4.78 / 5.32 / 5.75；白字铺其上 5.75
+   * （surface-2 是三个表面里最暗的，故它是所有前景色的**最严苛**判据。）
    */
   --c-text: #37352f;
-  --c-muted: #6f6e69;
-  --c-accent: #0b6bcb;
+  /*
+   * 【第二十八轮 · 按 WCAG 实算调整】`muted` / `outline` 由 #6f6e69 压到
+   * #65645e。
+   *
+   * 原值对 `--c-bg`(4.73) 与 `--c-surface`(5.11) 都过 AA，但对
+   * `--c-surface-2`（#ebeae8，侧栏色块 / 内嵌井的底）只有 **4.25:1** ——
+   * 差 0.25 就掉出 AA，而"次要文字压在侧栏灰块上"是常见组合（标签色块旁的
+   * 说明、内嵌井里的提示）。压深一档后三处分别为 4.94 / 5.49 / 5.94，
+   * 全过且保留暖灰调（保持 R>G>B 的暖向，与纸白同源）。
+   */
+  --c-muted: #65645e;
+  --c-accent: #0a65c2;
   /*
    * 【第十七轮新增、第十八轮按 WCAG 1.4.3 重取】大纲（信息面板目录）**空闲
    * 条目**的专用前景色。
@@ -160,7 +178,8 @@
    * 行业口径（Bear / Apple Notes 侧栏、VS Code 大纲、VitePress outline）：
    * 目录是导航信号，"哪一项是当前项"的辨识度优先于空闲项的装饰性淡雅。
    */
-  --c-outline: #6f6e69;
+  /* 与 --c-muted 同步压深（同一次对比度修正，见上方 --c-muted 注释）。 */
+  --c-outline: #65645e;
   /*
    * 【第十八轮 · 用户定稿】大纲（信息面板目录）**激活条目**的专用前景色。
    *
@@ -176,13 +195,27 @@
    *   · 其余主题见各自块内注释。
    */
   --c-outline-active: #0b6bcb;
-  --c-accent-hover: #0a5eaf;
-  --c-success: #0f7b6c;
-  --c-warning: #a85a0a;
-  --c-danger: #cf222e;
+  --c-accent-hover: #095aa8;
+  /* success / warning 同批修正：原值对 --c-surface-2 仅 4.29 / 4.23，压深后
+     为 4.78 / 4.69（口径与 --c-muted 一致：对三个表面全部 ≥ 4.5）。 */
+  --c-success: #0d7365;
+  --c-warning: #9e5409;
+  /* danger 同批由 #cf222e 压到 #c9202b：原值对 --c-surface-2 仅 4.45。 */
+  --c-danger: #c9202b;
   --c-border: #e9e9e7;
   --c-surface: #ffffff;
-  /* 次级表面：介于 --c-surface 与 --c-bg 之间，用于"浮起一层"的容器。 */
+  /*
+   * 次级表面：**比画布再压深一档**（#ebeae8 < #f7f6f3 < #ffffff）。
+   *
+   * 【第二十八轮 · 口径订正】原注释写"介于 --c-surface 与 --c-bg 之间"，
+   * 但两者之间是 #f7f6f3–#ffffff 这一档，而这里的取值 #ebeae8 **在画布之
+   * 外**（更暗）—— 注释与取值从一开始就是矛盾的，按注释改值会让侧栏灰块
+   * 淡到看不见，按值改注释又会误导后来者。取实际语义（**内凹 / 下沉**的
+   * 一层：侧栏色块、内嵌井、次要容器）为准订正注释，取值不动。
+   *
+   * 这一档在深色主题里同样成立（graphite-dark：bg #211e1a → surface-2
+   * #332e28，比画布**亮**），即"相对画布向外一级"，两者方向相反但语义一致。
+   */
   --c-surface-2: #ebeae8;
   --c-bg: #f7f6f3;
   /*
@@ -515,6 +548,54 @@ input {
   outline: 2px solid var(--c-accent);
   outline-offset: 2px;
 }
+
+/* ── 滚动条：主题化（4.6） ──────────────────────────────────────────────
+ *
+ * 【第二十八轮 · 配色】此前**完全没有**滚动条样式，只靠 `color-scheme` 让
+ * 原生控件跟随明暗。但原生滚动条给的是**系统中性灰**，与本主题的色相无关：
+ * paper 是暖白纸面（#f7f6f3 / #ffffff），旁边一条冷灰竖条在大面积留白里
+ * 非常显眼，是"配色没做完"最容易被看出来的地方。
+ *
+ * 行业做法（Notion / GitHub / Linear / VitePress）一律显式上色：细轨、
+ * 半透明滑块、悬停加深。这里用 `color-mix` 从 `--c-muted` 派生，
+ * **不新增令牌** —— 六个主题各自定义 muted，滚动条因此自动跟随每一套配色，
+ * 不会出现"加了滚动条样式但只适配了浅色"这种半套。
+ *
+ * 轨道透明而非上色：滚动条常压在卡片与正文上，给轨道单独底色会在长列表里
+ * 画出一条竖带（GitHub 与 Notion 都用透明轨道）。
+ */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--c-muted) 65%, transparent) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--c-muted) 65%, transparent);
+  /* 内缩 + 圆角：视觉上比 10px 轨更细，贴合内容区而不抢权重。 */
+  border: 3px solid transparent;
+  border-radius: 8px;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--c-muted) 85%, transparent);
+  background-clip: content-box;
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/*
+ * 显式隐藏滚动条的两处（TabBar 标签条、编辑器底部条）不受上面影响：
+ * 它们用的是类选择器（0,1,0 / 0,1,1），特异性压过这里的 `*`（0,0,0）与
+ * 伪元素规则，hidden 语义仍然生效 —— 不要把本段移到它们之后。
+ */
 
 /*
  * 文本输入类控件：焦点指示**只用边框变色，不画环**。
