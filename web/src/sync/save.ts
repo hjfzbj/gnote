@@ -10,6 +10,52 @@ import { ErrorCode } from '@shared/types'
 import * as outbox from './outbox'
 import { type DeferReason, defer, markDirty, setState, status } from './connection'
 
+/**
+ * 这篇笔记**再也存不进去了**（被删除 / 在回收站里 / uid 非法等终态 4xx）。
+ *
+ * 【第二十三轮 · 真实缺陷】此前这类失败会掉进 `reasonOf` 的兜底分支、被归类成
+ * `offline`（它的兜底就是"其余一律算离线"），于是"笔记已被删除"被当成
+ * "服务不可用"处理：
+ *
+ *   · 保存进 deferred ⇒ 连接层启动**探活 + 重试**，用户每敲一个字再入队一次；
+ *   · 状态栏黄条常驻"离线"、下面反复提示"是否恢复草稿"；
+ *   · 服务端控制台被一轮轮 PUT 刷屏 —— 用户看到的就是"系统错乱 / 崩溃"。
+ *
+ * 终态 4xx 与离线是**两类性质完全相反的失败**：离线会自己好，它永远不会好。
+ * 对一个注定失败的请求做退避重试只会放大故障，正确动作是
+ * **出队 + 上报孤儿 + 停手**（与 5.17 的"绝不静默丢弃"一致：内容交 UI 处置）。
+ */
+export class NoteGoneError extends Error {
+  readonly uid: string
+  readonly title: string
+  constructor(uid: string, title: string, message: string) {
+    super(message || '笔记已不可编辑')
+    this.name = 'NoteGoneError'
+    this.uid = uid
+    this.title = title
+  }
+}
+
+/**
+ * **不可重试的客户端错误**（4xx 终态）。
+ *
+ * 逐类排除后剩下的 4xx 一律判终态，理由：
+ *   · 401 —— 鉴权过期，有专门通路（跳登录，不该出队）；
+ *   · 409 —— 版本冲突，由 `putOnce` 抛 ConflictError 走冲突弹窗；
+ *   · 429 —— 限流，**可重试**（`reasonOf` 里归 server_busy）；
+ *   · 其余 400 / 403 / 404 / 422 —— 请求本身不可能成功，重试一万次也一样。
+ *
+ * 实测两种就是这条路径：软删除后 PUT 回 **400 INVALID_ARGUMENT**
+ * （"笔记在回收站中，请先恢复再编辑"），彻底删除后回 **404 NOT_FOUND**。
+ * 只认 404 会漏掉前一种 —— 而"移入回收站"恰恰是最常用的删除方式。
+ */
+function isTerminalClientError(e: unknown): boolean {
+  if (!(e instanceof ApiRequestError)) return false
+  const s = e.status
+  if (s < 400 || s > 499) return false
+  return s !== 401 && s !== 409 && s !== 429
+}
+
 /** 冲突请求：由 flush 抛出，交给 UI 弹 3.1 的冲突弹窗。 */
 export interface ConflictPayload {
   uid: string
@@ -138,6 +184,14 @@ async function putOnce(it: outbox.OutboxItem): Promise<boolean> {
     outbox.dequeue(it.uid)
     return true
   } catch (e) {
+    if (isTerminalClientError(e)) {
+      // 笔记删了 / 在回收站里：立即抛 NoteGoneError，交给上层出队 + 上报孤儿。
+      // **绝不能**让它掉到 reasonOf 被归成 offline（见 NoteGoneError 的说明）。
+      // 把服务端的原话带给 UI（"笔记在回收站中，请先恢复再编辑"这类），
+      // 用户据此知道下一步该做什么。
+      const msg = e instanceof ApiRequestError ? e.message : ''
+      throw new NoteGoneError(it.uid, it.title, msg || '笔记已不可编辑')
+    }
     if (e instanceof ApiRequestError && e.code === ErrorCode.VERSION_CONFLICT) {
       const s = e.server as { version?: number; title?: string; content?: string } | undefined
       throw new ConflictError({
@@ -168,25 +222,28 @@ async function resolveAndPut(it: outbox.OutboxItem): Promise<boolean> {
       { headers: { 'Cache-Control': 'no-store' } },
     )
   } catch (e) {
-    if (e instanceof ApiRequestError && e.status === 404) {
-      if (it.isNew) {
-        // 离线新建：GET 404 说明从未创建成功，走 POST 携带原 uid。
-        try {
-          await api.post(`/api/notes`, { uid: it.uid, title: it.title, content: it.content })
-          outbox.dequeue(it.uid)
-          return true
-        } catch (e2) {
-          if (
-            e2 instanceof ApiRequestError &&
-            e2.code === ErrorCode.UID_EXISTS
-          ) {
-            // 16 字节随机空间下碰撞概率可忽略；重新生成后重试一次即足够。
-            throw e2
-          }
+    if (e instanceof ApiRequestError && e.status === 404 && it.isNew) {
+      // 离线新建：GET 404 说明从未创建成功，走 POST 携带原 uid。
+      try {
+        await api.post(`/api/notes`, { uid: it.uid, title: it.title, content: it.content })
+        outbox.dequeue(it.uid)
+        return true
+      } catch (e2) {
+        if (e2 instanceof ApiRequestError && e2.code === ErrorCode.UID_EXISTS) {
+          // 16 字节随机空间下碰撞概率可忽略；重新生成后重试一次即足够。
           throw e2
         }
+        throw e2
       }
-      // 笔记已被删除：丢弃快照并明确提示，**不得静默丢弃**。
+    }
+    /*
+     * 【第二十三轮】其余终态 4xx 一律"这篇存不进去了"。
+     *
+     * 原实现只判 404，而软删除后的 GET 同样可能回 400（"笔记在回收站中"）
+     * —— 那种情况会掉进下面的 `throw e`，被归成 offline 后无限重试。
+     * 判据统一走 `isTerminalClientError`（见该处逐类排除的说明）。
+     */
+    if (isTerminalClientError(e)) {
       outbox.dequeue(it.uid)
       onOrphan?.(it.uid, it.title)
       return true
@@ -277,6 +334,14 @@ async function doFlush(): Promise<boolean> {
       const ok = resuming ? await resolveAndPut(it) : await putOnce(it)
       if (!ok) allOk = false
     } catch (e) {
+      if (e instanceof NoteGoneError) {
+        // 这篇存不进去了：出队 + 上报孤儿，**继续处理队列里的下一篇**。
+        // 既不 defer（会启动无意义的探活重试）也不 break（会卡住其它笔记）。
+        outbox.dequeue(e.uid)
+        onOrphan?.(e.uid, e.title)
+        allOk = false
+        continue
+      }
       if (e instanceof ConflictError) {
         resuming = false
         setState('conflict')
@@ -383,6 +448,19 @@ async function saveItem(
   try {
     return await putOnce(snap)
   } catch (e) {
+    if (e instanceof NoteGoneError) {
+      /*
+       * 【第二十三轮】笔记存不进去了：**出队 + 上报孤儿 + 停手**。
+       *
+       * 返回 true 不是"保存成功"，而是"这件事已经处理完了，不要再重试"
+       * —— 调用方（编辑器）据此不会置 deferred，也就不会启动探活循环。
+       * 内容的去向由 `onOrphan` 回调负责（提示用户 + 让出编辑区），
+       * 符合 5.17.0「绝不静默丢弃」。
+       */
+      outbox.dequeue(e.uid)
+      onOrphan?.(e.uid, e.title)
+      return true
+    }
     if (e instanceof ConflictError) {
       await handleConflict(e.payload, manual)
       return false
@@ -393,6 +471,13 @@ async function saveItem(
       try {
         return await putOnce(outbox.get(it.uid)!)
       } catch (e2) {
+        // 重试这一发也可能撞上终态 4xx（网络恢复后服务端如实作答）。
+        // 与上面同一条处置：出队 + 上报 + 不再归类成离线。
+        if (e2 instanceof NoteGoneError) {
+          outbox.dequeue(e2.uid)
+          onOrphan?.(e2.uid, e2.title)
+          return true
+        }
         if (e2 instanceof ConflictError) {
           await handleConflict(e2.payload, manual)
           return false

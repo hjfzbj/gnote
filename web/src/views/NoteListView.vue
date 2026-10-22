@@ -8,7 +8,7 @@
 
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ChevronRight, Ellipsis, ListChecks, PanelLeft, Plus, SquareCheckBig } from '@lucide/vue'
+import { ChevronRight, Ellipsis, LayoutTemplate, ListChecks, PanelLeft, Plus, SquareCheckBig, X } from '@lucide/vue'
 import { api, ApiRequestError } from '../api/client'
 import { noteTitlePatch } from '../state/noteTitle'
 import { ListFilter, ListViewMode, type NoteListItem } from '@shared/types'
@@ -20,6 +20,13 @@ import PickerDialog from '../components/PickerDialog.vue'
 import { pushToast } from '../ui/toast'
 import * as outbox from '../sync/outbox'
 import { clearListContext, setListContext } from '../state/listContext'
+import { closeTab, closeTabAndNext } from '../state/tabs'
+import { generateUid as uidGenerate } from '../state/uid'
+import TemplatePickerDialog from '../components/TemplatePickerDialog.vue'
+import VersionHistoryDialog from '../components/VersionHistoryDialog.vue'
+import type { Template } from '@shared/types'
+// 【M3 第 6 批 · 4.3.2 / 4.3.6】卡片的三类移动端手势（归属 M3.9）。
+import { onHorizontalDrag, onLongPress, onPullToRefresh, SWIPE_PX } from '../composables/useGestures'
 
 /** 4.10 / 9.5：无限滚动到 2000 条停止加载并提示使用搜索。 */
 const MAX_ITEMS = 2000
@@ -166,7 +173,8 @@ function resultText(action: string, n: number): string {
     case 'archive':
       return `已归档 ${n} 篇（可在"归档"筛选中查看）`
     case 'trash':
-      return `已将 ${n} 篇移入回收站（回收站视图随后续批次落地）`
+      // 回收站视图已在第 5 批（M3.8）落地，文案里的"随后续批次落地"是过期说明。
+      return `已将 ${n} 篇移入回收站（可在"回收站"中恢复）`
     default:
       return `已完成 ${n} 篇`
   }
@@ -229,6 +237,31 @@ function onConfirmClosed(): void {
   skipConfirm.value = false
 }
 
+/**
+ * 【第二十三轮】笔记被移入回收站 / 彻底删除后的**内容区收口**。
+ *
+ * 此前删除只重拉列表：若被删的正是**当前打开的那篇**，第三栏与顶部标签条
+ * 仍停在那篇上。用户接着在正文里打字 → 自动保存对一篇已不存在的笔记发 PUT
+ * → 服务端 404 → 保存链路把 404 归成"离线" ⇒ 无限重试、黄条常驻、状态栏反复
+ * 问"是否恢复草稿"。从用户视角看就是"系统错乱"，而真正的触发条件只是
+ * "删掉了正在编辑的那篇"。
+ *
+ * 行业口径（Bear / Obsidian / Notion / Apple Notes 一致）：删除当前打开的笔记
+ * **必须让出编辑区** —— 要么切到下一篇打开的笔记（标签条里还有），要么回空态。
+ * 入口有三处（批量 trash、单篇菜单 trash、左滑删除），故收口成一个函数，
+ * 不允许各写一份（否则漏一处就复活同一个 bug）。
+ */
+function leaveDeleted(uids: string[]): void {
+  if (!uids.length) return
+  if (currentUid.value && uids.includes(currentUid.value)) {
+    const next = closeTabAndNext(currentUid.value)
+    void router.push(next ? { path: `/note/${next}` } : { path: '/' })
+    return
+  }
+  // 删的不是当前这篇：只把它从标签条上摘掉（它可能还开着）。
+  for (const u of uids) closeTab(u)
+}
+
 async function batch(action: string, extra?: Record<string, unknown>): Promise<void> {
   const uids = Array.from(selected.value)
   if (uids.length === 0) {
@@ -258,6 +291,8 @@ async function batch(action: string, extra?: Record<string, unknown>): Promise<v
     // 必须显式告知结果：移动在"全部"筛选下不改变可见条目，光靠界面变化
     // 用户根本看不出操作是否生效（R32）。
     notify(resultText(action, uids.length))
+    // 【第二十三轮】删除类动作要把编辑区一起收走（见 leaveDeleted 的说明）。
+    if (action === 'trash' || action === 'delete') leaveDeleted(uids)
     // 操作后列表内容已变（归档 / 删除都会让条目离开当前筛选），必须重新拉取。
     reload()
   } catch (e) {
@@ -292,6 +327,9 @@ const VIEW_TITLES: Record<string, string> = {
 
 /** 当前视图名：让"我在看哪个筛选"始终可见（chip 删掉后不能变成无从判断）。 */
 const viewTitle = computed(() => {
+  // 5.8.4：从热图点进来时，"我在看什么"是**日期**而不是筛选 —— 必须优先显示，
+  // 否则用户会以为自己看到的是"全部笔记"（只是恰好很少）。
+  if (dateRangeLabel.value) return `${dateRangeLabel.value} 创建的笔记`
   if (scope.value.folderId !== null) return scopeFolderName.value || '文件夹'
   if (scope.value.tagId !== null) return scopeTagName.value || '标签'
   return VIEW_TITLES[filter.value] ?? '全部笔记'
@@ -306,14 +344,34 @@ const creating = ref(false)
 /**
  * 新建按钮的悬浮提示要**说清建在哪** —— 同样一个"新建"，在"工作"文件夹里
  * 和在"全部笔记"里结果不同，不说明的话用户只能靠建完再看它出现在哪。
+ *
+ * 【第二十五轮】收藏 / 归档两档**不再显示新建按钮**（见 isSmartFilter），
+ * 故这两条分支随之删除 —— 留着就是"给一个渲染不出来的控件写提示"。
  */
 const newBtnHint = computed(() => {
   if (scope.value.folderId !== null) return `在「${scopeFolderName.value || '该文件夹'}」下新建笔记`
   if (scope.value.tagId !== null) return `新建笔记并打上「${scopeTagName.value || '该标签'}」标签`
-  if (filter.value === ListFilter.ARCHIVED) return '新建笔记（不归档，出现在「全部笔记」里）'
-  if (filter.value === ListFilter.FAVORITE) return '新建笔记（出现在「全部笔记」里）'
   return '新建笔记'
 })
+
+/**
+ * 【第二十五轮】**智能列表筛选**：收藏 / 归档。
+ *
+ * 这两个筛选下的列表内容由**笔记自身的标记**决定，不由"新建"产生：
+ *   · 新建一篇笔记 → 它不是收藏、也不在归档里 → **不会出现在当前列表**。
+ *     用户点完新建、写完回来，列表里没有它，只会得到"新建失败了"的误判；
+ *   · 行业口径（Apple Mail 的智能邮箱、Gmail 的星标 / 归档标签视图、
+ *     Apple Reminders 的"已标记"）：智能列表**不提供创建入口** ——
+ *     创建属于"全部笔记 / 文件夹 / 标签"这些**容器**上下文，不属于**视图**。
+ *
+ * 故这两档隐藏「新建 / 从模板」两枚按钮；要新建先回「全部笔记」（侧边栏
+ * 一步即达）。多选（选择）按钮**保留**：批量移动 / 加标签 / 归档 / 删除
+ * 在收藏视图里全都成立（收藏的笔记也是普通笔记），在归档视图里
+ * 「取消归档 / 删除 / 移动」同样成立。
+ */
+const isSmartFilter = computed(
+  () => filter.value === ListFilter.FAVORITE || filter.value === ListFilter.ARCHIVED,
+)
 
 /**
  * 【M3 第 4 批 · UI 修复】**当前打开的笔记**在列表里要高亮。
@@ -370,6 +428,11 @@ function query(): string {
   // 只有 id 没有名字时（如老代码路径）才退回精确 tagId。
   if (scope.value.tagName !== '') p.set('tagPrefix', scope.value.tagName)
   else if (scope.value.tagId !== null) p.set('tagId', String(scope.value.tagId))
+  // 5.8.4：热图某天 → "该天创建"的笔记（UTC 时刻边界，见 dateRange 的说明）。
+  if (dateRange.value) {
+    p.set('from', dateRange.value.from)
+    p.set('to', dateRange.value.to)
+  }
   if (cursor.value) p.set('cursor', cursor.value)
   return `/api/notes?${p.toString()}`
 }
@@ -465,6 +528,8 @@ watch(scope, reload, { deep: true })
 
 function setFilter(f: ListFilter): void {
   if (filter.value === f) return
+  // 【第二十五轮】切换筛选 = 切换列表上下文 ⇒ 多选态作废（见 exitSelectMode）。
+  exitSelectMode()
   filter.value = f
 }
 
@@ -601,6 +666,25 @@ function toggleSelectMode(): void {
 }
 
 /**
+ * 【第二十五轮】**退出多选态**（导航切换时调用）。
+ *
+ * 用户实测：在「全部笔记」里点「选择」→ 选一篇 → 不点「完成」→ 点左栏
+ * 「收藏」→ 第二栏换了内容，「选择」按钮却仍停在"退出多选"的按下态
+ * （已选 0 篇）—— 界面与状态两套真源，且下一屏的批量操作会作用到
+ * "上一篇列表"的遗留语义上。
+ *
+ * 行业口径（Gmail / Apple Photos / 访达文件管理器一致）：多选态**属于
+ * 当前列表上下文**，切换上下文（筛选 / 收窄 / 日期）即退出，选中集作废。
+ * 批量操作执行后**不退出**（Gmail 同）：此时用户往往还要接着操作下一批。
+ */
+function exitSelectMode(): void {
+  if (!selectMode.value && selected.value.size === 0 && anchorUid.value === null) return
+  selectMode.value = false
+  selected.value = new Set()
+  anchorUid.value = null
+}
+
+/**
  * 全选 / 取消全选（三态复选框的宿主逻辑）。
  *
  * `indeterminate` 只能由 JS 设置（HTML 属性不生效），故这里用 `:indeterminate`
@@ -734,8 +818,25 @@ const emptyText = computed(() => {
   // "筛选无结果" —— 用户库里明明有笔记，只是这个文件夹 / 标签下没有。
   // 此前三者共用一句"还没有笔记"，于是在空文件夹里也会弹欢迎引导
   // （引导文案是"创建第一篇笔记"），与事实矛盾。
+  // 4.10：**收件箱**的空态必须引导快速捕获 —— 这个文件夹里的内容只可能来自
+  // `Alt+Q`（或移动端长按 FAB），不写这句话用户会以为收件箱坏了。
+  if (scope.value.folderId !== null && scopeFolderName.value === '收件箱') {
+    return '还没有快速捕获的内容，按 Alt+Q 试试'
+  }
   if (scope.value.folderId !== null) return '这个文件夹还没有笔记'
   if (scope.value.tagId !== null) return '这个标签下还没有笔记'
+  /*
+   * 【第二十五轮】收藏 / 归档是**智能列表**（内容由笔记标记决定），它们的
+   * 空态与"筛选无结果"是两件不同的事，文案必须分开：
+   *   · 旧文案"无匹配笔记，试试清空筛选"暗示"你设了筛选、清掉就好"——
+   *     而用户什么都没设，只是还没收藏过任何笔记。按这句话去找"筛选"
+   *     在哪，只会更困惑（用户实测把这种空态描述成"第二栏没有切换"）；
+   *   · 新文案直接说清**这个视图是什么、怎么产生第一条**，行业口径
+   *     （Apple Reminders 的"已标记"、Apple Mail 的智能邮箱空态）同此：
+   *     一句说明 + 一个产生方式的提示，不放按钮。
+   */
+  if (filter.value === ListFilter.FAVORITE) return '还没有收藏的笔记'
+  if (filter.value === ListFilter.ARCHIVED) return '还没有归档的笔记'
   // 4.10：筛选无结果 ≠ 首次使用，两者文案不同。
   return filter.value === ListFilter.ALL
     ? '还没有笔记'
@@ -746,6 +847,21 @@ const emptyText = computed(() => {
 const isScoped = computed(
   () => scope.value.folderId !== null || scope.value.tagId !== null,
 )
+
+/**
+ * 【第二十五轮】空态的**第二句**：怎么产生第一条。
+ *
+ * 只给智能列表（收藏 / 归档）—— 这两处旧文案被用户读成"第二栏没有切换"，
+ * 根源是空态没有告诉用户"这个视图是干嘛的、怎么往里放东西"。
+ * 文件夹 / 标签收窄态不配这句：顶部那枚常驻「新建」就是它的主操作
+ * （且建在当前收窄作用下），再写一句"去新建"是同一信息第二处真源。
+ */
+const emptyHint = computed(() => {
+  if (loading.value || !loadedOnce.value || items.value.length > 0) return ''
+  if (filter.value === ListFilter.FAVORITE) return '在笔记卡片或编辑器里点星标，即可加入收藏'
+  if (filter.value === ListFilter.ARCHIVED) return '在右键菜单选择「归档」，即可移入归档'
+  return ''
+})
 
 /**
  * 5.13 / 15.4「第 3 批补充」：首次使用（全部筛选下确认为零篇）显示欢迎引导，
@@ -791,14 +907,15 @@ const showWelcome = computed(
  * 建完再手动打一次标签是多余的，且不打标的话新建的笔记会立刻从当前列表消失，
  * 用户会以为新建失败。
  */
-/** 22 字符 base64url（16 字节随机），与 1.3 / 5.17.3 的 uid 规格一致。 */
-function generateUid(): string {
-  const b = new Uint8Array(16)
-  crypto.getRandomValues(b)
-  let s = ''
-  for (const x of b) s += String.fromCharCode(x)
-  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
-}
+/**
+ * 22 字符 base64url（16 字节随机），与 1.3 / 5.17.3 的 uid 规格一致。
+ *
+ * 【M3 第 5 批】实现已提取到 `state/uid.ts`（编辑器、快速捕获共用同一份），
+ * 此处不再保留第二份 —— 两处各自生成的随机算法一旦有一处漏了 `=` 裁剪或
+ * 用了非 url-safe 字母表，就会出现"有的入口建的 uid 后端拒收"这类
+ * 只在特定入口复现的问题。
+ */
+const generateUid = uidGenerate
 
 async function createNoteInScope(): Promise<void> {
   if (creating.value) return
@@ -874,6 +991,92 @@ async function createNoteInScope(): Promise<void> {
   }
 }
 
+// ──【M3 第 5 批】4.11 模板管理的应用入口：新建笔记 → "从模板" ──────────
+//
+// 5.2.4 的四个变量，**替换时机 = 用户选择模板新建笔记时，前端立即替换**，
+// 且只替换一次（不把模板来源写进正文，来源记 `metadata.templateId`）：
+//
+//   | 变量        | 替换值                                              |
+//   |-------------|-----------------------------------------------------|
+//   | `{{date}}`  | 当前**用户时区**日期 `YYYY-MM-DD`                    |
+//   | `{{time}}`  | 当前**用户时区**时间 `HH:mm:ss`                      |
+//   | `{{title}}` | 笔记标题；**标题为空时保留占位符**（用户还可回填）    |
+//   | `{{folder}}`| 文件夹名取路径**最后一段**；**新建时无文件夹 → 空串** |
+//
+// 为什么 `{{title}}` 空标题时保留占位符而 `{{folder}}` 替换为空串：标题是
+// "之后还要填的东西"，留着占位符正好提示用户这里该填什么；文件夹是"建的时候
+// 就定了的"，没有就是没有，留一个 `{{folder}}` 在正文里只会让用户以为渲染坏了。
+const templatePickerOpen = ref(false)
+
+/** 5.2.4：取文件夹路径的最后一段（`GET /api/folders/:id/path`，root → leaf）。 */
+async function folderNameOf(id: number): Promise<string> {
+  try {
+    const r = await api.getList<{ name: string }[]>(`/api/folders/${id}/path`)
+    const arr = (r as { data?: { name: string }[] }).data ?? []
+    return arr.length > 0 ? arr[arr.length - 1].name : ''
+  } catch {
+    // 取不到路径不阻断新建：`{{folder}}` 退化为空串（与"无文件夹"同口径）。
+    return ''
+  }
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0')
+}
+
+/**
+ * 5.2.4 变量替换。
+ *
+ * 用 `String.prototype.replace` + 全局正则一次扫完：模板正文里同一变量可能出现
+ * 多次（如正文标题与页脚各一个 `{{date}}`），逐个 `indexOf` 替换会漏。
+ */
+function applyTemplateVars(raw: string, title: string, folder: string): string {
+  const now = new Date()
+  const date = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`
+  const time = `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`
+  return raw
+    .replace(/\{\{date\}\}/g, date)
+    .replace(/\{\{time\}\}/g, time)
+    .replace(/\{\{title\}\}/g, title !== '' ? title : '{{title}}')
+    .replace(/\{\{folder\}\}/g, folder)
+}
+
+async function createFromTemplate(t: Template): Promise<void> {
+  if (creating.value) return
+  templatePickerOpen.value = false
+  creating.value = true
+  const uid = generateUid()
+  try {
+    const folder =
+      scope.value.folderId !== null ? await folderNameOf(scope.value.folderId) : ''
+    const content = applyTemplateVars(t.content, '', folder)
+    const body: Record<string, unknown> = {
+      uid,
+      title: '',
+      content,
+      folderId: scope.value.folderId ?? undefined,
+      metadata: { templateId: t.id },
+    }
+    const r = await api.post<{ uid: string }>('/api/notes', body)
+    const newUid = r?.uid ?? uid
+    // 标签收窄态：与 createNoteInScope 同口径，建完补打标签（否则它不在当前列表）。
+    if (scope.value.tagId !== null) {
+      try {
+        await api.put(`/api/notes/${newUid}/tags`, { tagIds: [scope.value.tagId] })
+      } catch {
+        // 打标失败不阻断：模板内容已经落库，用户可在属性面板补上。
+      }
+    }
+    reload()
+    pushToast(`已用模板「${t.name}」创建`, 'info')
+    void router.push({ path: `/note/${newUid}`, query: { mode: 'edit' } })
+  } catch (e) {
+    pushToast(e instanceof Error ? e.message : '从模板新建失败', 'error')
+  } finally {
+    creating.value = false
+  }
+}
+
 /*
  * 【第十二轮】改名**立刻**反映到列表 / 卡片。
  *
@@ -928,6 +1131,9 @@ onMounted(async () => {
   // 批量移动 / 加标签的目标列表。失败不影响列表本身，故不 await 到底。
   void loadBatchTargets()
 
+  // 【M3 第 6 批 · 4.3.2 / 4.3.6】卡片手势随 M3.9 一并收口（见 4.3.2 的批次澄清）。
+  attachCardGestures()
+
   // 【M3 第 4 批 · UI 修复】「⋯」菜单的两种关闭方式：点外部、按 Esc。
   // 只靠"再点一次按钮"关闭的菜单，用户在菜单外点了别处会发现菜单一直挂着，
   // 遮住列表 —— 这是自绘下拉最常见的缺陷。
@@ -944,14 +1150,135 @@ onMounted(async () => {
  * （同一次点击先关后开，等于没关）。
  */
 function onDocPointerDown(e: Event): void {
-  if (!barMenuOpen.value) return
   const t = e.target as HTMLElement | null
+  /*
+   * 【M3 第 6 批】滑动露出的操作条：点卡片别处即收起。
+   *
+   * 只留"再滑回去"一条收起路径是不够的 —— 用户滑开一张卡之后最常见的下一步
+   * 是去点另一张卡，而上一张的操作条还在原地，看上去像"列表坏了"。
+   */
+  if (swipeUid.value && !t?.closest('.card-swipe')) closeSwipe()
+  if (!barMenuOpen.value) return
   // 菜单已 Teleport 到 body，**不在 .list-menu-wrap 里了**，必须单独放过它，
   // 否则点菜单里的选项会先被判成"点了外部"而关掉，选项永远点不到。
   if (t?.closest('.list-menu-wrap') || t?.closest('.list-menu')) return
   barMenuOpen.value = false
   barSub.value = null
 }
+
+/* ── 4.3.2 / 4.3.6：移动端卡片手势（M3.9 第 6 批） ──────────────────────
+ *
+ * 4.3.2 明文把这三类手势（左右滑动露出按钮 / 长按快捷菜单 / 下拉刷新）划给
+ * M3.9，故随本批收口。三条硬规定，实现时逐条对着看：
+ *
+ *   ① **滑动本身不执行任何操作**，只"露出"按钮（4.3.2 / 4.12）；
+ *   ② **手势不是唯一路径** —— 四个动作与右键菜单逐条同 key（4.13）；
+ *   ③ **只在触摸 / 笔输入下生效** —— 鼠标按住 500ms 弹菜单、拖一下就刷新
+ *      在桌面端是纯粹的干扰（桌面端已有 4.4.3.1 的右键菜单）。
+ */
+
+/** 当前露出操作条的卡片。 */
+const swipeUid = ref('')
+/** 露出的方向：左滑 → 删除 / 归档；右滑 → 置顶 / 收藏。 */
+const swipeSide = ref<'left' | 'right' | null>(null)
+/** 本次按下落在哪张卡上（手势回调只报位移，uid 由按下那一刻落定）。 */
+let pressUid = ''
+/** 本次按下的指针类型（`mouse` 一律不参与，见 ③）。 */
+let pressType = ''
+/** 滑动刚结束时抑制一次 click，否则松手会顺带把笔记打开。 */
+let swipeGuard = false
+let unbindGestures: (() => void)[] = []
+
+function closeSwipe(): void {
+  swipeUid.value = ''
+  swipeSide.value = null
+}
+
+function cardUidAt(x: number, y: number): string {
+  const el = document.elementFromPoint(x, y) as HTMLElement | null
+  return el?.closest<HTMLElement>('.card')?.dataset.uid ?? ''
+}
+
+function attachCardGestures(): void {
+  const body = listEl.value
+  if (!body) return
+
+  // 必须先于 `onHorizontalDrag` 注册：它的回调只给位移，卡片 uid 由这里落定。
+  const onDown = (e: PointerEvent): void => {
+    pressType = e.pointerType ?? ''
+    pressUid = pressType === 'mouse' ? '' : cardUidAt(e.clientX, e.clientY)
+    swipeGuard = false
+  }
+  body.addEventListener('pointerdown', onDown)
+  unbindGestures.push(() => body.removeEventListener('pointerdown', onDown))
+
+  // ① 左滑 / 右滑**露出**操作条。
+  unbindGestures.push(
+    onHorizontalDrag(body, (dx, done) => {
+      if (!pressUid) return
+      if (Math.abs(dx) < SWIPE_PX) {
+        // 没够阈值就松手 → 收起（半途而废的状态不该留在屏幕上）。
+        if (done && swipeUid.value === pressUid) closeSwipe()
+        return
+      }
+      if (swipeUid.value && swipeUid.value !== pressUid) closeSwipe()
+      swipeUid.value = pressUid
+      swipeSide.value = dx < 0 ? 'left' : 'right'
+      if (done) swipeGuard = true
+    }),
+  )
+
+  // 松手后浏览器仍会派发 click（卡片里的 `router-link` 会因此跳走）。
+  const onClick = (e: MouseEvent): void => {
+    if (!swipeGuard) return
+    swipeGuard = false
+    e.preventDefault()
+    e.stopPropagation()
+  }
+  body.addEventListener('click', onClick, true)
+  unbindGestures.push(() => body.removeEventListener('click', onClick, true))
+
+  // ② 长按 → 快捷菜单（与桌面端右键菜单同一份 `menuItems`）。
+  unbindGestures.push(
+    onLongPress(body, (e) => {
+      if (e.pointerType === 'mouse') return
+      const uid = cardUidAt(e.clientX, e.clientY)
+      if (!uid) return
+      menuUid.value = uid
+      menuX.value = e.clientX
+      menuY.value = e.clientY
+      menuOpen.value = true
+    }),
+  )
+
+  // ③ 下拉刷新：容器已在顶部才生效（判定在 `onPullToRefresh` 内）。
+  unbindGestures.push(
+    onPullToRefresh(body, () => {
+      if (pressType === 'mouse') return
+      void reload()
+    }),
+  )
+}
+
+/**
+ * 滑动露出的按钮被点击 → 走**右键菜单的同一套实现**。
+ *
+ * 不另写一份：手势与菜单是两条入口、一个执行体，"等价入口"（4.13）才成立；
+ * 写成两份时，改了菜单忘了手势就是必然。
+ */
+function onSwipeAction(uid: string, key: 'trash' | 'archive' | 'pin' | 'favorite'): void {
+  closeSwipe()
+  menuUid.value = uid
+  void onMenuSelect(key)
+}
+
+/**
+ * 4.11 / 5.9：右键 / 长按菜单的「版本历史」打开**该篇**的版本历史（模态框）。
+ *
+ * 与编辑器页同一个组件、同一份契约（只收 `uid`、`@close` 收起），不另写一份：
+ * 版本历史的 diff / 恢复逻辑在组件内，两处各写一套必然漂移。
+ */
+const versionsUid = ref('')
 
 function onDocKeydown(e: KeyboardEvent): void {
   if (!barMenuOpen.value) return
@@ -966,6 +1293,8 @@ onBeforeUnmount(() => {
   if (noticeTimer) clearTimeout(noticeTimer)
   resizeObserver?.disconnect()
   sentinelObserver?.disconnect()
+  for (const f of unbindGestures) f()
+  unbindGestures = []
   document.removeEventListener('pointerdown', onDocPointerDown)
   window.removeEventListener('keydown', onDocKeydown)
 })
@@ -1020,7 +1349,7 @@ const menuItems = computed<MenuItem[]>(() => {
     { key: 'favorite', text: n?.isFavorite ? '取消收藏' : '收藏' },
     { key: 'archive', text: n?.isArchived ? '取消归档' : '归档' },
     { key: 'trash', text: '移入回收站', danger: true },
-    { key: 'versions', text: '版本历史', hint: '版本历史页随第 5 批（M3.8）落地' },
+    { key: 'versions', text: '版本历史' },
   ]
 })
 
@@ -1071,11 +1400,23 @@ async function onMenuSelect(key: string): Promise<void> {
         )
         return
       case 'move':
-        openPicker(
-          'move',
-          '移动到…',
-          folders.value.map((f) => ({ key: String(f.id), text: f.name })),
-        )
+        /*
+         * 【第二十三轮】目标列表加一项「不归入文件夹」（key = `''`）。
+         *
+         * 后端 `PUT /api/notes/:uid/move` 的 `folderId` 本来就是**可空**的
+         * （`MoveNote` 里 `folderID != nil` 才校验），传 null = 把笔记放回顶层。
+         * 前端此前只列文件夹，于是"移出文件夹"这个方向**没有任何入口** ——
+         * 表现就是用户看到的"移动只能选到收件箱"（库里只有收件箱时更是如此）。
+         *
+         * 行业口径（Apple Notes / Bear / Obsidian 一致）：移动是**双向**的，
+         * 既能进也能出。只做一半会让"误移进文件夹"无法撤销到原状。
+         * 批量 move 的后端契约要求 folderId 必填（6.x 已定），故这一项只在
+         * 单篇菜单里给；批量"移到顶层"是低频需求，不为它改契约。
+         */
+        openPicker('move', '移动到…', [
+          ...folders.value.map((f) => ({ key: String(f.id), text: f.name })),
+          { key: '', text: '不归入文件夹（移到顶层）' },
+        ])
         return
       case 'pin':
         // 5.2：置顶 / 收藏不带 version（不存在"基于旧版本修改"语义），
@@ -1099,11 +1440,39 @@ async function onMenuSelect(key: string): Promise<void> {
         return
       case 'trash':
         await api.post('/api/notes/batch', { uids: [uid], action: 'trash' })
-        notify('已移入回收站')
+        // 【第二十三轮】删掉的正是当前打开的那篇时，编辑区必须让出来
+        // （否则用户继续打字会对一篇不存在的笔记自动保存 → 404 → 假离线）。
+        // 放在 Toast 之前：撤销会把笔记恢复回来，届时再点开即可，**不需要**
+        // 在这里反向恢复编辑区（那要重开标签、重拉内容，成本高且易错）。
+        leaveDeleted([uid])
+        // 4.12：「左滑删除后 Toast 显示『已移入回收站 · 撤销』，5 s 内可撤销」。
+        //
+        // 撤销 = 批量接口的 `restore`（5.2），不是另开一个端点。**只对单篇给
+        // 撤销**：批量删除最多 200 篇，而 `restore` 会把传入 uid 里**所有**已删
+        // 的笔记都恢复，若其中有本来就在回收站里的，撤销会把它一并救回来 ——
+        // 那不是用户点的那一次删除。
+        pushToast('已移入回收站', 'info', null, {
+          label: '撤销',
+          run: () => {
+            void api
+              .post('/api/notes/batch', { uids: [uid], action: 'restore' })
+              .then(() => {
+                notify('已撤销，笔记已恢复')
+                reload()
+              })
+              .catch((e: unknown) => notify(errText(e, '撤销失败')))
+          },
+        })
         reload()
         return
       case 'versions':
-        pushToast('版本历史页随第 5 批（M3.8）落地', 'info')
+        // 4.11 / 5.9：版本历史是"看**这篇**笔记的过去"，用模态框而不是跳路由
+        // （跳走会丢掉列表与编辑上下文，回来还要重新定位）。
+        //
+        // 此前这里是一句「版本历史页随第 5 批（M3.8）落地」的占位提示 ——
+        // 第 5 批落地时**忘了把入口接上**，于是编辑器里能看版本历史、
+        // 列表的右键 / 长按菜单却永远只弹那句过期文案。
+        versionsUid.value = uid
         return
     }
   } catch (e) {
@@ -1123,8 +1492,11 @@ async function onPick(key: string): Promise<void> {
   if (!uid) return
   try {
     if (pickerKind.value === 'move') {
-      await api.put(`/api/notes/${uid}/move`, { folderId: Number(key) })
-      notify('已移动')
+      // key 为 `''` = 「不归入文件夹」→ 传 null（后端 folderId 可空）。
+      // 不能写 `Number('')`（那是 0，会指向 id=0 这个不存在的文件夹 → 404）。
+      const folderId = key === '' ? null : Number(key)
+      await api.put(`/api/notes/${uid}/move`, { folderId })
+      notify(folderId === null ? '已移出文件夹' : '已移动')
     } else {
       const src = items.value.find((n) => n.uid === uid)
       const dst = items.value.find((n) => n.uid === key)
@@ -1159,6 +1531,10 @@ function setScope(next: {
   folderName?: string
   tagName?: string
 }): void {
+  // 【第二十五轮】点侧栏其它入口（文件夹 / 标签 / 收藏 / 归档）= 换了列表
+  // 上下文 ⇒ 多选态作废。旧实现只清选中集、不清 selectMode，于是"选择"
+  // 按钮仍停在按下态（已选 0 篇）—— 界面与状态两套真源（见 exitSelectMode）。
+  exitSelectMode()
   scope.value = {
     folderId: next.folderId ?? null,
     tagId: next.tagId ?? null,
@@ -1204,6 +1580,49 @@ type SortOrder = 'desc' | 'asc'
 const sortKey = ref<SortKey>('updated')
 const sortOrder = ref<SortOrder>('desc')
 
+// ── 【第二十二轮 · 5.8.4】热图某天 → "该天创建"的笔记 ──────────────────
+//
+// 设置页的热图把"哪一天"编码进**路由 query**（`?sort=created&order=desc&from=&to=`），
+// 本页是它唯一的下游。放在路由而不是组件状态里：用户点进来后按 F5 仍停在这天的
+// 结果上，链接也可分享。
+//
+// ⚠️ `from` / `to` 是 **UTC 的 RFC3339 时刻**，不是 `YYYY-MM-DD`：后端
+// `created_at` 存 `2026-02-19T12:34:56Z`，`to=2026-02-19` 走 `<=` 比较时
+// `'2026-02-19T…' > '2026-02-19'`，**一行都匹配不到**（端点实现了但用不出来）。
+const dateRange = computed<{ from: string; to: string } | null>(() => {
+  const f = typeof route.query.from === 'string' ? route.query.from : ''
+  const t = typeof route.query.to === 'string' ? route.query.to : ''
+  return f !== '' && t !== '' ? { from: f, to: t } : null
+})
+
+/** 顶部标题里显示的日期（`from` 的前 10 位就是本地日，见 SettingsDialog.rfc3339）。 */
+const dateRangeLabel = computed(() => dateRange.value?.from.slice(0, 10) ?? '')
+
+/** 清掉日期收窄：连 `sort` / `order` 一起清，否则会留下一份"创建时间倒序"的副作用。 */
+function clearDateRange(): void {
+  const q: Record<string, string> = {}
+  for (const [k, v] of Object.entries(route.query)) {
+    if (k === 'from' || k === 'to' || k === 'sort' || k === 'order') continue
+    if (typeof v === 'string') q[k] = v
+  }
+  void router.push({ path: route.path, query: q })
+}
+
+// 从 URL 进来的排序方向要生效（热图链接带 `sort=created`）：只认服务端白名单值，
+// 非法值一律忽略并回落默认，免得一个手改的 URL 让列表静默变成"空"。
+{
+  const s = route.query.sort
+  if (s === 'updated' || s === 'created' || s === 'title') sortKey.value = s
+  if (route.query.order === 'asc') sortOrder.value = 'asc'
+}
+
+// URL 里的日期收窄变了就重查（点热图 → push 新 query → 本页同一实例被复用）。
+// 【第二十五轮】日期收窄同样是一次"换上下文"，多选态一并作废。
+watch(dateRange, () => {
+  exitSelectMode()
+  reload()
+})
+
 /**
  * 【第 15 章审查补录 · M3.1 第 1 批】4.4.1 三栏布局补入后，列表页成为左栏
  * "快速访问"的下游：点"全部笔记 / 收藏 / 归档"要切的是**本页的筛选态**，
@@ -1212,12 +1631,39 @@ const sortOrder = ref<SortOrder>('desc')
  * 只暴露这一个方法（而不是把 `filter` 提上去）：筛选态的所有权仍在列表页，
  * 左栏拿不到可变引用就不会与 chip 互相踩 —— 与 5.16 的客户端状态归属一致。
  */
-defineExpose({ setFilter, setScope })
+/*
+ * 【M3 第 6 批】多暴露一个 `createNoteInScope`。
+ *
+ * 5.13.1 的 `newNote`（`Alt+N`）是**全局**键位，而"在当前文件夹下新建"这个
+ * 动作的实现（含 scope、离线 uid 生成、outbox 入队）**只在列表页** —— 外壳只
+ * 有它的实例引用，不能也不该自己再实现一遍（第二份实现必然与按钮那一份漂移：
+ * 一个走收件箱、一个走当前文件夹）。
+ *
+ * 与 `setFilter` / `setScope` 同一口径：只暴露方法，状态所有权不变。
+ *
+ * 【第二十五轮】再暴露一个 `createFromTemplate`：模板管理页（第三栏）的
+ * 「用此模板新建」要走**列表页这一份**实现（变量替换、scope 归属、建完
+ * 进编辑态全在里面），管理页经 `gnote:create-from-template` 事件请外壳
+ * 转发到这里 —— 与 `gnote:open-folder` 同一条事件惯例，不把列表实例
+ * 泄漏给路由视图。
+ */
+defineExpose({ setFilter, setScope, createNoteInScope, createFromTemplate })
 </script>
 
 <template>
   <ConfirmDialog :payload="confirmPayload" @confirm="onConfirmed" @close="onConfirmClosed" />
-  <main class="list">
+  <!--
+    4.11 / 5.9：右键 / 长按菜单的「版本历史」。模态框形态，列表不被卸载。
+    `v-if` 而不是 `:uid` 常驻空串：组件挂载即拉版本列表，空 uid 会打一发 404。
+  -->
+  <VersionHistoryDialog v-if="versionsUid" :uid="versionsUid" @close="versionsUid = ''" />
+  <!--
+    4.13【语义】中间栏是**导航列**，用 `<section aria-label="笔记列表">` 而不是
+    `<main>`：HTML 规范要求一份文档只有**一个可见的 `main`**，而右侧视图容器
+    （编辑器 / 任务 / 日历 …）才是主内容区。此前两者都是 `main`，读屏会报
+    "两个 main 地标"，键盘用户的主内容跳转也会落错位置。
+  -->
+  <section class="list" aria-label="笔记列表">
     <header class="list-bar">
       <div class="list-bar-row">
       <!--
@@ -1246,6 +1692,21 @@ defineExpose({ setFilter, setScope })
         而标题不留，用户就只剩列表内容可猜。
       -->
       <h2 class="list-title">{{ viewTitle }}</h2>
+      <!--
+        5.8.4：日期收窄必须能一键退出。只把日期写进标题、不给出口的话，用户
+        点错一天就只能按浏览器后退或手动翻左栏，而左栏的"全部笔记"**清不掉
+        URL 里的 from/to**（它们不是组件状态）。
+      -->
+      <button
+        v-if="dateRangeLabel"
+        class="list-date-clear"
+        type="button"
+        title="清除日期筛选，回到全部笔记"
+        aria-label="清除日期筛选，回到全部笔记"
+        @click="clearDateRange"
+      >
+        <X :size="14" />
+      </button>
       <span class="grow" />
 
       <!--
@@ -1258,8 +1719,14 @@ defineExpose({ setFilter, setScope })
 
         图标按钮没有可读名称，`aria-label` 与 `title` 必须都给（4.13）：
         `title` 还承担"建在哪"的说明（见 newBtnHint）。
+
+        【第二十五轮】收藏 / 归档两档**不渲染**这两枚按钮（`v-if="!isSmartFilter"`）：
+        智能列表里新建的笔记不会出现在当前列表（见 isSmartFilter 处的口径）。
+        用 `v-if` 而不是 `disabled`：置灰的按钮仍在暗示"这里可以新建"，
+        而它建出来的东西用户看不见 —— 那比没有按钮更糟。
       -->
       <button
+        v-if="!isSmartFilter"
         class="list-icon-btn list-new"
         type="button"
         :disabled="creating"
@@ -1268,6 +1735,29 @@ defineExpose({ setFilter, setScope })
         @click="createNoteInScope"
       >
         <Plus :size="18" />
+      </button>
+
+      <!--
+        【M3 第 5 批】4.11 模板管理的应用入口：新建笔记 → "从模板"。
+
+        与"新建"并列成一枚**次级图标按钮**（不拼进 ⋯ 菜单）：模板新建是
+        "新建"的一个变体，行业口径（Notion / VS Code Snippets / Bear）把它
+        放在新建按钮旁边；而 ⋯ 菜单装的是排序与展示方式这类**设置**，
+        把"建一篇笔记"的动作放进去会让菜单同时承担动作与设置两种语义。
+
+        主操作权重不变：新建仍是唯一的强调色图标，这里用常规文字色。
+        【第二十五轮】与「新建」同进退：收藏 / 归档档不渲染。
+      -->
+      <button
+        v-if="!isSmartFilter"
+        class="list-icon-btn list-tpl"
+        type="button"
+        :disabled="creating"
+        aria-label="从模板新建"
+        title="从模板新建（选择模板后立即替换变量）"
+        @click="templatePickerOpen = true"
+      >
+        <LayoutTemplate :size="18" />
       </button>
 
       <!--
@@ -1580,32 +2070,32 @@ defineExpose({ setFilter, setScope })
         @toggle-select="toggleSelect"
         @multi-select="onMultiSelect"
         @contextmenu="onCardContextMenu($event, n)"
+        :swipe="n.uid === swipeUid ? swipeSide : null"
+        @swipe-action="onSwipeAction"
       />
 
       <WelcomeGuide v-if="showWelcome" />
       <!--
-        4.12 全局规范：空状态「一律包含：一句说明 + 一个主操作按钮 +（可选）一句提示」。
-        筛选无结果此前只有一行文字，缺主操作按钮 —— 4.10 的文案"试试清空筛选"
-        本身就把主操作指向了"清空筛选"，这里把它做成可点击的按钮而非只写在文案里。
+        【第二十五轮】空态 = **一句说明 +（智能列表）一句产生方式的提示**，
+        不再带按钮。
+
+        删除的是两枚按钮：
+          · 收窄态（空文件夹 / 空标签）的「创建笔记」—— 用户明确要求
+            "只用一处"：顶部那枚常驻「新建」就建在当前收窄作用下
+            （文件夹收窄 → 直接归入该文件夹；标签收窄 → 建完自动打标），
+            空态再放一枚是同一动作的第二入口，且它只在"一篇都没有"时
+            出现，用户会以为那是空态专属的新建（第二十三轮从任务视图
+            空态删掉的正是同一枚按钮，同一口径）；
+          · 智能列表（收藏 / 归档）的「清空筛选」—— 那是导航动作，
+            侧边栏「全部笔记」一步即达，空态里再放一枚等于第三个入口。
+
+        行业口径（Notion / Bear / Apple Reminders 的空列表）：一句说明
+        讲清"这里会显示什么"，需要时补一句"怎么产生第一条"，主操作不放
+        在空态里 —— 空态是**信息**，不是操作台。
       -->
       <div v-else-if="emptyText" class="list-empty">
         <p class="list-empty-text">{{ emptyText }}</p>
-        <!--
-          5.13：空文件夹 / 空标签 → "创建笔记"；筛选无结果 → "清空筛选"。
-          两种空态的主操作**不同**，不能只给一个按钮：收窄态下 filter 本就是
-          ALL，"清空筛选"点了没反应。
-        -->
-        <button
-          v-if="isScoped"
-          class="list-empty-btn"
-          type="button"
-          @click="createNoteInScope"
-        >
-          创建笔记
-        </button>
-        <button v-else class="list-empty-btn" type="button" @click="setFilter(ListFilter.ALL)">
-          清空筛选
-        </button>
+        <p v-if="emptyHint" class="list-empty-hint">{{ emptyHint }}</p>
       </div>
 
       <div ref="sentinelEl" class="list-sentinel" aria-hidden="true"></div>
@@ -1643,7 +2133,15 @@ defineExpose({ setFilter, setScope })
       @pick="onPick"
       @close="pickerOpen = false"
     />
-  </main>
+
+    <!--【M3 第 5 批】4.11：新建笔记 → "从模板"。模态框（4.12）。 -->
+    <TemplatePickerDialog
+      v-if="templatePickerOpen"
+      :folder-name="scope.folderId !== null ? scopeFolderName : ''"
+      @pick="createFromTemplate"
+      @close="templatePickerOpen = false"
+    />
+  </section>
 </template>
 
 <style scoped>
@@ -1704,8 +2202,8 @@ defineExpose({ setFilter, setScope })
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
-  width: 28px;
-  height: 28px;
+  width: var(--tap-min);
+  height: var(--tap-min);
   border: 1px solid transparent;
   background: transparent;
   color: var(--c-muted);
@@ -1772,6 +2270,32 @@ defineExpose({ setFilter, setScope })
 }
 
 /*
+ * 5.8.4：日期收窄的清除按钮。
+ *
+ * 尺寸与 `.list-icon-btn` **同一规格**（同排的一个图标按钮，尺寸不一致会被
+ * 当成"另一类控件"）；4.5 的 36 / 48 下限与同排其余按钮一并由同一条规则承担，
+ * 见 `.list-icon-btn` 处的断点。
+ */
+.list-date-clear {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--tap-min);
+  height: var(--tap-min);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--c-muted);
+  cursor: pointer;
+}
+.list-date-clear:hover {
+  background: var(--c-hover);
+  color: var(--c-text);
+}
+
+/*
  * 【第九轮 · 统一图标按钮】新建 / 多选 / 菜单**共用一条规格**。
  *
  * 此前三者是三种视觉语言：新建 = 强调色实心底、多选 = 带文字的白色按钮、
@@ -1789,8 +2313,8 @@ defineExpose({ setFilter, setScope })
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
-  width: 28px;
-  height: 28px;
+  width: var(--tap-min);
+  height: var(--tap-min);
   padding: 0;
   color: var(--c-text);
   background: transparent;
@@ -2164,6 +2688,20 @@ defineExpose({ setFilter, setScope })
   color: var(--c-danger);
 }
 
+/*
+ * 空态 / 加载中 / 触顶提示。
+ *
+ * 【第二十三轮】`.list-empty` 与 WelcomeGuide 此前是 `flex: 0 0 auto`
+ * （`.list-body > *` 那条统一规则给的），高度只有内容高 ⇒ **贴在列表顶部**，
+ * 而列表栏有一整个栏的高度可用 —— 用户报的"提示信息在顶部、不居中"就是它。
+ *
+ * 行业口径（Bear / Apple Notes / Notion 的空列表）：空态**占满内容区并在
+ * 其中居中**，而不是紧跟在标题栏下面。故这里把两者改成 `flex: 1 1 auto`
+ * 并自己 `justify-content: center`。
+ *
+ * 选择器必须比 `.list-body > *`（同为 (0,2,0)）更具体，故用
+ * `.list-body > .x` 加一层类 —— 单靠顺序不可靠（组件样式注入顺序不由本文件决定）。
+ */
 .list-empty,
 .list-loading,
 .list-cap {
@@ -2173,19 +2711,30 @@ defineExpose({ setFilter, setScope })
   color: var(--c-muted);
   text-align: center;
 }
-
-.list-empty-text {
-  margin: 0 0 var(--sp-3);
+.list-body > .list-empty {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-3);
+}
+/* WelcomeGuide 是子组件：必须 `:deep()` 才能碰到它的根节点。 */
+.list-body > :deep(.welcome) {
+  flex: 1 1 auto;
 }
 
-.list-empty-btn {
-  padding: var(--sp-2) var(--sp-4);
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--c-text);
-  font-size: var(--fs-14);
-  cursor: pointer;
+.list-empty-text {
+  margin: 0;
+}
+/*
+ * 【第二十五轮】智能列表空态的第二句（怎么产生第一条）。
+ * 12px 弱化色 —— 辅助信息，不抢主文案；与主文案同列居中。
+ */
+.list-empty-hint {
+  margin: 0;
+  font-size: var(--fs-12);
+  color: var(--c-muted);
 }
 
 .list-sentinel {

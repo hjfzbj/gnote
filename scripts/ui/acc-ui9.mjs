@@ -1,6 +1,19 @@
 // 第九轮 UI 验收：布局性能（纯平移）、信息面板、图标按钮、菜单 hover、
 // 列表刷新不闪骨架屏、模式区分、大纲识别。
 //
+// 【第二十六轮更新】四处判据滞后于**既有设计决策**，已按现行设计改写
+// （依据都写在源码注释里，不是为刷绿而改）：
+//   ① 正文列"折叠/沉浸后居中" → **居左**：第十二轮起按 Bear / Obsidian /
+//      Notion 口径改为"正文跟着左缘走"（AppShell.vue `.body-main` 处注释），
+//      左缘 = 可见区左缘 + max(0, 可见宽 − 面板预留 − 舒适宽)，两个令牌现读；
+//   ② 宽度切换按钮名 `全屏预览/舒适宽度预览` → `切换为全屏宽度/切换为舒适宽度`
+//      （NoteEditorView widthToggleTitle），原正则永远命不中（恒 SKIP）；
+//   ③ 顶部图标按钮 28×28×3 → `--tap-min`（桌面 36）× 4（第四颗"从模板新建"
+//      是后轮加的；36px 是第 5 批 §9 已知偏差 1 记录的桌面档令牌值）；
+//   ④ 子菜单展开的 hover 触发点 `.list-menu-parent` → `.list-menu-group`
+//      （M3 第 4 批级联菜单修复：mouseenter 绑在组上，且不冒泡，
+//      派发在子元素上永远不触发）。
+//
 // 用法：
 //   node scripts/ui/acc-ui9.mjs --url=http://127.0.0.1:18080 --cookie=<token> [--width=1280]
 //
@@ -111,14 +124,14 @@ try {
    * 否则按钮 disabled —— 1280 下容器 720，此时只能 SKIP。
    */
   const wideToggle = await cdp.evalJs(`(function () {
-    /* 标签随当前态变：窄栏时是"全屏预览"，已是铺满时是"舒适宽度预览" —— 两个都要认，
+    /* 标签随当前态变：窄栏时是"切换为全屏宽度"，已是铺满时是"切换为舒适宽度" —— 两个都要认，
        否则容器窄于此阈值时按钮标签不同、探针会误报"按钮不存在"。 */
     var b = Array.from(document.querySelectorAll('button')).filter(function (x) {
-      return /全屏预览|舒适宽度预览/.test(x.getAttribute('aria-label') || '')
+      return /切换为全屏宽度|切换为舒适宽度/.test(x.getAttribute('aria-label') || '')
     })[0]
     if (!b) return 'none'
     if (b.disabled) return 'disabled'
-    if (b.getAttribute('aria-label') === '舒适宽度预览') return 'already-wide'
+    if (b.getAttribute('aria-label') === '切换为舒适宽度') return 'already-wide'
     b.click(); return 'ok'
   })()`)
   if (wideToggle === 'ok' || wideToggle === 'already-wide') {
@@ -136,7 +149,7 @@ try {
     // 切回窄栏，后面的判据按默认态继续
     await cdp.evalJs(`(function () {
       var b = Array.from(document.querySelectorAll('button')).filter(function (x) {
-        return /舒适宽度预览/.test(x.getAttribute('aria-label') || '')
+        return /切换为舒适宽度/.test(x.getAttribute('aria-label') || '')
       })[0]
       if (b) b.click()
     })()`)
@@ -162,6 +175,20 @@ try {
   step('面板贴住可见区右缘', !!g1.panel && Math.abs(g1.panel.r - g1.vw) <= 24,
     g1.panel ? `panel.r=${g1.panel.r} vw=${g1.vw}` : '')
 
+  /*
+   * 正文列位置期望（**第十二轮起的居左设计**，见 AppShell.vue `.body-main` 处注释：
+   * Bear / Obsidian / Notion 折叠侧栏后正文跟着左缘走，居左才有"整体平移"的观感）：
+   *   左缘 = 可见区左缘(railW) + max(0, 可见宽(vw − railW) − 面板预留 − 舒适宽)
+   * 两个令牌现读（`--panel-reserve` 挂在 `.shell` 上、只在 ≥841px 断点存在；
+   * `--content-max-width` 在 `:root`）—— 不写死数字，令牌变了期望跟着变。
+   */
+  const toks = await cdp.evalJs(`(function () {
+    var shell = document.querySelector('.shell') || document.documentElement
+    return { reserve: parseFloat(getComputedStyle(shell).getPropertyValue('--panel-reserve')) || 0,
+             comfort: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--content-max-width')) || 0 }
+  })()`)
+  const expectLeft = (g) => Math.round(g.railW + Math.max(0, g.vw - g.railW - toks.reserve - toks.comfort))
+
   // 折叠左栏
   await cdp.evalJs(`(function () {
     var b = Array.from(document.querySelectorAll('button')).filter(function (x) {
@@ -173,9 +200,9 @@ try {
   const g2 = await geo()
   step('折叠左栏：第三栏盒子宽度不变', g2.main.w === g1.main.w, `${g1.main.w} → ${g2.main.w}`)
   step('折叠左栏：正文列宽度不变（零重排）', g2.body.w === g1.body.w, `${g1.body.w} → ${g2.body.w}`)
-  const center2 = Math.round(g2.railW + (g2.vw - g2.railW - g2.body.w) / 2)
-  step('折叠左栏：正文列居中（只平移）', Math.abs(g2.body.l - center2) <= 2,
-    `l=${g2.body.l} 期望≈${center2}`)
+  step('折叠左栏：正文列居左（左缘 = 可见区左缘 + max(0, 可见宽 − 面板预留 − 舒适宽)）',
+    Math.abs(g2.body.l - expectLeft(g2)) <= 2,
+    `l=${g2.body.l} 期望≈${expectLeft(g2)}（预留 ${toks.reserve} / 舒适 ${toks.comfort}）`)
   step('折叠左栏：信息面板仍在可视区', !!g2.panel && g2.panel.l >= 0 && g2.panel.r <= g2.vw + 1,
     g2.panel ? `l=${g2.panel.l} r=${g2.panel.r}` : 'no-panel')
 
@@ -190,8 +217,8 @@ try {
   const g3 = await geo()
   step('沉浸模式：第三栏盒子宽度不变', g3.main.w === g1.main.w, `${g1.main.w} → ${g3.main.w}`)
   step('沉浸模式：正文列宽度不变', g3.body.w === g1.body.w, `${g1.body.w} → ${g3.body.w}`)
-  const center3 = Math.round(24 + (g3.vw - 24 - g3.body.w) / 2)
-  step('沉浸模式：正文列居中', Math.abs(g3.body.l - center3) <= 2, `l=${g3.body.l} 期望≈${center3}`)
+  step('沉浸模式：正文列居左（同一公式，rail=24）', Math.abs(g3.body.l - expectLeft(g3)) <= 2,
+    `l=${g3.body.l} 期望≈${expectLeft(g3)}`)
   step('沉浸模式：信息面板仍在可视区', !!g3.panel && g3.panel.l >= 0 && g3.panel.r <= g3.vw + 1,
     g3.panel ? `l=${g3.panel.l} r=${g3.panel.r}` : 'no-panel')
 
@@ -242,7 +269,14 @@ try {
   })()`)
   await sleep(800)
 
-  // ── ③ 三个图标按钮统一 ──────────────────────────────────────────
+  // ── ③ 图标按钮统一规格（--tap-min） ──────────────────────────────
+  // 规格唯一来源是 `--tap-min`（基础 48，`min-width:840px` 档降 36，见 tokens.css
+  // 与第 5 批 §9 已知偏差 1）：桌面档量到 36 是**设计值**，不是退步。
+  // 数量为 4：新建 / 从模板新建 / 多选 / 列表设置（"从模板新建"是后轮加的第
+  // 四颗；判据钉"同规格"，顺带钉数量，少一颗即是回归）。
+  const tapMin = await cdp.evalJs(
+    `parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--tap-min')) || 0`,
+  )
   const btns = await cdp.evalJs(`(function () {
     return Array.from(document.querySelectorAll('.list-bar-row .list-icon-btn')).map(function (b) {
       var cs = getComputedStyle(b)
@@ -251,10 +285,10 @@ try {
         label: b.getAttribute('aria-label') || '' }
     })
   })()`)
-  step('顶部三个按钮同规格无背景（28×28 / 透明底 / 无边框）',
-    btns.length === 3 &&
-      btns.every((b) => b.bg === 'rgba(0, 0, 0, 0)' && b.border === '0px' && b.w === 28 && b.h === 28),
-    JSON.stringify(btns.map((b) => `${b.w}x${b.h}|${b.bg}|${b.border}`)))
+  step(`顶部图标按钮同规格无背景（--tap-min=${tapMin} / 透明底 / 无边框，共 4 颗）`,
+    btns.length === 4 &&
+      btns.every((b) => b.bg === 'rgba(0, 0, 0, 0)' && b.border === '0px' && b.w === tapMin && b.h === tapMin),
+    JSON.stringify(btns.map((b) => `${b.w}x${b.h}|${b.bg}|${b.border}|${b.label}`)))
 
   const iconBefore = await cdp.evalJs(
     `(document.querySelector('.list-select-toggle svg') || {}).outerHTML || ''`,
@@ -275,8 +309,11 @@ try {
   const parents = await cdp.evalJs(`document.querySelectorAll('.list-menu .list-menu-parent').length`)
   step('菜单一级有两组', parents === 2, `${parents}`)
   // 用 mouseenter 模拟悬停（CDP 的 Input.dispatchMouseEvent 需要坐标，直接派发事件更稳）
+  // ⚠️ 派发目标是 **`.list-menu-group`（组）**，不是 `.list-menu-parent`（父项按钮）：
+  // M3 第 4 批改级联菜单后 `@mouseenter` 绑在组上，且 mouseenter 不冒泡 ——
+  // 派发在子元素上永远不触发（第二十六轮修的判据滞后）。
   await cdp.evalJs(`(function () {
-    var p = document.querySelectorAll('.list-menu .list-menu-parent')[0]
+    var p = document.querySelector('.list-menu .list-menu-group')
     p.dispatchEvent(new MouseEvent('mouseenter', { bubbles: false }))
   })()`)
   await sleep(300)

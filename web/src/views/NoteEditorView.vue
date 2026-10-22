@@ -6,6 +6,7 @@
 import {
   computed,
   nextTick,
+  onActivated,
   onBeforeUnmount,
   onDeactivated,
   onMounted,
@@ -13,8 +14,8 @@ import {
   watch,
 } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Compartment, EditorState } from '@codemirror/state'
-import { EditorView, keymap } from '@codemirror/view'
+import { Annotation, Compartment, EditorState } from '@codemirror/state'
+import { EditorView, keymap, type ViewUpdate } from '@codemirror/view'
 import { history, historyKeymap, defaultKeymap } from '@codemirror/commands'
 import { markdown } from '@codemirror/lang-markdown'
 import { api, ApiRequestError, classifyFetchError } from '../api/client'
@@ -31,6 +32,7 @@ import {
 import { setBackupProvider, copyContent, downloadMarkdown } from '../sync/backup'
 import { pushToast } from '../ui/toast'
 import { railShiftPx } from '../state/layout'
+import { generateUid as uidGenerate } from '../state/uid'
 import { publishNoteTitle } from '../state/noteTitle'
 import { runCommand, type CommandName } from '../editor/commands'
 import { toggleTaskLine } from '../editor/taskline'
@@ -40,6 +42,13 @@ import NotePreview from '../components/NotePreview.vue'
 import PropertyPanel from '../components/PropertyPanel.vue'
 import InfoPanel from '../components/InfoPanel.vue'
 import PickerDialog from '../components/PickerDialog.vue'
+import VersionHistoryDialog from '../components/VersionHistoryDialog.vue'
+// 4.8（M3.10 第 6 批）：多标签与最近查看的本地登记。
+import { closeTabAndNext, openTab, renameTab } from '../state/tabs'
+import { dailyDateOf, dailyNoteTarget, shiftDailyDate } from '../state/daily'
+import { pushRecentNote } from '../state/recents'
+// 4.3.6（M3.9 第 6 批）：双击编辑器切换编辑 / 预览。
+import { onDoubleTap } from '../composables/useGestures'
 // 面板宽度（320px）与挤压分界（1440px）写在 CSS 里（见 .panel 的媒体查询），
 // 常量本身留在 state/panel.ts 作为**规格真源**，由 m35 的判据比对二者一致。
 import { readPanelState, togglePanel, writePanelState, type PanelKind } from '../state/panel'
@@ -99,6 +108,11 @@ import {
   SlidersHorizontal,
   Info,
   PanelLeft,
+  X,
+  Copy,
+  FileDown,
+  ChevronLeft,
+  ChevronRight,
 } from '@lucide/vue'
 
 /**
@@ -239,9 +253,18 @@ const titleSize = computed(() => Math.min(60, Math.max(8, (title.value?.length ?
  */
 watch(title, (t) => {
   if (uid.value) publishNoteTitle(uid.value, t)
+  // 4.8：标签条显示的是标题，改名后要跟着变（否则标签上永远是旧名）。
+  if (uid.value) renameTab(uid.value, t)
 })
 const loading = ref(true)
 const loadErr = ref('')
+/**
+ * 5.15.4 第 3 条：**当前这篇是不是每日笔记**，是则记下它的 `date`。
+ *
+ * 空串 = 不是每日笔记（或还没查）⇒ 标题栏的「昨天 / 明天」不渲染。
+ * 换篇时在 `load()` 开头清空，避免上一篇的日期残留在新篇上。
+ */
+const dailyDate = ref('')
 
 /** 4.10：deletedAt 非空 = 回收站笔记 = 只读态。自动保存定时器不启动。 */
 const readOnly = computed(() => !!note.value?.deletedAt)
@@ -392,6 +415,45 @@ function currentText(): string {
   return view ? view.state.doc.toString() : docText || (note.value?.content ?? '')
 }
 
+/*
+ * 【第二十四轮 · 真实缺陷】**程序性写入不是用户改动**。
+ *
+ * `updateListener` 里原本写的是"docChanged 就 scheduleSave()"，而触发
+ * docChanged 的远不止用户击键：
+ *
+ *   · `load()` 换篇时灌入新一篇的正文；
+ *   · `setContentText()`（恢复草稿 / 恢复历史版本 / 命令面板整篇替换）；
+ *   · 构建编辑器、切换模式时的重建。
+ *
+ * 于是**每次打开一篇笔记都会立刻产生一次"未保存改动"** —— 保存的就是刚从
+ * 服务端读回来的那一份，服务端版本被白白推进一次。更糟的是换篇那一次会与
+ * 失焦保存、防抖保存**并发**：三发 PUT 都带同一个 baseVersion，第一发成功，
+ * 其余必然 409 ⇒ 冲突态 ⇒ 队列不清 ⇒ localStorage 里的草稿删不掉 ⇒
+ * 下一次进入这篇又弹"检测到未保存的草稿，是否恢复？"，恢复又 409 ——
+ * 用户实测的**恶性循环**（新建一篇、关掉标签、再进来就反复问，且此后新建
+ * 任何笔记都一直提示"未保存"）。
+ *
+ * CM6 的正规做法是给"不是用户敲出来的" transaction 打 annotation
+ * （`@codemirror/state` 的 `Annotation`，协同编辑的 `Transaction.remote`
+ * 就是这个用法）。这里照此办理：**只有不带本标记的变更才置脏**。
+ *
+ * 判据写成"存在任一未标记的 transaction"而不是"全部带标记"：一次 dispatch
+ * 里混了用户改动时（罕见但可能），宁可多存一次也不能漏存 —— 漏存是丢内容，
+ * 多存只是多一次 PUT。
+ */
+const programmaticChange = Annotation.define<boolean>()
+
+/** 程序性整篇替换：灌正文但不置脏（调用方需要落库时自行 doSave）。 */
+function dispatchProgrammatic(text: string): void {
+  if (!view) return
+  view.dispatch({
+    changes: { from: 0, to: view.state.doc.length, insert: text },
+    annotations: programmaticChange.of(true),
+  })
+  // 第十六轮：整篇替换（如恢复历史版本）后高度树作废，重新全量测准。
+  scheduleHeightWarmUp()
+}
+
 /**
  * 把正文推给预览副本。
  *
@@ -407,13 +469,9 @@ function syncPreview(): void {
 
 /** 把整篇正文替换为 text（编辑区或镜像，取决于编辑器是否挂载）。 */
 function setContentText(text: string): void {
-  if (view) {
-    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } })
-    // 第十六轮：整篇替换（如恢复历史版本）后高度树作废，重新全量测准。
-    scheduleHeightWarmUp()
-  } else {
-    docText = text
-  }
+  // 整篇替换一律走"程序性"通道：它不是用户敲出来的，不该点亮"未保存"。
+  dispatchProgrammatic(text)
+  if (!view) docText = text
   contentRef.value = text
   scheduleStats()
 }
@@ -421,10 +479,20 @@ function setContentText(text: string): void {
 async function load(): Promise<void> {
   loading.value = true
   loadErr.value = ''
+  dailyDate.value = ''
   try {
     const n = await api.get<NoteDTO>(`/api/notes/${uid.value}`)
     note.value = n
     title.value = n.title
+    /*
+     * 【M3 第 6 批】4.8：打开一篇笔记 = 往"多标签"里加一条 + 记一次最近查看。
+     *
+     * 放在**取到笔记之后**而不是路由变化时：路由变化只能拿到 uid，而标签条
+     * 要显示标题；此时再补一次 `renameTab` 会让"先建空标题、再改名"这个中间态
+     * 短暂可见（标签条闪一下"未命名笔记"）。
+     */
+    openTab(uid.value, n.title)
+    pushRecentNote(uid.value, n.title)
     baseVersion.value = n.version
     baseContent.value = n.content
     baseTitle.value = n.title
@@ -434,11 +502,8 @@ async function load(): Promise<void> {
     isFavorite.value = !!n.isFavorite
     // 属性面板的本地真源：之后所有 metadata 变更都在这个对象上做增量。
     metadataObj.value = normalizeMetadata(n.metadata)
-    if (view) {
-      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: n.content } })
-      // 第十六轮：整篇替换后高度树全部作废，重新全量测准（颤抖 / 滚不到底）。
-      scheduleHeightWarmUp()
-    }
+    // 换篇灌正文 = 程序性写入（不置脏，见 programmaticChange 的说明）。
+    dispatchProgrammatic(n.content)
     /*
      * 【第九轮】换篇后必须把正文同步给信息面板。
      *
@@ -452,6 +517,9 @@ async function load(): Promise<void> {
     checkDraft()
     // 从搜索面板跳转进来的关键词高亮（一次性，取走即清空）。
     applySearchNav()
+    // 5.15.4 第 3 条：「昨天 / 明天」只在**每日笔记**上出现。失败不阻塞打开
+    // （一次多余的范围查询而已），安静退化成"没有导航按钮"。
+    void refreshDailyDate()
   } catch (e) {
     // 5.17.1：网络层失败说人话，不把 TypeError 原文（"Failed to fetch"）甩给
     // 用户。判定一律走 api 层导出的 classifyFetchError，组件不自行判断。
@@ -462,12 +530,86 @@ async function load(): Promise<void> {
         : ne
           ? '网络不可达（服务未启动或离线）'
           : String(e)
+    /*
+     * 【第二十三轮】**打开的这篇根本不存在**（GET 4xx）。
+     *
+     * 到这一步时 `note.value` 还是**上一篇**的内容（组件被复用、没有清空），
+     * 于是界面显示的是"上一篇的标题与正文 + 一个不存在的新 uid" —— 用户会
+     * 以为自己正在编辑当前这篇，继续打字 → 保存 PUT 必然 4xx。入口不止一个：
+     * 任务视图点一条属于已删笔记的任务、书签里留着的旧链接、回收站清空后的
+     * 历史记录，都会走到这里。
+     *
+     * ⚠️ **回收站笔记不在此列**：软删除的笔记 GET 仍返回 200（`deletedAt`
+     * 非空），由 4.10 的只读态 + 恢复入口承担，此时**必须留在原地**让用户看
+     * 内容、点恢复。只有彻底删除（404）与链接失效（400 非法 uid）才落到这里。
+     *
+     * 故这里**主动让出编辑区**：提示 + 关掉它的标签 + 回到相邻笔记或空态。
+     * 只有 4xx 才这么做，**网络层失败一律不动**（5.17：离线时编辑器必须留在
+     * 原地，草稿与恢复入口都在它身上），401 交给统一的鉴权出口。
+     *
+     * ⚠️ **"本地新建"必须排除**：离线新建的笔记在服务端根本不存在，GET 同样
+     * 是 404，而那时编辑器**必须留在原地**（草稿与"是否创建"的入口都在它
+     * 身上，5.17.3）。判据是"本地有没有这篇的证据"：`?mode=edit`（新建即
+     * 编辑的入口参数）或 outbox / 草稿里有它。否则"离线新建"会被这条
+     * 当成"笔记不存在"直接弹走 —— 5.17 最重要的一条兜底就此失效。
+     */
+    const isLocalNew =
+      route.query.mode === NEW_NOTE_EDIT_QUERY ||
+      !!outbox.get(uid.value) ||
+      outbox.scanDrafts().some((d) => d.uid === uid.value)
+    if (
+      !isLocalNew &&
+      e instanceof ApiRequestError &&
+      e.status >= 400 &&
+      e.status < 500 &&
+      e.status !== 401
+    ) {
+      const gone = uid.value
+      const next = closeTabAndNext(gone)
+      // 措辞只说"不存在"：走到这里的一定是彻底删除 / 链接失效，回收站笔记
+      // 走的是只读态，不会看到这句话（说"在回收站中"会与 4.10 的提示条打架）。
+      pushToast('这篇笔记已不存在（可能已被彻底删除）', 'error')
+      void router.push(next ? { path: `/note/${next}` } : { path: '/' })
+      return
+    }
     // 5.13 / 5.17.3：**草稿存在但 GET 404 = 离线新建、尚未创建成功**。
     // 原实现在此直接结束，离线新建的内容永远找不回来（草稿躺在 localStorage
     // 里却没有入口）—— 违反 5.17.0 原则 3「绝不静默丢弃」。
     checkOrphanDraft()
   } finally {
     loading.value = false
+  }
+}
+
+/**
+ * 5.15.4 第 3 条：刷新"当前这篇是不是每日笔记"。
+ *
+ * 只查**本月**一行范围（跨月的相邻日由端点自己按 `:date` 新建，前端不需要
+ * 知道下个月有哪些天）。失败时安静留空 —— 一次多余的范围查询不值得打断打开。
+ */
+async function refreshDailyDate(): Promise<void> {
+  try {
+    dailyDate.value = (await dailyDateOf(uid.value)) ?? ''
+  } catch {
+    dailyDate.value = ''
+  }
+}
+
+/**
+ * 「昨天 / 明天」：跳到相邻日期的每日笔记（5.15.4 第 3 条）。
+ *
+ * 走 `POST /api/daily-notes/:date`（200 命中 / 201 新建）而不是前端算 uid ——
+ * "不存在就新建"是端点的语义，前端重复一遍就会和它漂移。打开目标复用
+ * `dailyNoteTarget`：相邻日若是空页同样直接进编辑态（空页给光标）。
+ */
+async function gotoDaily(offset: number): Promise<void> {
+  if (!dailyDate.value) return
+  const date = shiftDailyDate(dailyDate.value, offset)
+  try {
+    const r = await api.post<{ uid: string; content?: string }>(`/api/daily-notes/${date}`)
+    if (r?.uid) void router.push(dailyNoteTarget(r.uid, r.content))
+  } catch (e) {
+    pushToast(e instanceof ApiRequestError ? e.message || e.code : '网络不可达', 'error')
   }
 }
 
@@ -609,17 +751,48 @@ function adoptBaseline(): void {
 }
 
 /**
+ * 在途的自动保存（**同一时刻只允许一发**）。
+ *
+ * 【第二十四轮 · 真实缺陷】"失焦即保存"与"1.5 s 防抖"会在同一拍里**并发**
+ * 触发两次 `doSave`（实测相隔 5 ms）：两发都读到同一个 `baseVersion`，第一发
+ * 成功后服务端版本已推进，第二发**必然 409** ⇒ 冲突态 ⇒ 队列不清 ⇒ 草稿删不掉
+ * ⇒ 下次进入又问"是否恢复草稿"。故这里排队：后来的先等在途那一发，等它把
+ * 脏标记清掉再决定是否还需要发第二次。
+ */
+let savingInFlight: Promise<void> | null = null
+
+/**
  * @param manual true = 用户显式触发（保存按钮 / Ctrl+S）。
+ * @param targetUid **要保存到哪一篇**。省略时取"编辑区当前装的那一篇"。
+ *
+ *   【第二十四轮】这个参数不能省。换篇 / 关闭标签时路由**已经先变**了，
+ *   `uid.value`（= `route.params.uid`）此时是新一篇；若不显式传旧 uid，
+ *   本次保存会把**旧正文 + 旧基准**发到**新笔记**上 —— 轻则白白推进新笔记
+ *   的版本号，重则 409 冲突（用户实测"关个标签就冲突、然后一直问草稿"）。
+ *   语义上，保存的目标永远是"编辑区里现在装着的那一篇"。
  *
  * 4.4.2.1：自动保存遇 409 **不弹窗**，只置 conflict 态等用户点击状态栏；
  * 手动保存遇 409 才立即弹 3.1 的冲突弹窗。
  */
-async function doSave(manual: boolean): Promise<void> {
+async function doSave(manual: boolean, targetUid?: string): Promise<void> {
   if (readOnly.value || !note.value) return
+  if (savingInFlight) {
+    await savingInFlight.catch(() => undefined)
+    // 在途那一发可能已经把本次改动带走了；内容没再变就不必重复发。
+    if (!dirty.value) return
+  }
+  const run = doSaveOnce(manual, targetUid ?? note.value.uid)
+  savingInFlight = run.finally(() => {
+    if (savingInFlight === run) savingInFlight = null
+  })
+  await savingInFlight
+}
+
+async function doSaveOnce(manual: boolean, target: string): Promise<void> {
   lastSubmitted = { content: currentText(), title: title.value }
   await save.save(
     {
-      uid: uid.value,
+      uid: target,
       title: title.value,
       content: currentText(),
       // 4.4.2.5：图标 / 封面 / 别名 / 自定义属性都在 metadata 里，走**同一条**
@@ -633,7 +806,7 @@ async function doSave(manual: boolean): Promise<void> {
     },
     { manual },
   )
-  const it = outbox.get(uid.value)
+  const it = outbox.get(target)
   if (!it) {
     // 出队即成功：推进本地基准。
     //
@@ -641,7 +814,12 @@ async function doSave(manual: boolean): Promise<void> {
     // 「note.version + 1」猜测，而 note.version 是加载时的快照、从未被服务端
     // 响应更新过：第二次保存时服务端已是 v3、客户端仍按 v2 提交 → 必然 409 →
     // 用户独自编辑却反复被弹冲突窗。这正是「动不动跳冲突」的根因。
-    adoptBaseline()
+    //
+    // 【第二十四轮】**换篇那一拍不推进基准**：此时 `baseVersion` 属于刚离开的
+    // 那一篇，而 `adoptBaseline` 读的是 `uid.value`（已是新一篇）—— 拿旧篇的
+    // 确认版本去写新篇的基准，下一次保存必然撞乐观锁。换篇后的基准由
+    // `load()` 用 GET 的结果整体重设，这里什么都不做才是对的。
+    if (target === uid.value) adoptBaseline()
     dirty.value = false
     // 队列里可能还有**别的**笔记待落库，此时不能宣告"已保存"。
     if (outbox.size() === 0) setState('synced')
@@ -676,6 +854,16 @@ const draftPrompt = ref<{
   isNew: boolean
 } | null>(null)
 
+/*
+ * 本次会话**已经问过**（用户已裁决）的草稿。
+ *
+ * 【第二十四轮】"是否恢复草稿"是一次性决策，不是每次打开都问一遍。此前
+ * 恢复失败（409）时队列与草稿都不清，于是**每进一次这篇就弹一次**，用户
+ * 无论选"恢复"还是"丢弃"都摆脱不掉 —— 实测的"恶性循环"。裁决过一次就
+ * 记下来，本次会话不再打扰（刷新页面会重新问一次，那时用户可以从头再来）。
+ */
+const draftSettled = new Set<string>()
+
 function checkDraft(): void {
   if (!note.value || readOnly.value) return
   const d = outbox.scanDrafts().find((x) => x.uid === uid.value)
@@ -685,6 +873,7 @@ function checkDraft(): void {
     outbox.purgeDraft(uid.value)
     return
   }
+  if (draftSettled.has(uid.value)) return
   draftPrompt.value = {
     content: d.content,
     title: d.title,
@@ -693,14 +882,8 @@ function checkDraft(): void {
   }
 }
 
-/** 22 字符 base64url（16 字节随机），与 1.3 / 5.17.3 的 uid 规格一致。 */
-function generateUid(): string {
-  const b = new Uint8Array(16)
-  crypto.getRandomValues(b)
-  let s = ''
-  for (const x of b) s += String.fromCharCode(x)
-  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
-}
+/** 22 字符 base64url（16 字节随机）见 state/uid.ts（1.3 / 5.17.3 的唯一实现）。 */
+const generateUid = uidGenerate
 
 /** 离线新建草稿的落地：POST 携带原 uid（5.17.3），而非对不存在的 uid 发 PUT。 */
 async function createFromDraft(): Promise<void> {
@@ -768,6 +951,8 @@ async function restoreDraft(): Promise<void> {
   const d = draftPrompt.value
   draftPrompt.value = null
   if (!d) return
+  // 裁决已作出：本次会话不再就这篇重复提问（见 draftSettled 的说明）。
+  draftSettled.add(uid.value)
   //
   // ① 把草稿内容装进编辑器 —— **必须走 setContentText 覆盖预览镜像**。
   //
@@ -824,6 +1009,8 @@ function discardDraft(): void {
   // 旧草稿会在下次进入笔记时浮出来，表现为"丢弃了却还问"。
   save.settleConflict(uid.value)
   draftPrompt.value = null
+  // 裁决已作出：本次会话不再就这篇重复提问（见 draftSettled 的说明）。
+  draftSettled.add(uid.value)
   // 丢弃后本地不再有未落库改动：撤销脏标记与定时器，防止 1.5 s 后又把内容存回草稿。
   dirty.value = false
   if (timer !== null) {
@@ -980,6 +1167,205 @@ const selForced = ref(false)
 function toggleFocusMode(): void {
   focusMode.value = !focusMode.value
 }
+
+/*
+ * ──【M3 第 6 批】命令总线的**编辑器级**分支 ────────────────────────────
+ *
+ * 4.4.3.2 要求的四个可搜索动作（显示大纲 / 显示出链 / 显示反向链接 / 显示思维
+ * 导图）是信息面板的**键盘可达路径**：面板本体只有"鼠标悬停停靠条"与"点停靠
+ * 条"两条入口，键盘与读屏用户到不了大纲、出链、反链、导图这四项已实现的能力。
+ *
+ * 面板的**开合状态**在编辑器里（`panel`），标签页选中态在 `InfoPanel` 内部
+ * （`tab`）—— 故这里持有一个 `infoTab` 传下去，命令只改这两个值，不去碰
+ * InfoPanel 的内部状态。这是 prop 下传而不是"命令面板直接改组件"，
+ * 方向是对的：面板状态的所有者仍是编辑器。
+ */
+const infoTab = ref<'outline' | 'outgoing' | 'backlinks' | 'mindmap'>('outline')
+
+/*
+ * 4.3.3：移动端底部工具栏的 6 个常用按钮。
+ *
+ * 取 6 个而不是 12 个：4.3.3 明写"5～6 个常用格式按钮，其余进'更多'底部抽屉"，
+ * 而 56px 高的底部条里塞 12 个按钮会让每个只有 32px 宽 —— 低于 4.5 的
+ * 48px 触摸目标下限。选哪 6 个按"写一段笔记的实际频率"：加粗 / 斜体 / 高亮 /
+ * 无序列表 / 任务列表 / 链接。
+ */
+const MOBILE_TOOLS: { name: CommandName; label: string; icon: unknown }[] = [
+  { name: 'bold', label: '加粗', icon: Bold },
+  { name: 'italic', label: '斜体', icon: Italic },
+  { name: 'highlight', label: '高亮', icon: Highlighter },
+  { name: 'bullet', label: '无序列表', icon: List },
+  { name: 'task', label: '任务列表', icon: ListChecks },
+  { name: 'link', label: '链接', icon: LinkIcon },
+]
+
+/** "更多"底部抽屉：其余格式命令 + 移动端被省略的状态栏信息。 */
+const MOBILE_MORE: { name: CommandName | 'copyAll'; label: string }[] = [
+  { name: 'strike', label: '删除线' },
+  { name: 'quote', label: '引用' },
+  { name: 'inlineCode', label: '行内代码' },
+  { name: 'codeBlock', label: '代码块' },
+  { name: 'ordered', label: '有序列表' },
+  { name: 'heading1', label: '一级标题' },
+  { name: 'heading2', label: '二级标题' },
+  { name: 'heading3', label: '三级标题' },
+  { name: 'heading4', label: '四级标题' },
+  { name: 'table', label: '表格' },
+  { name: 'copyAll', label: '复制全文' },
+]
+
+/*
+ * 4.3.3：预览模式的底部工具栏**换成三个按钮** —— 编辑 / 复制全文 / 导出 PDF。
+ *
+ * 为什么不能沿用编辑态那 6 个格式按钮：预览态下编辑器实例是销毁的
+ * （`view === null`），`runCommand` 无处可施，`toolbarDisabled` 恒真 ——
+ * 六个按钮全部灰掉，整条工具栏变成一排废按钮。4.3.3 明文写了这一条换法。
+ *
+ * 出口用 `onMoreSelect('pdf')` 而不是自己再实现一份导出：`Ctrl+P` 已被命令
+ * 面板占用（4.7 的连带后果），导出 PDF 的入口本就挂在"更多"菜单里，
+ * 复用同一条路径才能保住"菜单等价入口"这一条（4.13）。
+ */
+const MOBILE_PREVIEW: { key: 'edit' | 'copyAll' | 'pdf'; label: string; icon: unknown }[] = [
+  { key: 'edit', label: '编辑', icon: Pencil },
+  { key: 'copyAll', label: '复制全文', icon: Copy },
+  { key: 'pdf', label: '导出 PDF', icon: FileDown },
+]
+
+function onPreviewTool(key: 'edit' | 'copyAll' | 'pdf'): void {
+  if (key === 'edit') {
+    setMode('edit')
+    return
+  }
+  if (key === 'copyAll') {
+    void onCopyBody()
+    return
+  }
+  onMoreSelect('pdf')
+}
+
+/** 底部抽屉当前打开的内容：null = 关。 */
+const sheet = ref<null | 'more' | 'info'>(null)
+
+function onSheetTool(c: { name: CommandName | 'copyAll' }): void {
+  if (c.name === 'copyAll') {
+    void onCopyBody()
+    return
+  }
+  onTool(c.name)
+}
+
+/**
+ * 4.3.6：双击编辑器切换编辑 / 预览。
+ *
+ * 只在**移动端**（< 840px）接：桌面上双击是"选中一个词"的通用操作，抢掉它
+ * 会让编辑体验明显倒退。判定用 `matchMedia` 与 CSS 断点取同一个数值（4.14）。
+ */
+let unbindDoubleTap: (() => void) | null = null
+function attachDoubleTap(): void {
+  unbindDoubleTap?.()
+  unbindDoubleTap = null
+  /*
+   * 【第二十一轮 · 真实缺陷】宿主必须挑**两种模式下都存在**的那个容器。
+   *
+   * 原先挑的是 `.cm-host` 或 `.np-body`，而这两个元素是**互斥渲染**的
+   * （编辑 / 预览各一个）。冷启动直接进预览时 `.cm-host` 不存在，函数当场
+   * `return`、什么也没挂上；而重新挂载的时机是 `watch(mode)` —— 也就是
+   * "切模式"才会触发。于是**双击这个手势在首次进入时就永久失效**：用户双击
+   * 没反应，而代码里看不出任何异常（既不报错也不缺绑定）。
+   *
+   * `.body-main` 是包住这两种形态的**常驻**正文列，挂它一次就覆盖全场景。
+   */
+  const host =
+    document.querySelector<HTMLElement>('.body-main') ??
+    document.querySelector<HTMLElement>('.cm-host') ??
+    document.querySelector<HTMLElement>('.np-body')
+  if (!host) return
+  // 与 CSS 断点同口径、用 min-width（4.2 / 4.14）：桌面档不接。
+  if (window.matchMedia?.('(min-width: 840px)').matches) return
+  unbindDoubleTap = onDoubleTap(host, () => {
+    setMode(mode.value === 'preview' ? 'edit' : 'preview')
+  })
+}
+
+function onEditorCommand(e: Event): void {
+  const d = (e as CustomEvent<{ id?: string; tab?: string }>).detail
+  if (!d?.id) return
+  switch (d.id) {
+    case 'editor.preview':
+      setMode(mode.value === 'preview' ? 'edit' : 'preview')
+      return
+    case 'editor.focus':
+      toggleFocusMode()
+      return
+    case 'editor.typewriter':
+      toggleTypewriter()
+      return
+    case 'editor.exportPdf':
+      // 4.7：`Ctrl+P` 被命令面板占用后，导出 PDF 的唯一键盘路径就是这里。
+      void onMoreSelect('pdf')
+      return
+    case 'info': {
+      const t = d.tab
+      if (t === 'outline' || t === 'outgoing' || t === 'backlinks' || t === 'mindmap') {
+        infoTab.value = t
+      }
+      /*
+       * 桌面档 → 右侧面板（4.4.3.2）；移动端 → 底部抽屉（4.3.5）。
+       *
+       * 二者是同一份数据、不同容器，故按**断点**分流而不是二选一实现：
+       * 移动端引入"面板"会挤掉正文行宽（4.4.3.2 明文不引入）。
+       */
+      if (isMobileLayout()) sheet.value = 'info'
+      else if (panel.value !== 'info') panel.value = 'info'
+      return
+    }
+  }
+}
+
+/** 4.2：移动端形态 = 视口 < 840px（与 CSS 的 `min-width: 840px` 同一数值）。 */
+function isMobileLayout(): boolean {
+  return !window.matchMedia?.('(min-width: 840px)').matches
+}
+
+/** 4.3.5：右边缘滑动 → 打开信息面板抽屉（由 AppShell 转发）。 */
+function onRightDrawer(): void {
+  sheet.value = 'info'
+}
+
+/*
+ * 4.3.4 沉浸模式：**阅读模式**（预览态）下自动隐藏底部工具栏，点击正文重新显示。
+ *
+ * 底部导航栏的同一行为在 `MobileTabBar` 里（闲置 3s 或向下滚动即隐藏）——
+ * 两处是**各自独立**的：导航栏是 App 级浮层，工具栏属于编辑器页，
+ * 强行合成一个状态会让"点正文"与"点别处"的语义互相污染。
+ *
+ * 3s 与导航栏取同一个数值：两套 UI 一前一后消失会被读成"界面在抽搐"。
+ *
+ * 只在移动端生效：桌面端底部工具栏本就 `display: none`，桌面档的"隐藏 UI"
+ * 是 5.13 的 `focusMode`（编辑器内的专注模式），二者不可混为一谈。
+ */
+const CHROME_IDLE_MS = 3000
+const chromeHidden = ref(false)
+let chromeTimer = 0
+
+function armChromeHide(): void {
+  if (chromeTimer !== 0) window.clearTimeout(chromeTimer)
+  chromeTimer = 0
+  chromeHidden.value = false
+  if (mode.value !== 'preview' || !isMobileLayout()) return
+  chromeTimer = window.setTimeout(() => {
+    chromeTimer = 0
+    chromeHidden.value = true
+  }, CHROME_IDLE_MS)
+}
+
+/** 点击正文（4.3.4 的"点击屏幕中央"）→ 恢复 UI 并重新起算闲置。 */
+function onWakeChrome(): void {
+  if (chromeHidden.value) armChromeHide()
+  else if (mode.value === 'preview' && isMobileLayout() && chromeTimer === 0) armChromeHide()
+}
+
+watch(mode, () => armChromeHide())
 
 function toggleTypewriter(): void {
   typewriterOn.value = !typewriterOn.value
@@ -1354,8 +1740,21 @@ function buildEditor(): void {
         // 形参显式标注：沙箱与部分环境拿不到 @codemirror/view 的类型声明，
         // 隐式 any 在 strict 下会直接编译失败（TS7006）。
         EditorView.updateListener.of(
-          (u: { docChanged: boolean; state: EditorState; view: EditorView }) => {
-            if (u.docChanged) scheduleSave()
+          (u: ViewUpdate) => {
+            /*
+             * 【第二十四轮】只有**未打程序性标记**的变更才置脏。
+             *
+             * 原写法 `if (u.docChanged) scheduleSave()` 把"换篇时灌入正文"
+             * 也当成了用户改动 —— 详见 `programmaticChange` 处的说明：
+             * 它是"打开一篇笔记就立刻存一次、并发保存撞 409、草稿删不掉"
+             * 这条链的起点。
+             */
+            if (
+              u.docChanged &&
+              u.transactions.some((tr) => tr.annotation(programmaticChange) !== true)
+            ) {
+              scheduleSave()
+            }
             // 5.13 快捷操作菜单：选区位置随选区变化刷新。
             syncSelectionRect()
             // 第十七轮：内容 / 模型变化后同步钉内容高度（防"滚不到底"，
@@ -1368,7 +1767,9 @@ function buildEditor(): void {
         // 那一刻的改动会丢。返回 false 表示不拦截事件。
         EditorView.domEventHandlers({
           blur: () => {
-            if (dirty.value && !readOnly.value) void doSave(false)
+            // 失焦时路由可能已经在切（点标签 × / 点列表另一篇），目标同取
+            // 编辑区当前那一篇，避免把正文存到刚点开的邻居上。
+            if (dirty.value && !readOnly.value && note.value) void doSave(false, note.value.uid)
             return false
           },
           // 5.10.2：剪贴板图片 → 上传 → 光标处插入 GFM 图片语法。
@@ -2322,6 +2723,10 @@ let prevHandlers: save.SaveHandlers | null = null
 let unsetBackup: (() => void) | null = null
 
 onMounted(async () => {
+  // 【M3 第 6 批】命令总线监听（首次挂载时挂上；KeepAlive 停用/激活的
+  // 挂摘见下方 onActivated / onDeactivated 那一对）。
+  window.addEventListener('gnote:command', onEditorCommand)
+  window.addEventListener('gnote:right-drawer', onRightDrawer)
   // 5.13.2：打字机模式开关存 `preferences.typewriter_mode`（跨设备同步）。
   // 取不到就按默认关闭，不阻断编辑器渲染 —— 与列表页取 `list_view_mode` 同一口径。
   void (async () => {
@@ -2347,8 +2752,35 @@ onMounted(async () => {
     conflict: async (p) => {
       conflict.value = p
     },
-    orphan: (_uid, t) => {
-      loadErr.value = `笔记《${t}》已被删除，本地未保存的改动未应用`
+    orphan: (orphanUid, t) => {
+      /*
+       * 【第二十三轮】孤儿（笔记已被删除）的完整处置。
+       *
+       * 原先只写了一句 `loadErr` —— 而 `loadErr` 是**加载**态的提示位，此刻
+       * 编辑器早已加载完成，用户根本看不到那行字。后果是"笔记没了、编辑器
+       * 还在、还能继续打字"，每敲一个字再入一次队，服务端控制台被一轮轮
+       * PUT 刷屏，状态栏反复提示恢复草稿 —— 用户报的"系统错乱"正是这一串。
+       *
+       * 正确动作四步，一步都不能少：
+       *   ① 明确告知（Toast，不是行内提示 —— 用户此刻的注意力在正文上）；
+       *   ② 停掉自动保存（否则下一次输入还会入队）；
+       *   ③ 关掉它的标签并**让出编辑区**（切到下一篇打开的笔记，没有则空态）；
+       *   ④ 不弹确认、不回滚 —— 笔记已删除是既成事实，问用户也没用。
+       *
+       * 内容本身没有丢：出队前的快照由 outbox 的草稿兜底（5.17），
+       * 用户可在回收站里恢复那篇笔记后再取回改动。
+       */
+      pushToast(`《${t || '未命名笔记'}》已无法保存（已删除或在回收站中），编辑区已关闭`, 'error')
+      autoPaused = true
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+      dirty.value = false
+      if (orphanUid === uid.value) {
+        const next = closeTabAndNext(orphanUid)
+        void router.push(next ? { path: `/note/${next}` } : { path: '/' })
+      }
     },
   })
   // 5.17.4 / 4.12：quota 与 disk_full 时的两个备份出口需要当前正文，
@@ -2399,7 +2831,9 @@ onMounted(async () => {
 watch(mode, async (m) => {
   if (m === 'preview') {
     // 进预览前先把未保存改动落盘（必须在 destroy 之前，currentText 依赖 view）。
-    if (dirty.value && !readOnly.value) await doSave(false)
+    // 换篇也会走到这里（`setMode('preview')`），那时 uid 已是新一篇，故显式
+    // 指定"编辑区当前这一篇"（见 doSave 的 targetUid 说明）。
+    if (dirty.value && !readOnly.value) await doSave(false, note.value?.uid)
     detachSync()
     destroyEditor()
     return
@@ -2429,13 +2863,59 @@ function flushOnLeave(): void {
   if (timer !== null) {
     clearTimeout(timer)
     timer = null
-    if (dirty.value && !readOnly.value) void doSave(false)
+    // 同上：路由可能已经变过，目标取"编辑区里装着的那篇"（`note.value.uid`）。
+    if (dirty.value && !readOnly.value && note.value) void doSave(false, note.value.uid)
   }
 }
 
 onDeactivated(flushOnLeave)
 
+/*
+ * 【M3 第 6 批】命令总线监听的**挂摘必须与 KeepAlive 的激活态同步**。
+ *
+ * 编辑器被 KeepAlive 缓存时 `onBeforeUnmount` **不会触发**（组件没卸载，
+ * 只是停用）。若监听只在卸载时摘除，那么"切到任务视图再按命令面板里的
+ * '显示大纲'"会作用在一个**不可见的编辑器**上 —— 面板状态被改了，用户
+ * 却什么都没看到，还以为命令坏了。
+ *
+ * 故挂摘成对放在 `onActivated` / `onDeactivated`，与 `flushOnLeave` 同一口径。
+ */
+onActivated(() => {
+  window.addEventListener('gnote:command', onEditorCommand)
+  window.addEventListener('gnote:right-drawer', onRightDrawer)
+})
+onDeactivated(() => {
+  window.removeEventListener('gnote:command', onEditorCommand)
+  window.removeEventListener('gnote:right-drawer', onRightDrawer)
+})
+
+/*
+ * 4.3.6：双击切换的**挂载点**是正文宿主（CM6 的 `.cm-host` 或预览容器）。
+ *
+ * 它不能挂在 `onMounted`：换篇 / 切模式时宿主会被卸载重建（CM6 实例随之
+ * 重建），旧的监听挂在死节点上 —— 表现为"换一篇之后双击失效"。故跟着
+ * 模式变化重挂一次。
+ */
+watch(mode, () => {
+  window.setTimeout(attachDoubleTap, 0)
+})
+
+/*
+ * 【第二十一轮 · 真实缺陷】**首次进入也必须挂一次**。
+ *
+ * 之前只有上面那个 `watch(mode)`。而冷启动打开一篇笔记是直接进预览 / 编辑的，
+ * mode 从头到尾没变过 ⇒ 回调一次都不触发 ⇒ 双击手势在**整个首次会话里**都是
+ * 死的。用户双击正文没反应，控制台干干净净，最难查的一类问题。
+ * 放在 mounted 后一拍：宿主 `.body-main` 要等首帧渲染完才在 DOM 里。
+ */
+onMounted(() => {
+  window.setTimeout(attachDoubleTap, 0)
+})
+
 onBeforeUnmount(() => {
+  unbindDoubleTap?.()
+  unbindDoubleTap = null
+  window.removeEventListener('gnote:command', onEditorCommand)
   // 切换笔记 / 离开编辑器：**立即 flush 这一拍**，不得 clearTimeout 了事
   // （1153 明确"切换笔记时立即 flush"）。草稿虽已落盘，但 flush 能让内容
   // 当场进服务端，避免"明明保存了却要等下次打开才恢复"的困惑。
@@ -2449,6 +2929,7 @@ onBeforeUnmount(() => {
   unsetBackup?.()
   unsetBackup = null
   window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('gnote:right-drawer', onRightDrawer)
   window.removeEventListener('resize', syncDesktop)
   window.removeEventListener('resize', onResize)
   if (resizeRaf !== 0) {
@@ -2608,6 +3089,8 @@ function openSidebar(): void {
 const moreOpen = ref(false)
 const moreX = ref(0)
 const moreY = ref(0)
+/** 【M3 第 5 批】版本历史对话框开合（4.11：笔记右键菜单 / 长按菜单 / 状态栏版本号）。 */
+const versionsOpen = ref(false)
 
 const MORE_ITEMS = computed<{ key: string; text: string; hint?: string; danger?: boolean }[]>(() => {
   // 4.10：只读态（回收站）"不提供任何编辑入口"。写操作**整项移除**而不是置灰 ——
@@ -2617,7 +3100,7 @@ const MORE_ITEMS = computed<{ key: string; text: string; hint?: string; danger?:
     return [
       { key: 'pdf', text: '导出 PDF' },
       { key: 'md', text: '下载 .md' },
-      { key: 'versions', text: '版本历史', hint: '版本历史页随第 5 批（M3.8）落地' },
+      { key: 'versions', text: '版本历史' },
     ]
   }
   return [
@@ -2627,7 +3110,7 @@ const MORE_ITEMS = computed<{ key: string; text: string; hint?: string; danger?:
     { key: 'archive', text: note.value?.isArchived ? '取消归档' : '归档' },
     { key: 'pdf', text: '导出 PDF' },
     { key: 'md', text: '下载 .md' },
-    { key: 'versions', text: '版本历史', hint: '版本历史页随第 5 批（M3.8）落地' },
+    { key: 'versions', text: '版本历史' },
     { key: 'trash', text: '移入回收站', danger: true },
   ]
 })
@@ -2752,8 +3235,15 @@ async function onMoreSelect(key: string): Promise<void> {
         return
       }
       case 'merge': {
-        const r = await api.get<{ items: { uid: string; title: string }[] }>('/api/notes?limit=20')
-        const list = (r?.items ?? []).filter((n) => n.uid !== uid)
+        /*
+         * 【第二十二轮 · 真实缺陷修复】`/api/notes` 的列表响应是
+         * `{ data: [...], cursor }`（3.3），而 `api.get` **已经**把 `data` 剥掉
+         * 返回数组。原来的写法 `api.get<{ items: ... }>` 再读 `r.items` 恒得
+         * undefined ⇒ 编辑器右键菜单的「合并至…」**永远**提示"没有其他笔记
+         * 可合并至"。类型断言骗过了 vue-tsc，源码级判据也看不出来。
+         */
+        const list0 = await api.get<{ uid: string; title: string }[]>('/api/notes?limit=20')
+        const list = (list0 ?? []).filter((n) => n.uid !== uid)
         if (list.length === 0) {
           pushToast('没有其他笔记可合并至', 'info')
           return
@@ -2813,7 +3303,10 @@ async function onMoreSelect(key: string): Promise<void> {
         await onDownloadBody()
         return
       case 'versions':
-        pushToast('版本历史页随第 5 批（M3.8）落地', 'info')
+        // 【M3 第 5 批】4.11 的版本历史落地：对话框（模态）而非独立页面 ——
+        // 版本历史是"看当前笔记的过去"，跳走到一个没有笔记上下文的页面，
+        // 回来还要重新定位；模态框保持笔记在场，对比与恢复的决策链更短。
+        versionsOpen.value = true
         return
       case 'trash':
         await api.post('/api/notes/batch', { uids: [uid], action: 'trash' })
@@ -2870,9 +3363,9 @@ watch(
   },
 )
 
-/** 4.4.2.4：状态栏版本号点一下跳版本历史（页面随 M3.8 落地）。 */
+/** 4.4.2.4：状态栏版本号点一下打开版本历史对话框（4.11，第 5 批落地）。 */
 function onOpenVersions(): void {
-  pushToast('版本历史页随第 5 批（M3.8）落地', 'info')
+  versionsOpen.value = true
 }
 
 // ── 5.10.1：PDF 附件内联预览所需的 uid → MIME 映射 ─────────────────────
@@ -2890,11 +3383,17 @@ async function loadAttachmentMimes(): Promise<void> {
     return
   }
   try {
-    const r = await api.get<{ items?: { uid?: string; mimeType?: string }[] }>(
+    /*
+     * 【第二十二轮 · 真实缺陷修复】同一根因：`/api/attachments` 走
+     * `NewListBody(items, cursor)`，`api.get` 拿到的**就是数组**，`r.items`
+     * 恒 undefined ⇒ `attachmentMimes` 永远空 ⇒ 正文里的图片/附件一律按
+     * "普通链接"降级渲染（不裂、不报错，只是退化 —— 最难发现的那种）。
+     */
+    const rows = await api.get<{ uid?: string; mimeType?: string }[]>(
       `/api/attachments?noteUid=${encodeURIComponent(uid)}`,
     )
     const map: Record<string, string> = {}
-    for (const it of r?.items ?? []) {
+    for (const it of rows ?? []) {
       if (it?.uid && it.mimeType) map[it.uid] = it.mimeType
     }
     attachmentMimes.value = map
@@ -3515,29 +4014,40 @@ function applyLineJump(): void {
  * 另一条上下文）也要能跳过去。
  */
 watch(
-  [() => uid.value, () => route.query.line],
-  async ([n, ln], [o, ol]) => {
-    if (n === o && ln === ol) return
+  [() => uid.value, () => route.query.line, () => route.query.mode],
+  async ([n, ln, md], [o, ol, od]) => {
+    // 【第二十五轮】早退条件加 md：**同篇 + query 里出现 `?mode=edit`** 必须
+    // 放行。典型路径：已在预览态打开今日笔记，再点侧栏「今日笔记」—— uid 没变、
+    // line 没变，只有 query 多出 mode=edit。此前三者全同即早退，"空页给光标"
+    // 的意图被整个吞掉：模式不切、URL 还残留 mode=edit，要等用户手动刷新才生效。
+    if (n === o && ln === ol && md === od) return
     if (n !== o) {
       // 拆分提示是**针对某一篇**的：换篇后它还挂着会指向一篇用户已经离开的笔记。
       splitNotice.value = null
       // 与 onBeforeUnmount 同一口径：先把旧篇这一拍 flush 掉再换篇。
+      //
+      // 【第二十四轮】目标 uid 必须是**旧篇**（watch 的 `o`）：此时路由已经变
+      // 了，`doSave` 若自己取 `uid.value` 会把旧正文存到新笔记上（见该函数
+      // `targetUid` 参数的说明）。
       if (timer !== null) {
         clearTimeout(timer)
         timer = null
-        if (dirty.value && !readOnly.value) await doSave(false)
+        if (dirty.value && !readOnly.value) await doSave(false, o ?? note.value?.uid)
       }
       // load() 内部会：灌正文（view 存在时直接 dispatch）、重置 metadata 基准、
       // 重排统计、检查草稿、消费搜索跳转高亮。
       await load()
     }
     /*
-     * 【新建即编辑 · 换篇分支】编辑器已被 KeepAlive 缓存、组件不会重新挂载时，
+     * 【新建即编辑 · 意图消费】编辑器已被 KeepAlive 缓存、组件不会重新挂载时，
      * "初始值消费"那条路径走不到（mode 还是上一次的值）。这里补上：
      * 带 `?mode=edit` 进来就切到编辑态（watch(mode) 负责重建编辑器）。
+     *
+     * 【第二十五轮】去掉 `n !== o` 前提：同篇也要能消费（见上方早退条件处
+     * 的说明）。mode 已是编辑态时不动它（setMode 同值不触发重建，但跳过更稳）。
      */
-    if (n !== o && route.query.mode === NEW_NOTE_EDIT_QUERY) {
-      setMode('edit')
+    if (route.query.mode === NEW_NOTE_EDIT_QUERY) {
+      if (mode.value !== 'edit') setMode('edit')
       consumeEditIntent()
     }
     /*
@@ -3643,6 +4153,34 @@ watch(
         口径一致）。
       -->
       <span v-if="!readOnly && mode === 'preview'" class="ro">预览中（只读）</span>
+      <!--
+        5.15.4 第 3 条：每日笔记的「昨天 / 明天」。**只在当前这篇是每日笔记时
+        出现**（dailyDate 非空 = 它在 daily_notes 里有映射）。
+        行业口径（Obsidian Daily Notes / Logseq / Roam / Notion 日记）一致：
+        日记是连续的时间线，前后翻比"回列表再找"自然得多。
+        标题本身已是日期（第二十四轮），所以这里只放箭头，日期进 title 提示，
+        不在标题栏重复一遍文字。
+      -->
+      <div v-if="dailyDate" class="daily-nav">
+        <button
+          class="daily-nav-btn"
+          type="button"
+          :aria-label="`前一天的每日笔记（${shiftDailyDate(dailyDate, -1)}）`"
+          :title="`前一天（${shiftDailyDate(dailyDate, -1)}）`"
+          @click="gotoDaily(-1)"
+        >
+          <ChevronLeft :size="18" />
+        </button>
+        <button
+          class="daily-nav-btn"
+          type="button"
+          :aria-label="`后一天的每日笔记（${shiftDailyDate(dailyDate, 1)}）`"
+          :title="`后一天（${shiftDailyDate(dailyDate, 1)}）`"
+          @click="gotoDaily(1)"
+        >
+          <ChevronRight :size="18" />
+        </button>
+      </div>
       <!--
         【第十二轮】右侧图标组（置顶 / 收藏 / 属性 / 信息 / 更多）单独成层。
         理由同 `.tb-row`：折叠时它必须贴在**可见区右缘**，而可见区右缘相对
@@ -4048,6 +4586,7 @@ watch(
           :attachment-mimes="attachmentMimes"
           @toggle-task="onToggleTask"
           @contextmenu="onPreviewContextMenu"
+          @pointerdown="onWakeChrome"
         />
         <template v-else-if="mode === 'split'">
         <!--
@@ -4167,6 +4706,7 @@ watch(
           :uid="uid"
           :content="panelContent"
           :active-line="activeLine"
+          :active-tab="infoTab"
           @goto-line="gotoLine"
           @open-note="openNote"
           @error="onPanelError"
@@ -4207,13 +4747,118 @@ watch(
           【第十三轮】版本号**可点**（4.4.2.4 的规定："点一下跳版本历史"）。
           此前 `onOpenVersions` 定义了却没接进模板 —— 它就是个死函数，
           `vue-tsc` 报 TS6133 才暴露出来（tsc 不看 .vue，抓不到）。
-          版本历史页随第 5 批（M3.8）落地，此处先给明确的反馈，不留死链。
+          【M3 第 5 批】版本历史已落地（VersionHistoryDialog 模态框，
+          见 4.11 / 5.9），此按钮现在打开真实的版本历史。
         -->
-        <button class="ver" type="button" title="版本历史（第 5 批落地）" @click="onOpenVersions">
+        <button class="ver" type="button" title="版本历史" @click="onOpenVersions">
           v{{ note?.version ?? 0 }}
         </button>
       </span>
     </footer>
+
+    <!--
+      4.3.3 / 4.3.5：移动端底部工具栏 + 底部抽屉（M3.9 第 6 批）。
+
+      ① **工具栏在底部**（4.3.3 表格）：避开拇指盲区，顶部那一行在手机上
+         手指够不到；按钮收为 6 个常用的，其余进"更多"底部抽屉。
+      ② **状态栏省略**（4.3.3）：字数改在"更多"抽屉里看，保存状态走 Toast /
+         全局连接状态条。上方那条 `.statusbar` 由 CSS 在 < 840px 隐藏。
+      ③ **底部抽屉**（4.3.5 右抽屉）：承载信息面板的四项（大纲 / 出链 / 反链 /
+         导图）。移动端不引入"面板"概念（4.4.3.2 明文），但同一份数据仍要
+         可触达 —— 故复用 `<InfoPanel>` 本体，只换容器。
+
+      显隐全部由 CSS 的 `min-width: 840px` 控制（4.1：移动优先，禁止 max-width），
+      不用 JS 判宽度，避免与 CSS 断点给出相反答案。
+    -->
+    <div
+      class="ed-bottom"
+      :class="{ 'ed-hidden': chromeHidden }"
+      role="toolbar"
+      :aria-label="mode === 'preview' ? '预览操作栏' : '移动端格式工具栏'"
+    >
+      <!-- 4.3.3：预览态换为「编辑 / 复制全文 / 导出 PDF」三个按钮。 -->
+      <template v-if="mode === 'preview'">
+        <button
+          v-for="p in MOBILE_PREVIEW"
+          :key="p.key"
+          type="button"
+          class="ed-bt"
+          :aria-label="p.label"
+          :title="p.label"
+          @click="onPreviewTool(p.key)"
+        >
+          <component :is="p.icon" :size="20" />
+        </button>
+      </template>
+      <template v-else>
+        <button
+          v-for="c in MOBILE_TOOLS"
+          :key="c.name"
+          type="button"
+          class="ed-bt"
+          :aria-label="c.label"
+          :title="c.label"
+          :disabled="toolbarDisabled"
+          @click="onTool(c.name)"
+        >
+          <component :is="c.icon" :size="20" />
+        </button>
+      </template>
+      <!--
+        4.13：**"更多"按钮在两种形态下都保留**。
+        它是右抽屉（大纲 / 出链 / 反链 / 导图）唯一的**菜单等价入口** ——
+        边缘滑动呼出抽屉这条手势若没有等价入口，键盘与读屏用户将完全不可达。
+      -->
+      <button
+        type="button"
+        class="ed-bt"
+        aria-label="更多格式与信息面板"
+        title="更多"
+        @click="sheet = sheet === 'more' ? null : 'more'"
+      >
+        <Ellipsis :size="20" />
+      </button>
+    </div>
+
+    <!-- 4.3.5：底部抽屉（"更多" / 信息面板两个内容，同时只开一个） -->
+    <div v-if="sheet" class="ed-sheet-mask" @click="sheet = null">
+      <div class="ed-sheet" :aria-label="sheet === 'more' ? '更多' : '信息面板'" @click.stop>
+        <div class="ed-sheet-head">
+          <span>{{ sheet === 'more' ? '更多' : '大纲与链接' }}</span>
+          <button type="button" class="ed-sheet-x" aria-label="关闭" @click="sheet = null">
+            <X :size="18" />
+          </button>
+        </div>
+        <template v-if="sheet === 'more'">
+          <div class="ed-sheet-grid">
+            <button
+              v-for="c in MOBILE_MORE"
+              :key="c.name"
+              type="button"
+              class="ed-more"
+              :disabled="toolbarDisabled && c.name !== 'copyAll'"
+              @click="onSheetTool(c)"
+            >
+              {{ c.label }}
+            </button>
+          </div>
+          <!-- 4.3.3：字数在"更多"菜单内查看（移动端没有状态栏） -->
+          <p class="ed-sheet-stat">{{ stats.chars }} 字符 · {{ stats.words }} 词</p>
+          <button type="button" class="ed-more" @click="sheet = 'info'">大纲 / 出链 / 反链 / 导图</button>
+        </template>
+        <!-- 4.3.5 右抽屉：与桌面端信息面板**同一个组件**，只换容器 -->
+        <InfoPanel
+          v-else
+          :uid="uid"
+          :content="panelContent"
+          :active-line="activeLine"
+          :active-tab="infoTab"
+          @goto-line="gotoLine"
+          @open-note="openNote"
+          @error="onPanelError"
+        />
+      </div>
+    </div>
 
     <div v-if="draftPrompt" class="draft-bar" role="status">
       <span>{{
@@ -4228,6 +4873,14 @@ watch(
     <!-- 4.12：确认对话框（全局唯一组件，彻底删除 / 版本回滚 / 立即清理附件共用）。 -->
     <ConfirmDialog :payload="purgePayload" @confirm="onPurgeConfirmed" @close="purgePayload = null" />
     <ConflictDialog :payload="conflict" @resolve="onConflictAction" @close="onConflictDismiss" />
+
+    <!--
+      【M3 第 5 批】4.11 版本历史：模态框（不跳路由）—— 版本历史是"看当前笔记
+      的过去"，跳走到一个没有笔记上下文的页面，回来还要重新定位；模态框保持
+      笔记在场，对比与恢复的决策链更短。恢复成功后由对话框自己刷新列表，
+      本页的状态栏版本号等下一次 load 更新（对话框不代改，避免两处状态漂移）。
+    -->
+    <VersionHistoryDialog v-if="versionsOpen" :uid="route.params.uid as string" @close="versionsOpen = false" />
 
     <!--
       5.13 快捷操作菜单 / 4.4.3.1 编辑器选区右键菜单。
@@ -4324,8 +4977,8 @@ watch(
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
-  width: 28px;
-  height: 28px;
+  width: var(--tap-min);
+  height: var(--tap-min);
   border: 1px solid transparent;
   background: transparent;
   color: var(--c-muted);
@@ -4435,14 +5088,14 @@ watch(
 .grow {
   flex: 1;
 }
-/* 返回按钮：图标形态，与工具栏按钮同规格（28px / 20px 图标）。 */
+/* 返回按钮：图标形态，与工具栏按钮同规格（统一取 4.5 的 `--tap-min`）。 */
 .back {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
-  width: 28px;
-  height: 28px;
+  width: var(--tap-min);
+  height: var(--tap-min);
   border: 1px solid transparent;
   background: transparent;
   color: var(--c-muted);
@@ -4487,9 +5140,37 @@ watch(
   color: var(--c-warning);
   font-size: 12px;
   white-space: nowrap;
-  /* 与标题栏同色：长标题与其交叠时标签自己的文字仍清晰。 */
-  background: var(--c-surface);
-  padding: 0 var(--sp-1);
+  /*
+   * 【第二十八轮】**不再垫底色**。
+   *
+   * 用户实测（纸白主题）："预览中（只读）"背后有一块 `--c-surface` 方块，
+   * 与标题栏同色时看不出来，但纸白主题的 `--c-surface` 比标题栏底更白 ⇒
+   * 一眼看到一块补丁。状态提示应当只有文字，不该有底板。
+   *
+   * 原先垫底是为了"长标题与居中标签交叠时仍可读"。现在两层保障替代它：
+   *   · 桌面档（≥1081px）由 `.titlebar:has(.ro) .title-text` 限宽，
+   *     标题在撞到标签之前就省略号 —— 根本不交叠；
+   *   · 窄屏标题栏不够宽、限宽会让标题只剩几个字，故那一档改为
+   *     **与纸面同色的柔光描边**（text-shadow，不是底色块），交叠时
+   *     标签文字仍能压住底下的标题。
+   */
+  background: transparent;
+  padding: 0;
+  text-shadow:
+    0 0 3px var(--c-bg),
+    0 0 3px var(--c-bg);
+}
+/*
+ * 预览态（有「预览中（只读）」时）给标题让出中线的位置。
+ *
+ * 桌面档第三栏是固定画布（比可见区宽出 `--rail-shift`）：可见区中心在盒内是
+ * `50% − rail/2`，标签就压在那里。标题按这个上限截断，两者不会重叠。
+ * `104px` = 标签半宽（约 45px）+ 与标题的间隙 + 一点余量。
+ */
+@media (min-width: 1081px) {
+  .titlebar:has(.ro) .title-text {
+    max-width: calc(50% - 0.5 * var(--rail-shift, 0px) - 104px);
+  }
 }
 /* 版本号是可点的按钮（见模板处的说明）：外观仍是一行小字，不要按钮框。 */
 .ver {
@@ -4504,6 +5185,36 @@ watch(
 .ver:hover {
   color: var(--c-text);
   text-decoration: underline;
+}
+/*
+ * 5.15.4 第 3 条：每日笔记的「昨天 / 明天」。
+ * 与 .flag 同尺寸同交互（--tap-min 是唯一来源），只是不参与"高亮态"那套
+ * on/aria-pressed —— 它是导航不是开关。两个按钮贴在一起算一组，故 gap 0、
+ * 各自圆角，避免视觉上像两个独立开关。
+ */
+.daily-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  flex: 0 0 auto;
+  margin-left: 4px;
+}
+.daily-nav-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--tap-min);
+  height: var(--tap-min);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--c-muted);
+  border-radius: var(--radius-sm, 8px);
+  cursor: pointer;
+  padding: 0;
+}
+.daily-nav-btn:hover {
+  color: var(--c-text);
+  border-color: var(--c-border);
 }
 .flag {
   display: inline-flex;
@@ -4666,13 +5377,159 @@ watch(
   display: none;
 }
 
-.toolbar {
-  height: 40px;
+/* ── 4.3.3 移动端底部工具栏 ──────────────────────────────────────────── */
+.ed-bottom {
+  flex: 0 0 auto;
   display: flex;
+  align-items: center;
+  justify-content: space-around;
+  gap: 4px;
+  height: 56px;
+  padding: 0 6px;
+  /* 4.5：按钮不许收缩（见 `.ed-bt`），360px 以下极端窄屏允许横向滚动兜底，
+   * 而不是把按钮压到下限之下或被裁掉。 */
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  border-top: 1px solid var(--c-border);
+  background: var(--c-surface);
+}
+.ed-bottom::-webkit-scrollbar {
+  height: 0;
+}
+/*
+ * 4.5：移动端触摸目标 ≥ 48×48。中间那颗"更多"同样是 48。
+ * 7 个 × 48 = 336，360px 视口（内边距 12）放得下。
+ *
+ * 【第二十二轮】`flex` 从 `0 1 48px` 改成 **`0 0`（不许收缩）**：
+ * 原来带 `flex-shrink: 1`，在 360px 视口里 7×48 + 4×6 比可用宽多 12px，
+ * 浏览器就把每颗静默缩到 46.3px —— 尺寸看起来"差不多"，实际已经跌到
+ * 4.5 的下限之下，而且没有任何报错。宁可让这一条横向滚动兜底，也不许缩小。
+ */
+.ed-bt {
+  flex: 0 0 var(--tap-min);
+  width: var(--tap-min);
+  height: var(--tap-min);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--c-text);
+  cursor: pointer;
+}
+.ed-bt:disabled {
+  opacity: 0.4;
+}
+/* 4.3.4：阅读模式的沉浸态 —— 工具栏隐藏，点正文即恢复（`onWakeChrome`）。 */
+.ed-bottom.ed-hidden {
+  display: none;
+}
+@media (min-width: 840px) {
+  .ed-bottom {
+    display: none;
+  }
+}
+
+/* ── 4.3.5 底部抽屉 ──────────────────────────────────────────────────── */
+.ed-sheet-mask {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal, 1000);
+  display: flex;
+  align-items: flex-end;
+  background: rgba(0, 0, 0, 0.45);
+}
+.ed-sheet {
+  width: 100%;
+  /* 4.4.2.5 与 4.12 同口径：抽屉高度上限用 dvh（先写 vh 回退）。 */
+  max-height: 72vh;
+  max-height: 72dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--c-bg);
+  border-top: 1px solid var(--c-border);
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  overflow: hidden;
+}
+.ed-sheet-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--c-border);
+  font-size: var(--fs-14);
+  color: var(--c-text);
+}
+.ed-sheet-x {
+  /* 4.5：抽屉的关闭按钮此前只有 18px 图标本体可点（≈18×18，只有下限的 37%）。
+   * 图标仍是 18px，命中区域撑到令牌尺寸。 */
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--tap-min);
+  height: var(--tap-min);
+  border: 0;
+  background: transparent;
+  color: var(--c-muted);
+  cursor: pointer;
+}
+.ed-sheet-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+  gap: 8px;
+  padding: 12px 16px;
+  overflow-y: auto;
+}
+.ed-more {
+  min-height: 48px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-surface);
+  color: var(--c-text);
+  font-size: var(--fs-13);
+  cursor: pointer;
+}
+.ed-more:disabled {
+  opacity: 0.4;
+}
+.ed-sheet-stat {
+  margin: 0 16px 12px;
+  font-size: var(--fs-12);
+  color: var(--c-muted);
+}
+
+/*
+ * 【M3 第 6 批 · 4.3.3】**移动端工具栏在底部**。
+ *
+ * 移动优先写法（4.1 第 1 条：断点只用 `min-width`）：基础态（< 840px）顶部
+ * 那一行**不显示**，≥ 840px 才显示。写成 `max-width: 839px { display: none }`
+ * 也能得到同样效果，但那是桌面优先（先给桌面样式再撤销），与本节同一条规则
+ * 冲突。
+ */
+.toolbar {
+  /*
+   * 4.4.2.2「按钮区高度 40px」→ 写成 **min-height**。
+   *
+   * 4.5 把按钮尺寸钉成 `--tap-min`（36 / 48）之后，容器再窄也不许缩小按钮，
+   * 于是极窄容器只剩「换行」与「裁切」两条路。固定 `height: 40px` 会让第二行
+   * 溢到盒外（shell 的 overflow:hidden 直接切掉，正是第 4 批修过的那类 bug）；
+   * 改 min-height 后正常宽度仍是 40px，需要换行时才长高。
+   */
+  min-height: 40px;
+  display: none;
   align-items: center;
   border-bottom: 1px solid var(--c-border);
   padding: 0 12px;
   position: relative;
+}
+@media (min-width: 840px) {
+  .toolbar {
+    display: flex;
+  }
 }
 /*
  * 【第十二轮】按钮排：**居中** + 组间竖线。
@@ -4691,6 +5548,13 @@ watch(
   justify-content: center;
   gap: 4px;
   min-width: 0;
+  /*
+   * 4.5 + 4.4.2.2：按钮**不许为了塞进一行而缩小**（每颗恒 ≥ `--tap-min`）。
+   * 容器窄到放不下时允许换行 —— 换行只是多占一行高，缩小则直接失去合规性；
+   * 裁切更糟（按钮消失且无任何提示）。放得下时这一行与 `nowrap` 完全一致。
+   */
+  flex-wrap: wrap;
+  row-gap: 2px;
 }
 /*
  * 【响应式修正】极简档（容器 < 480px）把间距也收一档。
@@ -4698,7 +5562,8 @@ watch(
  * 只减集合不够：390px 视口里 11 个按钮按 4px 间距要 372px，加上 24px 内边距
  * 已经贴近 390px 的上限，任何一档按钮尺寸变动都会重新溢出。间距 4→2、
  * 内边距 12→8 之后同样的按钮只占 344px，留出 46px 余量。
- * 按钮**不缩小**（仍是 28px）：触控目标再小就够不着了，宁可让间距让步。
+ * 按钮**不缩小**（现在是 4.5 的 `--tap-min`）：触控目标再小就够不着了，
+ * 宁可让间距让步、再不行让 `.tb-row` 换行。
  */
 .toolbar-phone {
   padding: 0 8px;
@@ -4710,8 +5575,9 @@ watch(
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  /* 4.5：图标按钮最小尺寸**只取令牌**，不再写 28px 字面量。 */
+  width: var(--tap-min);
+  height: var(--tap-min);
   border: 1px solid transparent;
   background: transparent;
   color: var(--c-muted);
@@ -4814,7 +5680,7 @@ watch(
   border-bottom: 1px solid var(--c-border);
 }
 .sbtn {
-  min-height: 28px;
+  min-height: var(--tap-min);
   padding: 0 var(--sp-2);
   font-size: var(--fs-12);
   color: var(--c-text);
@@ -4896,7 +5762,8 @@ watch(
   /* 【二次审查】基础态（移动端）**隐藏**：移动端无 hover，停靠条失去"悬停预览"语义，
    * 且会白占横向空间；打开抽屉走工具栏按钮。≥ 841px 才由断点显示。 */
   display: none;
-  flex: 0 0 28px;
+  /* 4.5：停靠条要容得下 `--tap-min` 的图标按钮，条宽与按钮同源，不再各写一个数。 */
+  flex: 0 0 var(--tap-min);
   flex-direction: column;
   align-items: center;
   gap: var(--sp-2);
@@ -4908,8 +5775,8 @@ watch(
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: var(--tap-min);
+  height: var(--tap-min);
   padding: 0;
   color: var(--c-muted);
   background: transparent;
@@ -5051,7 +5918,7 @@ watch(
 @media (min-width: 841px) {
   /* 桌面端恢复停靠条与 28px 停靠区宽度（移动端已隐藏，见各自的基础态注释）。 */
   .panel-zone {
-    width: 28px;
+    width: var(--tap-min);
   }
   /*
    * 展开态宽度 = 停靠条 + 面板。
@@ -5059,7 +5926,8 @@ watch(
    * 若留在基础态（移动端）规则里，移动端打开抽屉也会把它撑成 348px。
    */
   .panel-zone.zone-open {
-    width: 348px;
+    /* 展开宽 = 面板 320 + 停靠条（`--tap-min`），不再把 348 写死。 */
+    width: calc(320px + var(--tap-min));
   }
   .dock {
     display: flex;
@@ -5276,7 +6144,14 @@ watch(
 }
 .statusbar {
   height: 28px;
-  display: flex;
+  /*
+   * 【M3 第 6 批 · 4.3.3】状态栏在**移动端省略**（4.3.3 表格：字数改在"更多"
+   * 抽屉里看，保存失败走 Toast / 全局连接状态条）。
+   *
+   * 与顶部工具栏同一口径，用移动优先的 `min-width` 写：基础态 `none`，
+   * ≥ 840px 才 `flex`。
+   */
+  display: none;
   align-items: center;
   /*
    * 【第十三轮】`space-between` → **`flex-start`**。
@@ -5306,6 +6181,11 @@ watch(
   color: var(--c-muted);
   overflow: hidden;
   white-space: nowrap;
+}
+@media (min-width: 840px) {
+  .statusbar {
+    display: flex;
+  }
 }
 .st-right {
   display: inline-flex;

@@ -39,6 +39,15 @@ const props = defineProps<{
    * 滚动位置对应的大纲条目高亮"没有任何载体。
    */
   activeLine?: number
+  /**
+   * 【M3 第 6 批】外部（命令面板的四个可搜索动作，4.4.3.2）要求切到某个标签。
+   *
+   * 选中态默认是**组件内部**的（用户点标签即在组件内完成，不必惊动父级），
+   * 但"显示反向链接"这条命令的发起点在命令面板，它拿不到本组件的实例 ——
+   * 故补一条**单向下传**的 prop，父级改它就切标签，组件内点标签仍走自己的
+   * `tab`，不做双向绑定（双向会让"点标签"这个纯本地动作变成一次跨组件写）。
+   */
+  activeTab?: Tab
 }>()
 
 const emit = defineEmits<{
@@ -54,6 +63,20 @@ const emit = defineEmits<{
 }>()
 
 const tab = ref<Tab>('outline')
+
+/*
+ * 监听外部下传的 `activeTab`。
+ *
+ * 只在**传入值与当前值不同**时才写：同一个动作连按两次（"显示大纲"×2）
+ * 不该有任何可见变化。用 watch 而不是把 prop 直接当 v-model —— 后者会让
+ * 组件内点标签反过来要求父级同步，把一个纯本地动作升级成跨组件写。
+ */
+watch(
+  () => props.activeTab,
+  (v) => {
+    if (v && v !== tab.value) tab.value = v
+  },
+)
 
 // ── 大纲 ──────────────────────────────────────────────────────────────
 const outline = computed<OutlineItem[]>(() => buildOutline(props.content))

@@ -113,7 +113,10 @@ export async function launch(opts = {}) {
       if (msg.id && pending.has(msg.id)) {
         pending.get(msg.id)(msg)
         pending.delete(msg.id)
+        return
       }
+      // 事件通知（无 id）：交给可选的 onEvent 回调，供脚本观察网络与控制台。
+      if (!msg.id && typeof opts.onEvent === 'function') opts.onEvent(msg)
     })
   }
 

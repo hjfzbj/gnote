@@ -116,19 +116,25 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
   if (method !== 'GET' && method !== 'HEAD') {
     headers[CSRF_HEADER] = '1'
   }
-  if (opts.body !== undefined) {
+  if (opts.body !== undefined && !(typeof FormData !== 'undefined' && opts.body instanceof FormData)) {
     headers['Content-Type'] = 'application/json'
   }
 
   let lastErr: ApiRequestError | null = null
   const attempts = opts.noRetry ? 1 : RETRY_DELAYS_MS.length + 1
 
+  // FormData（5.11 导入上传）必须让浏览器自己写 `multipart/form-data` 与
+  // boundary：手写 Content-Type 会丢掉 boundary，后端 `MultipartForm()`
+  // 直接报"请求必须是 multipart/form-data"。故 FormData 分支不 stringify、
+  // 不设 Content-Type —— 判定放在这里（唯一出入口），调用点零负担。
+  const isForm = typeof FormData !== 'undefined' && opts.body instanceof FormData
+
   for (let i = 0; i < attempts; i++) {
     const res = await fetch(path, {
       method,
       headers,
       credentials: 'same-origin', // Cookie 鉴权（5.1.1）
-      body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+      body: opts.body === undefined ? undefined : isForm ? (opts.body as FormData) : JSON.stringify(opts.body),
       signal: opts.signal,
     })
 

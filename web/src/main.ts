@@ -8,6 +8,12 @@ import './styles/markdown.css'
 import './styles/print.css'
 // 4.6.1：首屏主题由 index.html 的内联脚本定好，这里只做"与服务端偏好对齐"。
 import { syncThemeFromServer } from './theme'
+// 4.8（M3.10 第 6 批）：本地临时状态的装载 + 应用内导航栈。
+import { loadTabs } from './state/tabs'
+import { loadRecents } from './state/recents'
+import { installNavHistory } from './state/navHistory'
+// 5.13.1：键位是服务端偏好（跨设备同步），要在首次按键之前读回来。
+import { loadKeybindings } from './composables/useKeybindings'
 
 // M3.1：真实入口（M0 的占位入口到此结束）。
 //
@@ -18,3 +24,20 @@ createApp(App).use(router).mount('#app')
 
 // 主题：首屏已由内联脚本定好，这里异步与服务端对齐（不阻塞渲染）。
 void syncThemeFromServer()
+
+/*
+ * 【M3 第 6 批】三样本地 / 服务端状态的装载。
+ *
+ * 都是"读一次放进响应式变量"，失败一律不影响主流程：
+ *   · `loadTabs` / `loadRecents`：纯本地（4.8 / 5.16），读不到就是空列表；
+ *   · `installNavHistory`：必须在**挂载之后**注册 `afterEach` —— 挂在之前会让
+ *     首次导航（守卫放行那一刻）漏记，栈的起点变成第二个页面；
+ *   · `loadKeybindings`：服务端偏好，失败回落默认键位表（键位不可用不能挡住应用）。
+ *
+ * 顺序无关，但都必须在 mount 之后：前两者写 localStorage、后者发请求，
+ * 抢在首屏渲染之前只会拖慢首屏，而它们的内容没有一个是首屏需要的。
+ */
+loadTabs()
+loadRecents()
+installNavHistory(router)
+void loadKeybindings()

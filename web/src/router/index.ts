@@ -62,6 +62,19 @@ const routes: RouteRecordRaw[] = [
         name: 'note',
         component: () => import('../views/NoteEditorView.vue'),
       },
+      // 【M3.7 第 5 批】五个视图（4.10：任务 / 看板 / 日历 / 图谱 / 热图）与
+      // 【M3.8 第 5 批】回收站 + 4.11 其余页面，全部挂在 AppShell 的
+      // **右侧视图容器**里（三栏骨架不变，中间栏列表常驻）。放 children 下
+      // 而不是各起全屏路由：4.4.1 的容器语义是"同一时刻只承载一个视图"，
+      // 且 4.4.4 验收 C① 要求切换时编辑器保持挂载（KeepAlive 在容器上）。
+      { path: 'tasks', name: 'tasks', component: () => import('../views/TasksView.vue') },
+      { path: 'calendar', name: 'calendar', component: () => import('../views/CalendarView.vue') },
+      { path: 'graph', name: 'graph', component: () => import('../views/GraphView.vue') },
+      { path: 'trash', name: 'trash', component: () => import('../views/TrashView.vue') },
+      { path: 'tags', name: 'tags', component: () => import('../views/TagsView.vue') },
+      { path: 'templates', name: 'templates', component: () => import('../views/TemplatesView.vue') },
+      { path: 'attachments', name: 'attachments', component: () => import('../views/AttachmentsView.vue') },
+      { path: 'transfer', name: 'transfer', component: () => import('../views/TransferView.vue') },
     ],
   },
   // 11.1 SPA 回退：后端已把未知路径回退到 index.html，但前端仍需一条兜底路由，

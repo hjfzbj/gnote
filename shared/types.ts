@@ -249,3 +249,194 @@ export interface TagItem {
   color?: string
   noteCount?: number
 }
+
+// ───────────────────────────────────────────────────────────────────────────
+// 【M3.7 / M3.8（第 5 批）新增 DTO】
+//
+// 12 章：两份定义手动同步。以下每一项都与后端 `internal/services` 里对应的
+// Go 结构体**逐字段对应**（字段名即 JSON tag，连大小写都不改）。
+// ───────────────────────────────────────────────────────────────────────────
+
+/**
+ * 6.5 任务行（对应 services.TaskItem）。
+ *
+ * **故意没有 id 字段**：后端 `tasks` 表每次保存都 DELETE + 批量 INSERT，
+ * id 必然变化，既不能作业务定位依据（5.7.2）也不能作游标键（5.7.1）。
+ * 定位一律用 `(noteUid, lineNo)`，改状态用 `(noteUid, lineNo, anchorHash, version)`。
+ */
+export interface TaskItem {
+  noteUid: string
+  noteTitle: string
+  text: string
+  /** 0 = 未完成，1 = 已完成。 */
+  status: number
+  lineNo: number
+  anchorHash: string
+}
+
+/** 6.5 看板的一列（对应 services.KanbanColumn）。`key` 为 null 表示"未分类"兜底列。 */
+export interface KanbanColumn {
+  key: string | null
+  label: string
+  color?: string
+  tasks: TaskItem[]
+}
+
+/** 6.5 看板响应（对应 services.KanbanResult）。 */
+export interface KanbanResult {
+  groups: KanbanColumn[]
+  truncated: boolean
+  totalGroups: number
+  totalTasks: number
+  /** 因分组超 50 组而未显示的任务数（**不含**行数截断的部分）。 */
+  hiddenTasks: number
+}
+
+/** 5.5.4 图谱节点（对应 services.GraphNode）。 */
+export interface GraphNode {
+  uid: string
+  title: string
+  isArchived: boolean
+  degree: number
+}
+
+/** 5.5.4 图谱边（对应 services.GraphEdge）。type 恒为 "link"。 */
+export interface GraphEdge {
+  source: string
+  target: string
+  type: string
+}
+
+/** 5.5.4 图谱响应（对应 services.GraphResult）。 */
+export interface GraphResult {
+  nodes: GraphNode[]
+  edges: GraphEdge[]
+  truncated: boolean
+}
+
+/** 5.15.4 日历的一行（对应 services.DailyNoteItem）。 */
+export interface DailyNoteItem {
+  date: string
+  uid: string
+  title: string
+  wordCount: number
+  updatedAt: string
+}
+
+/** 5.8.4 热图的一天（对应 services.DailyStatItem）。 */
+export interface DailyStatItem {
+  date: string
+  wordsAdded: number
+  notesTouched: number
+  edits: number
+}
+
+/** 5.8.2 今日统计（对应 services.TodayStats）。 */
+export interface TodayStats {
+  date: string
+  wordsAdded: number
+  notesTouched: number
+  edits: number
+  goal: number
+  progress: number
+}
+
+/** 5.9 版本列表项（对应 services.VersionItem，**不含正文**）。 */
+export interface VersionItem {
+  id: number
+  title: string
+  size: number
+  createdAt: string
+}
+
+/** 5.9 单版本正文（对应 services.VersionDetail）。 */
+export interface VersionDetail {
+  versionId: number
+  title: string
+  content: string
+  createdAt: string
+  truncated: boolean
+}
+
+/** 5.9.1 diff 的一侧（对应 services.DiffSide）。 */
+export interface DiffSide {
+  versionId: number
+  title: string
+  content: string
+  createdAt: string
+  truncated: boolean
+}
+
+/** 5.9.1 diff 响应（对应 services.DiffResult：两段全文，diff 在前端算）。 */
+export interface DiffResult {
+  base: DiffSide
+  compareTo: DiffSide
+}
+
+/** 5.15.3 模板（对应 services.Template）。 */
+export interface Template {
+  id: number
+  name: string
+  content: string
+  isBuiltin: boolean
+  createdAt: string
+}
+
+/**
+ * 5.2.2 回收站的一行（对应 services.TrashItem）。
+ *
+ * 后端**嵌入 NoteListItem**（5.2.1：回收站列表与四份模板同一套字段定义），
+ * 再补 deletedAt / remainingDays / trashRetainDays 三个回收站专属字段。
+ * 前端靠它们渲染卡片上的"删除时间 + 剩余 N 天"（4.10 / 4.3.2）。
+ */
+export interface TrashItem extends NoteListItem {
+  deletedAt: string
+  remainingDays: number
+  trashRetainDays: number
+}
+
+/** 5.10 待清理队列（对应 services.OrphanQueue）。count / totalBytes 是全量聚合。 */
+export interface OrphanQueue {
+  count: number
+  totalBytes: number
+  truncated: boolean
+  items: Attachment[]
+}
+
+/** 5.11.3.5 导入进度（对应 services.ImportProgress）。 */
+export interface ImportProgress {
+  phase: string
+  current: number | null
+  total: number | null
+  percent: number | null
+}
+
+/** 5.11.3.6 导入的资源统计（对应 services.ImportAssetStats）。 */
+export interface ImportAssetStats {
+  total: number
+  downloaded: number
+  fromPackage: number
+  fromDataUri: number
+  deduped: number
+  keptOriginal: number
+  failed: { note: string; url: string; reason: string }[]
+}
+
+/** 5.11.3.6 导入的笔记统计（对应 services.ImportNoteStats）。 */
+export interface ImportNoteStats {
+  total: number
+  created: number
+  skipped: number
+}
+
+/** 5.11.3.6 导入任务（对应 services.ImportJob，轮询 GET /api/import/:jobId）。 */
+export interface ImportJob {
+  id: string
+  status: string
+  progress: ImportProgress
+  error?: string
+  notes: ImportNoteStats | null
+  assets: ImportAssetStats | null
+  uidConflicts: number
+  warnings?: string[]
+}

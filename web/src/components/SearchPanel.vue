@@ -17,6 +17,7 @@ import { splitHighlight } from '../search/highlight'
 import { hasMorePages, SEARCH_PAGE_SIZE } from '../search/paging'
 import { listContext } from '../state/listContext'
 import { armSearchNav } from '../state/searchNav'
+import { pushRecentSearch, recentSearches } from '../state/recents'
 import FilterChip from './FilterChip.vue'
 
 const emit = defineEmits<{ (e: 'close'): void }>()
@@ -200,8 +201,27 @@ function segmentsOf(it: SearchItem) {
 
 function onOpen(uid: string): void {
   armSearchNav(q.value)
+  // 4.8：打开了某条结果 = 这次搜索"成了"，记进最近搜索（最多 10 条）。
+  pushRecentSearch(q.value)
   emit('close')
   void router.push(`/note/${uid}`)
+}
+
+/**
+ * 回车 = 一次**确定的**搜索（4.8：记入最近搜索）。
+ *
+ * 不能把记账挂在防抖的 `run()` 上：中文输入法下"周报"会先后触发"周""周报"
+ * 两次查询，防抖只压掉中间态的**请求**，压不掉"用户其实想搜的是哪个词"。
+ * 回车（以及点开某条结果）才是用户表达了意图的时刻。
+ */
+function onEnter(): void {
+  if (q.value.trim()) pushRecentSearch(q.value)
+  resetAndSearch()
+}
+
+function useRecent(w: string): void {
+  q.value = w
+  resetAndSearch()
 }
 
 /** 空状态的"新建该标题的笔记"入口（4.10 / 5.13）。 */
@@ -270,6 +290,7 @@ const showEmptyState = computed(() => searched.value && items.value.length === 0
           type="search"
           placeholder="搜索笔记标题…"
           aria-label="搜索关键词"
+          @keydown.enter="onEnter"
         />
         <button
           class="sp-scope"
@@ -279,6 +300,24 @@ const showEmptyState = computed(() => searched.value && items.value.length === 0
           @click="scope = scope === 'title' ? 'full' : 'title'"
         >
           {{ scope === 'title' ? '仅标题' : '全文' }}
+        </button>
+      </div>
+
+      <!--
+        4.8：未输入时展示**最近搜索**（最多 10 条，纯本地）。
+        独立成行而不是塞进输入框那一排：输入框右侧已有"仅标题 / 全文"开关，
+        再挤进几个词会让顶栏在小屏上换行，而这一行本身只在空输入时出现。
+      -->
+      <div v-if="recentSearches.length" class="sp-recents">
+        <span class="sp-recents-label">最近搜索</span>
+        <button
+          v-for="w in recentSearches"
+          :key="w"
+          type="button"
+          class="sp-recent"
+          @click="useRecent(w)"
+        >
+          {{ w }}
         </button>
       </div>
 
@@ -400,7 +439,7 @@ const showEmptyState = computed(() => searched.value && items.value.length === 0
 .sp-input {
   flex: 1 1 auto;
   min-width: 0;
-  min-height: 36px;
+  min-height: var(--tap-min);
   padding: var(--sp-2) var(--sp-3);
   font-size: var(--fs-16);
   color: var(--c-text);
@@ -413,13 +452,44 @@ const showEmptyState = computed(() => searched.value && items.value.length === 0
 }
 .sp-scope {
   flex: 0 0 auto;
-  min-height: 36px;
+  min-height: var(--tap-min);
   padding: 0 var(--sp-3);
   font-size: var(--fs-14);
   color: var(--c-muted);
   background: var(--c-bg);
   border: 1px solid var(--c-border);
   border-radius: var(--radius-sm);
+}
+.sp-recents {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  padding: var(--sp-2) var(--sp-3);
+  border-bottom: 1px solid var(--c-border);
+}
+.sp-recents-label {
+  flex: 0 0 auto;
+  font-size: var(--fs-12);
+  color: var(--c-muted);
+}
+.sp-recent {
+  flex: 0 0 auto;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px var(--sp-2);
+  font-size: var(--fs-12);
+  color: var(--c-muted);
+  background: transparent;
+  border: 1px solid var(--c-border);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.sp-recent:hover {
+  background: var(--c-hover);
+  color: var(--c-text);
 }
 .sp-chips {
   display: flex;
@@ -540,6 +610,6 @@ const showEmptyState = computed(() => searched.value && items.value.length === 0
   background: var(--c-bg);
   border: 1px solid var(--c-accent);
   border-radius: var(--radius-sm);
-  min-height: 36px;
+  min-height: var(--tap-min);
 }
 </style>

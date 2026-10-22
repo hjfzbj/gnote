@@ -155,7 +155,7 @@ function pick(item: MenuItem): void {
   padding: 7px 10px;
   border-radius: 4px;
   font-size: 13px;
-  min-height: 32px;
+  min-height: var(--tap-min);
   cursor: pointer;
   white-space: nowrap;
   /* 【响应式审查】菜单项文字过长时截断，不撑破菜单宽度。 */

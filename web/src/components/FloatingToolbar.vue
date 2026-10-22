@@ -215,8 +215,8 @@ async function cutSelection(): Promise<void> {
   background: transparent;
   color: var(--c-text);
   border-radius: 4px;
-  min-width: 28px;
-  height: 28px;
+  min-width: var(--tap-min);
+  height: var(--tap-min);
   font-size: 12px;
   cursor: pointer;
   padding: 0 6px;

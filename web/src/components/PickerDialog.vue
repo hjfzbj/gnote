@@ -196,7 +196,7 @@ function confirm(): void {
   color: var(--c-text);
   border-radius: 6px;
   padding: 6px 14px;
-  min-height: 36px;
+  min-height: var(--tap-min);
   cursor: pointer;
   font-size: 13px;
 }

@@ -39,6 +39,20 @@ const props = withDefaults(
      * **绝不拿别的字段冒充**（显示错误的日期比不显示更糟）。
      */
     deletedAt?: string | null
+    /**
+     * 【M3 第 6 批 · 4.3.2 / 4.3.6】左滑 / 右滑**露出**的操作条在哪一侧。
+     *
+     * 语义是"露出"而不是"执行"：4.3.2 明文"滑动本身不执行任何操作，必须再
+     * 点击按钮才执行"。故这里只渲染按钮，动作由 `swipe-action` 上抛给列表页
+     * （卡片不知道怎么执行，与 `contextmenu` 同一条分工）。
+     *
+     *   · `'left'`  左滑 → 删除 / 归档
+     *   · `'right'` 右滑 → 置顶 / 收藏
+     *
+     * 桌面端该 prop 恒为 null —— 滑动是移动端手势，桌面端由右键菜单承担
+     * （4.13：手势是快捷方式，菜单等价入口始终存在）。
+     */
+    swipe?: 'left' | 'right' | null
   }>(),
   {
     mode: 'card',
@@ -47,6 +61,7 @@ const props = withDefaults(
     trash: false,
     remainDays: null,
     deletedAt: null,
+    swipe: null,
   },
 )
 
@@ -70,6 +85,14 @@ const emit = defineEmits<{
    * **上次点击的锚点**与**当前渲染顺序**，这两样都在列表页，卡片给不出来。
    */
   (e: 'multi-select', uid: string, mode: 'toggle' | 'range'): void
+  /**
+   * 【M3 第 6 批 · 4.3.2】滑动露出的按钮**被点击**才上报动作。
+   *
+   * 四个 key 与右键菜单的 `pin` / `favorite` / `archive` / `trash` **逐字相同**，
+   * 列表页直接复用 `onMenuSelect` 的同一套实现 —— 手势与菜单是两条入口、
+   * 同一个执行体，不存在第二份逻辑（4.13 的"等价入口"落到实处）。
+   */
+  (e: 'swipe-action', uid: string, key: 'trash' | 'archive' | 'pin' | 'favorite'): void
 }>()
 
 /**
@@ -141,7 +164,15 @@ const title = computed(() => props.note.title || '未命名')
   -->
   <article
     class="card"
-    :class="[`card-${mode}`, { 'card-selected': selected, 'card-current': current }]"
+    :class="[
+      `card-${mode}`,
+      {
+        'card-selected': selected,
+        'card-current': current,
+        'card-swiped-left': swipe === 'left',
+        'card-swiped-right': swipe === 'right',
+      },
+    ]"
     :data-uid="note.uid"
     :data-mode="mode"
     @click="onCardClick"
@@ -193,6 +224,50 @@ const title = computed(() => props.note.title || '未命名')
       </p>
     </div>
 
+    <!--
+      4.3.2 / 4.3.6：左滑露出的操作条（删除 / 归档）。
+
+      按钮**不随卡片一起滑动**，而是常驻在卡片被滑开的那一侧 —— 卡片本体靠
+      `transform` 位移让位（见下方 CSS），操作条是它的兄弟节点、位置固定。
+      这样"滑动"只承担"露出"这一件事，按钮始终可点（手指不需要按住卡片不放）。
+
+      4.5：按钮 48×48（移动端触摸目标下限）；4.13：这些动作与右键菜单逐条对应，
+      手势不是唯一路径。
+    -->
+    <div v-if="swipe === 'left'" class="card-swipe card-swipe-left" role="group" aria-label="滑动操作">
+      <button
+        class="card-swipe-btn card-swipe-danger"
+        type="button"
+        @click.stop="emit('swipe-action', note.uid, 'trash')"
+      >
+        删除
+      </button>
+      <button
+        class="card-swipe-btn"
+        type="button"
+        @click.stop="emit('swipe-action', note.uid, 'archive')"
+      >
+        归档
+      </button>
+    </div>
+    <!-- 右滑：置顶 / 收藏。 -->
+    <div v-if="swipe === 'right'" class="card-swipe card-swipe-right" role="group" aria-label="滑动操作">
+      <button
+        class="card-swipe-btn"
+        type="button"
+        @click.stop="emit('swipe-action', note.uid, 'pin')"
+      >
+        {{ note.isPinned ? '取消置顶' : '置顶' }}
+      </button>
+      <button
+        class="card-swipe-btn"
+        type="button"
+        @click.stop="emit('swipe-action', note.uid, 'favorite')"
+      >
+        {{ note.isFavorite ? '取消收藏' : '收藏' }}
+      </button>
+    </div>
+
     <!-- 4.3.2：回收站主操作是"恢复"与"彻底删除"，不是"打开"。 -->
     <div v-if="trash" class="card-actions">
       <button class="card-btn" type="button" @click="$emit('restore', note.uid)">恢复</button>
@@ -211,6 +286,71 @@ const title = computed(() => props.note.title || '未命名')
   border: 1px solid var(--c-border);
   border-radius: var(--radius-sm);
   overflow: hidden;
+  /*
+   * 【M3 第 6 批 · 4.3.2】滑动操作条是 `.card` 内的**绝对定位**兄弟节点，
+   * 卡片必须有定位上下文，否则它会相对更外层的祖先定位、飘到列表别处。
+   */
+  position: relative;
+}
+
+/* ── 4.3.2 / 4.3.6：左滑 / 右滑露出的操作条 ──────────────────────────── */
+
+/*
+ * 位移量写死 `--swipe-w`（56×2 = 112px）：让位宽度与操作条宽度是**同一个数**，
+ * 写成两个字面量必然漂移（露出一半或露出过多空白）。
+ */
+.card {
+  --swipe-w: 112px;
+}
+.card-swipe {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  display: flex;
+  align-items: stretch;
+  z-index: 1;
+}
+.card-swipe-left {
+  right: 0;
+}
+.card-swipe-right {
+  left: 0;
+}
+/*
+ * 4.5：移动端触摸目标 ≥ 48×48；宽度取 56（两个按钮共 112，与 --swipe-w 一致）。
+ * 只位移 transform（合成层），不动 margin / width —— 后者会让整列重排。
+ */
+.card-swipe-btn {
+  flex: 0 0 56px;
+  min-width: 56px;
+  height: 100%;
+  min-height: 48px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  font-size: 13px;
+  color: #fff;
+  background: var(--c-accent);
+  cursor: pointer;
+}
+.card-swipe-danger {
+  background: var(--c-danger);
+}
+.card-swiped-left .card-main {
+  transform: translateX(calc(-1 * var(--swipe-w)));
+}
+.card-swiped-right .card-main {
+  transform: translateX(var(--swipe-w));
+}
+.card-main {
+  transition: transform 160ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+/* 4.6 / 4.13：`prefers-reduced-motion` 下不做位移。 */
+@media (prefers-reduced-motion: reduce) {
+  .card-main {
+    transition: none;
+  }
 }
 
 /*

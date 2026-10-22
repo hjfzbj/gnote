@@ -210,7 +210,7 @@ const open = computed(() => props.payload !== null)
 }
 
 .cd-btn {
-  min-height: 36px;
+  min-height: var(--tap-min);
   padding: 0 16px;
   border: 1px solid var(--c-border);
   border-radius: 6px;

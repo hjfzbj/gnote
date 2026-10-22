@@ -31,9 +31,15 @@ import { railShiftPx as railShiftState } from '../state/layout'
 import NoteListView from '../views/NoteListView.vue'
 import SidebarNav from './SidebarNav.vue'
 import SettingsDialog from './SettingsDialog.vue'
+import QuickCaptureDialog from './QuickCaptureDialog.vue'
+import TabBar from './TabBar.vue'
 import { api, ApiRequestError } from '../api/client'
+import { inboxFolderId } from '../state/inbox'
+import { dailyNoteTarget } from '../state/daily'
+import { bindingFor, matches } from '../composables/useKeybindings'
+import { onEdgeSwipe } from '../composables/useGestures'
 import { pushToast } from '../ui/toast'
-import { ListFilter } from '@shared/types'
+import { ListFilter, type Template } from '@shared/types'
 
 /** 5.16：纯本地 UI 状态，不进 preferences 白名单。 */
 const LS_COLLAPSED = 'ui:sidebar-collapsed'
@@ -59,7 +65,8 @@ const LS_ZEN = 'ui:zen-mode'
 // 绕过包含块问题，但开合状态属于整个 shell 而不是某一栏）。
 type NavKey =
   | 'today' | 'inbox' | 'all' | 'favorite' | 'pinned' | 'archived' | 'trash'
-  | 'tasks' | 'kanban' | 'calendar' | 'graph'
+  | 'tasks' | 'kanban' | 'calendar' | 'graph' | 'stats'
+  | 'tags' | 'templates' | 'attachments' | 'transfer'
   | 'settings'
 
 const route = useRoute()
@@ -73,9 +80,65 @@ const zenMode = ref(false)
 const listRef = ref<InstanceType<typeof NoteListView> | null>(null)
 /** 设置窗体开合（4.4.1 ④ / 4.6.1，第二十轮落地）。 */
 const settingsOpen = ref(false)
+/**
+ * 打开设置时落到哪一栏（4.9 分类 id）。
+ *
+ * 4.10 把"完整写作统计"的桌面入口定在**设置页**，故侧边栏"写作统计"必须
+ * 直接落到「写作」栏，而不是只把窗体翻到「外观」让用户自己找 —— 那等于
+ * 给了个假入口。默认「外观」。
+ */
+const settingsCategory = ref('appearance')
+/**
+ * 【M3 第 5 批】快速捕获对话框开合（5.13 / 4.11：`Alt+Q` 全局呼出）。
+ *
+ * 挂在 shell 上而不是某个视图里：它是**应用级**入口 —— 5.13 键位表把
+ * `Alt+Q` 定义为全局快捷键，列表页、编辑器、任何视图下都应能呼出。
+ * （视图自己监听的话，切到没有该监听的视图时快捷键就"坏了"。）
+ */
+const quickCaptureOpen = ref(false)
+
+/**
+ * 右侧视图容器里的**管理视图**路由（占第三栏、与"笔记"互斥的九个视图）。
+ *
+ * 【第二十七轮】必须显式列出来：窄屏的单列档靠"路由属于哪一类"决定显示哪一栏
+ * （见下方 `mainOpen`），而这个判定的口径此前只有 `/note/` 一条 —— 于是
+ * ≤ 599px 时九个视图**整体不可见**（屏幕上是被留下的笔记列表），
+ * 用户点侧栏「标签管理」只会看到"第二栏没变化"。
+ *
+ * 加新视图时这张表必须同步（与 router/index.ts 的 AppShell children 一一对应）。
+ */
+const VIEW_PATHS = new Set([
+  '/tasks',
+  '/calendar',
+  '/graph',
+  '/trash',
+  '/tags',
+  '/templates',
+  '/attachments',
+  '/transfer',
+])
 
 /** 右侧视图容器当前是否承载编辑器（决定窄屏显示哪一栏）。 */
 const editorOpen = computed(() => route.path.startsWith('/note/'))
+
+/** 右侧视图容器当前是否承载管理视图（同上，单列档的另一条显示理由）。 */
+const viewOpen = computed(() => VIEW_PATHS.has(route.path))
+
+/**
+ * 【第二十七轮】单列档（< 600px）该显示**第三栏**还是第二栏。
+ *
+ * 4.2 把 Phone 档定为"单列全屏"，`4.4.1` 的三栏在那一档只剩一栏 —— 于是
+ * "哪一栏"必须由**路由**决定，而不是由"有没有打开笔记"决定：
+ *
+ *   · 编辑器（`/note/:uid`）→ 第三栏（看/写这一篇）；
+ *   · 九个管理视图（`/tags`、`/templates`…）→ 第三栏（管理器本身就是内容）；
+ *   · 其余（首页、视图未打开）→ 第二栏（笔记列表）。
+ *
+ * 原实现只认第一条，第二条落到"其余"里 —— 手机点「标签管理」后列表占满屏、
+ * 管理器一个像素都看不到，且管理器里没有任何返回入口（用户被困在列表页）。
+ */
+const mainOpen = computed(() => editorOpen.value || viewOpen.value)
+
 
 // 4.4.2.1：编辑器标题栏面包屑的段跳转 → 收窄中间栏列表。
 //
@@ -87,11 +150,58 @@ function onOpenFolder(ev: Event): void {
   listRef.value?.setScope({ folderId: id, tagId: null })
 }
 
+/**
+ * 【第二十五轮】第三栏的管理页（标签管理等）请求**按标签收窄中间栏列表**。
+ *
+ * 与管理页自身的按钮走两条不同的路：SidebarNav 与 AppShell 是父子关系
+ * （`select-tag` 事件），而管理页是路由视图、拿不到侧边栏的实例，故沿用
+ * 本文件已有的 `gnote:open-folder` 同一条惯例——一次自定义事件转发。
+ *
+ * 语义与侧边栏点标签完全一致（`tagPrefix` 命中整棵子树，含虚拟父节点），
+ * 不另设一条"只看精确 id"的路径 —— 两条路径给出不同结果集，是"同一个
+ * 动作两套语义"的典型来源。
+ */
+function onNarrowTag(ev: Event): void {
+  const d = (ev as CustomEvent<{ id?: number; name?: string }>).detail
+  if (!d || typeof d.id !== 'number') return
+  closeDrawer()
+  listRef.value?.setScope({ folderId: null, tagId: d.id, tagName: d.name ?? '' })
+}
+
+/**
+ * 【第二十五轮】模板管理页（第三栏）的「用此模板新建」。
+ *
+ * 模板管理页是路由视图，拿不到列表页实例；而"从模板新建"的完整实现
+ * （变量替换、归属当前收窄、建完进编辑态）只在列表页 —— 与
+ * `gnote:open-folder` / `gnote:narrow-tag` 同一条事件惯例转发过去，
+ * 不在管理页里写第二份实现。
+ */
+function onCreateFromTemplate(ev: Event): void {
+  const d = (ev as CustomEvent<{ id?: number; name?: string; content?: string }>).detail
+  if (!d || typeof d.id !== 'number' || typeof d.content !== 'string') return
+  closeDrawer()
+  listRef.value?.createFromTemplate({ id: d.id, name: d.name ?? '', content: d.content } as Template)
+}
+
 onMounted(() => {
   window.addEventListener('gnote:open-folder', onOpenFolder)
+  window.addEventListener('gnote:narrow-tag', onNarrowTag)
+  window.addEventListener('gnote:create-from-template', onCreateFromTemplate)
   window.addEventListener('gnote:open-sidebar', onOpenSidebar)
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('resize', onViewportResize)
+  window.addEventListener('gnote:command', onCommand)
+  window.addEventListener('gnote:open-note', onOpenNote)
+  if (document.body) {
+    unbindEdge = onEdgeSwipe(document.body, {
+      onLeft: () => {
+        if (!desktopNow.value) drawerOpen.value = true
+      },
+      onRight: () => {
+        if (!desktopNow.value) onRightDrawer()
+      },
+    })
+  }
   syncDesktop()
   collapsed.value = localStorage.getItem(LS_COLLAPSED) === '1'
   pinned.value = localStorage.getItem(LS_PINNED) === '1'
@@ -198,6 +308,22 @@ function onOpenSidebar(): void {
 }
 
 /**
+ * 【M3 第 6 批 · 4.3.6】左右**边缘滑动**呼出抽屉。
+ *
+ * 只在 ≤ 840px 接（那一档侧边栏是抽屉）：桌面档侧边栏常驻，边缘滑动没有
+ * 对应动作，而左右边缘在桌面上还常常贴着滚动条，接上去只会误触。
+ *
+ * 右抽屉承载的是**信息面板的四项**（4.3.5：出链 / 反向链接 / 大纲 / 思维导图）。
+ * 桌面端它们由 4.4.3.2 的右侧面板承担，移动端不引入"面板"概念（屏幕宽度不
+ * 允许），故走抽屉 —— 二者是**同一套数据、不同容器**。编辑器页监听
+ * `gnote:right-drawer` 打开自己的底部抽屉（与"更多"抽屉同一个组件）。
+ */
+let unbindEdge: (() => void) | null = null
+function onRightDrawer(): void {
+  window.dispatchEvent(new Event('gnote:right-drawer'))
+}
+
+/**
  * 4.12：抽屉带遮罩即模态，**必须能用 Esc 关闭**。
  *
  * 抽屉打开时它盖在内容上，只留"点遮罩"一条退路会让键盘用户困在里面；
@@ -206,6 +332,106 @@ function onOpenSidebar(): void {
 function onKeydown(e: KeyboardEvent): void {
   if (e.key === 'Escape' && drawerOpen.value) {
     drawerOpen.value = false
+    return
+  }
+  /*
+   * 【M3 第 5 批】5.13：`Alt+Q` = 快速捕获（极简输入框，保存至收件箱）。
+   *
+   * 为什么是 Alt 而不是 Ctrl：`Ctrl+Shift+N` 是 Chrome 新建隐身窗口，
+   * JS 无法拦截（5.13 明文）。Alt+Q 在 Windows / Linux / macOS 上都
+   * 不产生字符，也不会与浏览器快捷键冲突。
+   *
+   * `e.altKey && !e.ctrlKey && !e.metaKey` 三个条件都要判：Alt+Ctrl+Q
+   * 与 Alt+Q 是两回事，不区分会让"带 Ctrl 的变体"也触发，而用户按出
+   * 变体时往往并不是要捕获。
+   */
+  if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'q' || e.key === 'Q')) {
+    e.preventDefault()
+    quickCaptureOpen.value = true
+    return
+  }
+  /*
+   * 【M3 第 6 批】4.7 / 5.13.1：其余**应用级**键位。
+   *
+   * 一律走 `bindingFor()` 取当前生效值，不硬编码 —— 键位可自定义（5.13.1），
+   * 硬编码会让"用户改了键位之后按新键没反应、按旧键反而触发别人的动作"。
+   *
+   * `togglePreview`（`Ctrl+Shift+M`）虽作用于编辑器，但键位是**全局**的
+   * （5.13.1 归属澄清把它列在全局五个里），故在这里收口后转给编辑器：
+   * 外壳不持有编辑器状态，转发的仍是同一条命令总线。
+   */
+  if (matches(bindingFor('newNote'), e)) {
+    e.preventDefault()
+    void listRef.value?.createNoteInScope()
+    return
+  }
+  if (matches(bindingFor('toggleSidebar'), e)) {
+    e.preventDefault()
+    toggleCollapsed()
+    return
+  }
+  if (matches(bindingFor('togglePreview'), e)) {
+    e.preventDefault()
+    dispatchCommand('editor.preview')
+  }
+}
+
+/**
+ * 【第 6 批】命令总线：**应用级**分支（与 `gnote:open-folder` 同一惯例）。
+ *
+ * 命令面板（`Ctrl+P`）是根级模态框，拿不到本组件的实例；而把"新建笔记 /
+ * 快速捕获 / 设置"这类动作的状态提升为全局，只为了让一个模态框能按到，
+ * 会让这些状态多出第二个写入方。事件转发是这里最轻的解。
+ */
+function dispatchCommand(id: string, detail?: Record<string, unknown>): void {
+  window.dispatchEvent(new CustomEvent('gnote:command', { detail: { id, ...(detail ?? {}) } }))
+}
+
+/**
+ * 4.9：设置页里点"打开快捷键参考"。
+ *
+ * 快捷键参考是**独立模态**（要能被 `Ctrl+/` 从任何页面呼出），而设置页本身
+ * 已经是模态 —— 两层遮罩叠在一起既看不清也管不好焦点。故先关设置，再由
+ * 命令总线请根组件打开参考面板。
+ */
+function onSettingsShortcuts(): void {
+  settingsOpen.value = false
+  dispatchCommand('shortcuts')
+}
+
+/**
+ * 打开设置窗体（4.9）。
+ *
+ * **统一入口**：默认落「外观」栏。任何"只是要打开设置"的入口都必须走这里，
+ * 否则会把上一次 `stats` 设下的「写作」栏带过来 —— 用户点「设置」却看到
+ * 写作统计，会以为点错了。
+ */
+function openSettings(cat = 'appearance'): void {
+  settingsCategory.value = cat
+  settingsOpen.value = true
+}
+
+/** 4.8：侧边栏"最近查看"点一条 → 打开该笔记（侧边栏不持有 router 的语义）。 */function onOpenNote(e: Event): void {
+  const uid = (e as CustomEvent<{ uid?: string }>).detail?.uid
+  if (uid) void router.push({ path: `/note/${uid}` })
+}
+
+function onCommand(e: Event): void {
+  const d = (e as CustomEvent<{ id?: string }>).detail
+  if (!d?.id) return
+  switch (d.id) {
+    case 'note.new':
+      void listRef.value?.createNoteInScope()
+      return
+    case 'capture':
+      quickCaptureOpen.value = true
+      return
+    case 'settings':
+      openSettings()
+      return
+    case 'toggleSidebar':
+      toggleCollapsed()
+      return
   }
 }
 
@@ -221,7 +447,6 @@ async function onSelectFolder(id: number | null, name: string): Promise<void> {
   // 以及"新建"按钮的悬浮提示（后者要说明笔记会建在哪）。
   listRef.value?.setScope({ folderId: id, tagId: null, folderName: id === null ? '' : name })
 }
-
 /**
  * 【M3 第 4 批 · UI 修复】标签收窄也要传**完整名**。
  *
@@ -294,6 +519,26 @@ watch(
   { immediate: true },
 )
 
+/**
+ * 【第二十七轮】在管理视图上点"笔记类"导航 → **退出视图**。
+ *
+ * 背景：九个管理视图占第三栏，而"全部笔记 / 收藏 / 归档 / 收件箱"只改中间列表
+ * 的筛选态、不产生路由变化。于是从「回收站」点「全部笔记」的结果是：
+ * 侧栏高亮跳到「全部笔记」、第二栏确实变成全部笔记，但**第三栏仍是回收站** ——
+ * 界面同时说两件事，用户以为点了没生效。
+ *
+ * 行业口径（Evernote / Bear / Obsidian / Apple Notes）：从"回收站 / 标签管理"
+ * 这类目的地回到智能列表，是一次**位置切换**，右侧主区随之让出。
+ * 故这里补一次显式退出；列表筛选仍旧照常生效（列表是常驻的，先改筛选再出视图）。
+ *
+ * **文件夹 / 标签的点击不走这里**：它们是"在列表上叠加收窄"，而标签管理页的
+ * 「查看笔记」正是靠"收窄列表但保留管理器"实现（见 `gnote:narrow-tag`）——
+ * 把这条一起改掉会让那个功能当场失效。
+ */
+function leaveViewIfOpen(): void {
+  if (viewOpen.value) void router.push({ path: '/' })
+}
+
 async function onNavigate(key: NavKey): Promise<void> {
   closeDrawer()
   switch (key) {
@@ -301,16 +546,19 @@ async function onNavigate(key: NavKey): Promise<void> {
       // 4.6.1：打开设置窗体（主题选择在其中）。关抽屉先 —— 抽屉形态下
       // （≤1080px）侧边栏盖在内容上，不关的话窗体虽然能开，视觉上像是
       // "抽屉还开着"，且抽屉的遮罩会压在模态遮罩下面显得多一层。
-      settingsOpen.value = true
+      openSettings()
       return
     case 'all':
       listRef.value?.setFilter(ListFilter.ALL)
+      leaveViewIfOpen()
       return
     case 'favorite':
       listRef.value?.setFilter(ListFilter.FAVORITE)
+      leaveViewIfOpen()
       return
     case 'archived':
       listRef.value?.setFilter(ListFilter.ARCHIVED)
+      leaveViewIfOpen()
       return
     case 'pinned':
       /*
@@ -321,6 +569,7 @@ async function onNavigate(key: NavKey): Promise<void> {
        * 保留此分支仅为契约完整，UI 无调用路径。
        */
       listRef.value?.setFilter(ListFilter.PINNED)
+      leaveViewIfOpen()
       return
     case 'today': {
       // 5.15.4：今日笔记走"取今日 / 不存在则创建"的幂等端点。
@@ -331,15 +580,65 @@ async function onNavigate(key: NavKey): Promise<void> {
       // 写成 `/api/notes/daily-notes/today` 会落到 404，"今日笔记"入口
       // 点了只有一句失败 Toast，从外部看像是"功能没做"而不是"路径写错"。
       try {
-        const r = await api.post<{ uid: string }>('/api/daily-notes/today')
-        if (r?.uid) void router.push({ path: `/note/${r.uid}` })
+        const r = await api.post<{ uid: string; content?: string }>('/api/daily-notes/today')
+        if (r?.uid) void router.push(dailyNoteTarget(r.uid, r.content))
       } catch (e) {
         pushToast(e instanceof ApiRequestError ? e.message || '打开今日笔记失败' : '打开今日笔记失败', 'error')
       }
       return
     }
+    case 'inbox': {
+      // 4.10：收件箱 = 按收件箱**系统文件夹**收窄的中间栏列表。
+      // 文件夹 id 走 state/inbox.ts（inbox_folder_id 不在 preferences
+      // 白名单内，只能从 folders 树的 isSystem 节点识别）。
+      const id = await inboxFolderId()
+      if (id === null) {
+        pushToast('找不到收件箱文件夹', 'error')
+        return
+      }
+      listRef.value?.setScope({ folderId: id, tagId: null, folderName: '收件箱' })
+      leaveViewIfOpen()
+      return
+    }
+    case 'stats': {
+      // 4.10：写作热图的桌面端入口 = 侧边栏底部固定区的迷你热图
+      // （WritingStatsPanel，已内嵌）+ **设置页「写作」栏的完整版**（4.9 / M3.10）。
+      // 完整版已落地，故这里直接打开设置并落到「写作」栏，不再给"尚未落地"
+      // 的提示 —— 那会让已实现的功能看起来没做。
+      settingsCategory.value = 'writing'
+      settingsOpen.value = true
+      return
+    }
+    case 'tasks':
+      void router.push({ path: '/tasks' })
+      return
+    case 'kanban':
+      // 看板是任务视图的一个模式（4.10：顶部标签切换），用 query 带初始模式。
+      void router.push({ path: '/tasks', query: { view: 'kanban' } })
+      return
+    case 'calendar':
+      void router.push({ path: '/calendar' })
+      return
+    case 'graph':
+      void router.push({ path: '/graph' })
+      return
+    case 'trash':
+      void router.push({ path: '/trash' })
+      return
+    case 'tags':
+      void router.push({ path: '/tags' })
+      return
+    case 'templates':
+      void router.push({ path: '/templates' })
+      return
+    case 'attachments':
+      void router.push({ path: '/attachments' })
+      return
+    case 'transfer':
+      void router.push({ path: '/transfer' })
+      return
     default:
-      pushToast(`${labelOf(key)}随第 5 批（M3.7 / M3.8）的视图页落地`, 'info')
+      pushToast(`${labelOf(key)}尚未落地`, 'info')
   }
 }
 
@@ -351,6 +650,11 @@ function labelOf(key: NavKey): string {
     kanban: '看板视图',
     calendar: '日历视图',
     graph: '图谱视图',
+    stats: '写作统计',
+    tags: '标签管理',
+    templates: '模板管理',
+    attachments: '附件管理',
+    transfer: '导入导出',
   }
   return map[key] ?? '该视图'
 }
@@ -362,14 +666,28 @@ function labelOf(key: NavKey): string {
 // （Esc 同理：不移除会挂出多份，关一次抽屉就取消多份）。
 onBeforeUnmount(() => {
   window.removeEventListener('gnote:open-folder', onOpenFolder)
+  window.removeEventListener('gnote:narrow-tag', onNarrowTag)
+  window.removeEventListener('gnote:create-from-template', onCreateFromTemplate)
   window.removeEventListener('gnote:open-sidebar', onOpenSidebar)
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('resize', onViewportResize)
+  window.removeEventListener('gnote:command', onCommand)
+  window.removeEventListener('gnote:open-note', onOpenNote)
+  unbindEdge?.()
   if (vwRaf !== 0) cancelAnimationFrame(vwRaf)
 })
 </script>
 
 <template>
+  <!--
+    `shell-editor` 与 `shell-main-open` 是**两个**标记，不要合并：
+
+      · `shell-editor`   = 在写笔记（沉浸模式、标签条等依赖它）；
+      · `shell-main-open` = 第三栏有内容可显示（编辑器 **或** 九个管理视图）。
+
+    单列档（< 600px）靠后者决定显示哪一栏 —— 只认前者的旧口径会让
+    `/tags`、`/templates` 这类视图在手机上整屏被列表占住（见 `mainOpen`）。
+  -->
   <div
     class="shell"
     :style="{ '--rail-shift': railShiftPx }"
@@ -378,6 +696,7 @@ onBeforeUnmount(() => {
       'shell-pinned': pinned,
       'shell-drawer': drawerOpen,
       'shell-editor': editorOpen,
+      'shell-main-open': mainOpen,
       'shell-zen': zenMode && editorOpen,
     }"
   >
@@ -440,11 +759,22 @@ onBeforeUnmount(() => {
 
     <!--
       4.4.1 右侧主区域：**视图容器**。
-      当前只有"编辑器 / 空态"两个取值；任务 / 看板 / 日历 / 图谱四个视图随
-      第 5 批（M3.7）接入同一容器（届时按 4.4.1 实现"切换时编辑器保持挂载
-      不销毁"）。容器语义在此先立住，避免每个视图各起一个全屏页。
+
+      【M3 第 5 批】任务 / 看板 / 日历 / 图谱 / 回收站 / 标签 / 模板 /
+      附件 / 导入导出九个视图已全部接入本容器（见 router/index.ts 的
+      AppShell children）。它们与"编辑器 / 空态"共用同一套互斥切换语义：
+      同一时刻只显示一个，切换时编辑器保持挂载不销毁（下方 KeepAlive）。
     -->
     <div class="shell-main">
+      <!--
+        【M3 第 6 批】4.8 多标签条：在**视图容器内部**的顶部，随容器一起
+        互斥切换（切到任务视图时它跟着隐藏 —— 标签条描述的是"打开了哪几篇
+        笔记"，在任务视图里没有意义）。
+
+        放在容器内而不是外壳顶部：外壳顶部横跨三栏，而标签条属于右侧主区。
+      -->
+      <TabBar />
+
       <!--
         4.4.4 验收 C① / 4.4.1：右侧主区域是**互斥的视图容器**，
         **切换视图时编辑器保持挂载不销毁**（草稿、滚动位置、光标位置全部保留）。
@@ -471,7 +801,18 @@ onBeforeUnmount(() => {
 
     <!-- 4.4.1 ④ / 4.6.1：设置窗体（模态，Teleport 到 body）。开合状态由
          本组件持有；主题等偏好改动即时生效并写回服务端（theme.ts）。 -->
-    <SettingsDialog :open="settingsOpen" @close="settingsOpen = false" />
+    <SettingsDialog
+      :open="settingsOpen"
+      :initial-category="settingsCategory"
+      @close="settingsOpen = false"
+      @shortcuts="onSettingsShortcuts"
+    />
+
+    <!--
+      【M3 第 5 批】5.13 快速捕获（`Alt+Q` 全局呼出；移动端长按 FAB 同效，
+      见 4.3.1，随 M3.9 第 6 批接线）。保存至收件箱，离线进 outbox。
+    -->
+    <QuickCaptureDialog v-if="quickCaptureOpen" @close="quickCaptureOpen = false" />
   </div>
 </template>
 
@@ -581,11 +922,30 @@ onBeforeUnmount(() => {
   min-height: 0;
   border-right: 0;
   contain: layout paint;
+  /*
+   * 【M3 第 6 批】改为**纵向**：容器内现在是"标签条（34px） + 当前视图"两段。
+   *
+   * 此前它是横向的（只有一个子结点时横竖无所谓）。标签条作为兄弟节点进来后，
+   * 横向会把标签条摆到视图**左边**、占掉 34px 宽 —— 而标签条是一条横跨顶部的
+   * 横条。故方向必须显式写成 column，不能依赖"只有一个孩子时的巧合"。
+   */
+  flex-direction: column;
 }
-.shell-editor .shell-main {
+/*
+ * 单列档哪一栏可见 = **第三栏有没有内容**（编辑器或管理视图）。
+ *
+ * 【第二十七轮】此前这里只认 `.shell-editor`（编辑器），于是 `/tags`、`/templates`
+ * 这些管理视图在 < 600px 时 `.shell-main` 恒为 `display:none` —— 点侧栏
+ * 「标签管理」后列表占满屏，管理器一个像素都看不到（实测 390px：
+ * `.shell-mid` flex 390×744、`.shell-main` none）。
+ *
+ * 口径改为 `.shell-main-open`（`mainOpen` = 编辑器 ∨ 九个视图路由）：
+ * "第三栏有东西要显示"是**唯一**的判据，不必逐视图再写一遍。
+ */
+.shell-main-open .shell-main {
   display: flex;
 }
-.shell:not(.shell-editor) .shell-mid {
+.shell:not(.shell-main-open) .shell-mid {
   display: flex;
 }
 
@@ -933,11 +1293,54 @@ onBeforeUnmount(() => {
    * 由它自己的 `align-items / justify-content: center` 在**可见区内**居中。
    * 少了这条，`.empty` 会撑满整个盒子（比可见区宽出 rail），文字中心偏右
    *  rail/2 —— 就是用户报的"空状态提示不居中，偏了"。
+   *
+   * 【第二十三轮】**第三栏里所有空态都要登记在这里**，此前只登记了 `.empty`
+   * （编辑器空态）一个：任务 / 回收站 / 标签 / 模板 / 附件 / 日历 / 图谱七个
+   * 视图的空态各自 `align-items: center`，但它们的**包含块是整个盒子**，
+   * 于是全都按"盒子中心"居中 —— 比可见区中心偏左 rail/2（全展开时 280px），
+   * 表现为"提示不居中、跑到了左边"。
+   *
+   * 根因是同一条（固定画布 + 平移，见本文件顶部），故修法也只能是同一条：
+   * **不给空态整盒宽**，只给可见宽。新增视图时把它的空态类名加进这个列表。
+   */
+  /*
+   * `flex: 1 1 auto` **不能写成 `0 0 auto`**：空态的垂直居中靠的是它自己的
+   * `justify-content: center`，而那只在元素**占满剩余高度**时才成立 ——
+   * 高度缩到内容高的话，文字会贴在顶部，水平方向再怎么居中也没用。
+   *
+   * 【第二十五轮】width 从 `calc(100% - var(--rail-shift))` 改回 `100%`：
+   * 该规则写于第二十三轮，当时**视图根尚未收敛**，`100%` 相对 `.shell-main`
+   * （固定画布，比可见区宽出 rail-shift）取到"整盒宽"，减一次 rail-shift
+   * 正好是可见宽。而本轮九个视图根已按同一口径收敛（见下方桌面档块的
+   * 视图根登记表）—— 再减一次就是**双重扣减**：`.tv-empty` 实测宽 480
+   * （应为 1040），且 flex item 有显式 width 后不被 stretch、贴可见区左缘
+   * 显示，文字中心从可见区中心 1080 偏到 800（acc-ui17 第 7 条实测）。
+   * 父（视图根 / `.body-main`）都已收敛 ⇒ 这里取全宽即是可见宽。
+   *
+   * 【第二十八轮】上面那次"一起改回 100%"对**七个视图空态**成立，对
+   * `.empty`（编辑器空态）**不成立** —— 它的包含块不是视图根，而是
+   * `.shell-main` 本身（EmptyView 是 router-view 的组件根，中间没有别的
+   * 盒子），而 `.shell-main` 是**固定画布、从未收敛**。于是取 100% 得到的是
+   * 整盒宽（比可见区宽出 rail-shift），文字中心偏右 rail/2：1600 档实测
+   * 盒内中心 1360、可见区中心 1080（偏 280px），用户报的"空态提示又不居中"
+   * 就是它。故 `.empty` 必须**单独一条**，在它自己身上减一次。
    */
   .shell-main :deep(.empty) {
-    flex: 0 0 auto;
+    flex: 1 1 auto;
     min-width: 0;
+    min-height: 0;
     width: calc(100% - var(--rail-shift, 0px));
+  }
+  .shell-main :deep(.tv-empty),
+  .shell-main :deep(.tr-empty),
+  .shell-main :deep(.tg-empty),
+  .shell-main :deep(.cal-empty),
+  .shell-main :deep(.gv-empty),
+  .shell-main :deep(.at-empty) {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    width: 100%;
   }
 
   /* ⑤ 面板停靠区贴可见区右缘：折叠只让它跟着平移，绝不掉出屏幕。 */
@@ -1121,15 +1524,85 @@ onBeforeUnmount(() => {
  * `v-if` 关掉的浮层会留下一个**空的占位元素**（`display:block`、内容宽 0），
  * 通配配上 flex-grow 会让它也参与分配，凭空分走一块宽度（实测 86px）。
  *
- * **新增视图时必须往这里加一行**（第 5 批的任务 / 看板 / 日历 / 图谱、
- * 第 6 批的设置页）—— 漏加的后果是该视图按 shrink-to-fit 收缩，表现是
- * "这一栏比该有的宽度窄一截"，且不随窗口变化，极易被误判成别的问题。
+/*
+ * **新增视图时必须往这里加一行**（第 5 批的任务 / 看板 / 日历 / 图谱 / 回收站 /
+ * 标签 / 模板 / 附件 / 导入导出，第 6 批的设置页）—— 漏加的后果是该视图按
+ * shrink-to-fit 收缩，表现是"这一栏比该有的宽度窄一截"，且不随窗口变化，
+ * 极易被误判成别的问题。
  */
 .shell-side > .side,
 .shell-mid > .list,
 .shell-main > .list,
-.shell-main > .editor {
+.shell-main > .editor,
+.shell-main > .tasks,
+.shell-main > .cal,
+.shell-main > .graph,
+.shell-main > .trash,
+.shell-main > .tags,
+.shell-main > .tpl,
+.shell-main > .att,
+.shell-main > .tr {
   flex: 1 1 auto;
   min-width: 0;
+  /* 纵向容器里"吃满剩余高度"靠的是这一条，缺了它会按内容高度撑开、溢出。 */
+  min-height: 0;
+}
+
+/*
+ * ── 【第二十五轮】第三栏各视图根：宽度收敛到**可见宽** ──────────────────
+ *
+ * 根因（一次说清，避免再按"某个视图的样式写错了"去修）：
+ *
+ *   `.shell-main` 是**固定画布**：宽度恒为 `100%`（视口宽），靠
+ *   `translateX(var(--rail-shift))` 平移让左缘落在轨道（rail）上。于是
+ *   **盒子比可见区宽出 rail-shift**（全展开 560px），盒子右缘那一永在
+ *   屏幕外。编辑器靠两件事适配：内容列 `.body-main` 按可见宽收敛 +
+ *   右缘元素逐条登记 transform 补偿（见上方桌面档块的"右缘补偿登记处"）。
+ *
+ *   而第 5 批接入的九个视图**两件事都没有**：视图根是 `.shell-main` 的
+ *   flex item，默认 stretch 成盒子宽 ⇒ 整片右缘落在屏幕外。用户实测的
+ *   "内容超出屏幕"全部是它 —— 标签管理的编辑/删除按钮、模板管理的新建
+ *   按钮、附件管理的操作按钮，一个都点不到（实测右缘在 2131 / 2144px，
+ *   视口只有 1600px），看起来就是"这个管理页没有功能"。
+ *
+ * 修法与既有的空态收敛（`.tv-empty` 等八条，见上方桌面档块）**同一条**：
+ * 给可见宽，而不是给每个视图补一套右缘补偿 —— 后者要把九个视图里所有
+ * 贴右元素逐一找出来登记，漏一个就复发一次，而根因始终是同一个。
+ *
+ * `transition: width` 与盒子的 `transform` 过渡**同曲线、同时长**：
+ * 折叠侧栏时右缘始终钉在可见区右缘（宽度 1040→1224 与平移 560→376
+ * 同步插值），不会出现"先被裁掉一截、再滑进来"的瞬态。布局代价只有
+ * 折叠 / 展开那 160ms（这些视图本就随窗口缩放重排，无 CM6 逐行测量）。
+ *
+ * 只在桌面档给：≤1080px 时 `.shell-main` 是弹性布局里的正常一栏，
+ * `--rail-shift` 不参与其宽度（AppShell 的 railShiftState 在窄档置 0，
+ * 同一条口径）。
+ *
+ * **不含 `.editor`**：编辑器的标题栏 / 工具栏 / 状态栏横跨整个画布、
+ * 右缘元素已按"贴右 → −rail"登记过补偿；把编辑器根也收敛到可见宽会
+ * 让那些补偿**反向超调**（多移一整个 rail）。编辑器维持既有机制。
+ */
+@media (min-width: 1081px) {
+  .shell-main > .tasks,
+  .shell-main > .cal,
+  .shell-main > .graph,
+  .shell-main > .trash,
+  .shell-main > .tags,
+  .shell-main > .tpl,
+  .shell-main > .att,
+  .shell-main > .tr {
+    width: calc(100% - var(--rail-shift, 0px));
+    transition: width 160ms cubic-bezier(0.4, 0, 0.2, 1);
+  }
+  /*
+   * 标签条（TabBar）同一条理由：它是 `.shell-main` 的第一个子节点，
+   * 横跨整个画布。它自带 `overflow-x: auto`，超出部分靠滚动够得着，
+   * 但滚动条被隐藏（`scrollbar-width: none`）—— 收敛到可见宽后，
+   * 未放不下的标签仍可横向滚动，而放得下的部分不再有 560px 的盲区。
+   */
+  .shell-main > .tb {
+    width: calc(100% - var(--rail-shift, 0px));
+    transition: width 160ms cubic-bezier(0.4, 0, 0.2, 1);
+  }
 }
 </style>

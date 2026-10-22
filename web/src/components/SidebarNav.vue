@@ -13,8 +13,9 @@
 //   ② 笔记本 + 文件夹树
 //   ③ 标签
 //   ④ 底部固定（写作热图迷你 + 设置）
-// 另：任务 / 看板 / 日历 / 图谱是**视图**，单列在快速访问下方的独立分组
-// （它们占右侧主区域，与"筛选笔记"不是一类东西）。
+// 另：任务 / 看板 / 日历 / 图谱 / 标签管理 / 模板管理 / 附件管理 / 导入导出 /
+// 写作统计是**视图**，单列在快速访问下方的独立分组（它们占右侧主区域，
+// 与"筛选笔记"不是一类东西）。【M3 第 5 批】这九项已全部落地。
 //
 // 【M3 第 4 批 · UI 修复】折叠态由"文字缩写块"改为**真图标**。
 //
@@ -32,25 +33,32 @@
 // （4.12 要求落在"取消"）、主按钮危险色均不可控，且阻塞主线程。
 //
 // **新建 / 重命名仍用原生 `window.prompt`**：它们是输入型而非确认型，文案与
-// 焦点要求都不适用；第 5 批（M3.8）的文件夹管理 / 标签管理页落地后，这三类
-// 操作一并改走页面内的表单。
+// 焦点要求都不适用。【M3 第 5 批】标签管理页（TagsView）已带完整表单落地，
+// 但本文件的 prompt 入口是 4.11 表格里"文件夹管理 → 侧边栏长按 / 右键"的
+// **明文规定入口**（4.11 把文件夹管理定义为侧栏操作而非独立页面），故保留；
+// 两处并存不构成功能重复 —— 前者是随手新建，后者是成体系管理。
 
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import {
   Archive,
+  ArrowLeftRight,
   CalendarDays,
+  ChartColumn,
   ChevronsLeft,
   ChevronsRight,
+  Clock,
   Columns2,
   FileText,
-  Flame,
   FolderTree,
   Inbox,
-  ListChecks,
+  LayoutTemplate,
   Network,
   PanelLeftClose,
+  Paperclip,
   Plus,
   Settings,
+  SquareCheck,
   Star,
   Tags,
   Trash,
@@ -59,12 +67,14 @@ import { api, ApiRequestError } from '../api/client'
 import ConfirmDialog from './ConfirmDialog.vue'
 import ContextMenu from './ContextMenu.vue'
 import PickerDialog from './PickerDialog.vue'
+import WritingStatsPanel from './WritingStatsPanel.vue'
+import { recentNotes } from '../state/recents'
 import { pushToast } from '../ui/toast'
 
 /** 4.4.1：快速访问六项，顺序固定。 */
 type QuickKey = 'today' | 'inbox' | 'all' | 'favorite' | 'archived' | 'trash'
 /** 4.4.1：视图分组（占右侧主区域）。 */
-type ViewKey = 'tasks' | 'kanban' | 'calendar' | 'graph'
+type ViewKey = 'tasks' | 'kanban' | 'calendar' | 'graph' | 'tags' | 'templates' | 'attachments' | 'transfer' | 'stats'
 
 const emit = defineEmits<{
   /*
@@ -112,6 +122,81 @@ const props = withDefaults(
   { collapsed: false, pinned: false },
 )
 
+/*
+ * ── 【第二十五轮】当前在哪：快速访问项与视图项的**高亮真源** ────────────
+ *
+ * 此前两侧都无高亮：点「收藏」后中间栏标题虽变成"收藏"，但侧栏六项
+ * 毫无变化 —— 用户实测把这种状态描述成"第二栏没有切换"。行业口径
+ * （Apple Reminders / Apple Mail / VS Code / Notion 一致）：侧边栏必须
+ * 标出当前所处的智能列表或视图，它是"我在哪"的第一信号，比中间栏
+ * 顶部那小行标题更靠近用户视线。
+ *
+ * 两条高亮走**两个真源**，因为两类导航的落点性质不同：
+ *   · 快速访问项（全部 / 收藏 / 归档）改的是**列表筛选态**，不产生
+ *     路由变化 ⇒ 只能由点击方（本组件）记录，路由推导不出来；
+ *   · 视图项（任务 / 看板 / 日历 / …）是**路由** ⇒ 由 route.path 推导，
+ *     刷新、前进后退都自动正确，不需要第二个写入方。
+ *
+ * 互斥：点视图项清掉快速项高亮（视图占第三栏，与"在看哪个筛选"无关）；
+ * 路由回到视图路径时同样清（用户可能用了浏览器后退）。
+ */
+const route = useRoute()
+
+/** 快速访问当前项（'' = 无）。点文件夹 / 标签 / 视图时清空。 */
+const activeQuick = ref<QuickKey | ''>('')
+
+/** 视图路径 → 视图 key（看板是 /tasks?view=kanban，与 AppShell 入口一致）。 */
+const activeView = computed<string>(() => {
+  const p = route.path
+  if (p === '/tasks') return route.query.view === 'kanban' ? 'kanban' : 'tasks'
+  if (p === '/calendar') return 'calendar'
+  if (p === '/graph') return 'graph'
+  if (p === '/tags') return 'tags'
+  if (p === '/templates') return 'templates'
+  if (p === '/attachments') return 'attachments'
+  if (p === '/transfer') return 'transfer'
+  return ''
+})
+
+/** 路由进入任何视图路径 ⇒ 快速访问高亮作废（视图与筛选是两件事）。 */
+watch(
+  () => route.path,
+  () => {
+    if (activeView.value !== '') activeQuick.value = ''
+  },
+)
+
+/**
+ * 【第二十七轮】「回收站」的选中态**必须从路由推导**。
+ *
+ * 它在 4.4.1 的六项快速访问里，但落地形态与其他五项不同：`/trash` 是**第三栏
+ * 的视图路由**（回收站列表占右侧主区），不是中间栏的筛选态。原先把它记进
+ * `activeQuick`（点击态）会产生两个具体错误：
+ *
+ *   ① 在回收站里点开一篇笔记（路由 `/note/:uid`）→ 右侧已不是回收站，
+ *      侧栏「回收站」却仍然高亮（"我在回收站"是假的）；
+ *   ② 刷新 / 浏览器前进后退回到 `/trash` → 高亮丢失（点击态没有第二次写入方）。
+ *
+ * 路由是真源，这条与多标签的 `currentUid`、视图项的高亮同一条纪律。
+ */
+const activeTrash = computed(() => route.path === '/trash')
+
+/**
+ * 快速访问项是否高亮（`activeQuick` 只覆盖"列表筛选态"这一种）。
+ *
+ * · `trash` → 路由（见 `activeTrash`）；
+ * · `today` → **不设高亮**：它是动作（打开/创建今天那一篇），不改变中间栏的
+ *   筛选态，行业口径（Obsidian 的 "Open today's daily note"）同样不给它
+ *   持久选中态；"此刻在哪"由编辑器标题（当天日期）表达；
+ * · 其余四项（收件箱 / 全部 / 收藏 / 归档）→ 点击态，因为它们只改列表筛选，
+ *   路由推导不出来。
+ */
+function quickActive(key: QuickKey): boolean {
+  if (key === 'trash') return activeTrash.value
+  if (key === 'today') return false
+  return activeQuick.value === key
+}
+
 interface Entry {
   key: QuickKey | ViewKey
   text: string
@@ -124,24 +209,64 @@ interface Entry {
    * 不新增依赖。
    */
   icon: unknown
-  /** 第 5 批（M3.7 / M3.8）才落地的项：给出明确去向，不做假入口。 */
-  pending?: boolean
+  /**
+   * 【第二十七轮】`title` 的补充说明（只给"名字本身说不清行为"的项用）。
+   *
+   * 例：「今日笔记」的字面意思是"今天的笔记"，但它实际是**取或建**当天那一篇。
+   * 缺省的 `title` 只重复文字（"今日笔记"），等于没有提示 —— 用户点下去才知道
+   * 会新建。`hint` 只在需要解释时才写，避免整列 `title` 变成长句。
+   */
+  hint?: string
 }
 
-const QUICK: Entry[] = [
-  { key: 'today', text: '今日笔记', icon: CalendarDays },
-  { key: 'inbox', text: '收件箱', icon: Inbox, pending: true },
+/** 快速访问项（【第二十五轮】从 Entry 收窄 key：onItem 只服务这一类）。 */
+interface QuickEntry extends Entry {
+  key: QuickKey
+}
+
+const QUICK: QuickEntry[] = [
+  {
+    key: 'today',
+    text: '今日笔记',
+    icon: CalendarDays,
+    /*
+     * 【第二十七轮】提示必须写清"不存在则创建"，否则这项读起来像"筛选出今天的笔记"。
+     *
+     * 它是 5.15.4 的**每日笔记**入口：按用户时区算今天，取当天那篇，没有就当场
+     * 建一篇（标题 = 日期、正文为空、直接进编辑态）。幂等 —— 第二次点打开的还是
+     * 同一篇，不会堆出一堆"今天"。
+     */
+    hint: '今日笔记：打开今天这一篇（首次点击自动创建，标题为日期）',
+  },
+  { key: 'inbox', text: '收件箱', icon: Inbox },
   { key: 'all', text: '全部笔记', icon: FileText },
   { key: 'favorite', text: '收藏', icon: Star },
   { key: 'archived', text: '归档', icon: Archive },
-  { key: 'trash', text: '回收站', icon: Trash, pending: true },
+  { key: 'trash', text: '回收站', icon: Trash },
 ]
 
+/*
+ * 【第二十三轮 · 图标去重】「任务」原先用的是 `ListChecks`，与**中间栏顶部
+ * 的"多选"按钮**同一个图标 —— 同一屏上两个形状相同、语义无关的入口
+ * （一个是"去看所有任务"，一个是"勾选一批笔记"），用户无法靠图标区分。
+ *
+ * 图标的**唯一性**是导航可用性的底线：侧边栏折叠成 56px 图标条后没有文字，
+ * 重复图标会直接变成"两个说不清是什么的按钮"。
+ *
+ * 换法取"任务 = 一张清单上的已完成项"这个最直白的语义：`SquareCheck`
+ * （方框 + 勾）与 `ListChecks`（整列都带勾）形状差异明显，且与任务列表里
+ * 未完成项的 `Circle`（空心圆）同属"勾选"家族、不同形状。
+ */
 const VIEWS: Entry[] = [
-  { key: 'tasks', text: '任务', icon: ListChecks, pending: true },
-  { key: 'kanban', text: '看板', icon: Columns2, pending: true },
-  { key: 'calendar', text: '日历', icon: CalendarDays, pending: true },
-  { key: 'graph', text: '图谱', icon: Network, pending: true },
+  { key: 'tasks', text: '任务', icon: SquareCheck },
+  { key: 'kanban', text: '看板', icon: Columns2 },
+  { key: 'calendar', text: '日历', icon: CalendarDays },
+  { key: 'graph', text: '图谱', icon: Network },
+  { key: 'tags', text: '标签管理', icon: Tags },
+  { key: 'templates', text: '模板管理', icon: LayoutTemplate },
+  { key: 'attachments', text: '附件管理', icon: Paperclip },
+  { key: 'transfer', text: '导入导出', icon: ArrowLeftRight },
+  { key: 'stats', text: '写作统计', icon: ChartColumn },
 ]
 
 /*
@@ -702,6 +827,7 @@ function toggleExpand(id: number): void {
 function pickFolder(f: FolderNodeDTO): void {
   activeTag.value = null
   activeFolder.value = f.id
+  activeQuick.value = ''
   emit('select-folder', f.id, f.name)
   if (f.children?.length) toggleExpand(f.id)
 }
@@ -731,6 +857,7 @@ function pickTagNode(n: TagNode): void {
   activeFolder.value = null
   activeTag.value = n.id
   activeTagName.value = n.fullName
+  activeQuick.value = ''
   emit('select-tag', n.id, n.fullName)
   if (n.children.length > 0 && !tagExpanded.value.has(n.fullName)) {
     toggleTagExpand(n.fullName)
@@ -738,7 +865,17 @@ function pickTagNode(n: TagNode): void {
 }
 
 /** 点"全部笔记"要把文件夹 / 标签的收窄一起清掉（两者互斥，见 6.4）。 */
-function onItem(e: Entry): void {
+/**
+ * 4.8：点"最近查看"里的一条 → 直接打开该笔记。
+ *
+ * 走路由而不是列表收窄 —— 这一条指的是**某一篇具体的笔记**，不是"某个文件夹
+ * 下的全部"。侧边栏本身不发路由（它的职责是导航语义），故经由父级转一次。
+ */
+function openRecent(uid: string): void {
+  window.dispatchEvent(new CustomEvent('gnote:open-note', { detail: { uid } }))
+}
+
+function onItem(e: QuickEntry): void {
   /*
    * 【M3 第 4 批 · UI 修复】点"快速访问"时**清掉文件夹 / 标签的高亮**。
    *
@@ -749,6 +886,9 @@ function onItem(e: Entry): void {
    * 例外：`all` 还要额外发一次 `select-folder(null)` —— 它同时承担"取消收窄"
    * 的职责（回到全部），其余项只切筛选、不改收窄（归档下仍可停留在某文件夹里，
    * 这是 4.10 允许的叠加）。
+   *
+   * 【第二十五轮】快速访问项自己也要高亮（见 activeQuick 处的说明）：
+   * 六项全部记，不只记 all —— "我在收藏里"和"我在全部里"一样需要被看见。
    */
   if (e.key !== 'all') {
     activeFolder.value = null
@@ -759,6 +899,18 @@ function onItem(e: Entry): void {
     activeTag.value = null
     activeTagName.value = ''
     emit('select-folder', null, '')
+  }
+  /*
+   * 【第二十七轮】两项不由点击记录高亮（口径见 `quickActive`）：
+   *   · `trash` → 路由（`/trash` 是第三栏视图）；
+   *   · `today` → 动作，不设持久选中态。
+   * 点「回收站」时把筛选态高亮清掉：进回收站是一次**位置切换**（右侧主区让给
+   * 回收站），此时侧栏同时亮着"收藏"和"回收站"两句不同的话。
+   */
+  if (e.key === 'trash') {
+    activeQuick.value = ''
+  } else if (e.key !== 'today') {
+    activeQuick.value = e.key
   }
   emit('navigate', e.key)
 }
@@ -830,9 +982,11 @@ watch(tree, (t) => {
         <li v-for="e in QUICK" :key="e.key">
           <button
             class="side-item"
-            :class="{ 'side-item-icon': !showLabels }"
+            :class="{ 'side-item-icon': !showLabels, 'side-active': quickActive(e.key) }"
             type="button"
-            :title="e.pending ? `${e.text}（第 5 批 M3.7 / M3.8 落地）` : e.text"
+            :title="e.hint ?? e.text"
+            :aria-label="e.hint ?? e.text"
+            :aria-current="quickActive(e.key) ? 'page' : undefined"
             @click="onItem(e)"
           >
             <component :is="e.icon" :size="18" class="side-ico" />
@@ -847,10 +1001,11 @@ watch(tree, (t) => {
         <li v-for="e in VIEWS" :key="e.key">
           <button
             class="side-item"
-            :class="{ 'side-item-icon': !showLabels }"
+            :class="{ 'side-item-icon': !showLabels, 'side-active': activeView === e.key }"
             type="button"
-            :title="e.pending ? `${e.text}（第 5 批 M3.7 落地）` : e.text"
-            @click="emit('navigate', e.key)"
+            :title="e.text"
+            :aria-current="activeView === e.key ? 'page' : undefined"
+            @click="activeQuick = ''; emit('navigate', e.key)"
           >
             <component :is="e.icon" :size="18" class="side-ico" />
             <span v-if="showLabels" class="side-text">{{ e.text }}</span>
@@ -886,6 +1041,33 @@ watch(tree, (t) => {
           </button>
         </li>
       </ul>
+
+      <!--
+        4.8 最近查看（M3.10 第 6 批）。
+
+        位置在"快速访问"之后、"文件夹树"之前：它是一条**跨文件夹的捷径**
+        （与快速访问同性质），而文件夹 / 标签是归属维度的树。把它塞进树里
+        会让"最近"看起来像是某种文件夹。
+
+        只显示前 8 条：侧边栏总高有限，50 条全列出来会把文件夹树推到屏幕外，
+        而"最近"的价值就在最近这几条（完整列表由命令面板承接）。
+      -->
+      <template v-if="showLabels && recentNotes.length">
+        <p class="side-title side-title-2">最近查看</p>
+        <ul class="side-list">
+          <li v-for="r in recentNotes.slice(0, 8)" :key="r.uid">
+            <button
+              class="side-item"
+              type="button"
+              :title="r.title || '未命名笔记'"
+              @click="openRecent(r.uid)"
+            >
+              <Clock :size="18" class="side-ico" />
+              <span class="side-text">{{ r.title || '未命名笔记' }}</span>
+            </button>
+          </li>
+        </ul>
+      </template>
 
       <template v-if="showLabels">
         <!--
@@ -998,22 +1180,17 @@ watch(tree, (t) => {
       <!--
         4.4.1 ④ 底部固定段：写作热图迷你 + 设置。
 
-        两者本身随 **M3.7 / M3.8（第 5 批）** 落地，此处只占位。占位必须
-        **明确告知未落地**，不能默默执行一个不相干的动作 —— 此前"设置"按钮
-        发的是 `navigate('all')`，点下去实际效果是**把列表筛选重置为"全部"**，
-        用户以为进设置页，结果是自己的筛选被清掉了。
+        【M3 第 5 批】"写作热图"不再是文字占位，改为挂 **WritingStatsPanel**
+        （4.10 / 5.8.2 / 5.8.4）：今日新增字数 + 目标进度 + streak + 70 天迷你
+        热图。折叠态（56px）放不下这个面板，只留"设置"一枚图标 —— 面板不是
+        入口，收起来不损失任何可达性（完整版在"写作统计"视图）。
 
-        与上方"视图"分组同一口径：用 `pending` 标记 + 点击给 Toast。
-
-        【第二十轮】"设置"按钮**不再是纯占位**：点击由 AppShell 打开**设置
-        窗体**（SettingsDialog，含主题选择，见 4.6.1）。原第一栏的"主题循环
-        切换"按钮按用户要求**并入设置窗体**（主题从 2 套变 6 套后，循环切换
-        这种交互本身也不再适用 —— 6 选 1 属于选择，不属于循环）。
+        【第二十轮】"设置"按钮点击由 AppShell 打开**设置窗体**
+        （SettingsDialog，含主题选择，见 4.6.1）。原第一栏的"主题循环切换"
+        按钮按用户要求**并入设置窗体**（主题从 2 套变 6 套后，循环切换这种
+        交互本身也不再适用 —— 6 选 1 属于选择，不属于循环）。
       -->
-      <div v-if="showLabels" class="side-heatmap" aria-label="写作热图迷你">
-        <Flame :size="16" class="side-ico" />
-        <span>写作热图</span>
-      </div>
+      <WritingStatsPanel v-if="showLabels" />
       <button
         class="side-item"
         :class="{ 'side-item-icon': !showLabels }"
@@ -1085,8 +1262,8 @@ watch(tree, (t) => {
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
-  width: 28px;
-  height: 28px;
+  width: var(--tap-min);
+  height: var(--tap-min);
   border: 1px solid transparent;
   background: transparent;
   color: var(--c-muted);
@@ -1185,8 +1362,8 @@ watch(tree, (t) => {
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
-  width: 22px;
-  height: 22px;
+  width: var(--tap-min);
+  height: var(--tap-min);
   padding: 0;
   color: var(--c-muted);
   background: transparent;
@@ -1218,7 +1395,7 @@ watch(tree, (t) => {
   color: var(--c-text);
   border-radius: 6px;
   padding: 8px 10px;
-  min-height: 36px;
+  min-height: var(--tap-min);
   font-size: 13px;
   cursor: pointer;
   text-align: left;
@@ -1288,15 +1465,7 @@ watch(tree, (t) => {
 .side-foot {
   flex: 0 0 auto;
   border-top: 1px solid var(--c-border);
-  padding: 8px 6px;
-}
-.side-heatmap {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  font-size: 11px;
-  color: var(--c-muted);
-  padding: 6px 10px 8px;
+  padding: 4px 6px 6px;
 }
 /*
  * 沉浸模式按钮：与"图标条折叠"同一行、同一规格，只在**展开态**有意义。

@@ -257,6 +257,66 @@ MUST_HAVE = [
     ("A144 AppShell 挂载设置窗体",  "web/src/components/AppShell.vue", "SettingsDialog"),
     ("A146 后端主题枚举含六套 id",  "internal/services/prefStore.go", '"espresso"'),
     ("A147 迁移 004 补新偏好默认值", "internal/db/migrations/004_theme_palettes.sql", "theme_light"),
+
+    # ══ M3 第 5 批（M3.7 五视图 + M3.8 回收站与 4.11 其余页面）══════════
+    # 判据钉"入口 → 组件 → 关键契约"三段，不钉像素与文案数量（㉘）。
+    ("A150 侧栏有看板视图入口",      "web/src/components/SidebarNav.vue", "{ key: 'kanban', text: '看板'"),
+    # 4.3.1：任务视图内部三标签（列表 / 看板 / 日历），底部导航只有 5 位。
+    ("A151 任务视图三模式含日历",    "web/src/views/TasksView.vue", "type Mode = 'list' | 'kanban' | 'calendar'"),
+    # ?view=kanban 是侧栏入口的协议；不处理等于入口失效。
+    ("A152 任务视图吃 ?view 参数",   "web/src/views/TasksView.vue", "route.query.view"),
+    # 嵌入时根元素降级为 section —— 一份文档只能有一个 main（4.13 语义）。
+    ("A153 日历嵌入不嵌套 main",     "web/src/views/CalendarView.vue", "props.embedded ? 'section' : 'main'"),
+    # 4.3.6：拖拽只能由把手发起，把手必须 touch-action: none。
+    ("A154 看板拖拽把手禁滚动",      "web/src/views/TasksView.vue", "touch-action: none"),
+    # 4.10：分组超 50 组时横幅**必须带 N**（hiddenTasks），否则用户以为任务丢了。
+    ("A155 看板截断带 hiddenTasks",  "web/src/views/TasksView.vue", "hiddenTasks"),
+    # 4.10 / 5.5.4：节点 ≤ 500 / 边 ≤ 2000，超出显示"图谱过大，已截断"。
+    ("A156 图谱截断提示",            "web/src/views/GraphView.vue", "truncated"),
+    # 4.3.2 / 4.10：回收站卡片显示删除时间 + 剩余 N 天。
+    ("A157 回收站剩余天数",          "web/src/views/TrashView.vue", "remainingDays"),
+    # 4.10：回收站条目可打开但只读，顶部提示条 + 只有恢复/彻底删除两个主操作。
+    ("A158 回收站只读提示条",        "web/src/views/NoteEditorView.vue", "ro-bar"),
+    # 4.11：顶部固定提示"保留最近 30 个版本"（不得承诺 30 天内任意版本）。
+    ("A159 版本历史 30 版本提示",    "web/src/components/VersionHistoryDialog.vue", "保留最近 30 个版本"),
+    # 4.11：导出 PDF 必须有菜单入口（Ctrl+P 已被命令面板占用，见 4.7）。
+    ("A160 导出 PDF 有命令面板入口", "web/src/components/CommandPalette.vue", "editor.exportPdf"),
+    # 5.13：快速捕获保存至**收件箱系统文件夹**，不落到当前文件夹。
+    ("A161 快速捕获存收件箱",        "web/src/components/QuickCaptureDialog.vue", "inboxFolderId"),
+    # 4.10：收件箱空状态引导用 Alt+Q。
+    ("A162 收件箱空态引导 Alt+Q",    "web/src/views/NoteListView.vue", "Alt+Q"),
+    # 4.9：写作目标 daily_word_goal（跨设备同步偏好）。
+    ("A163 设置页写作目标",          "web/src/components/SettingsDialog.vue", "daily_word_goal"),
+
+    # ══ M3 第 6 批（M3.9 移动端 / M3.10 多标签键位设置命令面板 / M3.11 a11y）══
+    # 5.13.1：14 个动作的键位表是唯一真源，AppShell / ShortcutsDialog 都从它取。
+    ("A164 键位表单一真源",          "web/src/composables/useKeybindings.ts", "export const DEFAULT_BINDINGS"),
+    # 5.16 归属：键位跨设备同步 → 必须进服务端 preferences 白名单。
+    ("A165 键位进服务端白名单",      "internal/services/prefStore.go", "keybindings"),
+    # 5.16 归属：多标签 / 最近查看 / 最近搜索 / 导航栈 = 纯本地，不进偏好。
+    ("A166 多标签走 localStorage",   "web/src/state/tabs.ts", "ui:tabs"),
+    ("A167 最近查看走 localStorage", "web/src/state/recents.ts", "ui:recent-notes"),
+    ("A168 导航历史入栈",            "web/src/state/navHistory.ts", "installNavHistory"),
+    # 4.4.3.2 + 4.13：信息面板四个可搜索动作是"键盘可达"的唯一路径。
+    ("A169 命令面板含面板四动作",    "web/src/components/CommandPalette.vue", "info.outline"),
+    # 5.13.1：键位可自定义，保存前必须校验（保留键 / 冲突 / 可解析）。
+    ("A170 快捷键参考可校验",        "web/src/components/ShortcutsDialog.vue", "checkBinding"),
+    # 4.3.1：底部导航五个位置，第 3 位是 FAB（单击新建 / 长按快速捕获）。
+    ("A171 底部导航有 FAB",          "web/src/components/MobileTabBar.vue", "mtb-fab"),
+    # 4.3.1：safe-area 按运行形态取两套值，**不许只写一套**。
+    ("A172 safe-area 两套值",        "web/src/components/MobileTabBar.vue", "mtb-standalone"),
+    # 4.3.6：阈值常量化（长按 500ms / 横滑 60px）。
+    ("A173 手势阈值常量化",          "web/src/composables/useGestures.ts", "LONG_PRESS_MS = 500"),
+    # 11.3：PWA 只做静态 manifest，display: standalone。
+    ("A174 PWA manifest standalone", "web/public/manifest.json", '"display": "standalone"'),
+    # 4.5：移动端触摸目标 ≥ 48px（卡片操作区）。
+    ("A175 卡片触摸目标 48px",       "web/src/components/NoteCard.vue", "min-height: 48px"),
+    # 4.13 / 4.4.2.4：保存状态必须经 aria-live 播报，否则读屏无感知。
+    ("A176 保存状态 aria-live",      "web/src/views/NoteEditorView.vue", 'aria-live="polite"'),
+    # 4.3.3：移动端工具栏改到底部（5～6 个常用按钮 + 更多抽屉）。
+    ("A177 移动端底部工具栏",        "web/src/views/NoteEditorView.vue", 'class="ed-bottom"'),
+    # 4.9 / 4.10：完整写作统计的桌面入口是设置页「写作」栏。
+    ("A178 写作统计落到设置写作栏",  "web/src/components/AppShell.vue", "settingsCategory.value = 'writing'"),
 ]
 
 # (编号与描述, 相对路径, 必须已消失的字符串)
@@ -327,6 +387,24 @@ MUST_NOT_HAVE = [
     ("A141 深色主题无纯黑底",       "web/src/styles/tokens.css", "--c-bg: #000000"),
     ("A145 侧栏无主题循环按钮",     "web/src/components/SidebarNav.vue", "cycleTheme"),
     ("A148 tokens.css 无旧 dark 主题块", "web/src/styles/tokens.css", "data-theme='dark'"),
+
+    # ══ 第 5 / 6 批：新引入的文件不得带回桌面优先断点（4.2「禁用 max-width」）══
+    # 这四个文件里此前各有一段 `@media (max-width: …)`（标签条隐藏、设置左导航
+    # 收起、模板与版本历史改单列）。全部已翻转为 min-width 基础态写法，
+    # 判据要求**再也回不去**（注释里提到旧写法不算 —— strip_comments 会剥掉）。
+    ("A179 标签条无 max-width 断点",     "web/src/components/TabBar.vue", "@media (max-width"),
+    ("A180 模板页无 max-width 断点",     "web/src/views/TemplatesView.vue", "@media (max-width"),
+    ("A181 版本历史无 max-width 断点",   "web/src/components/VersionHistoryDialog.vue", "@media (max-width"),
+    ("A182 设置窗体无 max-width 断点",   "web/src/components/SettingsDialog.vue", "@media (max-width"),
+    ("A183 移动底栏无 max-width 断点",   "web/src/components/MobileTabBar.vue", "@media (max-width"),
+    ("A184 任务视图无 max-width 断点",   "web/src/views/TasksView.vue", "@media (max-width"),
+    ("A185 日历视图无 max-width 断点",   "web/src/views/CalendarView.vue", "@media (max-width"),
+
+    # 4.13「缩放」：页面在浏览器 200% 缩放下不丢内容，**不依赖 user-scalable=no**。
+    # 写死禁缩放等于剥夺低视力用户的放大能力，是 iOS Safari 明确无视、Lighthouse
+    # 直接扣分的反模式。
+    ("A186 视口不禁用缩放",           "web/index.html", "user-scalable=no"),
+    ("A187 视口不锁最大缩放",         "web/index.html", "maximum-scale=1"),
 ]
 
 

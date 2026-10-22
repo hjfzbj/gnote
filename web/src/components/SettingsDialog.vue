@@ -1,31 +1,41 @@
 <script setup lang="ts">
-// 4.4.1 ④ / 4.6.1：**设置窗体**（全局唯一，第二十轮落地）。
+// 4.4.1 ④ / 4.6.1 / **4.9**：设置窗体（全局唯一）。
 //
 // ── 布局口径（Salt Design System「Preferences Dialog」+ VS Code / Zed 设置）──
 //
 // 行业最佳实践的三件套，本窗体按此实现：
-//   ① **左分类导航 + 右内容Pane**：设置是会持续增长的东西（本批只有"外观"，
-//      第 5 批起编辑器 / 快捷键 / 备份等会陆续进来），导航与内容分离后新增
+//   ① **左分类导航 + 右内容Pane**：设置会持续增长，导航与内容分离后新增
 //      分类只是往 CATEGORIES 加一行，不动布局；
 //   ② **即时生效，无保存按钮栏**：Salt 明文"改完即生效的偏好不需要按钮栏，
-//      有保存栏反而多一步确认"。主题正是这类 —— 点击卡片立刻换肤，OS 深浅
-//      变化立刻跟随，关闭窗体只是"看完就走"；
-//   ③ **关闭按钮在右上角**（同上，即时生效时的标准做法），Esc / 点遮罩均可
-//      关闭，焦点进入窗体、关闭后归还给打开它的按钮（4.12 / 4.13）。
+//      有保存栏反而多一步确认"。主题、字号、开关都是这类 —— 点完立刻生效；
+//   ③ **关闭按钮在右上角**，Esc / 点遮罩均可关闭，焦点进入窗体、关闭后归还。
 //
-// ── 主题选择（4.6.1，第二十轮 6 套体系）──
+// 【M3 第 6 批】4.9 的**全部**配置区域在本批收口：主题 / 历史版本 / 数据库
+// 备份 / 附件管理 / 快捷键参考 / 写作目标 / 打字机模式 / 编辑器字号 / 安全 /
+// 数据 / 时区。
 //
-// 交互对齐 VS Code 的 Color Theme 选择器 + macOS 外观设置：
-//   · **跟随系统**开关：开着时按 OS 深浅自动切换，并分别指定"浅色时用哪套 /
-//     深色时用哪套"（VS Code preferredLight/DarkColorTheme 同款模型）；
-//   · 关着时直接显式选一套；从"跟随系统"关下来时保留**当前正在呈现**的那套
-//     （GitHub 同口径，不会发生一次视觉跳变）；
-//   · 每套主题一张**缩略卡**（ThemeCard 组件）：静态 swatch 展示该套的画布 /
-//     表面 / 文字 / 交互色，选中态用强调色描边 + 对勾。卡片而不是下拉框：
-//     6 套配色的第一辨识维度是**颜色本身**，下拉框把它藏起来了
-//     （macOS / Windows 个性化均用卡片）。
+// ── 归属（4.9 验收 C 项 + 5.16，硬规定）──
+//
+// 本窗体里的每一项都必须是 `preferences` 白名单里的键（跨设备同步）。
+// 多标签、最近查看、导航栈这类**纯本地临时状态**归 4.8，存 `localStorage`，
+// **不得**出现在本窗体里 —— 4.9 的验收 C 项专门把守这一条。
+//
+// 白名单外的键一律会被服务端 400 拒绝，故本文件里出现的每个 key 都要能在
+// 方案书 5.16 的表里找到。
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { Palette, X } from '@lucide/vue'
+import { useRouter } from 'vue-router'
+import {
+  ArrowLeftRight,
+  Database,
+  Keyboard,
+  Palette,
+  Paperclip,
+  PenLine,
+  RotateCcw,
+  ShieldCheck,
+  Type,
+  X,
+} from '@lucide/vue'
 import {
   DARK_THEME_IDS,
   LIGHT_THEME_IDS,
@@ -41,27 +51,267 @@ import {
   type ThemeId,
 } from '../theme'
 import ThemeCard from './ThemeCard.vue'
+import { api } from '../api/client'
+import { bindingRows, prettyCombo } from '../composables/useKeybindings'
+import { pushToast } from '../ui/toast'
+import type { DailyStatItem } from '@shared/types'
 
 const props = defineProps<{
   /** false 时不渲染（与 ConfirmDialog 同形态：由调用方持有开合状态）。 */
   open: boolean
+  /**
+   * 打开时落到哪一栏（4.9 分类 id）。
+   *
+   * 用途：侧边栏"写作统计"入口要直接落到「写作」栏的完整热图（4.10 把完整
+   * 写作统计的桌面入口定在设置页）。不给则回「外观」。
+   *
+   * **只在每次打开时生效一次**：用户手动点到别的栏后再关再开，应当回到默认
+   * 栏而不是被上一次的外部请求钉住。
+   */
+  initialCategory?: string
 }>()
 
 const emit = defineEmits<{
   (e: 'close'): void
+  /** 打开快捷键参考面板（它要能被 `Ctrl+/` 从任何地方呼出，故是独立模态）。 */
+  (e: 'shortcuts'): void
 }>()
 
-/**
- * 分类导航。当前只有"外观"一项，但**结构先立住**：第 5 批起编辑器 / 快捷键 /
- * 备份等分类各自加一行即可，右侧内容按 active 分流，布局零改动。
- */
-const CATEGORIES: { id: string; label: string }[] = [{ id: 'appearance', label: '外观' }]
+const router = useRouter()
+
+/** 4.9 的分类导航。图标与顺序在此处唯一定义。 */
+const CATEGORIES: { id: string; label: string }[] = [
+  { id: 'appearance', label: '外观' },
+  { id: 'editor', label: '编辑器' },
+  { id: 'writing', label: '写作' },
+  { id: 'history', label: '历史版本' },
+  { id: 'backup', label: '数据库备份' },
+  { id: 'attachments', label: '附件' },
+  { id: 'shortcuts', label: '快捷键' },
+  { id: 'security', label: '安全' },
+  { id: 'data', label: '数据' },
+]
 const activeCategory = ref('appearance')
 
 const dialogEl = ref<HTMLElement | null>(null)
 const switchEl = ref<HTMLElement | null>(null)
 
-// ── 模态通用行为（与 ConfirmDialog 同口径，4.12 / 4.13）───────────────────
+// ── preferences（5.16 白名单内，跨设备同步）────────────────────────────
+interface Prefs {
+  typewriter_mode?: boolean
+  editor_font_size?: number
+  daily_word_goal?: number
+  timezone?: string
+  history_enabled?: boolean
+  history_retain_days?: number
+  history_max_versions?: number
+  history_dedup_minutes?: number
+  backup_enabled?: boolean
+  backup_interval_hours?: number
+  backup_retain_count?: number
+  backup_dir?: string
+}
+
+const prefs = ref<Prefs>({})
+
+async function loadPrefs(): Promise<void> {
+  try {
+    prefs.value = (await api.get<Prefs>('/api/preferences')) ?? {}
+  } catch {
+    /* 取不到就用默认值：设置页显示默认值仍可操作，只是不持久 */
+  }
+}
+
+/**
+ * 写入一项偏好（即时生效）。
+ *
+ * 失败一律给 Toast 并**回滚内存值**：静默失败会让"设置了没保存"变成
+ * 只有在换设备时才暴露的问题。
+ */
+async function putPref<K extends keyof Prefs>(key: K, value: Prefs[K]): Promise<void> {
+  const prev = prefs.value[key]
+  prefs.value = { ...prefs.value, [key]: value }
+  try {
+    await api.put('/api/preferences', { [key]: value })
+  } catch (e) {
+    prefs.value = { ...prefs.value, [key]: prev }
+    pushToast(e instanceof Error ? e.message : '设置保存失败', 'error')
+  }
+}
+
+// ── 附件（4.9：总占用 + 待清理队列 + 立即清理）─────────────────────────
+interface OrphanQueue {
+  count: number
+  totalBytes: number
+  truncated: boolean
+  items: { uid: string; filename: string; size: number; orphanedAt: string }[]
+}
+const orphans = ref<OrphanQueue | null>(null)
+
+async function loadOrphans(): Promise<void> {
+  try {
+    // 【第二十二轮审查修正】`api.get` **默认已剥掉响应体的 `data` 外层**
+    // （见 api/client.ts 的 request），这里拿到的直接就是 OrphanQueue。
+    //
+    // 原写法是 `api.get<{ data?: OrphanQueue }>` 再读 `r.data` —— 类型断言骗过了
+    // `vue-tsc`，运行时 `r.data` 恒为 undefined，于是设置页「附件」栏永远显示
+    // "加载中…"、"立即清理"按钮永远禁用（`!orphans` 恒真）。同文件的热图取数
+    // 是同一个错，一并改掉。
+    orphans.value = (await api.get<OrphanQueue>('/api/attachments/orphans?limit=200')) ?? null
+  } catch {
+    orphans.value = null
+  }
+}
+
+/** 立即清理（4.12：破坏性、不可撤销 → 二次确认由父级 ConfirmDialog 承担）。 */
+const purgeOpen = ref(false)
+
+async function doPurge(): Promise<void> {
+  purgeOpen.value = false
+  try {
+    await api.del<{ deleted?: number; freedBytes?: number }>('/api/attachments/orphans')
+    pushToast('待清理队列已清空', 'info')
+    await loadOrphans()
+  } catch (e) {
+    pushToast(e instanceof Error ? e.message : '清理失败', 'error')
+  }
+}
+
+// ── 写作热图（4.10：设置页是"完整版"，侧边栏是迷你版）──────────────────
+//
+// 【第二十二轮审查修正】原实现有三处不符 5.8.4，均已改：
+//  ① 取数写成 `api.get<{ data?: DailyStatItem[] }>` 再读 `r.data` —— `api.get`
+//     **默认已剥 `data`**，故 `r.data` 恒为 undefined，热图永远空转（界面永远
+//     停在"开始写作后这里会出现热力图"，连"你确实没写"与"取数坏了"都分不开）；
+//  ② `toISOString().slice(0, 10)` 取的是 **UTC 日**：东八区 00:00–08:00 会退回
+//     前一天，整段 120 天区间集体偏移一天（5.8.1 要求按浏览器本地时区）；
+//  ③ 服务端只返回**有记录**的日期，原实现直接 `v-for` 渲染 ⇒ 格子数 ≠ 天数，
+//     颜色与日期整体错位。5.8.4 明文"无记录的日子由前端补 0"。
+//
+// 另外补上 5.8.4 要求的交互：**点某一天 → 该天创建的笔记列表**。
+const HEAT_DAYS = 120
+
+/** 浏览器**本地时区**的 `YYYY-MM-DD`（不能用 `toISOString`，那是 UTC 日）。 */
+function isoDay(d: Date): string {
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
+
+/**
+ * RFC3339 UTC 串（`YYYY-MM-DDTHH:mm:ssZ`，**无毫秒**）。
+ *
+ * 为什么必须自己拼而不用 `toISOString()`：后端时间列由 `NowISO()` 写成
+ * `2006-01-02T15:04:05Z`，而 `/api/notes` 的 `from` / `to` 是**字符串范围比较**。
+ * 带毫秒的 `…T23:59:59.999Z` 与无毫秒的 `…T23:59:59Z` 比较时，第 20 个字符
+ * `'Z'`(0x5A) > `'.'`(0x2E)，于是**当天最后一秒创建的笔记会被判成越界**。
+ */
+function rfc3339(d: Date): string {
+  const p = (n: number) => String(n).padStart(2, '0')
+  return (
+    `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}` +
+    `T${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}Z`
+  )
+}
+
+interface HeatCell {
+  date: string
+  words: number
+}
+
+/** 补齐后的 120 个格子（含 0）。补零在前端做，见 5.8.4。 */
+const heat = ref<HeatCell[]>([])
+/** 三态而不是"空数组"：区分「加载中」「取数失败」「确实没写」。 */
+const heatState = ref<'loading' | 'ready' | 'error'>('loading')
+const heatTotal = computed(() => heat.value.reduce((s, c) => s + c.words, 0))
+
+/**
+ * 网格的 roving tabindex：**整张热图只占一个 Tab 站**。
+ *
+ * 120 个可点击格子若都进 Tab 序列，键盘用户要按 120 次才能走出这一栏。
+ * WAI-ARIA grid 与 GitHub 贡献图的通行做法是：只有当前格 `tabindex=0`，
+ * 其余 `-1`，进入后用方向键移动。
+ */
+const heatFocus = ref(HEAT_DAYS - 1)
+const heatEls = ref<(HTMLElement | null)[]>([])
+
+function setHeatEl(el: unknown, i: number): void {
+  heatEls.value[i] = (el as HTMLElement | null) ?? null
+}
+
+async function loadHeat(): Promise<void> {
+  const end = new Date()
+  const start = new Date(end.getFullYear(), end.getMonth(), end.getDate() - (HEAT_DAYS - 1))
+  heatState.value = 'loading'
+  try {
+    const rows = await api.get<DailyStatItem[]>(
+      `/api/stats/heatmap?from=${isoDay(start)}&to=${isoDay(end)}`,
+    )
+    const byDate = new Map((rows ?? []).map((r) => [r.date, r.wordsAdded]))
+    const cells: HeatCell[] = []
+    for (let i = HEAT_DAYS - 1; i >= 0; i--) {
+      const d = new Date(end.getFullYear(), end.getMonth(), end.getDate() - i)
+      const key = isoDay(d)
+      cells.push({ date: key, words: byDate.get(key) ?? 0 })
+    }
+    heat.value = cells
+    heatFocus.value = cells.length - 1
+    heatState.value = 'ready'
+  } catch {
+    heat.value = []
+    heatState.value = 'error'
+  }
+}
+
+/** WAI-ARIA grid 惯例：方向键在格子间移动，Home / End 到两端。 */
+function onHeatKey(e: KeyboardEvent): void {
+  const n = heat.value.length
+  if (n === 0) return
+  const cur = heatFocus.value
+  let i = cur
+  if (e.key === 'ArrowRight') i = Math.min(n - 1, cur + 1)
+  else if (e.key === 'ArrowLeft') i = Math.max(0, cur - 1)
+  else if (e.key === 'Home') i = 0
+  else if (e.key === 'End') i = n - 1
+  else return
+  e.preventDefault()
+  heatFocus.value = i
+  heatEls.value[i]?.focus()
+}
+
+/**
+ * 5.8.4：热图某天 → 跳到**该天创建**的笔记列表
+ * （`GET /api/notes?sort=created&from=<当天起>&to=<当天止>`）。
+ *
+ * `from` / `to` 必须是 UTC 时刻而不是 `YYYY-MM-DD`：`created_at` 存的是
+ * `2026-02-19T12:34:56Z` 这种串，`to=2026-02-19` 用 `<=` 比较**匹配不到任何一行**。
+ */
+function openHeatDay(date: string): void {
+  const [y, m, d] = date.split('-').map(Number)
+  const start = new Date(y, m - 1, d, 0, 0, 0)
+  const end = new Date(y, m - 1, d, 23, 59, 59)
+  emit('close')
+  void router.push({
+    path: '/',
+    query: { sort: 'created', order: 'desc', from: rfc3339(start), to: rfc3339(end) },
+  })
+}
+
+function bytesText(n: number): string {
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`
+}
+
+function levelOf(words: number): number {
+  if (words <= 0) return 0
+  if (words < 200) return 1
+  if (words < 800) return 2
+  if (words < 2000) return 3
+  return 4
+}
+
+// ── 模态通用行为（与 ConfirmDialog 同口径，4.12 / 4.13）─────────────────
 let prevOverflow = ''
 let prevFocus: HTMLElement | null = null
 
@@ -74,19 +324,22 @@ function unlockScroll(): void {
 }
 
 function onOpen(): void {
+  // 外部指定的落点（如侧边栏"写作统计"→「写作」栏）只在**本次打开**生效。
+  if (props.initialCategory && CATEGORIES.some((c) => c.id === props.initialCategory)) {
+    activeCategory.value = props.initialCategory
+  }
   prevFocus = document.activeElement as HTMLElement | null
   lockScroll()
   document.addEventListener('keydown', onKeydown, true)
-  // 默认焦点落在"跟随系统"开关：它是本窗体的主控件（4.12：默认焦点给最主要
-  // 或最安全的动作；主题选择无破坏性，取主控件而非取消位）。等一帧：
-  // 打开与挂载在同一拍时，按钮尚未进入 DOM。
+  void loadPrefs()
+  void loadHeat()
+  void loadOrphans()
   window.requestAnimationFrame(() => switchEl.value?.focus())
 }
 
 function onClose(): void {
   document.removeEventListener('keydown', onKeydown, true)
   unlockScroll()
-  // 归还焦点：不归还的话读屏用户会被扔回文档开头。
   if (prevFocus && document.contains(prevFocus)) prevFocus.focus()
   prevFocus = null
 }
@@ -111,7 +364,6 @@ function onKeydown(e: KeyboardEvent): void {
     emit('close')
     return
   }
-  // 焦点陷阱：Tab 只在框内循环（4.13：模态框焦点不逃逸）。
   if (e.key === 'Tab' && dialogEl.value) {
     const items = dialogEl.value.querySelectorAll<HTMLElement>(
       'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
@@ -129,56 +381,75 @@ function onKeydown(e: KeyboardEvent): void {
   }
 }
 
-// ── 主题选择逻辑 ────────────────────────────────────────────────────────
+// ── 主题选择逻辑（4.6.1）───────────────────────────────────────────────
 
 const followSystem = computed(() => theme.value === 'system')
 
-/**
- * 跟随系统开关。
- *
- * 关 → 开：设 system，按 OS 深浅取 theme_dark / theme_light 呈现；
- * 开 → 关：保留**当前正在呈现**的那套（GitHub 同口径）—— 用户此刻看到的
- * 是什么，关掉跟随后就固定成什么，不发生视觉跳变。
- */
 function toggleFollowSystem(): void {
   setTheme(followSystem.value ? resolvedTheme.value : 'system')
 }
-
-/** 点浅色卡：跟随系统开着 → 改"浅色时用"；关着 → 直接切到该主题。 */
 function pickLight(id: ThemeId): void {
   if (followSystem.value) setThemeLight(id)
   else setTheme(id)
 }
-
-/** 点深色卡：跟随系统开着 → 改"深色时用"；关着 → 直接切到该主题。 */
 function pickDark(id: ThemeId): void {
   if (followSystem.value) setThemeDark(id)
   else setTheme(id)
 }
-
 function isActive(id: ThemeId): boolean {
   if (followSystem.value) {
     return LIGHT_THEME_IDS.includes(id) ? themeLight.value === id : themeDark.value === id
   }
   return resolvedTheme.value === id
 }
-
-/** 当前呈现的展示名（窗体头部副标题用）。 */
 const currentLabel = computed(() => {
   const t = THEMES[resolvedTheme.value]
   return followSystem.value
     ? `${t.label}（跟随系统·当前${systemDark.value ? '深色' : '浅色'}）`
     : t.label
 })
+
+// ── 派生取值（缺省值统一在这里，避免模板里散落 ?? x）────────────────────
+const typewriterOn = computed(() => prefs.value.typewriter_mode === true)
+const fontSize = computed(() => prefs.value.editor_font_size ?? 16)
+const wordGoal = computed(() => prefs.value.daily_word_goal ?? 0)
+const timezone = computed(() => prefs.value.timezone ?? 'Asia/Shanghai')
+const historyOn = computed(() => prefs.value.history_enabled !== false)
+const historyDays = computed(() => prefs.value.history_retain_days ?? 30)
+const historyMax = computed(() => prefs.value.history_max_versions ?? 30)
+const historyDedup = computed(() => prefs.value.history_dedup_minutes ?? 15)
+const backupOn = computed(() => prefs.value.backup_enabled === true)
+const backupHours = computed(() => prefs.value.backup_interval_hours ?? 24)
+const backupCount = computed(() => prefs.value.backup_retain_count ?? 7)
+const backupDir = computed(() => prefs.value.backup_dir ?? '')
+
+/** 5.16：时区是 IANA 名，给一份常用清单 + 保留手填能力。 */
+const TZ_OPTIONS = [
+  'Asia/Shanghai',
+  'Asia/Hong_Kong',
+  'Asia/Taipei',
+  'Asia/Tokyo',
+  'Asia/Singapore',
+  'Europe/London',
+  'Europe/Berlin',
+  'America/New_York',
+  'America/Los_Angeles',
+  'UTC',
+]
+
+const keyRows = computed(() => bindingRows())
+
+function openShortcuts(): void {
+  emit('shortcuts')
+}
+
+function goto(path: string): void {
+  emit('close')
+  void router.push({ path })
+}
 </script>
 
 <template>
-  <!--
-    模态框必须 Teleport 到 body：`position: fixed` 的包含块会被**有 transform /
-    filter / will-change 的祖先**篡夺（侧边栏在 ≤1080px 是抽屉，整壳有
-    --rail-shift 平移）。Teleport 后 fixed 重新以视口为包含块。与
-    ConfirmDialog / ConflictDialog 同一口径。
-  -->
   <Teleport to="body">
     <div v-if="open" class="st-mask" @click="emit('close')">
       <div
@@ -189,7 +460,6 @@ const currentLabel = computed(() => {
         aria-label="设置"
         @click.stop
       >
-        <!-- 头部：标题 + 当前主题副标题 + 右上角关闭钮（即时生效 → 无保存栏） -->
         <header class="st-head">
           <div class="st-head-text">
             <h2 class="st-title">设置</h2>
@@ -207,7 +477,7 @@ const currentLabel = computed(() => {
         </header>
 
         <div class="st-body">
-          <!-- ① 左：分类导航（当前仅"外观"；结构为后续分类预留） -->
+          <!-- ① 左：分类导航 -->
           <nav class="st-nav" aria-label="设置分类">
             <button
               v-for="c in CATEGORIES"
@@ -218,98 +488,433 @@ const currentLabel = computed(() => {
               :aria-current="activeCategory === c.id ? 'page' : undefined"
               @click="activeCategory = c.id"
             >
-              <Palette :size="15" class="st-nav-ico" />
+              <Palette v-if="c.id === 'appearance'" :size="15" class="st-nav-ico" />
+              <Type v-else-if="c.id === 'editor'" :size="15" class="st-nav-ico" />
+              <PenLine v-else-if="c.id === 'writing'" :size="15" class="st-nav-ico" />
+              <RotateCcw v-else-if="c.id === 'history'" :size="15" class="st-nav-ico" />
+              <Database v-else-if="c.id === 'backup'" :size="15" class="st-nav-ico" />
+              <Paperclip v-else-if="c.id === 'attachments'" :size="15" class="st-nav-ico" />
+              <Keyboard v-else-if="c.id === 'shortcuts'" :size="15" class="st-nav-ico" />
+              <ShieldCheck v-else-if="c.id === 'security'" :size="15" class="st-nav-ico" />
+              <ArrowLeftRight v-else :size="15" class="st-nav-ico" />
               <span>{{ c.label }}</span>
             </button>
           </nav>
 
           <!-- ② 右：内容Pane -->
-          <section class="st-pane" aria-label="外观设置">
-            <h3 class="st-h3">主题</h3>
-            <p class="st-desc">
-              选择界面配色。开启"跟随系统"后，按操作系统的浅色 / 深色自动切换，
-              并可分别为两者指定主题。
-            </p>
-
-            <!-- 跟随系统开关（macOS / iOS 开关形态） -->
-            <div class="st-row">
-              <div class="st-row-text">
-                <span class="st-row-label">跟随系统</span>
-                <span class="st-row-hint">按操作系统外观自动切换浅色 / 深色</span>
-              </div>
-              <button
-                ref="switchEl"
-                type="button"
-                class="st-switch"
-                role="switch"
-                :aria-checked="followSystem ? 'true' : 'false'"
-                :aria-label="`跟随系统，当前${followSystem ? '已开启' : '已关闭'}`"
-                @click="toggleFollowSystem"
-              >
-                <span class="st-switch-dot" />
-              </button>
-            </div>
-
-            <!-- 跟随系统开启：浅色 / 深色各选一套 -->
-            <template v-if="followSystem">
-              <div class="st-group" role="group" aria-label="跟随系统·浅色时使用的主题">
-                <h4 class="st-h4">浅色时使用</h4>
-                <div class="st-cards">
-                  <ThemeCard
-                    v-for="id in LIGHT_THEME_IDS"
-                    :key="id"
-                    :id="id"
-                    :active="isActive(id)"
-                    label-prefix="浅色主题"
-                    @pick="pickLight"
-                  />
+          <section class="st-pane" :aria-label="`${CATEGORIES.find((c) => c.id === activeCategory)?.label ?? ''}设置`">
+            <!-- ── 外观（4.6.1）── -->
+            <template v-if="activeCategory === 'appearance'">
+              <h3 class="st-h3">主题</h3>
+              <p class="st-desc">
+                选择界面配色。开启"跟随系统"后，按操作系统的浅色 / 深色自动切换，
+                并可分别为两者指定主题。
+              </p>
+              <div class="st-row">
+                <div class="st-row-text">
+                  <span class="st-row-label">跟随系统</span>
+                  <span class="st-row-hint">按操作系统外观自动切换浅色 / 深色</span>
                 </div>
+                <button
+                  ref="switchEl"
+                  type="button"
+                  class="st-switch"
+                  role="switch"
+                  :aria-checked="followSystem ? 'true' : 'false'"
+                  :aria-label="`跟随系统，当前${followSystem ? '已开启' : '已关闭'}`"
+                  @click="toggleFollowSystem"
+                >
+                  <span class="st-switch-dot" />
+                </button>
               </div>
-              <div class="st-group" role="group" aria-label="跟随系统·深色时使用的主题">
-                <h4 class="st-h4">深色时使用</h4>
-                <div class="st-cards">
-                  <ThemeCard
-                    v-for="id in DARK_THEME_IDS"
-                    :key="id"
-                    :id="id"
-                    :active="isActive(id)"
-                    label-prefix="深色主题"
-                    @pick="pickDark"
-                  />
+
+              <template v-if="followSystem">
+                <div class="st-group" role="group" aria-label="跟随系统·浅色时使用的主题">
+                  <h4 class="st-h4">浅色时使用</h4>
+                  <div class="st-cards">
+                    <ThemeCard
+                      v-for="id in LIGHT_THEME_IDS"
+                      :key="id"
+                      :id="id"
+                      :active="isActive(id)"
+                      label-prefix="浅色主题"
+                      @pick="pickLight"
+                    />
+                  </div>
                 </div>
+                <div class="st-group" role="group" aria-label="跟随系统·深色时使用的主题">
+                  <h4 class="st-h4">深色时使用</h4>
+                  <div class="st-cards">
+                    <ThemeCard
+                      v-for="id in DARK_THEME_IDS"
+                      :key="id"
+                      :id="id"
+                      :active="isActive(id)"
+                      label-prefix="深色主题"
+                      @pick="pickDark"
+                    />
+                  </div>
+                </div>
+              </template>
+              <template v-else>
+                <div class="st-group" role="group" aria-label="浅色主题">
+                  <h4 class="st-h4">浅色</h4>
+                  <div class="st-cards">
+                    <ThemeCard
+                      v-for="id in LIGHT_THEME_IDS"
+                      :key="id"
+                      :id="id"
+                      :active="isActive(id)"
+                      label-prefix="浅色主题"
+                      @pick="pickLight"
+                    />
+                  </div>
+                </div>
+                <div class="st-group" role="group" aria-label="深色主题">
+                  <h4 class="st-h4">深色</h4>
+                  <div class="st-cards">
+                    <ThemeCard
+                      v-for="id in DARK_THEME_IDS"
+                      :key="id"
+                      :id="id"
+                      :active="isActive(id)"
+                      label-prefix="深色主题"
+                      @pick="pickDark"
+                    />
+                  </div>
+                </div>
+              </template>
+            </template>
+
+            <!-- ── 编辑器（4.9：打字机开关 + 字号档位）── -->
+            <template v-else-if="activeCategory === 'editor'">
+              <h3 class="st-h3">编辑器</h3>
+              <p class="st-desc">打字机模式让光标行始终保持在视口中部（5.13.2）。</p>
+              <div class="st-row">
+                <div class="st-row-text">
+                  <span class="st-row-label">打字机模式</span>
+                  <span class="st-row-hint">光标行保持居中，便于长文连续写作</span>
+                </div>
+                <button
+                  type="button"
+                  class="st-switch"
+                  role="switch"
+                  :aria-checked="typewriterOn ? 'true' : 'false'"
+                  :aria-label="`打字机模式，当前${typewriterOn ? '已开启' : '已关闭'}`"
+                  @click="putPref('typewriter_mode', !typewriterOn)"
+                >
+                  <span class="st-switch-dot" />
+                </button>
+              </div>
+
+              <h4 class="st-h4 st-h4-2">正文字号</h4>
+              <div class="st-seg" role="group" aria-label="正文字号档位">
+                <button
+                  v-for="px in [14, 16, 18]"
+                  :key="px"
+                  type="button"
+                  class="st-seg-btn"
+                  :class="{ 'is-on': fontSize === px }"
+                  :aria-pressed="fontSize === px ? 'true' : 'false'"
+                  @click="putPref('editor_font_size', px)"
+                >
+                  {{ px === 14 ? '小' : px === 16 ? '中' : '大' }}（{{ px }}px）
+                </button>
               </div>
             </template>
 
-            <!-- 跟随系统关闭：显式六选一（浅色 / 深色分组展示） -->
+            <!-- ── 写作（4.9：写作目标 + 时区；4.10：热图完整版）── -->
+            <template v-else-if="activeCategory === 'writing'">
+              <h3 class="st-h3">写作目标</h3>
+              <p class="st-desc">
+                每日目标字数（5.8.2）。设 0 表示不设目标 —— 目标进度条随之隐藏，
+                而不是显示一条永远为 0% 的进度。
+              </p>
+              <div class="st-row">
+                <div class="st-row-text">
+                  <span class="st-row-label">每日目标字数</span>
+                  <span class="st-row-hint">0 = 不设目标，上限 100000</span>
+                </div>
+                <input
+                  class="st-num"
+                  type="number"
+                  min="0"
+                  max="100000"
+                  :value="wordGoal"
+                  aria-label="每日目标字数"
+                  @change="putPref('daily_word_goal', Number(($event.target as HTMLInputElement).value) || 0)"
+                />
+              </div>
+
+              <h4 class="st-h4 st-h4-2">时区</h4>
+              <p class="st-desc st-desc-2">
+                决定"今日笔记"与统计按哪一天归组（5.8.1）。修改时区<strong>不重写</strong>历史
+                记录 —— 历史日期是当时的事实。
+              </p>
+              <select
+                class="st-select"
+                :value="timezone"
+                aria-label="时区"
+                @change="putPref('timezone', ($event.target as HTMLSelectElement).value)"
+              >
+                <option v-for="tz in TZ_OPTIONS" :key="tz" :value="tz">{{ tz }}</option>
+              </select>
+
+              <h4 class="st-h4 st-h4-2">写作热图</h4>
+              <p class="st-desc st-desc-2">
+                最近 {{ HEAT_DAYS }} 天，颜色越深表示当天新增字数越多。
+                点某一天可查看<strong>该天创建</strong>的笔记。
+              </p>
+              <!--
+                5.8.4：热图某天 → 该天**创建**的笔记列表（与"日历某天 → 打开
+                该天每日笔记"是两种语义，不可混为一谈）。
+
+                格子做成 `<button>` 而不是带 `@click` 的 `<span>`：它可点击、可
+                键盘触发，就必须是控件的语义（4.13）。12px 的视觉尺寸是数据密集
+                图表的通行取舍（GitHub 贡献图同形态，120 天铺开放不下 48px 的
+                触摸目标），补偿手段是 `aria-label` 逐格描述 + roving tabindex
+                的方向键导航，而不是把整张图放大到看不完。
+              -->
+              <div
+                v-if="heatState === 'ready'"
+                class="st-heat"
+                role="group"
+                aria-label="最近一百二十天写作热图，用左右方向键移动，回车查看当天创建的笔记"
+                @keydown="onHeatKey"
+              >
+                <button
+                  v-for="(d, i) in heat"
+                  :key="d.date"
+                  :ref="(el) => setHeatEl(el, i)"
+                  type="button"
+                  class="st-heat-cell"
+                  :data-level="levelOf(d.words)"
+                  :tabindex="i === heatFocus ? 0 : -1"
+                  :title="`${d.date} · 新增 ${d.words} 字`"
+                  :aria-label="`${d.date}，新增 ${d.words} 字，查看该天创建的笔记`"
+                  @focus="heatFocus = i"
+                  @click="openHeatDay(d.date)"
+                />
+              </div>
+              <p v-if="heatState === 'error'" class="st-empty">
+                热图加载失败，可关闭设置后重新打开重试
+              </p>
+              <p v-else-if="heatState === 'loading'" class="st-empty">加载中…</p>
+              <p v-else-if="heatTotal === 0" class="st-empty">开始写作后这里会出现热力图</p>
+            </template>
+
+            <!-- ── 历史版本（4.9 / 5.9）── -->
+            <template v-else-if="activeCategory === 'history'">
+              <h3 class="st-h3">历史版本</h3>
+              <p class="st-desc">
+                每次保存前把旧内容存入历史。保留策略是<strong>数量优先的双上限</strong>
+                （最近 N 天 ∩ 单篇最近 M 个版本），数量上限通常先触发。
+              </p>
+              <div class="st-row">
+                <div class="st-row-text">
+                  <span class="st-row-label">记录历史版本</span>
+                  <span class="st-row-hint">关闭后不再保存历史，已存的历史不受影响</span>
+                </div>
+                <button
+                  type="button"
+                  class="st-switch"
+                  role="switch"
+                  :aria-checked="historyOn ? 'true' : 'false'"
+                  :aria-label="`记录历史版本，当前${historyOn ? '已开启' : '已关闭'}`"
+                  @click="putPref('history_enabled', !historyOn)"
+                >
+                  <span class="st-switch-dot" />
+                </button>
+              </div>
+              <div class="st-grid">
+                <label class="st-field">
+                  <span class="st-field-label">保留天数（1–365）</span>
+                  <input
+                    class="st-num"
+                    type="number"
+                    min="1"
+                    max="365"
+                    :value="historyDays"
+                    @change="putPref('history_retain_days', Number(($event.target as HTMLInputElement).value) || 30)"
+                  />
+                </label>
+                <label class="st-field">
+                  <span class="st-field-label">单篇上限（1–200）</span>
+                  <input
+                    class="st-num"
+                    type="number"
+                    min="1"
+                    max="200"
+                    :value="historyMax"
+                    @change="putPref('history_max_versions', Number(($event.target as HTMLInputElement).value) || 30)"
+                  />
+                </label>
+                <label class="st-field">
+                  <span class="st-field-label">去重间隔 · 分钟（0–1440）</span>
+                  <input
+                    class="st-num"
+                    type="number"
+                    min="0"
+                    max="1440"
+                    :value="historyDedup"
+                    @change="putPref('history_dedup_minutes', Number(($event.target as HTMLInputElement).value) || 0)"
+                  />
+                </label>
+              </div>
+            </template>
+
+            <!-- ── 数据库备份（4.9 / 5.12）── -->
+            <template v-else-if="activeCategory === 'backup'">
+              <h3 class="st-h3">数据库备份</h3>
+              <p class="st-desc">
+                按间隔自动把数据库复制一份到备份目录（5.12）。备份是<strong>整库拷贝</strong>，
+                恢复时停服替换数据文件即可。
+              </p>
+              <div class="st-row">
+                <div class="st-row-text">
+                  <span class="st-row-label">自动备份</span>
+                  <span class="st-row-hint">服务启动时与每 N 小时各一次</span>
+                </div>
+                <button
+                  type="button"
+                  class="st-switch"
+                  role="switch"
+                  :aria-checked="backupOn ? 'true' : 'false'"
+                  :aria-label="`自动备份，当前${backupOn ? '已开启' : '已关闭'}`"
+                  @click="putPref('backup_enabled', !backupOn)"
+                >
+                  <span class="st-switch-dot" />
+                </button>
+              </div>
+              <div class="st-grid">
+                <label class="st-field">
+                  <span class="st-field-label">间隔 · 小时（1–168）</span>
+                  <input
+                    class="st-num"
+                    type="number"
+                    min="1"
+                    max="168"
+                    :value="backupHours"
+                    @change="putPref('backup_interval_hours', Number(($event.target as HTMLInputElement).value) || 24)"
+                  />
+                </label>
+                <label class="st-field">
+                  <span class="st-field-label">保留份数（1–30）</span>
+                  <input
+                    class="st-num"
+                    type="number"
+                    min="1"
+                    max="30"
+                    :value="backupCount"
+                    @change="putPref('backup_retain_count', Number(($event.target as HTMLInputElement).value) || 7)"
+                  />
+                </label>
+              </div>
+              <label class="st-field st-field-block">
+                <span class="st-field-label">备份目录（绝对路径，或含 <code>{DATA_DIR}</code> 占位符）</span>
+                <input
+                  class="st-text"
+                  type="text"
+                  :value="backupDir"
+                  placeholder="{DATA_DIR}/backups"
+                  @change="putPref('backup_dir', ($event.target as HTMLInputElement).value)"
+                />
+              </label>
+              <p class="st-hint">
+                路径须为绝对路径或以 <code>{DATA_DIR}</code> 开头，且规范化后不含
+                <code>..</code>；否则服务端返回 400。
+              </p>
+            </template>
+
+            <!-- ── 附件（4.9 / 5.10）── -->
+            <template v-else-if="activeCategory === 'attachments'">
+              <h3 class="st-h3">附件</h3>
+              <p class="st-desc">
+                附件脱离笔记后进入待清理队列，按保留天数自动删除（5.2.2）。
+              </p>
+              <div class="st-row">
+                <div class="st-row-text">
+                  <span class="st-row-label">待清理队列</span>
+                  <span class="st-row-hint">
+                    {{ orphans ? `${orphans.count} 个 · ${bytesText(orphans.totalBytes)}` : '加载中…' }}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  class="st-btn st-btn-danger"
+                  :disabled="!orphans || orphans.count === 0"
+                  @click="purgeOpen = true"
+                >
+                  立即清理
+                </button>
+              </div>
+              <p v-if="orphans?.truncated" class="st-hint">
+                队列较长，此处只列出前 200 个；上面的数量与占用是<strong>全量</strong>统计。
+              </p>
+              <button type="button" class="st-btn st-btn-block" @click="goto('/attachments')">
+                打开附件管理（恢复关联 / 查看全部）
+              </button>
+            </template>
+
+            <!-- ── 快捷键（4.9：参考 + 自定义入口）── -->
+            <template v-else-if="activeCategory === 'shortcuts'">
+              <h3 class="st-h3">快捷键</h3>
+              <p class="st-desc">
+                键位存服务端 <code>preferences.keybindings</code>，跨设备同步
+                （5.16）。自定义与冲突校验在参考面板里完成。
+              </p>
+              <ul class="st-keys">
+                <li v-for="r in keyRows" :key="r.id" class="st-key-row">
+                  <span class="st-key-label">{{ r.label }}</span>
+                  <span class="st-key-val">{{ prettyCombo(r.combo) }}</span>
+                  <span v-if="r.custom" class="st-key-tag">已自定义</span>
+                </li>
+              </ul>
+              <button type="button" class="st-btn st-btn-block" @click="openShortcuts">
+                打开快捷键参考并自定义
+              </button>
+            </template>
+
+            <!-- ── 安全（4.9 / 4.11）── -->
+            <template v-else-if="activeCategory === 'security'">
+              <h3 class="st-h3">安全</h3>
+              <p class="st-desc">
+                修改密码会让<strong>所有设备下线</strong>（<code>token_version</code> 递增的必然
+                结果，5.1），提交成功后需要重新登录。
+              </p>
+              <button type="button" class="st-btn st-btn-block" @click="goto('/change-password')">
+                修改密码
+              </button>
+              <p class="st-hint">
+                忘记密码时，在可执行文件所在目录运行
+                <code>notes-server-&lt;平台&gt; reset-password &lt;新密码&gt;</code>
+                后重启服务。
+              </p>
+            </template>
+
+            <!-- ── 数据（4.9：导入 / 导出入口）── -->
             <template v-else>
-              <div class="st-group" role="group" aria-label="浅色主题">
-                <h4 class="st-h4">浅色</h4>
-                <div class="st-cards">
-                  <ThemeCard
-                    v-for="id in LIGHT_THEME_IDS"
-                    :key="id"
-                    :id="id"
-                    :active="isActive(id)"
-                    label-prefix="浅色主题"
-                    @pick="pickLight"
-                  />
-                </div>
-              </div>
-              <div class="st-group" role="group" aria-label="深色主题">
-                <h4 class="st-h4">深色</h4>
-                <div class="st-cards">
-                  <ThemeCard
-                    v-for="id in DARK_THEME_IDS"
-                    :key="id"
-                    :id="id"
-                    :active="isActive(id)"
-                    label-prefix="深色主题"
-                    @pick="pickDark"
-                  />
-                </div>
-              </div>
+              <h3 class="st-h3">数据</h3>
+              <p class="st-desc">
+                导入 ZIP / Markdown，导出全部或按文件夹 / 标签导出（4.11 / 5.11）。
+              </p>
+              <button type="button" class="st-btn st-btn-block" @click="goto('/transfer')">
+                打开导入 / 导出
+              </button>
             </template>
           </section>
+        </div>
+
+        <!-- 4.12：破坏性操作的二次确认（不可撤销、不进 Toast 撤销链） -->
+        <div v-if="purgeOpen" class="st-confirm" role="dialog" aria-modal="true" aria-label="确认清理">
+          <p class="st-confirm-text">
+            将删除 {{ orphans?.count ?? 0 }} 个脱离笔记的附件，释放
+            {{ bytesText(orphans?.totalBytes ?? 0) }}。<strong>此操作不可恢复。</strong>
+          </p>
+          <div class="st-confirm-acts">
+            <button type="button" class="st-btn" @click="purgeOpen = false">取消</button>
+            <button type="button" class="st-btn st-btn-danger" @click="doPurge">确认清理</button>
+          </div>
         </div>
       </div>
     </div>
@@ -317,7 +922,6 @@ const currentLabel = computed(() => {
 </template>
 
 <style scoped>
-/* z-index 走 4.6 的模态档令牌（1000），不写死 —— 与 Toast（1100）分层。 */
 .st-mask {
   position: fixed;
   inset: 0;
@@ -328,11 +932,11 @@ const currentLabel = computed(() => {
   background: rgba(0, 0, 0, 0.45);
   padding: 16px;
 }
-
 .st-box {
+  position: relative;
   display: flex;
   flex-direction: column;
-  width: min(760px, 100%);
+  width: min(780px, 100%);
   max-height: calc(100dvh - 32px);
   background: var(--c-bg);
   border: 1px solid var(--c-border);
@@ -340,8 +944,6 @@ const currentLabel = computed(() => {
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
   overflow: hidden;
 }
-
-/* ── 头部 ── */
 .st-head {
   display: flex;
   align-items: flex-start;
@@ -369,36 +971,36 @@ const currentLabel = computed(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 32px;
-  height: 32px;
+  width: var(--tap-min);
+  height: var(--tap-min);
   padding: 0;
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--c-muted);
   cursor: pointer;
-  transition: background var(--transition), color var(--transition);
 }
 .st-close:hover {
   background: var(--c-hover);
   color: var(--c-text);
 }
 
-/* ── 主体：左导航 + 右内容 ── */
 .st-body {
   display: flex;
   min-height: 0;
   flex: 1 1 auto;
 }
-
 .st-nav {
   flex: 0 0 148px;
-  display: flex;
+  /* 4.2【移动优先】：窄屏（≤560px）收起左导航 —— 基础态即隐藏，宽屏恢复。
+     原来写的是基础态 `display: flex` + `@media (max-width: 560px)` 反推隐藏。 */
+  display: none;
   flex-direction: column;
   gap: 2px;
   padding: 14px 10px;
   border-right: 1px solid var(--c-border);
   background: var(--c-surface-2);
+  overflow-y: auto;
 }
 .st-nav-item {
   display: flex;
@@ -412,7 +1014,6 @@ const currentLabel = computed(() => {
   font-size: var(--fs-14);
   text-align: left;
   cursor: pointer;
-  transition: background var(--transition), color var(--transition);
 }
 .st-nav-item:hover {
   background: var(--c-hover);
@@ -440,14 +1041,37 @@ const currentLabel = computed(() => {
   font-weight: 600;
   color: var(--c-text);
 }
+.st-h4 {
+  margin: 0 0 10px;
+  font-size: var(--fs-12);
+  font-weight: 600;
+  color: var(--c-muted);
+  letter-spacing: 0.02em;
+}
+.st-h4-2 {
+  margin-top: 20px;
+}
 .st-desc {
   margin: 4px 0 16px;
   font-size: var(--fs-12);
   line-height: 1.7;
   color: var(--c-muted);
 }
+.st-desc-2 {
+  margin-bottom: 8px;
+}
+.st-hint {
+  margin: 10px 0 0;
+  font-size: var(--fs-12);
+  line-height: 1.7;
+  color: var(--c-muted);
+}
+.st-empty {
+  margin: 8px 0 0;
+  font-size: var(--fs-12);
+  color: var(--c-muted);
+}
 
-/* ── 跟随系统开关行 ── */
 .st-row {
   display: flex;
   align-items: center;
@@ -474,7 +1098,6 @@ const currentLabel = computed(() => {
   color: var(--c-muted);
 }
 
-/* 开关：macOS / iOS 形态（44×26 轨道 + 20 圆点，开态滑右） */
 .st-switch {
   flex: 0 0 auto;
   position: relative;
@@ -490,6 +1113,24 @@ const currentLabel = computed(() => {
 .st-switch[aria-checked='true'] {
   background: var(--c-accent);
 }
+/*
+ * 4.5：开关的**视觉盒**保持 44×26（iOS 51×31 / Material 52×32 同一档 ——
+ * 它的体积要与右侧"设置项"这一行的高度匹配，撑到 48 会变成一枚夸张的胶囊），
+ * 但**命中区域**必须达标。做法与 Material 的 `minimumInteractiveComponentSize`
+ * 完全一致：用一个不参与布局的伪元素把可点区域向外扩到 `--tap-min`。
+ *
+ * 视觉不变、布局不变（伪元素绝对定位，不占流）、命中区域合规 —— 点击开关
+ * 上下各 5px 的空白同样能切换（桌面 11px）。
+ */
+.st-switch::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: var(--tap-min);
+  height: var(--tap-min);
+  transform: translate(-50%, -50%);
+}
 .st-switch-dot {
   position: absolute;
   top: 3px;
@@ -497,7 +1138,7 @@ const currentLabel = computed(() => {
   width: 20px;
   height: 20px;
   border-radius: 50%;
-  background: #ffffff;
+  background: var(--c-on-accent, #fff);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
   transition: transform var(--transition);
 }
@@ -505,32 +1146,201 @@ const currentLabel = computed(() => {
   transform: translateX(18px);
 }
 
-/* ── 主题分组与卡片网格（卡片本体在 ThemeCard.vue）── */
 .st-group {
   margin-top: 18px;
 }
-.st-h4 {
-  margin: 0 0 10px;
-  font-size: var(--fs-12);
-  font-weight: 600;
-  color: var(--c-muted);
-  letter-spacing: 0.02em;
-}
 .st-cards {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr);
   gap: 12px;
 }
 
-/* ── 响应式：窄屏收起左导航（当前只有一项分类，收起后内容全宽）──
- * 与 ConfirmDialog 同口径：<= 560px 视为窄 Dialog 档（模态自身宽度决定的
- * 断点，与 4.2 的页面断点是两回事，故这里用 px 直判）。 */
-@media (max-width: 560px) {
+/* ── 档位选择 / 数字输入 / 下拉 ── */
+.st-seg {
+  display: flex;
+  gap: 6px;
+}
+.st-seg-btn {
+  flex: 1 1 0;
+  min-height: var(--tap-min);
+  border: 1px solid var(--c-border);
+  background: var(--c-surface);
+  color: var(--c-muted);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-13);
+  cursor: pointer;
+}
+.st-seg-btn.is-on {
+  border-color: var(--c-accent);
+  color: var(--c-text);
+  font-weight: 500;
+}
+.st-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+  margin-top: 14px;
+}
+.st-field {
+  display: block;
+  min-width: 0;
+}
+.st-field-block {
+  display: block;
+  margin-top: 14px;
+}
+.st-field-label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: var(--fs-12);
+  color: var(--c-muted);
+}
+.st-num,
+.st-text,
+.st-select {
+  width: 100%;
+  min-height: var(--tap-min);
+  padding: 6px 10px;
+  font-size: var(--fs-14);
+  color: var(--c-text);
+  background: var(--c-bg);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+}
+.st-num:focus,
+.st-text:focus,
+.st-select:focus {
+  border-color: var(--c-accent);
+  outline: none;
+}
+
+/* ── 热图（完整版：按天铺开，7 行 × N 列不如横向自然换行好读）── */
+.st-heat {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.st-heat-cell {
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  background: var(--c-border);
+  cursor: pointer;
+}
+.st-heat-cell:hover {
+  outline: 1px solid var(--c-accent);
+  outline-offset: 1px;
+}
+/* 4.13 / 4.5：键盘焦点必须可见（鼠标悬停另有描边，二者不互相取消）。 */
+.st-heat-cell:focus-visible {
+  outline: 2px solid var(--c-accent);
+  outline-offset: 1px;
+}
+.st-heat-cell[data-level='1'] {
+  background: color-mix(in srgb, var(--c-accent) 25%, transparent);
+}
+.st-heat-cell[data-level='2'] {
+  background: color-mix(in srgb, var(--c-accent) 50%, transparent);
+}
+.st-heat-cell[data-level='3'] {
+  background: color-mix(in srgb, var(--c-accent) 75%, transparent);
+}
+.st-heat-cell[data-level='4'] {
+  background: var(--c-accent);
+}
+
+/* ── 键位表 ── */
+.st-keys {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.st-key-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--c-border);
+}
+.st-key-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--fs-14);
+  color: var(--c-text);
+}
+.st-key-val {
+  flex: 0 0 auto;
+  font-size: var(--fs-12);
+  color: var(--c-muted);
+  border: 1px solid var(--c-border);
+  border-radius: 4px;
+  padding: 1px 8px;
+}
+.st-key-tag {
+  flex: 0 0 auto;
+  font-size: var(--fs-12);
+  color: var(--c-accent);
+}
+
+.st-btn {
+  min-height: var(--tap-min);
+  padding: 0 14px;
+  border: 1px solid var(--c-border);
+  background: var(--c-surface);
+  color: var(--c-text);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-13);
+  cursor: pointer;
+}
+.st-btn:hover {
+  background: var(--c-hover);
+}
+.st-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.st-btn-danger {
+  border-color: var(--c-danger);
+  background: var(--c-danger);
+  color: var(--c-on-danger, #fff);
+}
+.st-btn-block {
+  display: block;
+  width: 100%;
+  margin-top: 16px;
+}
+
+/* 二次确认：叠在窗体内部（不是第二个模态，避免两层遮罩） */
+.st-confirm {
+  position: absolute;
+  inset: auto 16px 16px 16px;
+  padding: 14px 16px;
+  background: var(--c-surface);
+  border: 1px solid var(--c-danger);
+  border-radius: var(--radius-md);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+}
+.st-confirm-text {
+  margin: 0 0 12px;
+  font-size: var(--fs-13);
+  line-height: 1.7;
+  color: var(--c-text);
+}
+.st-confirm-acts {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* 4.2【移动优先】：宽度够了才放出左分类导航（窄屏收起，见 .st-nav 基础态）。 */
+@media (min-width: 561px) {
   .st-nav {
-    display: none;
+    display: flex;
   }
   .st-cards {
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(3, 1fr);
   }
 }
 </style>

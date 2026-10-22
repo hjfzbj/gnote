@@ -8,8 +8,12 @@ package services
 //     不用浏览器时区 —— 否则跨时区设备在同一时刻会算出两个不同 date，出现
 //     "一天两篇"或日期错乱。用户修改时区后**不重写历史记录**（历史日期是当时的
 //     事实），仅在"今日笔记"入口按新时区计算；
-//  2. 新建的每日笔记**正文为空字符串**，系统不预填任何内容（不写日期标题、不写
-//     模板、不写占位符）—— 正文纯净性原则的直接推论；
+//  2. 新建的每日笔记**正文为空字符串**，系统不往正文里预填任何内容（不写日期
+//     标题行、不套模板、不写占位符）—— 正文纯净性原则的直接推论；
+//     **标题取该日期**：标题是记录的**标识**而非正文（5.15.4 第 2 条已按此
+//     口径细化）。行业口径（Obsidian / Logseq / Roam / Notion 的日记）一律以
+//     日期为日记标题，否则列表与标签条里全是"未命名笔记"，用户认不出哪篇是
+//     今天、也搜不到它。
 //  3. 导航：侧边栏"今日笔记"入口 + 视图顶部"昨天 / 明天"按钮（±1 天）。
 
 import (
@@ -101,11 +105,12 @@ func createDailyNote(ctx context.Context, conn *sql.Conn, date, now string, out 
 	if err != nil {
 		return err
 	}
-	// 正文与标题一律为空（5.15.4 第 2 条）：不写日期标题、不套模板、不写占位符。
+	// 正文为空（5.15.4 第 2 条）：不写日期标题行、不套模板、不写占位符。
+	// 标题取日期本身作为标识（同上条，非正文内容）。
 	res, err := conn.ExecContext(ctx,
 		`INSERT INTO notes(uid, title, content, aliases, metadata, folder_id,
 		                   word_count, created_at, updated_at)
-		 VALUES(?, '', '', '', '{}', NULL, 0, ?, ?)`, uid, now, now)
+		 VALUES(?, ?, '', '', '{}', NULL, 0, ?, ?)`, uid, date, now, now)
 	if err != nil {
 		return err
 	}

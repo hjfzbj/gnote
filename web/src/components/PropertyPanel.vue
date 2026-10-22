@@ -617,7 +617,7 @@ function fmtSize(n: number): string {
   background: var(--c-bg);
   border: 1px solid var(--c-border);
   border-radius: var(--radius-sm);
-  min-height: 36px; /* 4.5 桌面端输入框最小高度 */
+  min-height: var(--tap-min); /* 4.5 桌面端输入框最小高度 */
 }
 .pp-input:focus,
 .pp-select:focus,
@@ -643,7 +643,7 @@ function fmtSize(n: number): string {
   background: var(--c-surface);
   border: 1px solid var(--c-border);
   border-radius: var(--radius-sm);
-  min-height: 36px;
+  min-height: var(--tap-min);
 }
 .pp-btn-ghost {
   align-self: flex-start;
@@ -665,7 +665,7 @@ function fmtSize(n: number): string {
   background: transparent;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
-  min-height: 36px;
+  min-height: var(--tap-min);
 }
 .pp-emoji-on {
   border-color: var(--c-accent);
@@ -696,8 +696,8 @@ function fmtSize(n: number): string {
 }
 .pp-x {
   flex: 0 0 auto;
-  width: 36px;
-  min-height: 36px;
+  width: var(--tap-min);
+  min-height: var(--tap-min);
   color: var(--c-muted);
   background: transparent;
   border: 1px solid var(--c-border);

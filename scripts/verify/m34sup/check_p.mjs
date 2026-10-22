@@ -1,5 +1,5 @@
 // scripts/verify/m34sup/check_p.mjs
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync, statSync } from 'node:fs'
 
 const ROOT = process.cwd()
 function read(rel) {
@@ -397,6 +397,223 @@ const checks = [
   ['P76 菜单可 Esc 关闭',       has(LIST, 'function onDocKeydown')],
   ['P77 面板焦点移出收起',      has(ED, 'function onZoneFocusOut')],
   ['P78 标签树可折叠',          has(SIDE, 'function toggleTagExpand')],
+
+  // ══ M3 第 5 批（五视图 / 回收站 / 4.11 其余页面 / 快速捕获）═════════════
+  // 任务视图三模式：4.3.1 的底部导航只有 5 位，"日历"只能作为任务视图的标签。
+  ['P97 任务视图三模式',        has('web/src/views/TasksView.vue', "'list' | 'kanban' | 'calendar'")],
+  ['P98 任务视图吃 ?view 参数',  has('web/src/views/TasksView.vue', 'route.query.view')],
+  // 一份文档只能有一个 main（4.13 语义）→ 嵌入时根元素降级为 section。
+  ['P99 日历嵌入不嵌套 main',    has('web/src/views/CalendarView.vue', "props.embedded ? 'section' : 'main'")],
+  // 4.3.6：看板拖拽只由把手发起，把手 touch-action: none，卡片本体保持 auto。
+  ['P100 看板把手禁滚动',        (() => {
+    const s = read('web/src/views/TasksView.vue') || ''
+    const i = s.indexOf('.tv-grip {')
+    if (i < 0) return false
+    return s.slice(i, s.indexOf('}', i)).includes('touch-action: none')
+  })()],
+  // 4.10：看板两条截断提示并存，且分组截断**必须带 N**（hiddenTasks）。
+  ['P101 看板两条截断提示',      has('web/src/views/TasksView.vue', 'hiddenTasks') &&
+                                  has('web/src/views/TasksView.vue', 'uniqueTaskCount > 500')],
+  // 4.10：图谱节点 ≤ 500 / 边 ≤ 2000，超出顶部提示"已截断"。
+  ['P102 图谱截断提示',          has('web/src/views/GraphView.vue', 'truncated')],
+  // 4.10：回收站条目可打开但只读（deleted_at 非空 → 只读），且有剩余天数。
+  ['P103 回收站剩余天数',        has('web/src/views/TrashView.vue', 'remainingDays')],
+  ['P104 回收站只读提示条',      has(ED, 'ro-bar')],
+  // 4.10 硬性：只读态**不得启动自动保存**，否则回收站笔记被无意义地刷新版本。
+  ['P105 只读不触发自动保存',    has(ED, 'readOnly') && read(ED).includes('if (readOnly')],
+  // 4.11：版本历史顶部固定提示 + 恢复二次确认。
+  ['P106 版本历史 30 版本提示',  has('web/src/components/VersionHistoryDialog.vue', '保留最近 30 个版本')],
+  // 4.11 + 4.7：导出 PDF 必须有菜单/命令入口（Ctrl+P 已被命令面板占用）。
+  ['P107 导出 PDF 双入口',       has('web/src/components/CommandPalette.vue', 'editor.exportPdf') &&
+                                  has(ED, "onMoreSelect('pdf')")],
+  // 4.11：四粒度导出 —— archive / portable / 单篇 .md / 导入。
+  ['P108 导入导出四种粒度',      (() => {
+    const s = read('web/src/views/TransferView.vue') || ''
+    return s.includes('value="archive"') && s.includes('value="portable"') &&
+      s.includes('value="tag"') && s.includes('value="folder"')
+  })()],
+  // 4.11：导入 indexing 阶段必须有明文提示（期间编辑暂缓保存）。
+  ['P109 indexing 阶段提示',     has('web/src/views/TransferView.vue', '正在建立全文索引，期间编辑将暂缓保存')],
+  // 5.13：快速捕获落收件箱系统文件夹。
+  ['P110 快速捕获存收件箱',      has('web/src/components/QuickCaptureDialog.vue', 'inboxFolderId')],
+  // 4.10：收件箱空态引导 Alt+Q。
+  ['P111 收件箱空态引导',        has(LIST, 'Alt+Q')],
+  // 4.9 / 4.10：写作统计的桌面入口 = 设置页「写作」栏（迷你热图在侧栏）。
+  ['P112 写作统计落设置',        has(SHELL, "settingsCategory.value = 'writing'")],
+
+  // ══ M3 第 6 批（多标签 / 键位 / 命令面板 / 移动端 / a11y）════════════════
+  // 5.13.1：14 个动作逐个在表内（数量对不上 = 有动作漏配）。
+  ['P113 键位表 14 个动作',      (() => {
+    const s = read('web/src/composables/useKeybindings.ts') || ''
+    const i = s.indexOf('export const DEFAULT_BINDINGS')
+    if (i < 0) return false
+    const body = s.slice(i, s.indexOf('\n}', i))
+    return (body.match(/^\s{2}\w+:/gm) || []).length === 14
+  })()],
+  // 裸键劫持：无修饰键的单独字母/数字不可绑（否则输入框里打字就触发命令）。
+  ['P114 裸键不可绑定',          has('web/src/composables/useKeybindings.ts',
+    'if (!combo.ctrl && !combo.alt && !combo.meta) return null')],
+  // 键位串顺序必须固定：前端存库、后端校验、冲突比对三处要拼出同一个串。
+  ['P115 修饰键顺序固定',        (() => {
+    const s = read('web/src/composables/useKeybindings.ts') || ''
+    const i = s.indexOf('function modsOf')
+    if (i < 0) return false
+    const body = s.slice(i, s.indexOf('\n}', i))
+    const a = body.indexOf("parts.push('Ctrl')")
+    const b = body.indexOf("parts.push('Shift')")
+    const c = body.indexOf("parts.push('Alt')")
+    return a > 0 && a < b && b < c
+  })()],
+  ['P116 浏览器保留键表',        has('web/src/composables/useKeybindings.ts', 'RESERVED_COMBOS') &&
+                                  has('web/src/composables/useKeybindings.ts', "'Ctrl+T'")],
+  // 5.13.1 冲突在保存时拒绝：后端也校验一次（前端绕过时仍被拦）。
+  ['P117 后端拒绝键位冲突',      has('internal/services/prefStore.go', '同时绑定了')],
+  // 5.16 归属：本地态走 localStorage，**不进 preferences**。
+  ['P118 多标签纯本地',          has('web/src/state/tabs.ts', 'ui:tabs')],
+  ['P119 最近查看纯本地',        has('web/src/state/recents.ts', 'ui:recent-notes')],
+  ['P120 最近搜索纯本地',        has('web/src/state/recents.ts', 'ui:recent-searches')],
+  ['P121 导航栈入栈',            has('web/src/state/navHistory.ts', 'afterEach')],
+  // 4.4.3.2 + 4.13：面板四动作是信息面板的键盘可达路径，缺一即键盘用户不可达。
+  ['P122 命令面板四动作齐全',    (() => {
+    const s = read('web/src/components/CommandPalette.vue') || ''
+    return ['info.outline', 'info.outgoing', 'info.backlinks', 'info.mindmap'].every((x) => s.includes(x))
+  })()],
+  // 4.9：设置页 9 个分类（外观/编辑器/写作/历史/备份/附件/快捷键/安全/数据）。
+  ['P123 设置页九分类',          (() => {
+    const s = read('web/src/components/SettingsDialog.vue') || ''
+    const i = s.indexOf('const CATEGORIES')
+    if (i < 0) return false
+    // 注意从 `= [` 起切：类型标注 `{ id: string; label: string }[]` 里也有 `]`，
+    // 直接用 indexOf(']') 会在类型处截断，数出 0 个分类（假 FAIL）。
+    const eq = s.indexOf('= [', i)
+    if (eq < 0) return false
+    const body = s.slice(eq, s.indexOf(']', eq))
+    return (body.match(/\{ id: '/g) || []).length === 9
+  })()],
+  // 4.9：即时生效无保存栏（改一项写一项）。
+  ['P124 设置即时生效',          has('web/src/components/SettingsDialog.vue', 'async function putPref')],
+  // 4.3.1：底部导航五位置 + FAB（单击新建 / 长按快速捕获）。
+  ['P125 底部导航五位置',        (() => {
+    const s = read('web/src/components/MobileTabBar.vue') || ''
+    return (s.match(/class="mtb-btn"/g) || []).length === 4 && s.includes('class="mtb-fab"')
+  })()],
+  // 4.3.1：safe-area 两套值（standalone / 普通网页），不许只写一套。
+  ['P126 safe-area 两套值',      has('web/src/components/MobileTabBar.vue', 'mtb-standalone') &&
+                                  has('web/src/components/MobileTabBar.vue', 'env(safe-area-inset-bottom')],
+  // 4.3.1：长按要有视觉反馈（放大）+ 触觉反馈。
+  ['P127 FAB 长按反馈',          has('web/src/components/MobileTabBar.vue', 'fab-press') &&
+                                  has('web/src/components/MobileTabBar.vue', 'vibrate')],
+  // 4.3.4：闲置自动隐藏、任意交互唤醒（只走 transform，不重排）。
+  ['P128 沉浸态自动隐藏',        has('web/src/components/MobileTabBar.vue', 'mtb-hidden') &&
+                                  has('web/src/components/MobileTabBar.vue', 'IDLE_MS')],
+  // 4.3.6：阈值常量化，且拖拽类 touch-action: none。
+  ['P129 手势阈值常量化',        (() => {
+    const s = read('web/src/composables/useGestures.ts') || ''
+    return ['SWIPE_PX = 60', 'LONG_PRESS_MS = 500', 'EDGE_PX = 24', 'PULL_PX = 60', 'DOUBLE_TAP_MS = 300']
+      .every((x) => s.includes(x))
+  })()],
+  // 4.3.6：手势不是唯一路径 → 编辑器要有"更多"抽屉（右抽屉的菜单等价入口）。
+  ['P130 手势有菜单等价入口',    has(ED, 'gnote:right-drawer') && has(ED, 'aria-label="更多格式与信息面板"')],
+  // 4.3.3：移动端预览态底部工具栏是「编辑 / 复制全文 / 导出 PDF」三键。
+  ['P131 预览态三键',            has(ED, 'MOBILE_PREVIEW')],
+  // 4.13：保存状态 aria-live 播报。
+  ['P132 保存状态 aria-live',    has(ED, 'aria-live="polite"')],
+  // 4.13：prefers-reduced-motion 关位移与缩放。
+  ['P133 reduced-motion 响应',   has(TOK, '@media (prefers-reduced-motion: reduce)')],
+  // 4.13：文本输入不画环（Chrome 对文本输入"任何聚焦方式都匹配 focus-visible"）。
+  ['P134 文本输入不画焦点环',    has(TOK, 'input:focus-visible') && has(TOK, '[contenteditable]:focus-visible')],
+  // 11.3：PWA 三个标签（manifest / apple-touch-icon / theme-color）。
+  ['P135 PWA 三标签',            has(IDX, 'rel="manifest"') &&
+                                  has(IDX, 'rel="apple-touch-icon"') &&
+                                  has(IDX, 'name="theme-color"')],
+  ['P136 manifest standalone',   has('web/public/manifest.json', '"display": "standalone"')],
+  // 4.5：移动端触摸目标 48px（底部工具栏按钮 / 卡片操作 / 底栏）。
+  // 4.5：触摸目标。**第二十二轮改口径**：尺寸不再散落在各组件里写死，
+  // 唯一来源是 tokens.css 的 `--tap-min`（基础态 48 = 移动档，`min-width: 840px`
+  // 降 36 = 桌面档）。故判据从"某文件里有 48px 字面量"改成"令牌两档都在 +
+  // 组件确实引用令牌 + 编辑器里不再残留 28px 的图标按钮宽度"。
+  // 只判字面量会**奖励硬编码**：把尺寸搬进令牌后旧判据反而红，那不是缺陷。
+  ['P137 触摸目标 48px', has(ED, 'flex: 0 0 var(--tap-min)') &&
+                        has('web/src/styles/tokens.css', '--tap-min: 48px') &&
+                        has('web/src/styles/tokens.css', '--tap-min: 36px') &&
+                        !has(ED, 'width: 28px') &&
+                        has('web/src/components/NoteCard.vue', 'min-height: 48px')],
+  // ── 5.2 / 3.3：`api.get` 的壳约定（第二十二轮全量把守）───────────────
+  //
+  // `request()` 在非 `full` 路径上 **已经** `return json.data`，所以
+  // `api.get<{ data?: X }>` / `api.get<{ items?: X }>` 再读 `r.data` / `r.items`
+  // 恒得 `undefined` —— 类型断言骗得过 `vue-tsc`，源码级逐条判据也看不出来，
+  // 表现是"面板永远空 / 永远提示没有可选项 / 一律降级渲染"且**不报错**。
+  // 本轮已实测踩到 6 处（设置页热图、设置页孤儿队列、附件页恢复关联搜索、
+  // 看板分组、编辑器「合并至…」、正文附件 MIME），故做成**全量**把守：
+  // 新文件再写这种形状直接判红。列表类请用 `api.getList`（返回 {data,cursor}），
+  // 平铺响应请用 `api.get(..., { full: true })`。
+  ['P139 api.get 不得再读 data/items 壳', (() => {
+    const files = []
+    const walk = (d) => {
+      for (const name of readdirSync(`${ROOT}/${d}`)) {
+        if (name === 'node_modules' || name === 'dist') continue
+        const rel = `${d}/${name}`
+        if (statSync(`${ROOT}/${rel}`).isDirectory()) walk(rel)
+        else if (/\.(ts|vue)$/.test(name)) files.push(rel)
+      }
+    }
+    walk('web/src')
+    const bad = []
+    for (const f of files) {
+      const s = read(f) || ''
+      // 剥注释：注释里引用旧写法（说明为什么禁）不算违规。
+      const stripped = s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/<!--[\s\S]*?-->/g, '')
+        .replace(/(^|\s)\/\/[^\n]*/g, '$1')
+      if (/api\.get<\{[^}]*\b(data|items)\??\s*:/.test(stripped)) bad.push(f)
+    }
+    if (bad.length) console.log('    P139 违规文件：' + bad.join(', '))
+    return bad.length === 0
+  })()],
+  // 4.6：canvas / 绘图 API **不解析 CSS 变量** —— 把 `'var(--c-accent)'` 交给
+  // cytoscape 会被当非法值丢掉、回落默认黑（"图谱节点全黑"且不报错）。
+  // 必须 `getComputedStyle().getPropertyValue()` 取已解析的具体颜色，并在
+  // 已解析主题变化时重建样式表（否则切主题后画布不重绘）。
+  // 判据只禁**JS 字符串字面量**形式的 `'var(--c-…`，CSS 里的 `var(--c-…)`
+  // 是正确写法、不能一起禁。
+  //
+  // 【判据修正】"不含"必须**先剥注释**再判：上面这段注释本身就要引用
+  // `'var(--c-accent)'` 来说明为什么禁它，用裸 `hasnt` 会被自己的注释打掉
+  // （实测就是这么红的）。口径与 P138 / P139 完全一致。
+  ['P140 图谱画布取计算值（4.6）', (() => {
+    const s = read('web/src/views/GraphView.vue')
+    if (s === null) return false
+    const stripped = s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/(^|\s)\/\/[^\n]*/g, '$1')
+    return stripped.includes('getPropertyValue') &&
+      stripped.includes('getComputedStyle') &&
+      stripped.includes('resolvedTheme') &&
+      !stripped.includes("'var(--c-") &&
+      !stripped.includes('"var(--c-')
+  })()],
+  // 4.2：**禁用 max-width 布局断点**（全量把守：新文件也不许带回来）。
+  ['P138 全局无 max-width 断点', (() => {
+    const files = [
+      'web/src/components/AppShell.vue', 'web/src/views/NoteEditorView.vue',
+      'web/src/views/NoteListView.vue', 'web/src/components/SidebarNav.vue',
+      'web/src/components/NotePreview.vue', 'web/src/components/TabBar.vue',
+      'web/src/components/MobileTabBar.vue', 'web/src/components/SettingsDialog.vue',
+      'web/src/components/VersionHistoryDialog.vue', 'web/src/components/CommandPalette.vue',
+      'web/src/components/ShortcutsDialog.vue', 'web/src/components/QuickCaptureDialog.vue',
+      'web/src/components/TemplatePickerDialog.vue', 'web/src/views/TasksView.vue',
+      'web/src/views/CalendarView.vue', 'web/src/views/GraphView.vue',
+      'web/src/views/TrashView.vue', 'web/src/views/TagsView.vue',
+      'web/src/views/TemplatesView.vue', 'web/src/views/AttachmentsView.vue',
+      'web/src/views/TransferView.vue', 'web/src/components/WritingStatsPanel.vue',
+    ]
+    return files.every((f) => {
+      const s = read(f)
+      if (s === null) return false
+      // 剥掉 CSS 块注释与行注释后再判（注释里引用旧写法不算违规）。
+      const stripped = s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/<!--[\s\S]*?-->/g, '')
+      return !stripped.includes('@media (max-width')
+    })
+  })()],
 ]
 
 let fail = 0

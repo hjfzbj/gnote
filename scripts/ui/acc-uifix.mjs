@@ -3,6 +3,14 @@
 //  ② 沉浸（只留笔记栏）按钮可达
 //  ③「⋯」菜单能弹出且可点
 //  ④ 新建：默认进编辑态 + 列表立刻显示 + 全应用只有一处新建入口
+//
+// 【第二十六轮更新】两处判据滞后于既有设计：
+//   · 新建按钮 28px → `--tap-min`（桌面 36，tokens.css 的 min-width:840 档），
+//     判据改为现读令牌（第 5 批 §9 已知偏差 1 记录的桌面档值）；
+//   · 「选择」**文字按钮**（`.list-btn`，28px 高 + 圆角 + 边框）已被图标按钮
+//     `.list-select-toggle` 取代（`.list-btn` 整个类已从代码库消失）—— 判据
+//     改为钉现行元素：存在 + `--tap-min` 规格 + aria-pressed 可切换
+//     （与 acc-ui9「多选按钮切换图标 + 状态」、acc-ui19 C 组同一契约）。
 import { arg, launch, sleep } from './cdp.mjs'
 
 const URL_ = arg('url', 'http://127.0.0.1:18080')
@@ -167,18 +175,22 @@ console.log('===== 折叠 / 沉浸 / 菜单（1600 视口）=====')
       var b = document.querySelector('.list-new');
       if (!b) return null;
       var r = b.getBoundingClientRect();
-      return { w: Math.round(r.width), h: Math.round(r.height), text: (b.textContent || '').trim(), al: b.getAttribute('aria-label') };
+      var tap = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--tap-min')) || 0;
+      return { w: Math.round(r.width), h: Math.round(r.height), tap: tap, text: (b.textContent || '').trim(), al: b.getAttribute('aria-label') };
     })()`)
-    step('新建按钮是纯图标（无文字、有 aria-label）',
-      iconOnly && iconOnly.text === '' && !!iconOnly.al && iconOnly.w === 28, JSON.stringify(iconOnly))
+    step('新建按钮是纯图标（无文字、有 aria-label、--tap-min 规格）',
+      iconOnly && iconOnly.text === '' && !!iconOnly.al && iconOnly.w === iconOnly.tap && iconOnly.h === iconOnly.tap,
+      JSON.stringify(iconOnly))
     const selBtn = await cdp.evalJs(`(function () {
-      var b = document.querySelector('.list-btn:not(.list-menu-btn)');
+      var b = document.querySelector('.list-select-toggle');
       if (!b) return null;
-      var cs = getComputedStyle(b);
-      return { h: Math.round(b.getBoundingClientRect().height), radius: cs.borderTopLeftRadius, border: cs.borderTopWidth, bg: cs.backgroundColor, cursor: cs.cursor };
+      var r = b.getBoundingClientRect();
+      var tap = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--tap-min')) || 0;
+      return { w: Math.round(r.width), h: Math.round(r.height), tap: tap, pressed: b.getAttribute('aria-pressed') };
     })()`)
-    step('「选择」按钮已美化（28px 高 + 圆角 + 边框）',
-      selBtn && selBtn.h === 28 && selBtn.radius !== '0px' && selBtn.border === '1px', JSON.stringify(selBtn))
+    step('「选择」入口是指标按钮（.list-select-toggle，--tap-min 规格，aria-pressed 可切换）',
+      selBtn && selBtn.w === selBtn.tap && selBtn.h === selBtn.tap && (selBtn.pressed === 'true' || selBtn.pressed === 'false'),
+      JSON.stringify(selBtn))
 
     const errs = await cdp.evalJs('window.__errs || []')
     step('无运行期错误', errs.length === 0, JSON.stringify(errs).slice(0, 200))

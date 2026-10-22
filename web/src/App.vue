@@ -15,11 +15,25 @@
 // 根级的 —— 4.10 写死"桌面端入口 = `Ctrl+K` 模态框（覆盖全屏，**不占栏**）"，
 // 而"栏"只存在于列表页/编辑器页；挂在任何页面内都会让"在设置页按 Ctrl+K"
 // 变成无反应。
+//
+// 【第 6 批】再增两个全局挂载，理由与搜索面板**完全相同**：它们的触发键位
+// （`Ctrl+P` / `Ctrl+/`）必须在任何页面都能按出，包括那些没有工具栏、没有
+// 侧边栏的页面（登录页除外，但那由路由守卫保证，不被快捷键覆盖）：
+//   · 5.13 **命令面板**（`Ctrl+P`）；
+//   · 5.13 **快捷键参考**（`Ctrl+/`，含自定义）。
+// 同时本组件成为**全局键位的派发点**：14 个动作里属于"应用级"的那几个
+// （命令面板 / 快捷键参考 / 搜索 / 导航前进后退）在这里落到具体动作上，
+// 编辑器内的四个由 NoteEditorView 自己接。
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import ConnectionBar from './components/ConnectionBar.vue'
 import SearchPanel from './components/SearchPanel.vue'
+import CommandPalette from './components/CommandPalette.vue'
+import ShortcutsDialog from './components/ShortcutsDialog.vue'
+import MobileTabBar from './components/MobileTabBar.vue'
 import ConflictDialog from './components/ConflictDialog.vue'
+import { bindingFor, matches } from './composables/useKeybindings'
+import { back as navBack, forward as navForward } from './state/navHistory'
 import { type SyncStatus, subscribe, startNetworkSignals, setHandlers } from './sync/connection'
 import { installLifecycle } from './sync/lifecycle'
 import * as save from './sync/save'
@@ -67,21 +81,77 @@ watch(escalateMsg, (v) => {
  * 需要额外清理的状态。
  */
 const searchOpen = ref(false)
+/** 5.13 命令面板（`Ctrl+P`）。 */
+const commandOpen = ref(false)
+/** 5.13 快捷键参考面板（`Ctrl+/`）。 */
+const shortcutsOpen = ref(false)
 
 let unsubStatus: (() => void) | null = null
 let unLifecycle: (() => void) | null = null
 let unsubToast: (() => void) | null = null
 
 /**
- * 5.13.1：`search` 的默认键位是 `Ctrl+K`（`commandPalette` 才是 `Ctrl+P`）。
+ * 全局键位派发。
  *
- * `e.preventDefault()` 是必须的 —— 不拦的话 Chrome 会把 `Ctrl+K` 交给地址栏
- * 的搜索前缀（"在 google.com 搜索…"），面板压根不出现。
+ * 【为什么不用"每个动作一个 if"】14 个动作里属于应用级的只有 4 个，但
+ * **键位是可自定义的** —— 硬编码 `Ctrl+K` 会让用户改了键位之后按新键没反应、
+ * 按旧键（已被别人占用）反而触发。故一律走 `bindingFor(id)` 取当前生效值，
+ * 与参考面板、设置页显示的是同一个函数。
+ *
+ * `Ctrl+P` 必须 `preventDefault`：它原本是浏览器打印，不拦的话命令面板与
+ * 打印对话框会同时出现（4.7 已把这个连带后果写死）。
  */
 function onShortcut(e: KeyboardEvent): void {
-  if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
+  if (matches(bindingFor('search'), e)) {
     e.preventDefault()
     searchOpen.value = true
+    return
+  }
+  if (matches(bindingFor('commandPalette'), e)) {
+    e.preventDefault()
+    commandOpen.value = true
+    return
+  }
+  if (matches(bindingFor('showShortcuts'), e)) {
+    e.preventDefault()
+    shortcutsOpen.value = true
+    return
+  }
+  // 4.8 导航栈：与浏览器后退键分开（5.13.1 明文），故单独两个动作。
+  if (matches(bindingFor('navBack'), e)) {
+    e.preventDefault()
+    navBack()
+    return
+  }
+  if (matches(bindingFor('navForward'), e)) {
+    e.preventDefault()
+    navForward()
+  }
+}
+
+/**
+ * 【第 6 批】命令总线的应用级分支。
+ *
+ * 命令面板是根级模态框，拿不到外壳 / 编辑器的实例；用一次自定义事件转发
+ * （与既有 `gnote:open-folder` 同一惯例），避免为了"让模态框能按个按钮"
+ * 把一大片状态提升成全局。
+ *
+ * 这里只处理**本组件持有开合状态**的两项与"提示"这一类；其余
+ * （新建 / 捕获 / 设置 / 侧边栏 / 编辑器命令）由各自的持有者监听同一事件。
+ */
+function onCommand(e: Event): void {
+  const d = (e as CustomEvent<{ id?: string; text?: string }>).detail
+  if (!d?.id) return
+  switch (d.id) {
+    case 'search':
+      searchOpen.value = true
+      return
+    case 'shortcuts':
+      shortcutsOpen.value = true
+      return
+    case 'toast':
+      if (d.text) pushToast(d.text, 'info')
+      return
   }
 }
 
@@ -91,6 +161,7 @@ onMounted(() => {
   startNetworkSignals()
   unLifecycle = installLifecycle()
   window.addEventListener('keydown', onShortcut)
+  window.addEventListener('gnote:command', onCommand)
 
   save.setSaveHandlers({
     // 冲突弹窗**串行**弹出：处理完一篇再弹下一篇，禁止同时堆叠多个模态框。
@@ -126,6 +197,7 @@ onBeforeUnmount(() => {
   unLifecycle?.()
   unsubToast?.()
   window.removeEventListener('keydown', onShortcut)
+  window.removeEventListener('gnote:command', onCommand)
 })
 
 function showToast(msg: string, kind: 'info' | 'error' = 'info'): void {
@@ -242,6 +314,20 @@ function onEscalateDownload(): void {
     <SearchPanel v-if="searchOpen" @close="searchOpen = false" />
 
     <!--
+      5.13 命令面板（`Ctrl+P`）与快捷键参考（`Ctrl+/`）。
+      二者与搜索面板同一形态：根级、覆盖全屏、不占栏。
+    -->
+    <CommandPalette :open="commandOpen" @close="commandOpen = false" />
+    <ShortcutsDialog :open="shortcutsOpen" @close="shortcutsOpen = false" />
+
+    <!--
+      4.3.1 底部导航栏（M3.9 第 6 批）：根级挂载，与连接状态条同性质 ——
+      它要在**任何页面**（列表 / 编辑器 / 图谱 / 设置）都出现，挂在任何页面内
+      都会让"切到别的页面导航栏就没了"。显隐由组件内的 CSS 断点控制（< 840px）。
+    -->
+    <MobileTabBar />
+
+    <!--
       5.17.3 冲突弹窗的**根级兜底**：编辑器页有自己那一份（能重试 PUT），
       这里接的是"不在编辑器页时触发 flush"的那一路。payload 为 null 时组件
       不渲染，与 ConfirmDialog 同形态。
@@ -257,6 +343,25 @@ function onEscalateDownload(): void {
         :class="{ 'toast-error': t.kind === 'error' }"
       >
         <span class="toast-text">{{ t.text }}</span>
+        <!--
+          4.12：可撤销动作（如左滑删除后的「撤销」）。
+          放在「重试」之前：同一方向的两个按钮里，"反悔"比"再试一次"更常用，
+          也更容易误点，给它更靠内的位置能少走一点距离。
+        -->
+        <button
+          v-if="t.action"
+          class="toast-btn toast-btn-action"
+          type="button"
+          @click="
+            () => {
+              const a = t.action
+              dismissToast(t.id)
+              if (a) a.run()
+            }
+          "
+        >
+          {{ t.action.label }}
+        </button>
         <button
           v-if="t.retry"
           class="toast-btn"
@@ -298,6 +403,21 @@ function onEscalateDownload(): void {
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
+  /*
+   * 【M3 第 6 批 · 4.3.1】为底部导航栏**预留空间**。
+   *
+   * 导航栏是 `position: fixed`，不占流；不给容器留出高度的话，它会盖住
+   * 页面最底部那一截（编辑器状态栏 / 列表最后一张卡片 / "加载更多"按钮）。
+   *
+   * 移动优先：基础态（< 840px）留出 56px + safe-area + 浏览器工具栏，
+   * ≥ 840px 归零（那一档导航栏不出现）。数值与 MobileTabBar 的 padding 同口径。
+   */
+  padding-bottom: calc(100px + env(safe-area-inset-bottom, 0px));
+}
+@media (min-width: 840px) {
+  .app-main {
+    padding-bottom: 0;
+  }
 }
 .esc-mask {
   position: fixed;
@@ -372,5 +492,13 @@ function onEscalateDownload(): void {
   padding: 1px 8px;
   cursor: pointer;
   font-size: 12px;
+}
+/*
+ * 4.12：撤销动作要**看得出来是动作**，不是又一条灰文案。
+ * 用 Toast 自身的文字色 + 加粗，而不是强调蓝 —— Toast 底色在深浅两套主题下
+ * 各不相同，唯一的固定参照是它自己的前景色（继承色对底色恒有足够对比度）。
+ */
+.toast-btn-action {
+  font-weight: 600;
 }
 </style>
