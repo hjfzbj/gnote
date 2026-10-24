@@ -490,8 +490,37 @@
   *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+  /*
+   * 【第三十五轮 · 真因之一】`transition-duration` **不能**挂在 `*` 上。
+   *
+   * `transition-property` 的初始值是 `all`，所以"只给 `*` 设 duration"等于给
+   * **每个元素的每个可动画属性**都开了过渡。后果落在 CM6 的布局几何上：
+   *
+   *   · `.cm-gap`（撑起视口外高度的垫片）与 `.cm-content` 的高度每次 measure 都变，
+   *     每次都变成一次"过渡"：**这一帧绘制出来的是过渡起点（旧高度）**；
+   *   · 大纲跳转的时序恰好是"写 scrollTop（立即生效）+ 重算垫片（下一帧才生效）"，
+   *     于是那一帧里滚动条已在目标处、正文还被旧垫片顶在视口外 ⇒ **整屏空白**。
+   *     这就是用户报的"文字残影"，与渲染正确与否无关；
+   *   · 再过一帧垫片才到新高度 ⇒ 内容分两步移动 ⇒ **抖动**；
+   *   · 中间态的 max-height / 垫片不一致又会让引擎把 scrollTop 钳回去 ⇒
+   *     **要点两次才贴顶**。
+   *
+   * 实测（CDP，headless 默认就是 reduce）：在应用页里把新建 div（挂在 body 上）
+   * 与 `.cm-gap` 的 `height` 改成 123px，**同一任务内**读 `getBoundingClientRect()`
+   * 与 `offsetHeight` 仍是旧值（500 / 580223），隔两帧才变；同样代码在没有这段
+   * CSS 的空白页里立刻就是新值。这就是此前"同步读 DOM 拿不到真值"的全部原因。
+   *
+   * 口径：reduced-motion 的目的是**关掉位移与缩放**，不是给所有元素加过渡。故这里
+   * 把 `transition-property` 显式限定到"不引起布局位移"的几个属性 —— 几何属性
+   * （height / width / margin / transform）根本不启动过渡，改完即终值。
+   */
+  *,
+  *::before,
+  *::after {
+    transition-property: opacity, color, background-color, border-color, box-shadow !important;
+    transition-duration: 0.01ms !important;
   }
 }
 

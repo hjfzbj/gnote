@@ -18,10 +18,10 @@
 // 故本判据固定 1600×900；`?mode=split` URL 参数不生效（第十一轮实测），
 // 必须点工具栏 aria-label="分屏" 按钮。
 //
-// 用法：node scripts/ui/acc-ui20.mjs（需 18080 已在服）
+// 用法：node scripts/ui/acc-ui20.mjs（端口取 `ACC_PORT`，默认 18080）
 import { launch, sleep } from './cdp.mjs'
 
-const BASE = 'http://127.0.0.1:18080'
+const BASE = 'http://127.0.0.1:' + (process.env.ACC_PORT ?? '18080')
 const PW = 'ui-pass-1234'
 const WIDTH = 1600
 const HEIGHT = 900

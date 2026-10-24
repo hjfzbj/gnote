@@ -1672,7 +1672,7 @@ function focusReplaceField(v: EditorView): void {
  *
  * 代价与边界：
  *   · 一次性全量渲染。行数 ≤ `WARMUP_MAX_LINES` 才做（约几万行的规模，
- *     全量渲染要上百毫秒，那种规模退回懒测量，即 VS Code 的行为）；
+ *     全量渲染要上百毫秒，那种规模改排**延迟精确化**，见 `exactifyHeightModel`）；
  *   · 排在**首屏之后**（等两帧），不占用首次绘制；
  *   · `viewState` / `measure` 是 CM6 未导出类型的内部 API，故整体包在
  *     try/catch + 存在性判断里：将来改名就静默降级为改前的懒测量，
@@ -1680,6 +1680,52 @@ function focusReplaceField(v: EditorView): void {
  */
 const WARMUP_MAX_LINES = 4000
 let warmUpRaf = 0
+
+/**
+ * 【第三十一轮】超 `WARMUP_MAX_LINES` 的长文：允许"按需精确化"的行数上限。
+ *
+ * 精确化 = 借 CM6 的 `viewState.printing` 做全量测量（见 `exactifyHeightModel`），
+ * 成本约 38μs/行（实测 28002 行 1081ms、3922 行 130ms）。取 20000 行 ⇒ 单次
+ * 阻塞约 760ms，只在两个用户能感知的时机发生（见 `scheduleExactify` 与
+ * `revealEditorLine` 的预精确化），且每篇仅一次。超过此规模的巨型文档放弃
+ * 精确化，退回懒测量 + `revealEditorLine` 的 settle 兜底（改前行为）。
+ */
+const EXACTIFY_MAX_LINES = 20000
+
+/**
+ * 【第三十一轮】延迟精确化的等待时长（ms）。
+ *
+ * 排在**首屏之后**：用户刚切到编辑态时正在阅读/定位，此刻来一次数百毫秒的
+ * 阻塞会很突兀；等这么久通常已经安顿下来。等待期间若检测到交互（敲字 /
+ * 滚动，见 `lastEditorActivityAt`）就顺延，绝不打断正在进行中的操作。
+ */
+const EXACTIFY_DEFER_MS = 900
+
+/** 交互静默多久才允许跑延迟精确化（ms）：与 `EXACTIFY_DEFER_MS` 同数量级。 */
+const EXACTIFY_QUIET_MS = 700
+
+/**
+ * 【第三十一轮补】视口外大变更的字符差门限：超过即视为"可能改变视口外区域高度"。
+ *
+ * 行数差判据（>100）漏掉"少行数、大字符"的变更 —— 一整段无换行的巨段粘贴 /
+ * 重做 / 程序插入，行数差只有 1，高度却能多出数屏。此类变更若发生在视口外，
+ * 该区域的高度模型是估值（中文文档系统性偏低），旧封顶会把真实正文裁到滚不到。
+ */
+const OUT_OF_VIEW_CHAR_DELTA = 3000
+
+/**
+ * 变更点距光标多远算"视口外"（字符数）。光标恒被 CM6 拉在视口内，一屏约 700px
+ * ≈ 1000–1500 个中文字符；取 2000 必然在视口外，且正常输入/光标处粘贴都远小于
+ * 此值，不会误伤。
+ */
+const OUT_OF_VIEW_DISTANCE = 2000
+
+/** 延迟精确化的 timer 句柄（0 = 未排）。 */
+let exactifyTimer = 0
+/** 本篇是否已经尝试过精确化（成功与否各只试一次，避免每次跳转都付成本）。 */
+let triedExactify = false
+/** 编辑器最近一次交互（任意 update / 滚动）的时刻，用于延迟精确化的静默判据。 */
+let lastEditorActivityAt = 0
 
 /**
  * 高度模型是否已是**实测真值**（全量测量成功）。
@@ -1736,9 +1782,15 @@ function runHeightWarmUp(): void {
   const v = view
   if (!v) return
   if (v.state.doc.lines > WARMUP_MAX_LINES) {
-    // 超上限：不测量、不封顶（模型是估值，封顶会裁正文）。
+    /*
+     * 超上限：不即时全量测量（会把"刚进入编辑态"拖成一次数百毫秒卡顿），
+     * 改排一次**延迟精确化**；超过 `EXACTIFY_MAX_LINES` 的巨型文档连这个也不排
+     * （成本不可接受），退回懒测量。两种情况下 `heightModelExact` 都是 false，
+     * `pinContentHeight` 不写 max-height —— 模型是估值，封顶会裁掉真实正文。
+     */
     heightModelExact = false
     pinContentHeight()
+    if (v.state.doc.lines <= EXACTIFY_MAX_LINES) scheduleExactify()
     return
   }
   /*
@@ -1750,10 +1802,108 @@ function runHeightWarmUp(): void {
   pinContentHeight()
 }
 
+/**
+ * 【第三十一轮】把高度模型测成**全文真值**（循环 printing 全量测量，直到模型
+ * 总高停止增长）。
+ *
+ * 为什么这是"残影/抖屏/要点两次/滚动条抖"四类症状的共同解：
+ *   · CM6 的 scroll 处理器在滚动事件里**同步**跑 `view.measure()`
+ *     （view/dist 7236-7241），模型精确时 DOM 在绘制前就修正到位，跳转干净；
+ *   · 模型不精确时（长文未测量区域是估值，中文文档因 `measureTextSize` 只认
+ *     纯 ASCII 行而系统性低估约 1.6 倍），同一条路径产出错误垫片：视口落在
+ *     巨型 `BlockGapWidget` 里 ⇒ 空白帧，随后多帧弹跳校正 ⇒ 残影/抖屏，
+ *     偶发校正不完 ⇒ "要点两次"；内容盒总高一帧内摆动 ⇒ 滚动条抖。
+ *
+ * 为什么一次 `measureAllNow()` 就够（实测 28002 行）：printing 态下像素视口
+ * 取 `.cm-content` 自身矩形（`fullPixelRange`），而应用自己的
+ * `pinContentHeight` 每次 update 都把 `min-height` 钉到模型总高 —— 盒子被
+ * 撑高后，`measure()` 内部循环（view/dist 8191-8285，最多 6 轮）下一轮就
+ * 覆盖到更远的区域，数轮内收敛到全文。外循环再兜一层"总高不再增长即停"。
+ *
+ * 成本：一次性阻塞（≈38μs/行）。调用方负责时机（延迟到用户安顿下来，或在
+ * 跳转前预精确化），不要放在热路径上。
+ */
+function exactifyHeightModel(): boolean {
+  const v = view
+  if (!v) return false
+  if (v.state.doc.lines > EXACTIFY_MAX_LINES) return false
+  let last = -1
+  /**
+   * 【第三十三轮】**收敛才认领精确**。
+   *
+   * 旧写法无论 4 轮是否收敛都在末尾 `heightModelExact = true`。不收敛意味着
+   * 模型里仍有大量估值行（巨型文档 / 极端排版下 printed 视口一轮覆盖不完），
+   * 而"认领精确"会立刻带来两个后果：`pinContentHeight` 拿估值总高写
+   * `max-height`（+ `overflow: clip`）⇒ **真实正文被裁掉、滚不到底**；
+   * 后续跳转拿估值定位 ⇒ 落点偏。两者都是不可逆的用户可见错误，
+   * 而"不认领"只退回改前的 settle 兜底路径（慢一点，正确）。
+   */
+  let converged = false
+  for (let i = 0; i < 4; i++) {
+    if (!measureAllNow()) return false
+    const inner = v as unknown as {
+      viewState?: { contentHeight?: number; scaleY?: number }
+    }
+    const vs = inner.viewState
+    if (!vs || typeof vs.contentHeight !== 'number') return false
+    const scale = typeof vs.scaleY === 'number' && vs.scaleY > 0 ? vs.scaleY : 1
+    const total = vs.contentHeight / scale
+    // 总高不再增长 ⇒ 已收敛到全文真值（实测第二轮即 1ms 空转）。
+    if (total - last < 2) {
+      converged = true
+      break
+    }
+    last = total
+  }
+  if (!converged) {
+    // 模型仍有估值区域：不能封顶、也不能拿它当跳转依据。
+    heightModelExact = false
+    pinContentHeight()
+    return false
+  }
+  heightModelExact = true
+  pinContentHeight()
+  return true
+}
+
+/** 排一次延迟精确化（重复调用会重置计时器）。 */
+function scheduleExactify(): void {
+  /*
+   * 【第三十五轮】本篇已经试过一次就不再排（`triedExactify`）。
+   *
+   * 精确化是一次数百毫秒的**同步阻塞**（实测 14002 行约 990ms）。第三十一～
+   * 三十四轮把它放在点击路径上，用户点一下大纲就卡一秒；现在点击路径不再需要
+   * 它（落点由 DOM 收敛负责），它只剩"给 `pinContentHeight` 的封顶提供真值"
+   * 这一个用途 —— 更不该反复付。大变更（行数差 >100 或视口外大字符）会把这个
+   * 标志清零并重新排一次，那才是需要重测的唯一时机。
+   */
+  if (triedExactify) return
+  if (exactifyTimer !== 0) window.clearTimeout(exactifyTimer)
+  exactifyTimer = window.setTimeout(() => {
+    exactifyTimer = 0
+    if (!view || view.state.doc.lines > EXACTIFY_MAX_LINES) return
+    /*
+     * 已经精确过就什么都不做（几百毫秒的阻塞，纯属白付）。
+     */
+    if (heightModelExact) return
+    // 用户还在操作就顺延：精确化是一次性阻塞成本，不能打断正在进行中的交互。
+    if (performance.now() - lastEditorActivityAt < EXACTIFY_QUIET_MS) {
+      scheduleExactify()
+      return
+    }
+    triedExactify = true
+    exactifyHeightModel()
+  }, EXACTIFY_DEFER_MS)
+}
+
 function cancelHeightWarmUp(): void {
   if (warmUpRaf !== 0) {
     window.cancelAnimationFrame(warmUpRaf)
     warmUpRaf = 0
+  }
+  if (exactifyTimer !== 0) {
+    window.clearTimeout(exactifyTimer)
+    exactifyTimer = 0
   }
 }
 
@@ -1841,14 +1991,37 @@ function scheduleContentHeightPin(): void {
   })
 }
 function onEditorScrollPin(): void {
+  /*
+   * 【第三十一轮】滚动也是交互：延迟精确化的静默判据要把它算上（用户一直在
+   * 滚的时候就别插一次阻塞进来）。注意滚动本身会顺带把滚过的区域测成真值，
+   * 等用户停手静默后再精确化，剩下的未测量区域通常已经不多了。
+   */
+  lastEditorActivityAt = performance.now()
   pinContentHeight()
   scheduleContentHeightPin()
+}
+
+/**
+ * 【第三十四轮】用户自己动手滚了（指针 / 滚轮 / 触摸 / 键盘）。
+ *
+ * 跳转已经改成"同一任务内一次性收敛"，不再有跨帧校正，所以这里**不再需要**
+ * 用它去中止任何 settle 循环 —— 保留的唯一用途是把 `lastEditorActivityAt`
+ * 往前推（延迟精确化不该插在用户正在滚的时候）。
+ */
+function markEditorScrollIntent(): void {
+  const now = performance.now()
+  // 顺带算作"还在操作"：延迟精确化不该插在用户正在滚的时候。
+  lastEditorActivityAt = now
 }
 
 function buildEditor(): void {
   if (view || !host.value) return
   // 换篇 = 换高度模型：封顶资格要重新由本轮的 warm-up 授予。
   heightModelExact = false
+  // 同理，精确化是"每篇一次"的：新篇重新获得机会（延迟精确化由
+  // runHeightWarmUp 按本篇行数决定排不排）。
+  triedExactify = false
+  lastEditorActivityAt = performance.now()
   view = new EditorView({
     parent: host.value,
     state: EditorState.create({
@@ -1897,6 +2070,46 @@ function buildEditor(): void {
               u.transactions.some((tr) => tr.annotation(programmaticChange) !== true)
             ) {
               scheduleSave()
+            }
+            /*
+             * 【第三十一轮】记录交互时刻：延迟精确化靠它判断"用户是否已安顿"
+             * （见 scheduleExactify）。任何 update（含滚动驱动的视口切换）都算。
+             */
+            lastEditorActivityAt = performance.now()
+            /*
+             * 【第三十一轮】大变更作废精确化资格。
+             *
+             * 精确化后模型是全文真值，`pinContentHeight` 才敢写 max-height。
+             * 一次巨型粘贴/删除会让大段区域退回估值，而此时 max-height 若停在
+             * 旧真值上，`overflow: clip` 会把真实正文**裁掉**（滚不到底）。
+             * 行数陡增即视为大变更：清掉封顶、重新排一次精确化（静默后跑）。
+             *
+             * 【第三十一轮补】行数差只抓得住"多行"变更；"少行数、大字符"的
+             * 无换行巨段（粘贴 / 重做 / 程序插入）行数差仅 1 却会多出数屏高。
+             * 若它落在视口外（距光标 > OUT_OF_VIEW_DISTANCE），该区域高度就是
+             * 估值 —— 旧封顶同样会裁掉真实正文。字符差超门限且视口外即作废，
+             * 与行数判据取并集。
+             */
+            if (u.docChanged && heightModelExact) {
+              const lineDelta = Math.abs(u.state.doc.lines - u.startState.doc.lines)
+              let outOfView = false
+              const charDelta = Math.abs(u.state.doc.length - u.startState.doc.length)
+              if (charDelta > OUT_OF_VIEW_CHAR_DELTA) {
+                const head = u.state.selection.main.head
+                u.changes.iterChanges((_fa, _ta, fb, tb) => {
+                  if (fb - head > OUT_OF_VIEW_DISTANCE || head - tb > OUT_OF_VIEW_DISTANCE) {
+                    outOfView = true
+                  }
+                })
+              }
+              if (lineDelta > 100 || outOfView) {
+                heightModelExact = false
+                pinContentHeight()
+                if (u.state.doc.lines <= EXACTIFY_MAX_LINES) {
+                  triedExactify = false
+                  scheduleExactify()
+                }
+              }
             }
             // 5.13 快捷操作菜单：选区位置随选区变化刷新。
             syncSelectionRect()
@@ -2042,7 +2255,25 @@ function buildEditor(): void {
   // 可见时才在，而"滚不到底"与大纲开不开无关；scroll 事件的派发早于本帧
   // 布局，在这里钉住的值本轮布局就能用上。
   view.scrollDOM.addEventListener('scroll', onEditorScrollPin, { passive: true })
+  /*
+   * 【第三十四轮】记录**用户自己的**滚动操作（见 `markEditorScrollIntent`）。
+   * 四种事件覆盖所有"人手让视口移动"的入口：滚轮、拖动滚动条 / 触摸滑动、
+   * 键盘翻页（PageDown/Home/End/方向键）。用途只剩"延迟精确化顺延"，因为
+   * 跳转已改成同一任务内收敛、不再有跨帧 settle 需要中止。
+   * 监听挂在 `scrollDOM` 上，随 EditorView 一起销毁，无需显式摘除。
+   */
+  for (const ev of ['pointerdown', 'wheel', 'touchstart', 'keydown'] as const) {
+    view.scrollDOM.addEventListener(ev, markEditorScrollIntent, { passive: true })
+  }
   pinContentHeight()
+  /*
+   * 测试钩子：`scripts/ui/*` 与 `tmp/probe/*` 的 CDP 判据要读高度模型
+   * （`lineBlockAt().top` / `viewState.contentHeight`），只能从 EditorView 实例上取。
+   * 仅在 `localStorage['gnote:probe'] === '1'` 时暴露，正常用户拿不到。
+   */
+  if (localStorage.getItem('gnote:probe') === '1') {
+    ;(window as unknown as Record<string, unknown>).__gnv = view
+  }
   // 第十六轮：新实例的高度树全是估算值，开篇即全量测准（见函数注释）。
   scheduleHeightWarmUp()
 }
@@ -3808,55 +4039,89 @@ function gotoLine(line: number, text?: string): void {
   if (view && (mode.value === 'edit' || mode.value === 'split')) {
     const total = view.state.doc.lines
     const ln = Math.min(n, total)
-    const pos = view.state.doc.line(ln).from
-    view.dispatch({ selection: { anchor: pos } })
     /*
-     * 【第三十轮 · 顺序修正】先定位、后聚焦。
-     *
-     * `view.focus()` 会把 DOM 焦点交给 contenteditable，浏览器随即执行一次
-     * "把光标滚进视野"的原生滚动 —— 而光标这时已经移到**目标行**（屏幕外）。
-     * 原顺序是 focus 在前、写 scrollTop 在后，两者有可能落在同一帧里互相
-     * 覆盖（表现就是"点了没跳到，再点一次才对"）。先写 scrollTop 让光标
-     * 已经落在视口顶部，聚焦时的原生滚动就是空操作。
+     * 【第三十四轮 · 顺序修正】选区事务交给 `revealEditorLine` 发 —— 它必须在
+     * **写 scrollTop 之后**发，才能逼 CM6 重算视口垫片（见该函数里的对照实验）。
+     * 在这里先发一次等于在旧视口上重算，白付一次 update。
+     */
+    /*
+     * 【第三十四轮 · 顺序修正】聚焦与选区事务都交给 `revealEditorLine` —— 它把
+     * 选区事务与 focus 放在"垫片已建好、落点已校正"的那一拍里做。
+     * 在这里先 `view.focus()` 会让浏览器在**旧布局**上执行一次"把光标滚进视野"
+     * （光标这时已移到屏幕外的目标行），把刚写好的 scrollTop 顶掉，
+     * 正是"点了没反应 / 要点两次"的另一半成因。
      */
     revealEditorLine(ln)
-    view.focus()
     return
   }
   revealPreviewLine(n)
 }
 
 /**
- * 【第十八轮 · 重写 / 第二十九轮 · 收敛】编辑态跳转定位。
+ * 【第十八轮 · 重写 / 第二十九轮 · 收敛 / 第三十五轮 · 定稿】编辑态跳转定位。
  *
- * 为什么不用 `EditorView.scrollIntoView` effect（保留第十八轮的结论）：
- *   ① 它走 `scrollRectIntoView`，会把**所有可滚祖先**一起滚（长文跳转时整页晃）；
- *   ② y:'center' 不是目录口径（标题必须贴顶，见 JUMP_MARGIN_PX）。
+ * ## 第三十五轮：此前所有"同步读 DOM 拿不到新布局"的结论，其实是 CSS 造成的
  *
- * 为什么**不再用 `coordsAtPos` 做二次校正**（第二十九轮实测定性）：
- *   `coordsAtPos` 读的是 CM6 **上一次 measure 的缓存**。写完 `scrollTop` 后
- *   若 CM6 的 measure 循环还没跑（大文档跳远时经常如此），它返回的是**旧视口**
- *   的坐标，而校正公式 `rect.top - 容器顶 + scrollTop` 会把这次滚动**重复计入**
- *   一次 —— 实测第一次点击落到 29068（目标 4436）、再点一次才对。这就是用户
- *   报的"部分情况要点两次"的根因。
+ * 前几轮反复测到"在同一个任务里改完 `.cm-gap` 的 height，`getBoundingClientRect()`
+ * 与 `offsetHeight` 仍返回旧值，隔两帧才变"，于是断定"同步量 DOM 不可用"，把落点
+ * 全押在高度模型上。真相在 `tokens.css` 的 reduced-motion 块：给 `*` 设了
+ * `transition-duration`，而 `transition-property` 的初始值是 `all` —— 等于给**每个
+ * 元素的每个可动画属性**都开了过渡。于是：
  *
- * 现在的口径（也是 VS Code / Obsidian 一类编辑器 reveal 的通行做法）：
- *   · **主定位只信高度模型**：`lineBlockAt(pos).top + documentPadding.top`。
- *     模型在开篇 warm-up（≤4000 行全量测量）后就是真值，一次写入即精确；
- *   · **落点校验只信 DOM**：两帧后用 `.cm-line` 的 `getBoundingClientRect`
- *     （强制最新布局）量一次，偏差 > 1px 才补一次；
- *   · 目标仍未渲染（说明模型对这一区域是估值）时，重读模型再写一次 ——
- *     视口切换后 CM6 会把刚测到的真实行高反馈回模型，第二次即收敛。
- *     最多 3 次，且都在 click 后的头几帧内完成，不会拖成动画。
+ *   · 任何几何变更（`.cm-gap` 高度、`.cm-content` 高度）都变成"过渡"，**当帧绘制
+ *     的是过渡起点（旧值）**，下一帧才到位 ⇒ 写 scrollTop 的那一帧正文被旧垫片顶
+ *     在视口外 ⇒ **整屏空白**（"残影"），下一帧才落位 ⇒ **分两步移动**（"抖动"）；
+ *   · 中间态里 max-height / 垫片不一致，引擎会把 scrollTop 钳回去 ⇒ **要点两次**。
  *
- * 不写 `scroll-behavior: smooth`：目录跳转是一次性定位，动画会让"点完立刻
- * 读"的判据拿到中间态（且长文平滑滚动要几百毫秒）。
+ * 修掉那段 CSS（把 transition-property 限定到非几何属性）之后，同一任务内的
+ * `getBoundingClientRect()` 立即返回新值 ⇒ 落点可以**直接以 DOM 为真值**，不必再依赖
+ * 高度模型。这条也解释了两件事：为什么"空白页里同样的操作立即生效"，以及为什么
+ * 判据里测到的时序总是比真实浏览器慢一帧（headless 默认就是 reduce）。
+ *
+ * ## 现在的口径：同任务三步收敛，DOM 说了算
+ *
+ *   ① 用模型估值写第一落点（零 DOM 读取，快）；
+ *   ② 循环（≤4 轮，全在同一个同步任务里）：目标行已渲染 ⇒ 用它的 rect 补差；
+ *      没渲染 ⇒ 用视口里已渲染的一段做「局部密度比」把模型距离缩放到真实尺度；
+ *      每写一次都发一个**非空选区事务**逼 `DocView.update()` 重算垫片；
+ *   ③ 收敛后 `focus()`，然后 `pinContentHeight()`。
+ *
+ * 关键是**不跨帧**：同一任务内的多次写入不会产生中间 paint，用户只看到最终位置。
+ * 只要把校正摊到 rAF/定时器里，中间态就一定会被画出来 —— 第三十二～三十三轮的
+ * 8 拍 settle、第三十四轮的 rAF 兜底，失败都在这一点上。
+ *
+ * ## 为什么不做"跳转前全量精确化"了
+ *
+ * 模型对中文长文系统性低估 30%（`measureTextSize` 只认纯 ASCII 行，退回英文样本
+ * ⇒ charWidth 8px，实测平均 14.5px），所以旧实现先花 760–1000ms 全量测量再跳。
+ * 实测这篇 14002 行的散文**第一下点击同步成本 992ms** —— 用户感受就是"点一下卡住
+ * 一秒"，卡顿之后的重排又叠加成"跳过去再抖一下"。落点改由上面三步收敛负责后，
+ * 模型准不准都能贴顶，这笔成本就不必付了。
+ *
+ * 其余保留结论：
+ *   · **不用 `EditorView.scrollIntoView` effect**：它在未测量区域算错坐标（实测跳
+ *     70% 处直接落到文末 st=580227 / 目标 405740），且会滚动所有可滚祖先。
+ *   · **不用 `coordsAtPos` 二次校正**：它读上一次 measure 的缓存，会把这次滚动重复
+ *     计入一次（第二十九轮实测第一次点击落到 29068 / 目标 4436）。
+ *   · 不写 `scroll-behavior: smooth`：目录跳转是一次性定位，动画会让"点完立刻读"
+ *     的判据拿到中间态。
  */
 function clampEditorScroll(v: number): number {
   const sc = view?.scrollDOM
   if (!sc) return 0
   const max = sc.scrollHeight - sc.clientHeight
   return Math.max(0, Math.min(v, max > 0 ? max : 0))
+}
+
+/** 立刻跑一轮 CM6 的 measure（内部 API；不可用时静默退回，由下一拍的 DOM 校正兜住）。 */
+function refreshMeasure(v: EditorView): void {
+  const inner = v as unknown as { measure?: (flush?: boolean) => void }
+  if (typeof inner.measure !== 'function') return
+  try {
+    inner.measure()
+  } catch {
+    /* 内部 API 不可用：不影响跳转，只是垫片晚一拍 */
+  }
 }
 
 /** 在**已渲染**的行里找 pos 所在行的 DOM（找不到说明该行还没进渲染窗口）。 */
@@ -3878,100 +4143,164 @@ function revealEditorLine(ln: number): void {
   if (!v) return
   const total = v.state.doc.lines
   const pos = v.state.doc.line(Math.min(Math.max(1, ln), total)).from
-  const writeModelTop = (): void => {
-    v.scrollDOM.scrollTop = clampEditorScroll(
-      v.lineBlockAt(pos).top + v.documentPadding.top - JUMP_MARGIN_PX,
-    )
-  }
-  try {
-    writeModelTop()
-  } catch {
-    return // 文档尚未布局：等滚动监听按真实位置补（activeLine 已立即高亮）
-  }
   /*
-   * 【第三十轮 · 收敛加固】三段式：
-   *   ① 模型写一次（上面 writeModelTop）；
-   *   ② 逐帧校验：DOM 已渲染就按矩形差补，补完继续看（差值归零即停）；
-   *   ③ 目标压根没进渲染窗口 ⇒ 模型对那一段还是**估值**。前两次先重读模型；
-   *      仍不行就做一次全量测量（`measureAllNow`，把估值换成真值），此后
-   *      必定一次到位。全量测量只在"已经点了一次还没到"的兜底路径上发生，
-   *      且限 ≤ 20000 行，不会把点击拖成卡顿。
-   * 上限 8 拍（约 260ms）：真实笔记里第 2–3 拍就收敛，多出来的只兜极端情况。
+   * 【第三十五轮 · 关键修正】**不再在点击路径上做全量精确化**。
+   *
+   * 第三十一～三十四轮把"跳转前先 `exactifyHeightModel()`"当作前置条件：模型不精确
+   * ⇒ 落点错 ⇒ 先花 760–1000ms 把全文测准。实测这篇 14002 行的散文，第一下点击
+   * 的同步成本 **992ms**（`tmp/probe/jump-seq.mjs`）—— 用户感受到的就是"点一下
+   * 卡死一秒"，而卡顿本身又和随后的重排叠加成"跳过去又抖一下"。
+   *
+   * 现在落点改由**同任务内的三步收敛**负责（见下方循环），模型准不准都能贴顶，
+   * 因此这里不再付那笔成本；延迟精确化仍保留在 `scheduleExactify` 的空闲路径上，
+   * 它只服务于 `pinContentHeight` 的封顶。
    */
-  const MAX_SETTLE_ATTEMPTS = 8
-  let forcedFullMeasure = false
-  const settle = (attempt: number): void => {
-    if (attempt > MAX_SETTLE_ATTEMPTS) return
-    window.requestAnimationFrame(() => {
-      window.requestAnimationFrame(() => {
-        if (view !== v) return
-        // 让 CM6 在这一拍把新视口量完，渲染与模型才会同拍（公开 API）。
-        v.requestMeasure()
-        const el = renderedLineEl(v, pos)
-        if (el) {
-          const sr = v.scrollDOM.getBoundingClientRect()
-          const delta = el.getBoundingClientRect().top - sr.top - JUMP_MARGIN_PX
-          /*
-           * 【第三十轮 · 合理性闸门】刚打完字那拍 `.cm-line` 的 DOM 还是**旧的**
-           * （CM6 的 measure 还没跑），`posAtDOM` 会把新位置映射到旧节点上，
-           * 量出来的 delta 能有两万多像素 —— 实测写入序列
-           * `[69460, 97904, 69460]`：先跳到文末再跳回来，用户看到的是闪一下。
-           * 单次 reveal 的合法修正不会超过一屏（超过就说明该行根本没渲染，
-           * 应该走下面的模型路径），故超阈值时不写、下一拍重试。
-           */
-          if (Math.abs(delta) <= v.scrollDOM.clientHeight) {
-            if (Math.abs(delta) > 1) {
-              v.scrollDOM.scrollTop = clampEditorScroll(v.scrollDOM.scrollTop + delta)
-            }
-            return
-          }
-        }
-        if (!forcedFullMeasure && attempt >= 1 && v.state.doc.lines <= 20000) {
-          forcedFullMeasure = true
-          if (measureAllNow()) heightModelExact = true
-        }
-        // 目标还没渲染：模型可能已随视口切换细化，重算一次。
-        const want = v.lineBlockAt(pos).top + v.documentPadding.top - JUMP_MARGIN_PX
-        // 同一条闸门的模型侧：模型若与当前差出三屏以上，说明模型还没跟上
-        // （刚改完文档 / 该区域仍是估值），这一拍不写、交给下一拍，避免来回弹。
-        // 注意首拍的"合法远跳"由 settle 之前的 writeModelTop 完成，不经此处。
-        if (Math.abs(want - v.scrollDOM.scrollTop) > v.scrollDOM.clientHeight * 3) {
-          settle(attempt + 1)
-          return
-        }
-        if (Math.abs(want - v.scrollDOM.scrollTop) > 1) {
-          v.scrollDOM.scrollTop = clampEditorScroll(want)
-        }
-        settle(attempt + 1)
-      })
-    })
+  const sc = v.scrollDOM
+  const margin = JUMP_MARGIN_PX
+
+  /** 模型给出的目标行顶边（文档坐标）。中文长文里它是估值，只当**第一落点**用。 */
+  const modelTop = (): number => {
+    try {
+      return v.lineBlockAt(pos).top + v.documentPadding.top
+    } catch {
+      return Number.NaN
+    }
   }
-  settle(0)
+
+  /** 写 scrollTop，返回**读回值**（引擎可能把超界值钳掉，不能假定写入即生效）。 */
+  const write = (px: number): number => {
+    const next = clampEditorScroll(px)
+    if (Math.abs(sc.scrollTop - next) >= 0.5) sc.scrollTop = next
+    return sc.scrollTop
+  }
+
+  /**
+   * 写完必须逼 CM6 重算视口与垫片。
+   *
+   * `DocView.update()` 只在**非空** ViewUpdate 时跑，而垫片（`.cm-gap`）就是它按新
+   * 视口重算的。光标已经在目标行时 `{selection:{anchor:pos}}` 是空事务
+   * （`update.empty == true`），垫片会停在旧视口的高度上 —— 那一帧滚动条在目标处、
+   * 正文还被旧垫片顶在视口外，就是用户说的"残影"。先挪一格再回来，保证事务非空。
+   */
+  const refresh = (): void => {
+    const cur = v.state.selection.main
+    if (cur.anchor === pos && cur.head === pos) {
+      v.dispatch({
+        selection: { anchor: pos < v.state.doc.length ? pos + 1 : Math.max(0, pos - 1) },
+      })
+    }
+    v.dispatch({ selection: { anchor: pos } })
+    refreshMeasure(v)
+  }
+
+  /**
+   * 目标行还没进渲染窗口时的位置推算：用视口里已渲染的一段做**局部密度比**。
+   *
+   * 模型绝对值不可信（实测这篇全文总高比真值少 30%，行 9801 的顶边差 9.4 万 px），
+   * 但**同一区域内的相对密度**是稳的 —— real/model ≈ 1.4。把"锚点行 → 目标行"的
+   * 模型距离按这个比值缩放，一次就能把误差压进一屏，下一轮交给 rect 补差收尾。
+   */
+  const densityGuess = (): number => {
+    const nodes = v.contentDOM.querySelectorAll<HTMLElement>('.cm-line')
+    if (nodes.length < 2) return Number.NaN
+    const head = nodes[0]
+    const tail = nodes[nodes.length - 1]
+    let a = -1
+    let b = -1
+    try {
+      a = v.posAtDOM(head, 0)
+      b = v.posAtDOM(tail, 0)
+    } catch {
+      return Number.NaN
+    }
+    let ma = 0
+    let mb = 0
+    try {
+      ma = v.lineBlockAt(a).top
+      mb = v.lineBlockAt(b).bottom
+    } catch {
+      return Number.NaN
+    }
+    const sr = sc.getBoundingClientRect()
+    const ra = head.getBoundingClientRect().top - sr.top + sc.scrollTop
+    const rb = tail.getBoundingClientRect().bottom - sr.top + sc.scrollTop
+    const modelH = mb - ma
+    const realH = rb - ra
+    if (!(modelH > 0) || !(realH > 0)) return Number.NaN
+    const ratio = realH / modelH
+    // 视口里混进代码块 / 表格这类异形块时比值不可信：宁可不动，交给下一轮 rect 补差。
+    if (ratio < 0.5 || ratio > 2.5) return Number.NaN
+    const mt = modelTop()
+    if (!Number.isFinite(mt)) return Number.NaN
+    return ra + (mt - ma) * ratio
+  }
+
+  /*
+   * 第一落点用模型估值（零 DOM 读取、最快），随后在**同一个同步任务**里收敛：
+   * 每轮都是"写 scrollTop → 逼 CM6 重建视口与垫片 → 量一次"。中间的滚动位置
+   * 不会被绘制（同一任务内不会有 paint），所以用户只看到最终位置 ——
+   * 这就是"没有残影、没有抖动"的全部要求，也是唯一可靠的做法：只要还跨帧，
+   * 中间态就一定会被画出来。
+   */
+  const first = modelTop()
+  if (!Number.isFinite(first)) return
+  let last = write(first - margin)
+  refresh()
+  for (let i = 0; i < 4; i += 1) {
+    const el = renderedLineEl(v, pos)
+    if (el) {
+      // ① 目标行已渲染：rect 就是真值，与模型准不准无关。
+      const delta = el.getBoundingClientRect().top - sc.getBoundingClientRect().top - margin
+      if (Math.abs(delta) <= 1) break
+      const after = write(sc.scrollTop + delta)
+      if (Math.abs(after - last) < 1) break // 被引擎钳住、没推进：别在原地打转
+      last = after
+      refresh()
+      continue
+    }
+    // ② 目标行不在渲染窗口：按局部密度比推算下一次落点。
+    const guess = densityGuess()
+    if (!Number.isFinite(guess)) break
+    const after = write(guess)
+    if (Math.abs(after - last) < 1) break
+    last = after
+    refresh()
+  }
+  pinContentHeight()
+  /*
+   * 焦点放到最后：`view.focus()` 会让浏览器把光标滚进视野，此时光标已在视口顶部，
+   * 那次原生滚动是空操作。反过来（先 focus 再跳）会把刚写好的 scrollTop 顶掉 ——
+   * 这是"点了没反应 / 要点两次"的另一半成因。
+   */
+  v.focus()
 }
 
+
 /**
- * 【第二十九轮 · 重写】预览态跳转定位。
+ * 【第三十四轮 · 重写】预览态跳转定位：**一次写入，不再有后续校正**。
  *
- * 为什么参数对、落点却总差几十到上百 px（第二十九轮实测定性）：
- * `markdown.css` 给 `.markdown-body > *` 加了 `content-visibility: auto` +
- * `contain-intrinsic-size: auto 88px`（长文性能：屏幕外块不参与布局）。
- * 于是**屏幕外每一块都按 88px 估值**，真实高度可能是 22px（代码行）也可能是
- * 300px（长段落/表格）。滚动到任意位置时，途经的块才被真正布局，上方高度
- * 随之变化 —— 目标标题就被顶偏了。实测同一篇文档：估值总高 34437，
- * 真实总高 30168，偏差 4269px；标题落点误差 −135 ~ +149px。
+ * 第三十三轮那套"区间强制 → 写 → 两帧后摘类 → 再校正"是在跟
+ * `content-visibility: auto` 搏斗：块被跳过时只有 88px 占位，几何全是假的，
+ * 所以必须临时把块布局出来才能算出真位置。而"摘类"本身又会再触发一次布局，
+ * 页面被滚动锚定重新摆位 —— 实测每次点击总高缩水 10–27%，两帧后的那次校正
+ * 实际发生在 **+1202ms**，用户看到的是"跳过去、过一秒又动一下"。
  *
- * 正确做法（Chromium 官方对 anchor + content-visibility 的建议同款）：
- *   ① 跳转期间**临时取消跳过**（`.jump-measure`），强制一次布局拿到真实偏移；
- *   ② 写入 scrollTop；下一帧恢复（`contain-intrinsic-size: auto` 会记住已布局
- *      过的真实高度，滚动锚定把目标钉在顶部）；
- *   ③ 再量一次做最后校正（此时目标已在视口内，测量是精确的）。
+ * 现在 `markdown.css` 已撤销块级跳过（见该文件顶部注释：行业做法 + 实测对照），
+ * 预览的文档几何**自渲染起就是真值且恒定**，于是跳转退化成一件简单的事：
+ * 量一次目标标题的文档坐标 → 写 scrollTop → 完成。没有任何类翻转、没有 rAF
+ * 校正、没有第二次写入。
+ *
+ * 保留一次**同帧**校验：读 rect 会强制刷新布局，若此刻真有 ±1px 以上的残差
+ * （字体加载完成、图片撑开），就地补掉，仍然只有一次 paint 被看到。
+ * 超过一屏的偏差不补 —— 那说明目标节点已被 v-html 重渲染（脱离文档的节点
+ * rect 恒为 0），补了等于把视口写进错误位置，交给下一次点击更安全。
  *
  * 找不到目标节点 = 预览还在渲染（`renderWithMath` + Shiki 是异步的），
- * 记下待办由 `@rendered` 回调补跳 —— 旧实现直接 return，用户必须点第二次。
+ * 记下待办由 `@rendered` 回调补跳 —— 否则用户必须点第二次。
  */
 let pendingPreviewJump: number | null = null
 
-function revealPreviewLine(n: number, attempt = 0): void {
+function revealPreviewLine(n: number): void {
   const scroller = previewRef.value?.rootEl()
   if (!scroller) return
   const el = scroller.querySelector<HTMLElement>(`[data-line="${n}"]`)
@@ -3980,36 +4309,30 @@ function revealPreviewLine(n: number, attempt = 0): void {
     return
   }
   pendingPreviewJump = null
+
   const sr = scroller.getBoundingClientRect()
-  scroller.classList.add('jump-measure')
-  // 强制布局：让所有块的 contain-intrinsic-size 估值换成真实高度。
-  void scroller.scrollHeight
-  const max = scroller.scrollHeight - scroller.clientHeight
   const target = el.getBoundingClientRect().top - sr.top + scroller.scrollTop - JUMP_MARGIN_PX
-  scroller.scrollTop = Math.max(0, Math.min(target, max > 0 ? max : 0))
-  window.requestAnimationFrame(() => {
-    scroller.classList.remove('jump-measure')
-    window.requestAnimationFrame(() => {
-      // 恢复后高度可能被重新估值；以最新 DOM 为准再补一次（只在偏差 > 1px 时）。
-      const sr2 = scroller.getBoundingClientRect()
-      const delta = el.getBoundingClientRect().top - sr2.top - JUMP_MARGIN_PX
-      if (Math.abs(delta) <= 1) return
-      const max2 = scroller.scrollHeight - scroller.clientHeight
-      scroller.scrollTop = Math.max(0, Math.min(scroller.scrollTop + delta, max2 > 0 ? max2 : 0))
-      if (attempt < 2) {
-        window.requestAnimationFrame(() => {
-          const sr3 = scroller.getBoundingClientRect()
-          if (Math.abs(el.getBoundingClientRect().top - sr3.top - JUMP_MARGIN_PX) > 1) {
-            revealPreviewLine(n, attempt + 1)
-          }
-        })
-      }
-    })
-  })
+  const max = scroller.scrollHeight - scroller.clientHeight
+  const want = Math.max(0, Math.min(target, max > 0 ? max : 0))
+  scroller.scrollTop = want
+
+  // 同帧校验（同一次 paint 内的第二次读，不会产生额外的可见帧）。
+  const sr2 = scroller.getBoundingClientRect()
+  const delta = el.getBoundingClientRect().top - sr2.top - JUMP_MARGIN_PX
+  if (Math.abs(delta) > 1 && Math.abs(delta) <= scroller.clientHeight) {
+    const max2 = scroller.scrollHeight - scroller.clientHeight
+    scroller.scrollTop = Math.max(0, Math.min(scroller.scrollTop + delta, max2 > 0 ? max2 : 0))
+  }
 }
 
 /** 预览渲染完成：补做渲染前就请求过的跳转（见 `pendingPreviewJump`）。 */
 function onPreviewRendered(): void {
+  /*
+   * 【第三十三轮】v-html 重建了整个正文 ⇒ 旧块引用全部脱离文档（对其测 rect
+   * 一律返回 0），几何缓存与前缀必须作废重扫。不在这里作废的话，正文长度相同
+   * 的重渲染（切编辑再切回预览）会撞上同一个失效键，索引指向死节点。
+   */
+  invalidatePreviewGeom()
   attachSync()
   if (pendingPreviewJump !== null) {
     const n = pendingPreviewJump
@@ -4084,8 +4407,9 @@ const activeLine = ref(1)
  *
  * 两个形态只有"行号怎么来"不同，判定逻辑完全共用：
  *   · 编辑 / 分屏：CM6 的 `lineBlockAtHeight`（高度树二分，O(log n)，不碰 DOM）；
- *   · 预览：缓存标题顶边数组 + 二分（顶边只在"正文长度 / scrollHeight 变了"
- *     才重算，图片加载导致的重排也会被 scrollHeight 变化捕获）。
+ *   · 预览：**在缓存下来的真值顶边上二分**（见下方"预览态几何"整段 ——
+ *     第三十四轮撤销了块级 `content-visibility`，全文几何都是真值，
+ *     缓存只是省 DOM 读，不再需要"只信前缀"那套降级）。
  */
 /** 阅读线：滚动容器顶部再往下 8px（与 4.6 的行高口径无关，只是"已进入"的判据）。 */
 const READ_LINE_OFFSET = 8
@@ -4119,12 +4443,36 @@ let outlineListening = false
 /** 当前挂着监听的滚动容器（编辑 / 分屏 = CM6 的 scroller；预览 = `.np-body`）。 */
 let outlineScroller: HTMLElement | null = null
 
-/** 预览态：文档序的标题节点 + 它们相对滚动内容的顶边（一起缓存）。 */
+/*
+ * ── 预览态几何：**全文真值 + 二分**（第三十四轮重写）───────────────────────
+ *
+ * 前提变了：`markdown.css` 不再给顶层块加 `content-visibility: auto`
+ * （撤销理由与实测对照见该文件顶部）。于是预览的排版**从渲染完成那一刻起就是
+ * 真值**，而且整个会话里不变 —— 除非正文、宽度或图片把高度改了。
+ *
+ * 因此这里退回最朴素、也最接近行业实现的做法（VitePress / MDN / Typora 的
+ * 目录同款）：缓存每个标题的**文档坐标顶边**，滚动时在缓存上二分。
+ *
+ * 失效键 = 容器 + 正文长度 + 内容宽 + scrollHeight，四项都必要：
+ *   · 容器 —— 预览 ↔ 编辑切换会整体重挂 DOM，旧节点脱离文档后 rect 恒为 0
+ *     （对死节点二分恒命中第 0 项，表现为"永远高亮第一个标题"）；
+ *   · 正文长度 —— 同一容器内重渲染（编辑后切回预览）；
+ *   · 内容宽 —— 宽度变 ⇒ 换行变 ⇒ 全部顶边失效；
+ *   · scrollHeight —— 图片 / 字体（Shiki 异步着色）撑开高度，长度与宽度都没变，
+ *     只有总高变了。少了这一项，插图加载后大纲会整体偏移。
+ *
+ * 第三十三轮那套 frontier / `.jump-measure` / 延迟修补，全部是"块被跳过 ⇒
+ * 只有前缀可信"的产物。前提消失后它们只剩复杂度与副作用（实测每次点击让总高
+ * 缩水 10–27%，并触发一次 +1202ms 的延迟校正 = 用户报的"跳完又动一下"）。
+ */
+/** 预览态：文档序的标题节点。 */
 let previewHeads: HTMLElement[] = []
+/** 与 `previewHeads` 同序的**文档坐标顶边**（相对滚动内容顶部）。 */
 let previewTops: number[] = []
-let previewKey = ''
-/** 缓存对应的滚动容器（见 `ensurePreviewIndex`：容器换了必须重建）。 */
+/** 几何缓存对应的滚动容器（换容器 = 换 DOM，必须重建）。 */
 let previewScrollerEl: HTMLElement | null = null
+/** 几何缓存的失效键（正文长度 + 内容宽 + 总高）。 */
+let previewGeomKey = ''
 let fallbackOutline: ReturnType<typeof buildOutline> | null = null
 
 /**
@@ -4138,28 +4486,30 @@ function pickOutlineScroller(): HTMLElement | null {
   return view?.scrollDOM ?? null
 }
 
-/** 预览态：顶边缓存失效才重算（键 = 滚动容器身份 + 正文长度 + 滚动高度）。 */
-function ensurePreviewIndex(scroller: HTMLElement): void {
-  const key = `${contentRef.value.length}|${scroller.scrollHeight}`
-  /*
-   * 【第三轮专项审查】缓存必须把**滚动容器本身**也算进失效判据。
-   *
-   * 旧键只有"正文长度 + scrollHeight"，两者都是**数字**，而完全不同的两篇
-   * 笔记可以撞出同一对数字；更常见的是：预览 → 编辑 → 预览，预览 DOM 整体
-   * 重挂载，`activeLine` 却仍指向**已脱离文档**的旧节点集合 —— 对脱离文档
-   * 的元素调 `getBoundingClientRect()` 一律返回 0，二分因此恒命中第 0 项，
-   * 表现为"大纲永远高亮在第一个标题"，且只有滚动到 scrollHeight 变化时才
-   * 自己恢复。容器身份是唯一不会撞车的判据。
-   */
-  const scrollerChanged = scroller !== previewScrollerEl
-  if (!scrollerChanged && key === previewKey) return
-  previewKey = key
+/** 清空几何缓存（换容器 / 重渲染 / 摘监听时调用）。 */
+function invalidatePreviewGeom(): void {
+  previewScrollerEl = null
+  previewGeomKey = ''
+  previewHeads = []
+  previewTops = []
+  fallbackOutline = null
+}
+
+/**
+ * 预览态：标题索引与顶边**失效才重建**。
+ *
+ * 一次重建读 N 次 rect（N = 标题数；实测 1001 个约 2–4ms，第一次读触发一次
+ * 布局、其余命中缓存）—— 只在失效键变化时付，滚动路径上零 DOM 读。
+ */
+function ensurePreviewGeom(scroller: HTMLElement): void {
+  const key = `${contentRef.value.length}|${scroller.clientWidth}|${scroller.scrollHeight}`
+  if (scroller === previewScrollerEl && key === previewGeomKey) return
   previewScrollerEl = scroller
-  // 退化用的大纲与 DOM 同源，必须一起失效。
+  previewGeomKey = key
   fallbackOutline = null
   previewHeads = Array.from(scroller.querySelectorAll<HTMLElement>('h1,h2,h3,h4,h5,h6'))
-  const st = scroller.scrollTop
   const sr = scroller.getBoundingClientRect()
+  const st = scroller.scrollTop
   previewTops = previewHeads.map((h) => h.getBoundingClientRect().top - sr.top + st)
 }
 
@@ -4179,9 +4529,14 @@ function headingToLine(index: number): number | null {
   return fallbackOutline[index]?.line ?? null
 }
 
-/** 预览态：阅读线之上最靠下的那个标题的下标（找不到返回 -1）。 */
+/**
+ * 预览态：阅读线之上最靠下的那个标题的下标（找不到返回 -1）。
+ *
+ * 顶边数组单调递增（文档序），故直接二分 —— 这是 4.6 目录高亮的通例口径：
+ * "当前章节 = 最后一个顶边 ≤ 阅读线的标题"。**不碰 DOM**，每帧都能跑。
+ */
 function previewActiveIndex(scroller: HTMLElement): number {
-  ensurePreviewIndex(scroller)
+  ensurePreviewGeom(scroller)
   if (previewTops.length === 0) return -1
   const y = scroller.scrollTop + READ_LINE_OFFSET
   let lo = 0
@@ -4324,6 +4679,9 @@ function detachOutlineTracking(): void {
   outlineListening = false
   outlineScroller?.removeEventListener('scroll', onOutlineScroll)
   outlineScroller = null
+  // 预览态的几何缓存与信任边界一并作废：重新挂上时容器 / 内容可能已经换了，
+  // 留着旧前缀只会让第一次判断用错坐标（宁可重扫，成本是几块 rect 读）。
+  invalidatePreviewGeom()
   if (activeLineRaf !== 0) {
     window.cancelAnimationFrame(activeLineRaf)
     activeLineRaf = 0
