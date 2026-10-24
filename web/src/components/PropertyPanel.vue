@@ -400,7 +400,7 @@ function fmtSize(n: number): string {
     <section class="pp-sec">
       <h3 class="pp-h">笔记本</h3>
       <select
-        class="pp-select"
+        class="pp-select field-select"
         :value="props.folderId ?? ''"
         :disabled="props.readOnly || moveBusy"
         aria-label="笔记本（文件夹）"
@@ -608,8 +608,14 @@ function fmtSize(n: number): string {
   gap: var(--sp-2);
   align-items: center;
 }
+/*
+ * 【第三十六轮】`.pp-select` 复用全局 `.field-select`（外观接管见 tokens.css），
+ * 这里只保留两条本容器差异：底色内凹一层、宽度占满。
+ * 去掉原来那份重复的 border / radius / focus 声明 —— 它与 `.st-select` 是
+ * 同一件事的两份实现，"下拉框点击后里面有个内框线"正是两份实现里只有一份
+ * 做了 `appearance: none` 造成的。
+ */
 .pp-input,
-.pp-select,
 .pp-textarea {
   padding: var(--sp-1) var(--sp-2);
   font-size: var(--fs-14);
@@ -619,8 +625,10 @@ function fmtSize(n: number): string {
   border-radius: var(--radius-sm);
   min-height: var(--tap-min); /* 4.5 桌面端输入框最小高度 */
 }
+.pp-select {
+  background-color: var(--c-bg);
+}
 .pp-input:focus,
-.pp-select:focus,
 .pp-textarea:focus {
   border-color: var(--c-accent);
 }
@@ -628,7 +636,6 @@ function fmtSize(n: number): string {
   flex: 1 1 auto;
   min-width: 0;
 }
-.pp-select,
 .pp-textarea {
   width: 100%;
 }

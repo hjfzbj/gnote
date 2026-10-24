@@ -330,12 +330,20 @@ const title = computed(() => props.note.title || '未命名')
   justify-content: center;
   border: 0;
   font-size: var(--fs-14);
-  color: #fff;
+  /*
+   * 【第三十六轮】写死的 `#fff` 换成 `--c-on-accent`。
+   *
+   * 深色三套的 accent 是**亮色**（如 midnight #4493f8、espresso #e8a33d），
+   * 白字铺上去只有 2.9–1.9:1，滑动露出的"置顶 / 收藏"字样几乎看不见。
+   * `--c-on-accent` 在深色主题里是深字（#0d1117 / #211e1a），逐套验算 ≥ 4.5:1。
+   */
+  color: var(--c-on-accent);
   background: var(--c-accent);
   cursor: pointer;
 }
 .card-swipe-danger {
   background: var(--c-danger);
+  color: var(--c-on-danger);
 }
 .card-swiped-left .card-main {
   transform: translateX(calc(-1 * var(--swipe-w)));

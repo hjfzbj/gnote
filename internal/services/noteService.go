@@ -101,6 +101,17 @@ type ListParams struct {
 	Filter    string
 	From      string
 	To        string
+	// Daily 为 true 时只返回**每日笔记**（`daily_notes` 里有映射的那些）。
+	//
+	// 【第三十七轮】给侧边栏「今日笔记」一个真正的列表上下文：它原先只是一个
+	// "取或建今天那篇"的动作，点完第二栏仍停在原来的筛选（如"全部笔记"），
+	// 于是屏幕上左边写着"今日笔记"、中间写着"全部笔记"、右边是一篇日期笔记 ——
+	// 三处说三件事。每日笔记是一批**独立的对象**（Craft 的 Daily Notes 列表、
+	// 日历视图的按月查询都是这么建模的），列表必须能按它筛选。
+	//
+	// 用子查询而不是 JOIN：`daily_notes.note_id` 是 UNIQUE 且行数远小于 notes，
+	// SQLite 会先扫这张小表再走 notes 主键，语义上也避免 JOIN 放大行数。
+	Daily bool
 }
 
 // ── 5.2.1 摘要清洗 ───────────────────────────────────────────────────
@@ -197,7 +208,33 @@ func ListNotes(ctx context.Context, d *sql.DB, p ListParams) ([]NoteListItem, *s
 		return nil, nil, apierr.New(apierr.InvalidArgument, "未知 filter: "+p.Filter)
 	}
 	if p.FolderID != nil {
-		where = append(where, "folder_id = ?")
+		/*
+		 * 【第三十六轮 · 收件箱语义】系统文件夹（收件箱）的过滤**含"未归入"**。
+		 *
+		 * 背景：`folder_id` 可空 —— 不带收窄新建的笔记、以及历史上所有"没选笔记本"
+		 * 的笔记，`folder_id` 都是 NULL；而「收件箱」是一个真实的系统文件夹
+		 * （`is_system = 1`，由 QuickCapture 写入）。于是同一批"还没归档的东西"
+		 * 散在两个地方：快速捕获的进收件箱，普通新建的谁都不属于 —— 用户点
+		 * 「收件箱」看到的是空列表，而「全部笔记」里明明有一堆。
+		 *
+		 * 行业口径（Evernote 的默认笔记本、Bear 的 Notes、Obsidian 的库根）：
+		 * **收件箱 = 所有尚未归入其他笔记本的笔记**，它就是"未归档"这个状态的
+		 * 名字。故对系统文件夹放宽为 `folder_id = ? OR folder_id IS NULL`。
+		 *
+		 * 只在系统文件夹上放宽：用户自建的普通文件夹必须严格等于，否则"某个
+		 * 文件夹"会凭空多出全部未归档笔记。
+		 *
+		 * 成本：一次主键查询（走 `folders.id` 的 PK，SQLite 上 ~10µs）。
+		 * 查询失败时 `isSystem` 保持 0，退化为精确匹配 —— 宁可不放宽，也不
+		 * 把列表放大。
+		 */
+		var isSystem int
+		if err := d.QueryRowContext(ctx, `SELECT is_system FROM folders WHERE id = ?`, *p.FolderID).
+			Scan(&isSystem); err == nil && isSystem != 0 {
+			where = append(where, "(folder_id = ? OR folder_id IS NULL)")
+		} else {
+			where = append(where, "folder_id = ?")
+		}
 		args = append(args, *p.FolderID)
 	}
 	if p.TagID != nil {
@@ -235,6 +272,15 @@ func ListNotes(ctx context.Context, d *sql.DB, p ListParams) ([]NoteListItem, *s
 	if p.To != "" {
 		where = append(where, "created_at <= ?")
 		args = append(args, p.To)
+	}
+	// 【第三十七轮】每日笔记上下文（见 ListParams.Daily）。
+	//
+	// 与 `filter` 是**叠加**关系（`daily=1&filter=favorite` = 收藏里的每日笔记），
+	// 与 folderId / tagPrefix 同属"收窄"层 —— 前端在切到每日笔记时会先清掉
+	// 文件夹 / 标签收窄，避免出现"每日笔记 ∩ 某文件夹"这种界面上看不出来的交集
+	// （第 36 轮修过同一类问题：筛选与收窄叠加导致空列表）。
+	if p.Daily {
+		where = append(where, "id IN (SELECT note_id FROM daily_notes)")
 	}
 	op := "<"
 	if !p.Desc {

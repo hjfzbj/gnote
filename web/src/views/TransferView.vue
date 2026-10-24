@@ -425,10 +425,26 @@ async function doExport(): Promise<void> {
  *     「开始导入 / 导出 ZIP」是实心、「选择文件 / 取消 / 导出 CSV」是描边，
  *     但缺 hover / active / focus 的成对定义，看起来像"颜色各不相同"。
  */
+/*
+ * 【第三十七轮 · 单栏视图统一居左】
+ *
+ * 原先这里是 `align-items: center` + 子项 `max-width: 920px`：内容宽 920px
+ * 被**水平居中**，于是同一块屏幕在"有第二栏"时内容贴着第二栏左缘，在
+ * "无第二栏"（导入导出是唯一一个第二栏恒收起的视图）时却缩到屏幕正中 ——
+ * 用户报的"它的页面布局是居中的，和其它第三栏布局不一样"。
+ *
+ * 行业口径：内容区的**左缘固定**、右侧留白随视口增长（Notion / Evernote
+ * 的设置页、VS Code 的设置页都是这条）。居中的阅读列是**正文**的特权
+ * （Markdown 预览用 `max-width` + `margin-inline: auto` 是对的），表单/表格
+ * 类页面不居中 —— 否则用户在"列表 → 视图"之间切换时视线要重找一次起点。
+ *
+ * 故改为 `stretch`：子项从容器左内边距开始排，宽度取 `min(100%, 920px)`。
+ * 920 的上限保留（超宽屏下表单行不至于拉成一条横线），但不再居中。
+ */
 .tr {
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: stretch;
   gap: var(--sp-4);
   min-height: 0;
   height: 100%;
@@ -572,13 +588,17 @@ async function doExport(): Promise<void> {
   cursor: pointer;
   transition:
     border-color var(--transition),
-    background-color var(--transition);
+    background-color var(--transition),
+    box-shadow var(--transition);
 }
 .tr-select:hover {
   border-color: color-mix(in srgb, var(--c-muted) 45%, var(--c-border));
 }
 .tr-select:focus {
   border-color: var(--c-accent);
+  /* 与全局 `.field-select:focus` 同款环：只用 border-color 变蓝在深色主题上
+   * 几乎看不出焦点，而 `outline` 会在替换元素内缘画出"内框线"（用户报的那个）。 */
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--c-accent) 20%, transparent);
 }
 .tr-select:disabled {
   opacity: 0.6;

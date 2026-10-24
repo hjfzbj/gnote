@@ -421,6 +421,7 @@ async function onCardToggle(t: TaskItem): Promise<void> {
         <label for="kanban-groupby">分组依据</label>
         <select
           id="kanban-groupby"
+          class="field-select"
           :value="groupBy"
           @change="changeGroupBy(($event.target as HTMLSelectElement).value)"
         >
@@ -681,13 +682,18 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   font-size: var(--fs-14);
   color: var(--c-muted);
 }
+/*
+ * 外观全部交给全局 `.field-select`（`tokens.css`）：`appearance: none` 去掉
+ * 系统下拉的突起灰按钮与**聚焦内框线**（Windows/Blink 在未 none 时沿控件
+ * 内缘画 outline，而 `outline-offset` 对替换元素不生效），chevron 用两道
+ * 45° 渐变自绘、颜色取 `--c-muted` 随主题走，focus 环用 box-shadow。
+ *
+ * 这里只改一处语义：`.field-select` 默认 `display:block; width:100%`（为表单
+ * 列设计），而它出现在标题行里，必须回到内容宽度，否则会把"分组依据"标签
+ * 挤到左边、自己吃掉整个标题行右侧。
+ */
 .tv-groupby select {
-  min-height: var(--tap-min);
-  padding: 0 8px;
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm);
-  background: var(--c-surface);
-  color: var(--c-text);
+  width: auto;
 }
 
 .tv-filter {

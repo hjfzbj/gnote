@@ -139,6 +139,33 @@ const viewOpen = computed(() => VIEW_PATHS.has(route.path))
  */
 const mainOpen = computed(() => editorOpen.value || viewOpen.value)
 
+/**
+ * 【第三十六轮】**在管理视图里是否强制保留第二栏**。
+ *
+ * 背景（用户实测）：点「回收站 / 标签管理 / 任务 / 日历」这些入口后，第三栏
+ * 换成了那个视图，但第二栏**原样停在上一篇笔记的列表**上 —— 屏幕上同时存在
+ * 两个"当前内容"：列表标题写着"全部笔记"，右边却是回收站。用户不知道点
+ * 有没有生效。
+ *
+ * 处置口径（与 Obsidian 打开 Graph view、Evernote 打开回收站一致）：
+ *   · 管理视图是**整块内容**，它自己就占据主区 —— 此时第二栏默认**收起**，
+ *     把宽度让给视图（否则 320px 永远显示一份与当前视图无关的列表）；
+ *   · 但"标签管理 → 查看笔记"这个动作的**目的就是看列表**，故那条路径把
+ *     `forceMid` 置真，让第二栏临时出现（第三栏仍停在标签管理，用户可以在
+ *     管理器与结果列表之间对照）；
+ *   · 路由一变（换了视图 / 回到首页）立即复位，不会把"临时展开"记成常态。
+ *
+ * 为什么不"清空列表"而"收起"：清空后那 320px 仍然占着，显示一句"这里没有
+ * 内容"，比不显示更糟；收起是唯一能让第三栏真正拿到整块主区的做法。
+ */
+const forceMid = ref(false)
+watch(
+  () => route.path,
+  () => {
+    forceMid.value = false
+  },
+)
+
 
 // 4.4.2.1：编辑器标题栏面包屑的段跳转 → 收窄中间栏列表。
 //
@@ -165,6 +192,13 @@ function onNarrowTag(ev: Event): void {
   const d = (ev as CustomEvent<{ id?: number; name?: string }>).detail
   if (!d || typeof d.id !== 'number') return
   closeDrawer()
+  /*
+   * 【第三十六轮】这条路径**保留第三栏的标签管理**（用户正在管理器里点
+   * "查看笔记"，管理器不能消失，否则他就不知道自己刚点了哪一行）。
+   * 但第二栏在视图态默认收起 —— 不展开的话"查看笔记"点了什么也看不到。
+   * 故这里临时展开第二栏，路由变化时由 `forceMid` 的 watch 复位。
+   */
+  forceMid.value = true
   listRef.value?.setScope({ folderId: null, tagId: d.id, tagName: d.name ?? '' })
 }
 
@@ -443,6 +477,16 @@ function onCommand(e: Event): void {
  */
 async function onSelectFolder(id: number | null, name: string): Promise<void> {
   closeDrawer()
+  /*
+   * 【第三十六轮】在管理视图里点文件夹 = **换位置**，先退出视图。
+   *
+   * 不退出的话，第二栏默认是收起的（见 `forceMid`），点了文件夹什么都不会
+   * 显示 —— 用户会判定"文件夹点击无效"。这里与「全部 / 收藏 / 归档」同一
+   * 口径：列表目的地一律让出主区。
+   * 例外是标签管理页里的「查看笔记」：它走 `gnote:narrow-tag` 事件，不经本函数
+   * （那条路径刻意保留管理器，见 `onNarrowTag`）。
+   */
+  leaveViewIfOpen()
   // 【M3 第 4 批 · UI 修复】名字要往下传：中间栏顶部靠它显示"我在哪个文件夹"
   // 以及"新建"按钮的悬浮提示（后者要说明笔记会建在哪）。
   listRef.value?.setScope({ folderId: id, tagId: null, folderName: id === null ? '' : name })
@@ -455,6 +499,8 @@ async function onSelectFolder(id: number | null, name: string): Promise<void> {
  */
 async function onSelectTag(id: number | null, name: string): Promise<void> {
   closeDrawer()
+  // 同上：侧栏点标签是"换位置"，先退出管理视图，让列表真正可见。
+  leaveViewIfOpen()
   listRef.value?.setScope({ folderId: null, tagId: id, tagName: name })
 }
 
@@ -480,7 +526,13 @@ const railShiftPx = computed<string>(() => {
   // 沉浸模式：两栏一并收起，第三栏**完全移到最左侧**（左缘 = 0），位移为 0。
   if (zenMode.value && editorOpen.value) return '0px'
   // 桌面端中间栏常驻 320px；左栏展开 240 / 折叠 56。
-  return `${(collapsed.value ? 56 : 240) + 320}px`
+  /*
+   * 【第三十六轮】管理视图态**第二栏已收起**（见上方 `forceMid`），轨道只剩
+   * 第一栏 —— 若仍按 +320 算，第三栏会被多推 320px 到屏幕外，视图右侧内容
+   * 直接看不见。这里必须与 `.shell-view .shell-mid { display: none }` 同源判断。
+   */
+  const mid = viewOpen.value && !forceMid.value ? 0 : 320
+  return `${(collapsed.value ? 56 : 240) + mid}px`
 })
 
 /*
@@ -581,7 +633,23 @@ async function onNavigate(key: NavKey): Promise<void> {
       // 点了只有一句失败 Toast，从外部看像是"功能没做"而不是"路径写错"。
       try {
         const r = await api.post<{ uid: string; content?: string }>('/api/daily-notes/today')
-        if (r?.uid) void router.push(dailyNoteTarget(r.uid, r.content))
+        if (r?.uid) {
+          /*
+           * 【第三十七轮】**先切列表上下文，再打开那篇**。
+           *
+           * 原先只 push 路由，第二栏停在点之前那个列表（常见是"全部笔记"）——
+           * 左栏写着"今日笔记"、中间写着"全部笔记"、右栏是一篇日期笔记，
+           * 三处说三件事（用户报的歧义）。现在第二栏显示**每日笔记列表**，
+           * 当前那篇在其中高亮（与 Craft 的 Daily Notes 同款）。
+           *
+           * 顺序：`POST today` 先完成（列表里已有今天这篇）→ `setDaily(true)`
+           * 触发的重新查询才能把它带回来。反过来会先查到一个"还没有今天"的
+           * 列表，再等一次手动刷新。
+           */
+          leaveViewIfOpen()
+          listRef.value?.setDaily(true)
+          void router.push(dailyNoteTarget(r.uid, r.content))
+        }
       } catch (e) {
         pushToast(e instanceof ApiRequestError ? e.message || '打开今日笔记失败' : '打开今日笔记失败', 'error')
       }
@@ -697,6 +765,7 @@ onBeforeUnmount(() => {
       'shell-drawer': drawerOpen,
       'shell-editor': editorOpen,
       'shell-main-open': mainOpen,
+      'shell-view': viewOpen && !forceMid,
       'shell-zen': zenMode && editorOpen,
     }"
   >
@@ -930,6 +999,37 @@ onBeforeUnmount(() => {
    * 横条。故方向必须显式写成 column，不能依赖"只有一个孩子时的巧合"。
    */
   flex-direction: column;
+}
+
+/*
+ * ── 三栏的明度阶梯（【第三十六轮】定稿） ─────────────────────────────
+ *
+ * 三栏各自的底色**必须显式声明**，不能靠"继承 body 的 --c-bg"：第三栏里有
+ * 三个不同来源的根节点（EmptyView / 九个管理视图 / 编辑器），只要有一个
+ * 忘了写背景，它就会与第二栏撞成同一个颜色，而这种"漏一层"在代码里
+ * 完全看不出来。
+ *
+ * 现行映射（三档语义表面，与主题令牌一一对应）：
+ *   第一栏 导航     `--c-surface-2`   相对画布**再退后**一层
+ *   第二栏 列表     `--c-bg`          画布本身（卡片是 surface，会浮起来）
+ *   第三栏 内容     `--c-surface`     整屏最"实"的一层，视线终点
+ *
+ * 为什么第三栏最亮：paper 的注释从第一版就写着"卡片 / 正文纯白 #ffffff"，
+ * 但落地时编辑器容器自己补了 surface、空态与九个视图却仍是画布色 ——
+ * 于是"第三栏为空时"与第二栏是**同一个值**（#f7f6f3），中间只隔 1px 发丝线，
+ * 用户实测"第二栏和第三栏配色接近，体验不好"。根因是**层级没有在容器上
+ * 表达**，不是边框不够重；再加粗边框只会让三栏看起来像表格。
+ *
+ * 行业口径：Notion（侧栏灰 / 主区白）、Bear（导航最深 / 阅读面最亮）、
+ * Apple Notes、Craft 一致 —— 明度朝内容递增，视线自然落在第三栏。
+ * 深色三套按同一映射取令牌（surface-2 比 bg 亮），阶梯方向相反但层级语义
+ * 一致，不需要为深浅各写一套。
+ */
+.shell-mid {
+  background: var(--c-bg);
+}
+.shell-main {
+  background: var(--c-surface);
 }
 /*
  * 单列档哪一栏可见 = **第三栏有没有内容**（编辑器或管理视图）。
@@ -1167,6 +1267,14 @@ onBeforeUnmount(() => {
   }
 
   /* ② 中间栏 */
+  /*
+   * 【第三十六轮】管理视图态收起第二栏（含其 320px 占位），把主区让给视图。
+   * `display: none` 而非 `width: 0`：后者仍参与 flex 计算，且内部滚动容器会
+   * 留下一道不可见的可滚区域（滚动事件仍会被它接住）。
+   */
+  .shell-view .shell-mid {
+    display: none;
+  }
   .shell-mid {
     position: absolute;
     left: 240px;

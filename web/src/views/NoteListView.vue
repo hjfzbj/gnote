@@ -110,6 +110,24 @@ const scope = ref<{ folderId: number | null; tagId: number | null; tagName: stri
   tagId: null,
   tagName: '',
 })
+/**
+ * 【第三十七轮】「每日笔记」是**列表上下文**，不再只是一个动作。
+ *
+ * 原先侧栏「今日笔记」只做一件事：`POST /api/daily-notes/today` 然后打开那篇。
+ * 于是点完之后三块屏幕说三件事 —— 左栏写着"今日笔记"（且不亮）、中间栏还是
+ * 点之前那个列表（比如"全部笔记"）、右栏是一篇标题为日期的笔记。用户报的
+ * "显示全部笔记是有歧义的"正是这个脱节。
+ *
+ * 行业口径（Craft 的 Daily Notes、日历类笔记的按日列表、Evernote 的
+ * "按笔记本列出"）：**每日笔记是一批独立对象**，点它就该看到"这批对象"的列表，
+ * 当前那篇在列表里高亮。Obsidian 之所以可以"侧栏不动"，是因为它的侧栏是
+ * 文件树（稳定导航）而不是筛选结果 —— 我们的第二栏是筛选结果，不动就有歧义。
+ *
+ * 与 `filter` / `scope` 的关系：与 filter 叠加（`daily=1&filter=favorite` 成立），
+ * 与 folder / tag **互斥**（进 daily 时清掉收窄，否则界面上看不出是交集 ——
+ * 第 36 轮修过同一类"筛选 ∩ 收窄"的坑）。
+ */
+const dailyMode = ref(false)
 /** 用户偏好值，跨设备同步（4.3.2）。窄列降级不改这个值。 */
 const viewMode = ref<ListViewMode>(ListViewMode.CARD)
 /** 渲染层按容器宽度的自动降级结果，与 viewMode 无关。 */
@@ -327,6 +345,8 @@ const VIEW_TITLES: Record<string, string> = {
 
 /** 当前视图名：让"我在看哪个筛选"始终可见（chip 删掉后不能变成无从判断）。 */
 const viewTitle = computed(() => {
+  // 【第三十七轮】每日笔记优先：它是"我在看哪一批"最具体的一层。
+  if (dailyMode.value) return '每日笔记'
   // 5.8.4：从热图点进来时，"我在看什么"是**日期**而不是筛选 —— 必须优先显示，
   // 否则用户会以为自己看到的是"全部笔记"（只是恰好很少）。
   if (dateRangeLabel.value) return `${dateRangeLabel.value} 创建的笔记`
@@ -368,9 +388,16 @@ const newBtnHint = computed(() => {
  * 一步即达）。多选（选择）按钮**保留**：批量移动 / 加标签 / 归档 / 删除
  * 在收藏视图里全都成立（收藏的笔记也是普通笔记），在归档视图里
  * 「取消归档 / 删除 / 移动」同样成立。
+ *
+ * 【第三十七轮】「每日笔记」并入这一档，理由同构：在每日笔记列表里新建一篇
+ * **普通笔记**不会进这个列表（它没有 `daily_notes` 映射），建完就"消失"。
+ * 想补写别的日子，入口在日历视图（点那天）—— 那里是"选日期建日记"的正确位置。
  */
 const isSmartFilter = computed(
-  () => filter.value === ListFilter.FAVORITE || filter.value === ListFilter.ARCHIVED,
+  () =>
+    dailyMode.value ||
+    filter.value === ListFilter.FAVORITE ||
+    filter.value === ListFilter.ARCHIVED,
 )
 
 /**
@@ -428,6 +455,8 @@ function query(): string {
   // 只有 id 没有名字时（如老代码路径）才退回精确 tagId。
   if (scope.value.tagName !== '') p.set('tagPrefix', scope.value.tagName)
   else if (scope.value.tagId !== null) p.set('tagId', String(scope.value.tagId))
+  // 【第三十七轮】每日笔记上下文（后端 ListParams.Daily）。
+  if (dailyMode.value) p.set('daily', '1')
   // 5.8.4：热图某天 → "该天创建"的笔记（UTC 时刻边界，见 dateRange 的说明）。
   if (dateRange.value) {
     p.set('from', dateRange.value.from)
@@ -519,19 +548,70 @@ function reload(): void {
   atCap.value = false
   selected.value = new Set()
   refreshing.value = true
+  /*
+   * 【第三十六轮】换上下文（筛选 / 文件夹 / 标签 / 日期）时**回到列表顶部**。
+   *
+   * 不重置滚动位置的后果很具体：从"全部笔记"（已滚到第 300 条）点某个标签，
+   * 新列表只有两条，浏览器把 `scrollTop` 钳到 0 —— 这一步没问题；但两个
+   * **都够长**的上下文之间切换（全部 ⇄ 收藏，各有几百条）时，视口会停在
+   * 一个"用户从未读过"的中段位置，看起来就像列表内容没换。
+   *
+   * 行业口径一致（Evernote / Bear / Apple Notes / 邮件客户端）：切换集合是
+   * 一次**新的浏览**，回到顶部；只有"加载更多 / 原地刷新"才保持位置。
+   */
+  if (listEl.value) listEl.value.scrollTop = 0
   notifyNotesChanged()
   void loadMore(true)
 }
 
-watch(filter, reload)
-watch(scope, reload, { deep: true })
+/*
+ * 【第三十六轮】两个筛选源**合并成一个 watch**。
+ *
+ * 分开写时，`setScope` 若同时改动 filter 与 scope（见下方"换上下文归零"），
+ * 会连续触发两次 `reload` ⇒ 两次 `/api/notes` 请求。`querySeq` 能保证结果
+ * 正确（先发的被丢弃），但白付一次往返，且在慢网络下会看到刷新条闪两次。
+ * 数组源 + `deep` 把同一 tick 内的多次变更合并成一次回调。
+ */
+watch([filter, scope, dailyMode], reload, { deep: true })
 
 function setFilter(f: ListFilter): void {
-  if (filter.value === f) return
+  /*
+   * 【第三十七轮】留一个"同筛选值但要退出每日笔记"的出口。
+   *
+   * 在每日笔记里点「全部笔记」时 `filter` 本来就是 ALL —— 若照旧的
+   * `filter === f` 直接 return，这次点击会被吞掉，界面停在每日笔记，
+   * 用户会认为"点全部笔记没反应"。
+   */
+  if (filter.value === f && !dailyMode.value) return
   // 【第二十五轮】切换筛选 = 切换列表上下文 ⇒ 多选态作废（见 exitSelectMode）。
   exitSelectMode()
+  dailyMode.value = false
   filter.value = f
 }
+
+/**
+ * 【第三十七轮】切进 / 退出「每日笔记」上下文（侧栏「今日笔记」的入口）。
+ *
+ * 所有变更写在同一个 tick 里：合并后的 watch 只发**一次** `/api/notes?daily=1`。
+ */
+function setDaily(on: boolean): void {
+  if (dailyMode.value === on) return
+  exitSelectMode()
+  if (on) {
+    // 每日笔记与文件夹 / 标签收窄互斥（见 dailyMode 的说明）。
+    if (scope.value.folderId !== null || scope.value.tagId !== null || scope.value.tagName !== '') {
+      scope.value = { folderId: null, tagId: null, tagName: '' }
+    }
+    if (filter.value !== ListFilter.ALL) filter.value = ListFilter.ALL
+  }
+  dailyMode.value = on
+}
+
+// 侧栏据此维护「今日笔记」的选中态：它是一个**位置**（现在第二栏显示的是
+// 每日笔记列表），不再是"点一下就走"的动作。
+watch(dailyMode, (v) => {
+  window.dispatchEvent(new CustomEvent('gnote:daily-scope', { detail: { active: v } }))
+})
 
 function setMode(m: Density): void {
   viewMode.value = m
@@ -699,11 +779,31 @@ function onSelectAllToggle(): void {
   }
 }
 
-function openBatchPicker(kind: BatchKind): void {
+/**
+ * 【第三十七轮】批量目标的候选列表**每次打开弹窗前现拉**。
+ *
+ * 原先 `folders` / `tags` 只在 `onMounted` 拉一次，而左栏新建文件夹走的是
+ * SidebarNav 自己的 `loadTree()` —— 两处各存一份缓存、互不通知。于是
+ * "在左栏新建子文件夹 → 回列表选笔记 → 移动到…"的弹窗里**看不到刚建的那个**，
+ * 必须 F5 才出现（用户实测）。这不是渲染问题，是**目标列表是旧的**。
+ *
+ * 行业口径（Notion 的 Move to、Evernote 的 Move note）：候选集在弹窗打开时
+ * 现查 —— 目标列表是一次性数据，缓存它没有任何收益（一次 `GET /api/folders/tree`
+ * 走主键/整表扫描，几十行，~1ms），却必然与"刚建的那个"漂移。
+ *
+ * 失败时不阻断：保留上一次的候选（比空列表好），错误由 `loadBatchTargets`
+ * 内部吞掉并降级成空数组的逻辑处理。
+ */
+async function refreshBatchTargets(): Promise<void> {
+  await loadBatchTargets()
+}
+
+async function openBatchPicker(kind: BatchKind): Promise<void> {
   if (selectedCount.value === 0) {
     errorText.value = '请先勾选笔记，再执行批量操作'
     return
   }
+  await refreshBatchTargets()
   if (kind === 'batchMove') {
     if (folders.value.length === 0) {
       // 控件不可用时给出**理由**，而不是让它消失（4.12 同款要求）。
@@ -826,6 +926,13 @@ const emptyText = computed(() => {
   if (scope.value.folderId !== null) return '这个文件夹还没有笔记'
   if (scope.value.tagId !== null) return '这个标签下还没有笔记'
   /*
+   * 【第三十七轮】每日笔记的空态。
+   *
+   * 这个列表**恒不为空**（点侧栏入口本身就 `POST today` 建了一篇），所以它
+   * 只在"用户手动删光了所有日记"或接口异常时出现；文案指向产生方式即可。
+   */
+  if (dailyMode.value) return '还没有每日笔记'
+  /*
    * 【第二十五轮】收藏 / 归档是**智能列表**（内容由笔记标记决定），它们的
    * 空态与"筛选无结果"是两件不同的事，文案必须分开：
    *   · 旧文案"无匹配笔记，试试清空筛选"暗示"你设了筛选、清掉就好"——
@@ -858,6 +965,7 @@ const isScoped = computed(
  */
 const emptyHint = computed(() => {
   if (loading.value || !loadedOnce.value || items.value.length > 0) return ''
+  if (dailyMode.value) return '点左侧「今日笔记」，或到日历视图点任意一天'
   if (filter.value === ListFilter.FAVORITE) return '在笔记卡片或编辑器里点星标，即可加入收藏'
   if (filter.value === ListFilter.ARCHIVED) return '在右键菜单选择「归档」，即可移入归档'
   return ''
@@ -871,7 +979,13 @@ const emptyHint = computed(() => {
  * 只是这个文件夹 / 标签是空的，此时弹"创建第一篇笔记"是错的。
  */
 const showWelcome = computed(
-  () => emptyText.value !== '' && filter.value === ListFilter.ALL && !isScoped.value,
+  () =>
+    emptyText.value !== '' &&
+    filter.value === ListFilter.ALL &&
+    !isScoped.value &&
+    // 【第三十七轮】每日笔记的"空"不是"库是空的"：这里不该弹欢迎引导
+    // （它的主操作是"去写今天"，不是"创建第一篇笔记"）。
+    !dailyMode.value,
 )
 
 // ── 5.13：空文件夹 / 空标签的"创建笔记"按钮 ─────────────────────────────
@@ -1413,6 +1527,9 @@ async function onMenuSelect(key: string): Promise<void> {
          * 批量 move 的后端契约要求 folderId 必填（6.x 已定），故这一项只在
          * 单篇菜单里给；批量"移到顶层"是低频需求，不为它改契约。
          */
+        // 【第三十七轮】候选集现拉：左栏刚建的子文件夹必须立刻可选（见
+        // refreshBatchTargets 的说明）。
+        await refreshBatchTargets()
         openPicker('move', '移动到…', [
           ...folders.value.map((f) => ({ key: String(f.id), text: f.name })),
           { key: '', text: '不归入文件夹（移到顶层）' },
@@ -1535,6 +1652,24 @@ function setScope(next: {
   // 上下文 ⇒ 多选态作废。旧实现只清选中集、不清 selectMode，于是"选择"
   // 按钮仍停在按下态（已选 0 篇）—— 界面与状态两套真源（见 exitSelectMode）。
   exitSelectMode()
+  /*
+   * 【第三十六轮 · 修 bug】**换文件夹 / 标签时把智能筛选归零。**
+   *
+   * 这是用户报的"点标签后第二栏说笔记为空"的直接原因：筛选（收藏 / 归档）与
+   * 收窄（文件夹 / 标签）此前是**叠加**的 —— 用户先点过「归档」，再点标签
+   * "工作"，实际查询是 `filter=archived&tagPrefix=工作`，结果当然可能是 0 条，
+   * 而界面上没有任何地方写着"你同时还筛着归档"。同一路径点文件夹也会空。
+   *
+   * 为什么归零而不是保留叠加：4.10 允许两者并存，但产品没有提供任何"显式
+   * 叠加"的入口（没有第二个 chip、标题区也不显示当前筛选），用户脑子里的模型
+   * 是"我在工作标签下"，不是"工作 ∩ 归档"。行业口径（Evernote 点笔记本、
+   * Bear 点标签、Apple Notes 点文件夹）一律是**换位置**，筛选随之复位。
+   *
+   * 与 `scope` 在同一次赋值里改动，合并后的 watch 只会发一次请求。
+   */
+  if (filter.value !== ListFilter.ALL) filter.value = ListFilter.ALL
+  // 【第三十七轮】文件夹 / 标签是另一个上下文 ⇒ 退出每日笔记（见 setDaily）。
+  dailyMode.value = false
   scope.value = {
     folderId: next.folderId ?? null,
     tagId: next.tagId ?? null,
@@ -1647,7 +1782,7 @@ watch(dateRange, () => {
  * 转发到这里 —— 与 `gnote:open-folder` 同一条事件惯例，不把列表实例
  * 泄漏给路由视图。
  */
-defineExpose({ setFilter, setScope, createNoteInScope, createFromTemplate })
+defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTemplate })
 </script>
 
 <template>
@@ -2630,26 +2765,31 @@ defineExpose({ setFilter, setScope, createNoteInScope, createFromTemplate })
 }
 
 /*
- * 【M3 第 4 批 · 性能】**长列表的渲染跳过**：`content-visibility: auto`。
+ * 【第三十六轮 · 撤销】`content-visibility: auto` 已从列表卡片上删除。
  *
- * 列表上限是 2000 条（4.10 的 MAX_ITEMS），全部渲染成 DOM 是数千个节点 ——
- * 内存占用大、首屏慢、滚动时每一帧都要为屏幕外的节点计算样式。
+ * 与第三十四轮预览态撤销的是同一个 API、同一类副作用，四条实测理由：
  *
- * `content-visibility: auto` 让浏览器**跳过屏幕外子树的布局与绘制**（只保留
- * 盒子尺寸占位），效果接近虚拟滚动，但：
- *   · **零 JS、零依赖**（4.14 明令不引入虚拟滚动库）；
- *   · 不破坏 DOM 结构，Ctrl+F 页内查找与读屏仍可访问（Chrome 90+ 起
- *     `auto` 的内容对 find-in-page 可见）；
- *   · 骨架屏与"加载中"同样受益。
+ *   ① **占位高度必然估错**：`contain-intrinsic-size: auto 96px` 的 96px 是
+ *      卡片态中位值，而列表态的实际行高是 64px、带封面的卡片可到 180px。
+ *      屏幕外卡片按 96px 占位 ⇒ 总高系统性偏差 ⇒ 滚动条长度与真实内容不符。
+ *   ② **换上下文时整块重排**：切筛选 / 文件夹 / 标签后，`items` 整体替换，
+ *      新卡片的子树全是"未布局"状态，先按 96px 铺一遍、进入视口再逐个校正
+ *      ⇒ 一屏之内的内容会**二次跳动**。用户报的"第二栏刷新有残影"就是它。
+ *   ③ **滚动锚定被牵着走**：占位与真实高度不一致时，浏览器为"保持视口内容
+ *      不跳"会反向调整 `scrollTop`，表现为切换列表后位置莫名偏移。
+ *   ④ 收益在 320px 宽的窄栏里很有限：一屏只放得下 7–9 张卡，屏幕外跳过的
+ *      布局量远小于全文明细页（那里跳过一屏等于跳过几十行富文本）。
  *
- * 必须配 `contain-intrinsic-size`：不给占位尺寸的话，屏幕外元素高度为 0，
- * 滚动条会在滚动过程中不断伸缩（用户看到的是"滚动条长度乱跳"）。
- * 取 96px（卡片态的实测中位高度）作为估计值，真实高度进入视口后再修正。
+ * 保留 `contain: layout paint`（只做局部隔离，不影响尺寸计算）：
+ * 卡片内部改动不会触发整列表重排，这条没有副作用。
+ *
+ * 真正的长列表性能问题（2000 条）由"分页 50 条 + 滚动加载"承担；若将来
+ * 实测确实需要虚拟化，应引入**固定行高**的窗口化实现，而不是再用一个
+ * 会改变高度语义的 CSS 开关 —— 后者与"跳转要精确落点"是天然冲突的。
  */
 .list-body > .card,
 .list-body > .list-more {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 96px;
+  contain: layout paint;
 }
 
 /*

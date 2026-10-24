@@ -26,7 +26,8 @@
  *   继承错值，且不报错）
  *     表面层次   --c-bg  --c-surface  --c-surface-2
  *     文字       --c-text  --c-muted  --c-on-accent  --c-on-danger
- *     交互       --c-accent  --c-accent-hover  --c-hover
+ *                 --c-on-warning
+ *     交互       --c-accent  --c-accent-hover  --c-hover  --c-active
  *                 --c-selected  --c-selected-text  --c-selected-soft
  *     结构       --c-border
  *     状态       --c-success  --c-warning  --c-danger
@@ -235,6 +236,20 @@
    */
   --c-hover: #f1f1ef;
   /*
+   * 当前导航项 / 当前视图的**实底**（【第三十六轮】新增槽位）。
+   *
+   * 此前侧栏的 `.side-item:hover` 与 `.side-active` 引用的是**同一个**
+   * `--c-hover` ⇒ 鼠标停在"收藏"上、而"全部笔记"是当前项时，两行底色一模一样，
+   * 用户无法判断"我在哪"。这不是配色深浅问题，是**两个语义共用一个令牌**
+   * 的建模错误：hover 是瞬时的指针反馈，active 是持久的位置状态，后者必须更重。
+   *
+   * 行业口径（Notion / Bear / Apple Notes / VS Code 侧栏）：hover 是"贴近底色
+   * 的一层浅色"，active 再压深一档并常配加粗字重 —— 两者相差约 4–6% 明度，
+   * 一眼可分但不抢内容。故这里取比 hover 深、比 border 浅的中性档，不引入新色相
+   * （彩色留给 `--c-selected` / accent，它们在侧栏里会与标签色点打架）。
+   */
+  --c-active: #e2e0db;
+  /*
    * 骨架屏填充色：**不能复用 --c-border**。
    * border 色是为 1px 描边调的，用作大面积填充块时会明显偏重，脉动时整片
    * 区域像"黑影"在闪（实测）。骨架屏应贴近背景、只比它略深一点。
@@ -266,6 +281,18 @@
    */
   --c-on-accent: #ffffff;
   --c-on-danger: #ffffff;
+  /*
+   * **铺在警告色之上的文字色**（【第三十六轮】新增槽位）。
+   *
+   * 缺口来源：`.draft-bar`（未保存草稿横幅）与 `.conn-bar.is-warning`
+   * 都以 `--c-warning` 为**底色**，文字却写死 `#1a1a1a`。而 paper 的
+   * `--c-warning` 是**深橙** #9e5409 —— 近黑字铺其上只有约 3.1:1，不到 AA；
+   * 深色主题的 warning 是**亮黄** #ffdc49，近黑字才对。
+   * 即：同一个写死值在浅色主题里不达标、在深色主题里正确，正是"必须有
+   * on-* 配对令牌"的典型证据。与 on-accent / on-danger 同一口径，逐套验算
+   * （浅色主题取白字、深色主题取深字，全部 ≥ 4.5:1）。
+   */
+  --c-on-warning: #ffffff;
 
   /*
    * `color-scheme`：让**原生控件**跟随主题 —— 滚动条、<select>、日期选择器、
@@ -301,6 +328,7 @@
   --c-surface-2: #f6f8fa;
   --c-bg: #ffffff;
   --c-hover: #f3f4f6;
+  --c-active: #e7ebef;          /* Primer neutral.muted：比 hover 深一档 */
   --c-skeleton: #eaeef2;
   --c-skeleton-hi: #f6f8fa;
   --c-selected: #0969da;
@@ -308,6 +336,7 @@
   --c-selected-soft: #ddf4ff;   /* Primer accent.subtle */
   --c-on-accent: #ffffff;
   --c-on-danger: #ffffff;
+  --c-on-warning: #ffffff;      /* vs #9a6700 ≈ 4.9:1 */
   color-scheme: light;
 }
 
@@ -337,6 +366,7 @@
   --c-surface-2: #ede5d3;
   --c-bg: #f6f1e7;
   --c-hover: #ede5d3;
+  --c-active: #e0d4bc;          /* 暖沙的 active：比 hover 深一档、同色相 */
   --c-skeleton: #ede5d3;
   --c-skeleton-hi: #f6f1e7;
   --c-selected: #38352d;
@@ -344,6 +374,7 @@
   --c-selected-soft: #f3e0da;
   --c-on-accent: #ffffff;
   --c-on-danger: #ffffff;
+  --c-on-warning: #fffdf6;      /* vs #7a611c ≈ 5.6:1 */
   color-scheme: light;
 }
 
@@ -387,6 +418,7 @@
   --c-surface-2: #2a2a2a;
   --c-bg: #191919;
   --c-hover: #2c2c2c;
+  --c-active: #383838;          /* 深色：active 比 hover 更亮一档 */
   --c-skeleton: #262626;
   --c-skeleton-hi: #303030;
   --c-selected: #e9e9e9;        /* 明度反转：浅底深字（对 bg 17.5:1） */
@@ -394,6 +426,7 @@
   --c-selected-soft: #333333;
   --c-on-accent: #101010;       /* 5.6:1 vs #3b95e8 */
   --c-on-danger: #101010;
+  --c-on-warning: #191919;      /* vs 亮黄 #ffdc49 ≈ 12:1 */
   color-scheme: dark;
 }
 
@@ -421,6 +454,7 @@
   --c-surface-2: #21262d;
   --c-bg: #0d1117;
   --c-hover: #21262d;
+  --c-active: #2b323c;          /* 深色：GitHub dark 的 neutral 档 */
   --c-skeleton: #1c2129;
   --c-skeleton-hi: #262c36;
   --c-selected: #e6edf3;        /* 明度反转：浅底深字（对 bg 19.5:1） */
@@ -428,6 +462,7 @@
   --c-selected-soft: #1c2532;
   --c-on-accent: #0d1117;       /* 6.3:1 vs #4493f8 */
   --c-on-danger: #0d1117;
+  --c-on-warning: #0d1117;      /* vs #d29922 ≈ 7.4:1 */
   color-scheme: dark;
 }
 
@@ -455,6 +490,7 @@
   --c-surface-2: #332e28;
   --c-bg: #211e1a;
   --c-hover: #332e28;
+  --c-active: #3f382f;          /* 深色：暖褐档，与 hover 同色相 */
   --c-skeleton: #332e28;
   --c-skeleton-hi: #3d372f;
   --c-selected: #e5dfd5;        /* 明度反转：浅底深字（对 bg 16.4:1） */
@@ -462,6 +498,7 @@
   --c-selected-soft: #40382f;
   --c-on-accent: #211e1a;       /* 7.5:1 vs #e8a33d */
   --c-on-danger: #211e1a;
+  --c-on-warning: #211e1a;      /* vs #d0a95c ≈ 8.1:1 */
   color-scheme: dark;
 }
 
@@ -650,7 +687,21 @@ input {
  */
 input:focus-visible,
 textarea:focus-visible,
+select:focus-visible,
 [contenteditable]:focus-visible {
+  outline: none;
+}
+
+/*
+ * 【第三十六轮】`<select>` 连 `:focus` 的 outline 也要一起关掉。
+ *
+ * 原因不是"不要焦点可见"，而是 select 的 `outline` 在 Windows / Blink 上会
+ * 沿**控件内缘**绘制（`outline-offset` 对替换元素不生效），与 UA 自带的聚焦
+ * 内框叠加成"两层框线"—— 正是用户报的"点击后里面有个内框线"。
+ * 焦点可见性改由 `.field-select` 的 `border-color + box-shadow` 柔光环承担，
+ * 比 2px 实线更清楚，也不会画到框内。
+ */
+select:focus {
   outline: none;
 }
 
@@ -712,6 +763,72 @@ textarea:focus-visible,
  */
 .field-input:focus {
   border-color: var(--c-accent);
+}
+
+/*
+ * ── 下拉框（`<select>`）统一外观 ─────────────────────────────────────────
+ *
+ * 【第三十六轮】此前项目里有三份各自实现的下拉样式（`.st-select` 设置页、
+ * `.pp-select` 属性面板、`.tr-select` 导入导出），只有 `.tr-select` 做了
+ * `appearance: none`，另两处保留系统外观。用户实测反馈："下拉框点击后里面
+ * 有个内框线"—— 那正是 **Windows Chrome 给原生 select 画的 focus 内边框**
+ * （没有 `appearance: none` 时，UA 会在控件内缘再描一圈，且不受 `outline`
+ * 控制），任何主题下都去不掉。故外观必须完全接管。
+ *
+ * 三条决策：
+ *   ① `appearance: none` 去掉系统箭头与内框（Windows 上箭头还是一枚凸起灰按钮）；
+ *   ② 箭头用**两道 45° 渐变**画，颜色取 `--c-muted` —— 纯 CSS、不需要额外
+ *      的 DOM 或内联 SVG（内联 SVG 的 fill 无法随主题变量变化，只能写死）；
+ *   ③ 焦点反馈 = 边框变强调色 + 3px 外扩柔光环（`box-shadow`）。**不用
+ *      `outline`**：`outline-offset` 对 select 在部分平台会落在控件内侧，
+ *      又变成"内框线"。环画在外侧，与 Apple HIG / Material 的 focus ring 同款。
+ *
+ * 由主题控制：边框、底色、文字、箭头、光环全部是令牌派生 ⇒ 六套主题自动跟随，
+ * 新增主题无需改这里。
+ */
+.field-select {
+  display: block;
+  width: 100%;
+  min-height: var(--tap-min);
+  padding: 0 34px 0 var(--sp-3);
+  font-size: var(--fs-14);
+  color: var(--c-text);
+  background-color: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+  text-overflow: ellipsis;
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--c-muted) 50%),
+    linear-gradient(135deg, var(--c-muted) 50%, transparent 50%);
+  /*
+   * 两个 5×5 方块拼成 10×5 的 V 形；水平位置留出 19px 右内距，
+   * 与 `padding-right: 34px` 配合，长选项文字不会压到箭头上。
+   */
+  background-position:
+    calc(100% - 19px) calc(50% - 1px),
+    calc(100% - 14px) calc(50% - 1px);
+  background-size:
+    5px 5px,
+    5px 5px;
+  background-repeat: no-repeat;
+  transition:
+    border-color var(--transition),
+    background-color var(--transition),
+    box-shadow var(--transition);
+}
+.field-select:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--c-muted) 45%, var(--c-border));
+}
+.field-select:focus {
+  border-color: var(--c-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--c-accent) 20%, transparent);
+}
+.field-select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 /* 4.13 语义：图标本身对读屏隐藏（图标按钮另给 aria-label） */

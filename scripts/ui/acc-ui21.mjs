@@ -339,7 +339,7 @@ step(
   `path=${await pathOf()} active=${await sideActive()}`,
 )
 
-// ═══ E. 今日笔记：幂等 + 无持久高亮 + 提示可发现 ═══════════════════════
+// ═══ E. 今日笔记：幂等 + 有位置高亮 + 提示可发现 ═════════════════════════
 console.log('\n── E. 今日笔记 ──')
 await go('/', 2400)
 const todayTip = await evalJs(`(function(){
@@ -361,7 +361,30 @@ await sleep(2600)
 const p1 = await pathOf()
 step('E 点今日笔记 → 落到 /note/<uid>', /^\/note\/[A-Za-z0-9_-]+/.test(p1 ?? ''), String(p1))
 const uid1 = (p1 ?? '').split('?')[0].split('/').pop()
-step('E 今日笔记打开后侧栏无持久高亮（它是动作，不是位置）', (await sideActive()) === '', String(await sideActive()))
+/*
+ * 【第三十七轮 · 口径反转】原断言是"打开后侧栏无持久高亮（它是动作，不是位置）"。
+ *
+ * 反转理由：今日笔记**现在有列表上下文** —— 点它之后第二栏显示的是"每日笔记"
+ * 这一批（每天一条，当前那篇在列表里高亮），侧栏该项就是"我在哪"的答案。
+ * 行业对照（Craft 的 Daily Notes 侧栏项）会亮；不亮则六个导航项没有一项能
+ * 回答当前位置，正是用户报的"点了之后不知道自己在哪"。
+ *
+ * 断言同时钉住"位置"的两半：侧栏亮 + 第二栏标题是「每日笔记」。
+ */
+step(
+  'E 今日笔记打开后侧栏高亮「今日笔记」（它是位置，不再只是动作）',
+  (await sideActive()) === '今日笔记',
+  String(await sideActive()),
+)
+const listTitleAfterToday = await evalJs(`(function(){
+  var e = document.querySelector('.list-title') || document.querySelector('.list-head') || document.querySelector('.list-bar h1') || document.querySelector('.list-bar h2')
+  return e ? e.textContent.trim() : ''
+})()`)
+step(
+  'E 第二栏随之切到「每日笔记」列表（不再停在原来的全部笔记）',
+  listTitleAfterToday === '每日笔记',
+  String(listTitleAfterToday),
+)
 
 await go('/', 2400)
 await clickSide('今日笔记')

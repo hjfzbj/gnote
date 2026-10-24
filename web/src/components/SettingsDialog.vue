@@ -652,7 +652,7 @@ function goto(path: string): void {
                 记录 —— 历史日期是当时的事实。
               </p>
               <select
-                class="st-select"
+                class="st-select field-select"
                 :value="timezone"
                 aria-label="时区"
                 @change="putPref('timezone', ($event.target as HTMLSelectElement).value)"
@@ -1195,9 +1195,16 @@ function goto(path: string): void {
   font-size: var(--fs-12);
   color: var(--c-muted);
 }
+/*
+ * 【第三十六轮】`.st-select` 已改为复用全局 `.field-select`（外观接管见
+ * tokens.css）。这里只保留两处**本容器特有**的差异：
+ *   · 底色取 `--c-bg`：设置窗体的面板底是 `--c-surface`，输入类控件在面板上
+ *     需要"内凹一层"才能看出是控件（与旁边的 `.st-num` / `.st-text` 一致）；
+ *   · 不再重复写 border / radius / appearance / 焦点规则 —— 那些是全局契约，
+ *     复制一份就会与 `.pp-select` / `.tr-select` 再次漂移（这正是本轮的起因）。
+ */
 .st-num,
-.st-text,
-.st-select {
+.st-text {
   width: 100%;
   min-height: var(--tap-min);
   padding: 6px 10px;
@@ -1207,9 +1214,11 @@ function goto(path: string): void {
   border: 1px solid var(--c-border);
   border-radius: var(--radius-sm);
 }
+.st-select {
+  background-color: var(--c-bg);
+}
 .st-num:focus,
-.st-text:focus,
-.st-select:focus {
+.st-text:focus {
   border-color: var(--c-accent);
   outline: none;
 }

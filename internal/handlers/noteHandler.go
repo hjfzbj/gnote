@@ -51,6 +51,10 @@ func (h *NoteHandler) List(c *gin.Context) {
 		Filter: c.Query("filter"),
 		From:   c.Query("from"),
 		To:     c.Query("to"),
+		// 【第三十七轮】`daily=1`：只要每日笔记（侧边栏「今日笔记」的列表上下文）。
+		// 只认 `1`：避免 `daily=false` 被当成 true（Go 里非空字符串即真，是这类
+		// 布尔查询参数的经典踩点）。
+		Daily: c.Query("daily") == "1",
 	}
 	if v := c.Query("folderId"); v != "" {
 		id, err := strconv.ParseInt(v, 10, 64)

@@ -185,15 +185,18 @@ const activeTrash = computed(() => route.path === '/trash')
  * 快速访问项是否高亮（`activeQuick` 只覆盖"列表筛选态"这一种）。
  *
  * · `trash` → 路由（见 `activeTrash`）；
- * · `today` → **不设高亮**：它是动作（打开/创建今天那一篇），不改变中间栏的
- *   筛选态，行业口径（Obsidian 的 "Open today's daily note"）同样不给它
- *   持久选中态；"此刻在哪"由编辑器标题（当天日期）表达；
+ * · `today` → 点击态（【第三十七轮】口径反转，原因见下）；
  * · 其余四项（收件箱 / 全部 / 收藏 / 归档）→ 点击态，因为它们只改列表筛选，
  *   路由推导不出来。
+ *
+ * 【第三十七轮 · 反转】原口径是「今日笔记是动作，不设持久高亮」（Obsidian 的
+ * "Open today's daily note" 是命令面板里的一条命令，没有位置）。但本产品的
+ * 今日笔记**现在有列表上下文**：点了之后第二栏显示的是"每日笔记"这一批，
+ * 用户确实"在"某个位置。行业对照（Craft 的 Daily Notes 侧栏项）会亮。
+ * 不亮反而是缺陷：屏幕左侧写着六项导航，没有任何一项能回答"我现在在哪"。
  */
 function quickActive(key: QuickKey): boolean {
   if (key === 'trash') return activeTrash.value
-  if (key === 'today') return false
   return activeQuick.value === key
 }
 
@@ -328,10 +331,26 @@ interface FlatFolder {
   hasChildren: boolean
 }
 
+/*
+ * 【第三十六轮 · 收件箱去重】文件夹树**跳过系统文件夹**（`isSystem: true`，
+ * 全库仅"收件箱"一个）。
+ *
+ * 后端 `folderService.go` 的注释写得很明确："收件箱是系统文件夹：不可删除、
+ * 不可重命名、**不出现在笔记本列表中** —— 由前端按 isSystem 字段过滤实现，
+ * 因此 5.15.1 的 tree 响应才必须带 isSystem 一列"。前端这一层**从未实现过滤**，
+ * 于是"收件箱"同时出现在「快速访问」与「文件夹」两处，指向同一个 folderId：
+ * 用户看到两个入口，点哪个都一样，还会疑惑"为什么文件夹区多了一个不能删的"。
+ *
+ * 保留「快速访问」那一处（它支持计数、且是 GTD 里每天要进的门），
+ * 树里只留用户自己建的文件夹。这也解释了 `.side-tree` 的增删改入口
+ * 一直对系统文件夹特判（拒绝重命名 / 移动 / 删除）—— 那些特判存在的理由
+ * 就是"它根本不该出现在这里"。
+ */
 const flatFolders = computed<FlatFolder[]>(() => {
   const out: FlatFolder[] = []
   const walk = (list: FolderNodeDTO[], depth: number): void => {
     for (const n of list) {
+      if (n.isSystem) continue
       const kids = n.children ?? []
       out.push({ node: n, depth, hasChildren: kids.length > 0 })
       // 只有展开的节点才递归：折叠的子树不进渲染列表（省的不仅是 DOM，
@@ -512,7 +531,31 @@ onMounted(() => {
   void loadTree()
   void loadTags()
   window.addEventListener('gnote:notes-changed', onNotesChanged)
+  window.addEventListener('gnote:daily-scope', onDailyScope)
 })
+
+/*
+ * 【第三十七轮】「今日笔记」从**动作**升格为**位置**，侧栏要跟着亮。
+ *
+ * 判定权不在侧栏：列表页才是"当前上下文"的所有者（它可能被筛选、被文件夹
+ * 收窄、被视图退出改变），故由列表在 `dailyMode` 变化时广播，侧栏只负责
+ * 把高亮对齐过去。这样"在每日笔记列表里点一篇别的笔记 → 高亮仍在今日笔记"
+ * 也自动成立（列表上下文没变）。
+ */
+function onDailyScope(e: Event): void {
+  const active = (e as CustomEvent<{ active?: boolean }>).detail?.active === true
+  if (active) {
+    // 每日笔记是独立上下文：文件夹 / 标签的收窄已被列表清掉，侧栏不能还亮着。
+    activeFolder.value = null
+    activeTag.value = null
+    activeTagName.value = ''
+    activeQuick.value = 'today'
+  } else if (activeQuick.value === 'today') {
+    // 退出每日笔记（用户点了别的筛选 / 文件夹）：高亮交给那次点击自己设置。
+    // 只在高亮仍停在 today 时清，避免覆盖刚设置的 'favorite' 之类。
+    activeQuick.value = ''
+  }
+}
 
 /*
  * 【第九轮 · 文件夹 / 标签计数不刷新】
@@ -537,6 +580,7 @@ function onNotesChanged(): void {
 
 onBeforeUnmount(() => {
   window.removeEventListener('gnote:notes-changed', onNotesChanged)
+  window.removeEventListener('gnote:daily-scope', onDailyScope)
   if (notesChangedTimer !== 0) window.clearTimeout(notesChangedTimer)
 })
 
@@ -826,6 +870,16 @@ function toggleExpand(id: number): void {
 
 function pickFolder(f: FolderNodeDTO): void {
   activeTag.value = null
+  /*
+   * 【第三十六轮 · 修 bug】这里必须**同时清 `activeTagName`**。
+   *
+   * 标签树的高亮判定读的是 `activeTagName`（虚拟父节点没有 id，只能按名字比），
+   * 而清选中原先只把 `activeTag` 置 null —— 于是"点过标签『工作』再点某个
+   * 文件夹"之后，侧栏**同时高亮两行**：文件夹（按 id）与『工作』（名字还在）。
+   * 用户看到的是"我到底在哪个上下文里"，与"第二栏内容对不上导航"是同一个
+   * 观感的两个来源。`pickTagNode` 那边清的是文件夹，两边对称。
+   */
+  activeTagName.value = ''
   activeFolder.value = f.id
   activeQuick.value = ''
   emit('select-folder', f.id, f.name)
@@ -890,15 +944,33 @@ function onItem(e: QuickEntry): void {
    * 【第二十五轮】快速访问项自己也要高亮（见 activeQuick 处的说明）：
    * 六项全部记，不只记 all —— "我在收藏里"和"我在全部里"一样需要被看见。
    */
-  if (e.key !== 'all') {
-    activeFolder.value = null
-    activeTag.value = null
-    activeTagName.value = ''
-  } else {
+  /*
+   * 【第三十六轮 · 统一"换位置"语义】
+   *
+   * 快速访问的六个入口分两类，必须区别对待：
+   *
+   *   · **列表目的地**（全部 / 收藏 / 归档 / 收件箱）—— 它们回答"我在看哪一批
+   *     笔记"。点它们等于**换位置**，上一处的文件夹 / 标签收窄必须清掉，否则
+   *     列表显示的是 `收藏 ∩ 某个文件夹`，而界面上没有任何地方写着这个交集
+   *     （这正是用户报"点标签后第二栏说笔记为空"的同源问题：先点归档再点标签，
+   *     结果是归档 ∩ 标签）。
+   *     收件箱不清 scope —— `onNavigate('inbox')` 自己会 `setScope(folderId)`
+   *     覆盖掉，多清一次只会多发一个请求。
+   *   · **去别处**（今日笔记 / 回收站）—— 它们离开列表（打开一篇笔记 / 进回收站
+   *     视图），列表上下文**原样保留**：用户在"工作"文件夹里点回收站、再回来，
+   *     应该还站在"工作"里。此时也不动侧栏高亮，让用户知道"退回来还在原处"
+   *     （Evernote / Bear 同）。
+   */
+  const LIST_KEYS = new Set(['all', 'favorite', 'archived'])
+  if (LIST_KEYS.has(e.key)) {
     activeFolder.value = null
     activeTag.value = null
     activeTagName.value = ''
     emit('select-folder', null, '')
+  } else if (e.key === 'inbox') {
+    activeFolder.value = null
+    activeTag.value = null
+    activeTagName.value = ''
   }
   /*
    * 【第二十七轮】两项不由点击记录高亮（口径见 `quickActive`）：
@@ -1403,9 +1475,25 @@ watch(tree, (t) => {
 .side-item:hover {
   background: var(--c-hover, var(--c-border));
 }
+/*
+ * 【第三十六轮】**当前项与 hover 必须可分**。
+ *
+ * 原先 `.side-active` 与 `.side-item:hover` 引用同一个 `--c-hover`：鼠标停在
+ * "收藏"上时，它与"全部笔记"（当前项）的底色一模一样，用户无法判断自己
+ * 在哪一项。这不是调色深浅的问题 —— hover 是瞬时的指针反馈，active 是持久的
+ * 位置状态，两者共用一个令牌属于建模错误。
+ *
+ * 现用 `--c-active`（新增槽位，六套主题各一档，比 hover 深约 4–6% 明度），
+ * 并保留加粗：色差给出"位置"，字重给出"当前"。行业口径（Notion / Bear /
+ * Apple Notes / VS Code 侧栏）一致。
+ */
 .side-active {
-  background: var(--c-hover, var(--c-border));
+  background: var(--c-active, var(--c-hover));
   font-weight: 600;
+}
+.side-active:hover {
+  /* 当前项上再悬停不应"变浅"回到 hover 档，否则看起来像失去了选中。 */
+  background: var(--c-active, var(--c-hover));
 }
 .side-text {
   flex: 1 1 auto;

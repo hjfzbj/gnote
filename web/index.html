@@ -39,8 +39,7 @@
     <script nonce="__CSP_NONCE__">
       ;(function () {
         try {
-          var IDS = ['paper', 'graphite', 'sand', 'graphite-dark', 'midnight', 'espresso']
-          var LIGHT = ['paper', 'graphite', 'sand']
+          var IDS = ['paper', 'graphite', 'sand', 'graphite-dark', 'midnight', 'espresso']          var LIGHT = ['paper', 'graphite', 'sand']
           var DARK = ['graphite-dark', 'midnight', 'espresso']
           var COLORS = {
             paper: '#f7f6f3',
@@ -78,6 +77,99 @@
         }
       })()
     </script>
+    <!--
+      【第三十七轮】首屏关键 CSS（内联，只为消除"外链样式到达前"的一帧）。
+
+      背景：冷加载（无缓存）实测 CLS = 0.328，远超 0.1 的 good 阈值。归因是
+      Vite 产物里的 app.css 是**外链**：HTML 一解析完就先按浏览器默认样式排一遍
+      （无 margin 重置、无底色、块级直排），几百毫秒后样式表到达再重排 —— 用户
+      看到的是"白底闪一下、内容跳一下"。F5（有缓存）时实测 CLS = 0。
+
+      内联什么、为什么只有这几项：
+        · **六个主题的 `--c-bg` / `--c-surface` / `--c-surface-2` / `--c-text` /
+          `--c-muted` / `--c-border`**：三栏模型全靠这几档明度区分（第 36 轮定稿：
+          导航 surface-2 / 列表 bg / 内容 surface），缺了它们首帧是三块纯白；
+        · **html/body 的 margin 0 + 高度 + 底色 + 字体字号行高**：这四项决定
+          "第一帧有没有白边、字是不是 16px 正文"。
+
+      **不内联布局**：三栏宽度、栅格、flex 方向来自各组件样式，全部搬进来等于
+      把整个样式表内联（产物 +100KB，且与源码两份真源）。故残余 CLS 只可能来自
+      "块级直排 → 三栏"这一次结构变化，量级远小于底色/字体两跳。
+
+      与 tokens.css 的关系：**这是镜像，不是第二真源** —— check_p 的 P146 会逐
+      主题比对六项取值，任一处漂移即 FAIL（与 index.html 里主题 id / theme-color
+      的镜像同一条纪律，见上方脚本注释与 P91）。
+    -->
+    <style>
+      :root {
+        color-scheme: light;
+        --c-bg: #f7f6f3;
+        --c-surface: #ffffff;
+        --c-surface-2: #ebeae8;
+        --c-text: #37352f;
+        --c-muted: #65645e;
+        --c-border: #e9e9e7;
+      }
+      :root[data-theme='graphite'] {
+        color-scheme: light;
+        --c-bg: #ffffff;
+        --c-surface: #ffffff;
+        --c-surface-2: #f6f8fa;
+        --c-text: #1f2328;
+        --c-muted: #59636e;
+        --c-border: #d0d7de;
+      }
+      :root[data-theme='sand'] {
+        color-scheme: light;
+        --c-bg: #f6f1e7;
+        --c-surface: #fffdf6;
+        --c-surface-2: #ede5d3;
+        --c-text: #38352d;
+        --c-muted: #6f6a5c;
+        --c-border: #e3dac6;
+      }
+      :root[data-theme='graphite-dark'] {
+        color-scheme: dark;
+        --c-bg: #191919;
+        --c-surface: #202020;
+        --c-surface-2: #2a2a2a;
+        --c-text: #e9e9e9;
+        --c-muted: #9b9b9b;
+        --c-border: #2f2f2f;
+      }
+      :root[data-theme='midnight'] {
+        color-scheme: dark;
+        --c-bg: #0d1117;
+        --c-surface: #161b22;
+        --c-surface-2: #21262d;
+        --c-text: #e6edf3;
+        --c-muted: #8b949e;
+        --c-border: #30363d;
+      }
+      :root[data-theme='espresso'] {
+        color-scheme: dark;
+        --c-bg: #211e1a;
+        --c-surface: #292520;
+        --c-surface-2: #332e28;
+        --c-text: #e5dfd5;
+        --c-muted: #a39a8c;
+        --c-border: #3a342c;
+      }
+      html,
+      body,
+      #app {
+        height: 100%;
+        margin: 0;
+      }
+      body {
+        background: var(--c-bg);
+        color: var(--c-text);
+        font-family: -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+        font-size: 16px;
+        line-height: 1.6;
+        -webkit-text-size-adjust: 100%;
+      }
+    </style>
   </head>
   <body>
     <div id="app"></div>

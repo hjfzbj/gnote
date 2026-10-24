@@ -226,7 +226,21 @@ const checks = [
   ['P14 打开面板补内容（无条件刷新，不靠"是否为空"）',
     has(ED, 'panelContent.value = currentText()') &&
       !/^\s*if \(!panelContent\.value\)/m.test(ED)],
-  ['P15 列表 content-visibility', has(LIST, 'content-visibility: auto')],
+  /*
+   * 【第三十六轮 · 判据反转】原先断言列表**必须**有 `content-visibility: auto`。
+   *
+   * 撤销理由（实测，与第三十四轮预览态同源）：占位高度 `contain-intrinsic-size:
+   * auto 96px` 与真实行高（列表态 64 / 带封面卡片 180）必然不符 ⇒ 换筛选 /
+   * 文件夹 / 标签时整块 items 替换，新卡片先按 96px 铺一遍、进视口再校正，
+   * 一屏之内二次跳动（"第二栏刷新有残影"）；同时滚动锚定会反向调整 scrollTop。
+   *
+   * 判据改为**禁止回潮**：任何行首的 `content-visibility` 都算违规。
+   * 用行首锚定而不是 `hasnt` —— 本文件与组件注释里都引用了这个属性名，
+   * `includes` 会被自己的注释打掉（P14 / P87b 的同一条教训）。
+   */
+  ['P15 列表不用 content-visibility（高度语义必须真实）',
+    !/^\s*content-visibility:/m.test(read(LIST) || '') &&
+      has(LIST, 'contain: layout paint')],
   ['P16 列表占位尺寸',            has(LIST, 'contain-intrinsic-size')],
   ['P17 进度条用 scaleX',         has(ED, 'transform: scaleX(')],
   ['P18 will-change 不常驻',      has(ED, '.panel-zone.zone-open .panel {')],
@@ -318,12 +332,19 @@ const checks = [
   // ── 第五轮：大纲正确性 / 长文重排 / 遮挡（54–60）──────────────────────
   ['P51 大纲不再用 viewport',     hasnt(ED, 'const vpFrom = view.viewport.from')],
   ['P52 大纲用 lineBlockAtHeight', has(ED, 'view.lineBlockAtHeight(rect.top - view.documentTop + READ_LINE_OFFSET)')],
-  ['P53 预览块跳过渲染',          (() => {
+  /*
+   * 【第三十六轮】判据反转。原期望是"预览块用 `content-visibility: auto` 跳过
+   * 渲染"，那是第三十四轮之前的实现；第三十四轮实测出它的三个致命副作用后
+   * **已把整条规则撤掉**（markdown.css 顶部有完整复盘）：
+   *   ① 占位 88px 与真实块高不符 ⇒ 总高系统性低估 27–48%，其后所有顶边皆错；
+   *   ② 每次跳转翻转类 ⇒ 布局回塌 ⇒ 总高缩水 ⇒ 滚动锚定搬视口 = 用户报的抖动；
+   *   ③ 两帧后的延迟校正落在 +1202ms ⇒ "跳完一秒又动一下"。
+   * 现在预览几何是全文一次性真实布局，因此这条判据必须断言**没有**该属性。
+   */
+  ['P53 预览块不跳过渲染（几何必须真实）', (() => {
     const s = read('web/src/styles/markdown.css') || ''
-    const i = s.indexOf('.markdown-body > * {')
-    if (i < 0) return false
-    const body = s.slice(i, s.indexOf('}', i))
-    return body.includes('content-visibility: auto') && body.includes('contain-intrinsic-size')
+    // 只认行首的真实声明，避开注释里出现的同名字样（注释行首是 ` * `）
+    return !/^\s*content-visibility:\s*auto/m.test(s)
   })()],
   ['P54 打印还原渲染跳过',        has('web/src/styles/print.css', 'content-visibility: visible')],
   ['P55 悬浮工具栏垂直夹取',      has('web/src/components/FloatingToolbar.vue', 'window.innerHeight - height - 8')],
@@ -613,6 +634,164 @@ const checks = [
       const stripped = s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/<!--[\s\S]*?-->/g, '')
       return !stripped.includes('@media (max-width')
     })
+  })()],
+
+  // ── 第三十六轮：界面优化 8 项里可静态判定的部分 ──────────────────────
+  // 收件箱语义（第 7 项）：系统文件夹 = "所有尚未归入其他笔记本的笔记"
+  // （Evernote 默认笔记本 / Bear Notes 同口径）。普通新建的笔记 folder_id
+  // 为 NULL，若只查 `folder_id = ?` 则收件箱永远是空的。
+  ['P141 收件箱含未归入笔记本的笔记', (() => {
+    const s = read('internal/services/noteService.go')
+    if (s === null) return false
+    return s.includes('SELECT is_system FROM folders WHERE id = ?') &&
+      s.includes('(folder_id = ? OR folder_id IS NULL)')
+  })()],
+  // 第 7 项那个"点文件夹/标签第二栏说笔记为空"的真因：筛选与收窄**叠加**。
+  // 界面上没有任何地方显示"你还筛着归档"，用户只看到空列表。换上下文必须归零。
+  ['P142 换文件夹/标签时智能筛选归零', (() => {
+    const s = read('web/src/views/NoteListView.vue')
+    if (s === null) return false
+    // 必须**先剥注释**再判：这个函数的注释里正引用着"归档 ∩ 标签"的例子。
+    // 也不用"找函数尾 `\n}`"的切法 —— `setScope(next: {...})` 的签名自带花括号，
+    // 切出来的片段会缺尾；固定窗口更稳。
+    const stripped = s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/(^|\s)\/\/[^\n]*/g, '$1')
+    const i = stripped.indexOf('function setScope')
+    if (i < 0) return false
+    return stripped.slice(i, i + 3000).includes('filter.value = ListFilter.ALL')
+  })()],
+  // 第 6 项：九个管理视图占第三栏时，第二栏继续停在旧列表 ⇒ 屏上两个"当前内容"。
+  // 行业口径（Obsidian Graph view / Evernote 回收站）：管理视图是整块内容，
+  // 第二栏默认收起；"标签管理 → 查看笔记"用 forceMid 临时展开。
+  ['P143 管理视图收起第二栏（forceMid 例外）', (() => {
+    const s = read('web/src/components/AppShell.vue')
+    if (s === null) return false
+    const stripped = s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/<!--[\s\S]*?-->/g, '')
+    return stripped.includes("'shell-view': viewOpen") &&
+      stripped.includes('forceMid') &&
+      stripped.includes('.shell-view .shell-mid')
+  })()],
+  // 第 2 项：下拉框的"内框线"来自 Windows/Blink 对**未 appearance:none** 的原生
+  // select 沿内缘画 outline（`outline-offset` 对替换元素不生效）。外观必须收归
+  // 全局 `.field-select` 一处，否则又会像这轮之前那样"三份实现里只有一份做了"。
+  // `TransferView` 是唯一例外：它用独立 `.tr-chevron` 元素画箭头，因此不能挂
+  // `.field-select`（会画出第二个箭头），但其 `.tr-select` 自带 appearance:none。
+  ['P144 下拉框统一走 .field-select', (() => {
+    const tok = read('web/src/styles/tokens.css') || ''
+    if (!/\.field-select\s*\{[\s\S]{0,800}?appearance:\s*none/.test(tok)) return false
+    const files = [
+      'web/src/components/SettingsDialog.vue',
+      'web/src/components/PropertyPanel.vue',
+      'web/src/views/TasksView.vue',
+    ]
+    return files.every((f) => {
+      const s = read(f)
+      if (s === null) return false
+      // 剥注释：PropertyPanel 的函数注释里写着"原生 `<select>` 无法表达层级"，
+      // 裸匹配会把那句注释当成一个没挂 class 的标签（判据剥注释已复发 4 次）。
+      const stripped = s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/<!--[\s\S]*?-->/g, '')
+      const tags = stripped.match(/<select\b[\s\S]*?>/g) || []
+      return tags.length > 0 && tags.every((t) => t.includes('field-select'))
+    })
+  })()],
+  // 第 4 项：第三栏标题栏右侧那排 `.flag` 原本 hover 无任何反馈（透明的按钮，
+  // 用户不知道能点）。要求 hover 走令牌而不是写死色值，浅深两族自动适配。
+  ['P145 标题栏 .flag 有 hover 态', (() => {
+    const s = read('web/src/views/NoteEditorView.vue')
+    if (s === null) return false
+    const i = s.indexOf('.flag:hover')
+    if (i < 0) return false
+    const body = s.slice(i, s.indexOf('}', i))
+    return body.includes('var(--c-hover)') && body.includes('var(--c-text)')
+  })()],
+
+  // ── 第三十七轮 ────────────────────────────────────────────────────────
+  //
+  // P146 守的是 index.html 里那份**首屏内联关键色**（消除冷加载 CLS 0.328）。
+  // 它是 tokens.css 的镜像而不是第二真源：六个主题的六项底色必须逐个相等，
+  // 任一处手工改动漂移即 FAIL。归一化 `#fff` → `#ffffff`，否则合法等价写法
+  // 会假红（与判据里 #ffffff 被序列化成 #fff 是同一类坑）。
+  ['P146 首屏内联关键色与 tokens.css 一致', (() => {
+    const tok = read('web/src/styles/tokens.css')
+    const html = read('web/index.html')
+    if (tok === null || html === null) return false
+    const KEYS = ['--c-bg', '--c-surface', '--c-surface-2', '--c-text', '--c-muted', '--c-border']
+    const norm = (v) => {
+      const s = String(v).trim().toLowerCase()
+      const m = /^#([0-9a-f]{3})$/.exec(s)
+      return m ? '#' + m[1].split('').map((c) => c + c).join('') : s
+    }
+    const pick = (src, start, key) => {
+      const i = src.indexOf(key + ':', start)
+      if (i < 0) return null
+      const j = src.indexOf(';', i)
+      if (j < 0) return null
+      return norm(src.slice(i + key.length + 1, j))
+    }
+    const heads = [
+      ':root {',
+      ":root[data-theme='graphite']",
+      ":root[data-theme='sand']",
+      ":root[data-theme='graphite-dark']",
+      ":root[data-theme='midnight']",
+      ":root[data-theme='espresso']",
+    ]
+    return heads.every((h) => {
+      const ti = tok.indexOf(h)
+      const hi = html.indexOf(h)
+      if (ti < 0 || hi < 0) return false
+      return KEYS.every((k) => {
+        const a = pick(tok, ti, k)
+        const b = pick(html, hi, k)
+        return a !== null && a === b
+      })
+    })
+  })()],
+
+  // P147 每日笔记是**列表上下文**（侧栏「今日笔记」不再是纯动作）：
+  // 后端要认 `daily=1`，前端要把它拼进查询、并有 setDaily 出口。
+  ['P147 每日笔记有列表上下文（daily=1）', (() => {
+    const svc = read('internal/services/noteService.go')
+    const h = read('internal/handlers/noteHandler.go')
+    const lv = read('web/src/views/NoteListView.vue')
+    const app = read('web/src/components/AppShell.vue')
+    if (svc === null || h === null || lv === null || app === null) return false
+    if (!/Daily\s+bool/.test(svc)) return false
+    if (!svc.includes('FROM daily_notes')) return false
+    if (!h.includes('daily') || !h.includes('== "1"')) return false
+    if (!lv.includes('const dailyMode = ref(false)')) return false
+    if (!lv.includes("p.set('daily', '1')")) return false
+    if (!lv.includes('function setDaily(')) return false
+    return app.includes('setDaily(true)')
+  })()],
+
+  // P148 移动弹窗：①候选集在打开前现拉（左栏新建的子文件夹必须立刻可选）；
+  // ②不再是每行一个原生单选圆点（剥注释后判，文件头注释里写着这个标签）。
+  ['P148 移动弹窗无单选圆点且候选集现拉', (() => {
+    const pd = read('web/src/components/PickerDialog.vue')
+    const lv = read('web/src/views/NoteListView.vue')
+    if (pd === null || lv === null) return false
+    const stripped = pd
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/<!--[\s\S]*?-->/g, '')
+      // 还要剥 `//` 行注释：文件头那段"原实现每行前面是一枚原生 type=radio"
+      // 正是 `//` 注释（注释里写到被禁的东西，也是"判据剥注释"第 5 次复发）。
+      .replace(/^\s*\/\/.*$/gm, '')
+    if (/type="radio"/.test(stripped)) return false
+    if (!stripped.includes('role="listbox"')) return false
+    // 每次打开清空选中：跨次保留会让"合并至…"默认落在上一次的目标上。
+    if (!/watch\(\s*\(\)\s*=>\s*props\.open[\s\S]{0,400}?picked\.value = null/.test(stripped)) return false
+    return /async function openBatchPicker/.test(lv) && /await refreshBatchTargets\(\)/.test(lv)
+  })()],
+
+  // P149 导入导出（第二栏恒收起的单栏视图）内容居左，与其它视图的视觉起点一致。
+  ['P149 导入导出单栏居左', (() => {
+    const s = read('web/src/views/TransferView.vue')
+    if (s === null) return false
+    const i = s.indexOf('.tr {')
+    if (i < 0) return false
+    const body = s.slice(i, s.indexOf('}', i))
+    return body.includes('align-items: stretch') && !body.includes('align-items: center')
   })()],
 ]
 

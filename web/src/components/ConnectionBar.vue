@@ -128,7 +128,9 @@ function onDownload(): void {
 }
 .is-warning {
   background: var(--c-warning);
-  color: #1a1a1a;
+  /* 【第三十六轮】与 `.draft-bar` 同一处修正：写死 #1a1a1a 在 paper 的深橙
+     warning 上仅约 3.1:1；改用 on-* 配对令牌后六套主题全部达标。 */
+  color: var(--c-on-warning);
 }
 .is-danger {
   background: var(--c-danger);

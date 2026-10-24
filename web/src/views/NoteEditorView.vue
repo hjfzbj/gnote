@@ -1671,14 +1671,30 @@ function focusReplaceField(v: EditorView): void {
  * 未定位到项目侧根因，暂按已知限制记录。
  *
  * 代价与边界：
- *   · 一次性全量渲染。行数 ≤ `WARMUP_MAX_LINES` 才做（约几万行的规模，
- *     全量渲染要上百毫秒，那种规模改排**延迟精确化**，见 `exactifyHeightModel`）；
+ *   · 一次性全量渲染。`行数 ≤ WARMUP_MAX_LINES` **且** `字符数 ≤ WARMUP_MAX_CHARS`
+ *     才做（两个维度见下方 WARMUP_MAX_CHARS 的说明；超限改排**延迟精确化**，
+ *     见 `exactifyHeightModel`）；
  *   · 排在**首屏之后**（等两帧），不占用首次绘制；
  *   · `viewState` / `measure` 是 CM6 未导出类型的内部 API，故整体包在
  *     try/catch + 存在性判断里：将来改名就静默降级为改前的懒测量，
  *     不影响任何功能。
  */
 const WARMUP_MAX_LINES = 4000
+/*
+ * 【第三十七轮】**规模判据必须同时看字符数**。
+ *
+ * 原来 `runHeightWarmUp` 只比 `doc.lines`。而 CM6 的 "行" 是**逻辑行**
+ * （`\n` 分隔），测量成本却与**视觉行**（折行后的行）成正比 —— 一整段
+ * 无换行的长文（粘贴进来的一章、导入的 Markdown 单段）逻辑行数是 1，
+ * 视觉行可能上千。实测用户库里的「长文测试」：**47 行 / 34556 字符**，
+ * 它走的是"即时全量测量"分支，完全绕过了 `EXACTIFY_MAX_LINES` 的保护。
+ * 若这种形态长到 50 万字，进入编辑态后两帧就会同步卡 1s+ —— 而所有
+ * 行数判据都认为它"很小"。
+ *
+ * 取值口径与 `WARMUP_MAX_LINES` 对齐到同一个"规模"：4000 行 × 约 50 字/行
+ * ≈ 20 万字符。两者是 OR 关系（任一超限即改走延迟精确化）。
+ */
+const WARMUP_MAX_CHARS = 200000
 let warmUpRaf = 0
 
 /**
@@ -1691,6 +1707,15 @@ let warmUpRaf = 0
  * 精确化，退回懒测量 + `revealEditorLine` 的 settle 兜底（改前行为）。
  */
 const EXACTIFY_MAX_LINES = 20000
+
+/**
+ * 【第三十七轮】精确化的**字符数**上限（理由同 `WARMUP_MAX_CHARS`）。
+ *
+ * 只按行数把门会放过"少行巨字符"的文档：1 个逻辑行、400 万字符去跑
+ * `measureAllNow()` 就是十几秒的同步阻塞 —— 比"不精确"糟得多。
+ * 取 80 万字符 ≈ 16000 视觉行，与 20000 行是同一个量级。
+ */
+const EXACTIFY_MAX_CHARS = 800000
 
 /**
  * 【第三十一轮】延迟精确化的等待时长（ms）。
@@ -1781,7 +1806,8 @@ function scheduleHeightWarmUp(): void {
 function runHeightWarmUp(): void {
   const v = view
   if (!v) return
-  if (v.state.doc.lines > WARMUP_MAX_LINES) {
+  // 任一维度超限都算"大文档"（见 WARMUP_MAX_CHARS：少行巨字符最容易被漏判）。
+  if (v.state.doc.lines > WARMUP_MAX_LINES || v.state.doc.length > WARMUP_MAX_CHARS) {
     /*
      * 超上限：不即时全量测量（会把"刚进入编辑态"拖成一次数百毫秒卡顿），
      * 改排一次**延迟精确化**；超过 `EXACTIFY_MAX_LINES` 的巨型文档连这个也不排
@@ -1790,7 +1816,9 @@ function runHeightWarmUp(): void {
      */
     heightModelExact = false
     pinContentHeight()
-    if (v.state.doc.lines <= EXACTIFY_MAX_LINES) scheduleExactify()
+    if (v.state.doc.lines <= EXACTIFY_MAX_LINES && v.state.doc.length <= EXACTIFY_MAX_CHARS) {
+      scheduleExactify()
+    }
     return
   }
   /*
@@ -1826,7 +1854,7 @@ function runHeightWarmUp(): void {
 function exactifyHeightModel(): boolean {
   const v = view
   if (!v) return false
-  if (v.state.doc.lines > EXACTIFY_MAX_LINES) return false
+  if (v.state.doc.lines > EXACTIFY_MAX_LINES || v.state.doc.length > EXACTIFY_MAX_CHARS) return false
   let last = -1
   /**
    * 【第三十三轮】**收敛才认领精确**。
@@ -1881,7 +1909,8 @@ function scheduleExactify(): void {
   if (exactifyTimer !== 0) window.clearTimeout(exactifyTimer)
   exactifyTimer = window.setTimeout(() => {
     exactifyTimer = 0
-    if (!view || view.state.doc.lines > EXACTIFY_MAX_LINES) return
+    if (!view) return
+    if (view.state.doc.lines > EXACTIFY_MAX_LINES || view.state.doc.length > EXACTIFY_MAX_CHARS) return
     /*
      * 已经精确过就什么都不做（几百毫秒的阻塞，纯属白付）。
      */
@@ -2105,7 +2134,10 @@ function buildEditor(): void {
               if (lineDelta > 100 || outOfView) {
                 heightModelExact = false
                 pinContentHeight()
-                if (u.state.doc.lines <= EXACTIFY_MAX_LINES) {
+                if (
+                  u.state.doc.lines <= EXACTIFY_MAX_LINES &&
+                  u.state.doc.length <= EXACTIFY_MAX_CHARS
+                ) {
                   triedExactify = false
                   scheduleExactify()
                 }
@@ -3716,10 +3748,17 @@ async function onMoreSelect(key: string): Promise<void> {
           '/api/folders/tree',
         )) ?? []
         const flat: { id: number; name: string }[] = []
-        const walk = (ns: { id: number; name: string; children?: unknown[] }[]): void => {
+        /*
+         * 【第三十七轮】层级用缩进表达（与列表页 `flattenFolders` 同一口径）。
+         *
+         * 原先 `walk` 平铺，父子文件夹在弹窗里同级显示 —— 子文件夹与父文件夹
+         * 名字相同或近似时无法分辨，且"移到哪个层级"完全看不出。
+         * 全角空格宽度 ≈ 一个汉字，在中文字体下缩进最稳（不依赖 padding）。
+         */
+        const walk = (ns: { id: number; name: string; children?: unknown[] }[], depth = 0): void => {
           for (const n of ns) {
-            flat.push({ id: n.id, name: n.name })
-            if (Array.isArray(n.children)) walk(n.children as never)
+            flat.push({ id: n.id, name: '　'.repeat(depth) + n.name })
+            if (Array.isArray(n.children)) walk(n.children as never, depth + 1)
           }
         }
         walk(tree)
@@ -6031,9 +6070,17 @@ watch(
   cursor: pointer;
   padding: 0;
 }
+/*
+ * 【第三十七轮】hover 与 `.flag` 对齐成"图标按钮"口径：**底色**先亮、边框不亮。
+ * 原实现只给 `border-color: var(--c-border)` —— 一个 1px 方框在暗色主题上几乎
+ * 看不见，且同一行里 `.flag` 是填色反馈、这两枚是描边反馈，看起来像两种控件。
+ */
 .daily-nav-btn:hover {
   color: var(--c-text);
-  border-color: var(--c-border);
+  background: var(--c-hover);
+}
+.daily-nav-btn:active {
+  background: var(--c-active);
 }
 .flag {
   display: inline-flex;
@@ -6053,10 +6100,49 @@ watch(
   border-radius: var(--radius-md);
   padding: 0;
   cursor: pointer;
+  /*
+   * 【第三十六轮 · 补齐交互三态】这一组按钮（置顶 / 收藏 / 属性 / 信息 / 更多）
+   * 此前**只有 `:disabled` 一种状态**，鼠标悬停没有任何反馈 —— 用户原话
+   * "标题栏右侧按钮 hover 时没有样式"。同屏的 `.tb`（工具栏）与 `.back`
+   * 都有 hover，唯独这一组没有，属于漏写而不是刻意。
+   *
+   * 口径与 `.tb` / `.back` / `.side-item` 一致：
+   *   hover → `--c-hover` 底 + 文字升到 `--c-text`（默认是 muted，稍淡）；
+   *   active → `--c-active` 底（按下的一档，比 hover 重，避免"按了没反应"）；
+   *   `.on` → accent 图标 + accent 细框（已开启的置顶 / 收藏）。
+   * 全部走令牌 ⇒ 六套主题自动跟随，不写任何字面色值。
+   *
+   * 用 `background-color` 而不是描边：这一排 5 个按钮紧挨标题，逐项加框会让
+   * 标题栏变得像一排输入框；底色变化是"可点"的通行表达（GitHub / Notion 顶栏）。
+   */
+  transition:
+    background-color var(--transition),
+    color var(--transition),
+    border-color var(--transition);
 }
+
+.flag:hover:not(:disabled) {
+  background: var(--c-hover);
+  color: var(--c-text);
+}
+
+.flag:active:not(:disabled) {
+  background: var(--c-active);
+}
+
+.flag:focus-visible {
+  /* 键盘可达：环由全局 `:focus-visible` 提供，这里只保证它不被圆角裁切。 */
+  outline-offset: 1px;
+}
+
 .flag.on {
   color: var(--c-accent);
   border-color: var(--c-accent);
+  background: color-mix(in srgb, var(--c-accent) 8%, transparent);
+}
+
+.flag.on:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--c-accent) 14%, transparent);
 }
 .flag:disabled {
   opacity: 0.5;
@@ -7075,7 +7161,12 @@ watch(
   min-width: 0;
   padding: 8px 12px;
   background: var(--c-warning);
-  color: #1a1a1a;
+  /*
+   * 【第三十六轮】`#1a1a1a` → `--c-on-warning`。
+   * paper 的 warning 是**深橙** #9e5409，近黑字只有约 3.1:1（不到 AA）；
+   * 深色主题的 warning 是亮黄，才需要深字。写死一个值不可能同时满足两族主题。
+   */
+  color: var(--c-on-warning);
   font-size: var(--fs-14);
 }
 .dbtn {
@@ -7088,7 +7179,8 @@ watch(
   font-size: var(--fs-12);
 }
 .dbtn.primary {
-  background: #1a1a1a;
+  /* 反色按钮：底色 = 警告底色之上的前景色，文字回到警告色本身。 */
+  background: var(--c-on-warning);
   color: var(--c-warning);
 }
 /*
