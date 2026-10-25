@@ -41,6 +41,9 @@ var wantIndexes = []string{
 	"idx_versions_note", "idx_attach_note", "idx_attach_orphan", "idx_attach_sha",
 	"idx_note_tags_tag", "idx_daily_note", "idx_notes_trash", "idx_versions_time",
 	"idx_notes_pinned", "idx_notes_favorite",
+	// 第三十九轮：手动排序（005_note_position.sql）。idx_notes_position 服务
+	// 每次新建的 MAX(position)；idx_notes_manual 让手动序列表零临时排序。
+	"idx_notes_position", "idx_notes_manual",
 }
 
 // wantPreferences 是 7.4 的默认值表（不含 inbox_folder_id：它由收件箱文件夹创建后写入）。
@@ -78,8 +81,8 @@ func TestOpenWithMigrationsOnEmptyDir(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	if got := mustVersion(t, ctx, st.DB); got != 4 {
-		t.Errorf("user_version = %d, want 4", got)
+	if got := mustVersion(t, ctx, st.DB); got != 5 {
+		t.Errorf("user_version = %d, want 5", got)
 	}
 
 	for _, name := range wantTables {
@@ -148,8 +151,8 @@ func TestMigrateUpgradeKeepsDataAndBacksUp(t *testing.T) {
 		t.Fatalf("升级失败: %v", err)
 	}
 
-	if got := mustVersion(t, ctx, d2); got != 4 {
-		t.Errorf("升级后 user_version = %d, want 4", got)
+	if got := mustVersion(t, ctx, d2); got != 5 {
+		t.Errorf("升级后 user_version = %d, want 5", got)
 	}
 	var title string
 	if err := d2.QueryRowContext(ctx, "SELECT title FROM notes WHERE uid='uid-old-0001'").Scan(&title); err != nil {

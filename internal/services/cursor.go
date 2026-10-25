@@ -40,6 +40,32 @@ const (
 	SortUpdated ListSort = "updated"
 	SortCreated ListSort = "created"
 	SortTitle   ListSort = "title"
+	// 【第三十八轮】SortDaily 是**每日笔记列表专用**的排序键：按映射日期
+	// （`daily_notes.date`）排，而不是按笔记自己的 updated_at / created_at。
+	//
+	// 为什么值得单开一个键：每日笔记的**身份就是日期**（标题可以随便改，
+	// 日期改不了），列表顺序唯一有意义的就是日期本身。若沿用 sort=updated，
+	// 用户补写三个月前的一篇日记，它会跳到列表最前面 —— 时间线被打乱，
+	// "回顾"就废了（Craft 的 Daily Notes / Logseq 的 Journal 都按日期排）。
+	//
+	// 与回收站列表自带 SortSpec（[deleted_at, id]，不吃 sort 参数）是同一类
+	// 情形：**视图自己有唯一的正确顺序**时，不把通用排序键硬套上去。
+	SortDaily ListSort = "daily"
+	// 【第三十九轮】SortManual 是**手动排序**键：按 `notes.position` 升序
+	// （用户拖出来的顺序），置顶仍前置（设计书 1673–1686：置顶是排序优先级）。
+	//
+	// 口径（用户第三十八轮提问、第三十九轮裁定"全局任意列表可拖"）：
+	//   · position 是**全局一条序**，不按文件夹分段 —— 同一篇在"全部笔记"与
+	//     "工作"文件夹里必须是同一个相对位置，否则"移动文件夹"要重排位置、
+	//     两个列表对同一篇给出不同顺序；
+	//   · 每个列表视图都是这条全局序的**过滤视图**：在标签视图里把一篇拖到
+	//     最前，它全局序上落在该标签内前一篇与后一篇之间；
+	//   · 方向唯一（升序），`order` 参数被忽略（见 ListNotes 里的强制）；
+	//   · 每日笔记列表不参与（SortDaily 按日期，日期即身份，第 38 轮口径）。
+	//
+	// 数值方案与冲突重排见 migrations/005_note_position.sql 与
+	// services/noteReorder.go。
+	SortManual ListSort = "manual"
 )
 
 // sortSpecOf 返回该 sort 对应的游标排序键数组（3.3 的对照表）。
@@ -60,6 +86,13 @@ func sortSpecOf(s ListSort) SortSpec {
 		return SortSpec{Keys: []SortKey{SortKeyInt, SortKeyTime, SortKeyInt}}
 	case SortTitle:
 		return SortSpec{Keys: []SortKey{SortKeyInt, SortKeyText, SortKeyInt}}
+	case SortDaily:
+		// 第二个键是**日期文本**（YYYY-MM-DD），字典序即时间序。
+		return SortSpec{Keys: []SortKey{SortKeyInt, SortKeyText, SortKeyInt}}
+	case SortManual:
+		// 三个键全是整数：is_pinned、position、id。position 唯一性不保证
+		// （拖拽中点插入可能撞车，撞车时按 id 决胜），故 id 仍是末键。
+		return SortSpec{Keys: []SortKey{SortKeyInt, SortKeyInt, SortKeyInt}}
 	default:
 		return SortSpec{Keys: []SortKey{SortKeyInt, SortKeyTime, SortKeyInt}}
 	}
@@ -74,6 +107,10 @@ func ParseSort(raw string) (ListSort, *apierr.Error) {
 		return SortCreated, nil
 	case "title":
 		return SortTitle, nil
+	case "daily":
+		return SortDaily, nil
+	case "manual":
+		return SortManual, nil
 	}
 	return "", apierr.New(apierr.UnknownField, "未知排序字段: "+raw)
 }

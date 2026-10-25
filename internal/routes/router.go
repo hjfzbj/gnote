@@ -172,6 +172,9 @@ func New(d Deps) *gin.Engine {
 			notes.PUT("/:uid/archive", noteH.Archive)
 			notes.PUT("/:uid/tags", noteH.SetTags)
 			notes.PUT("/:uid/move", noteH.Move)
+			// 第三十九轮：手动排序（拖拽落点）。与 pin/favorite 同族 ——
+			// :uid 之后的静态子路径，同层无静态/通配冲突。
+			notes.PUT("/:uid/reorder", noteH.Reorder)
 
 			// ── 5.5 / 5.6 链接与提及 ──────────────────────────────────
 			//

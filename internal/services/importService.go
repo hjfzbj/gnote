@@ -933,14 +933,22 @@ func createImportedNote(ctx context.Context, d *sql.DB, n *pendingNote, dataDir 
 		if fid != nil {
 			folderID = *fid
 		}
+		// 【第三十九轮】手动排序：导入的笔记同样落全局序末尾（max + 1000）。
+		// 逐篇取 max（idx_notes_position，O(log n)）：一批共用同一个 base 会
+		// 让整批同 position，虽仍按 id 有序，但后面的手动排序视图里它们会
+		// 挤成看不见间隔的一团，第一拖动就触发全批重排。
+		pos, err := nextPosition(ctx, conn)
+		if err != nil {
+			return err
+		}
 		res, err := conn.ExecContext(ctx,
 			`INSERT INTO notes(uid, title, content, aliases, metadata, folder_id,
-			                   is_pinned, is_favorite, is_archived, word_count,
-			                   created_at, updated_at)
-			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			                   is_pinned, is_favorite, is_archived, position,
+			                   word_count, created_at, updated_at)
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			n.uid, n.title, n.body, strings.Join(n.aliases, " "), string(metaJSON),
 			folderID, boolInt(n.isPinned), boolInt(n.isFav), boolInt(n.isArch),
-			codePoints(n.body), n.created, n.updated)
+			pos, codePoints(n.body), n.created, n.updated)
 		if err != nil {
 			if strings.Contains(err.Error(), "UNIQUE") {
 				// uid 撞车（并发导入同一包）→ 换一个新 uid 而不是整包失败
@@ -952,14 +960,18 @@ func createImportedNote(ctx context.Context, d *sql.DB, n *pendingNote, dataDir 
 					n.uidMap[n.srcUID] = nu
 				}
 				n.uid = nu
+				// 重取一次位置：上一条 INSERT 失败未占位，但取新值更直白。
+				if pos, err = nextPosition(ctx, conn); err != nil {
+					return err
+				}
 				res, err = conn.ExecContext(ctx,
 					`INSERT INTO notes(uid, title, content, aliases, metadata, folder_id,
-					                   is_pinned, is_favorite, is_archived, word_count,
-					                   created_at, updated_at)
-					 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					                   is_pinned, is_favorite, is_archived, position,
+					                   word_count, created_at, updated_at)
+					 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 					n.uid, n.title, n.body, strings.Join(n.aliases, " "), string(metaJSON),
 					folderID, boolInt(n.isPinned), boolInt(n.isFav), boolInt(n.isArch),
-					codePoints(n.body), n.created, n.updated)
+					pos, codePoints(n.body), n.created, n.updated)
 				if err != nil {
 					return err
 				}

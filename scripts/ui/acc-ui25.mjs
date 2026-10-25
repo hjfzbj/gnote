@@ -220,3 +220,6 @@ step('全程无 console.error', errsAll.length === 0, j(errsAll))
 await fetch(`${BASE}/api/notes/${uid}/permanent`, { method: 'DELETE', headers: H }).catch(() => {})
 const pass = results.filter((r) => r.ok).length
 console.log(`\nVERIFY_UI25 ${pass}/${results.length} 通过（视口 ${WIDTH}）`)
+
+// 必须显式 close：chrome 子进程句柄会拉住 node 事件循环，少了这句回归脚本会卡死。
+cdp.close()

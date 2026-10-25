@@ -793,7 +793,215 @@ const checks = [
     const body = s.slice(i, s.indexOf('}', i))
     return body.includes('align-items: stretch') && !body.includes('align-items: center')
   })()],
+  // ═══ 第三十八轮：今日笔记定位 + 新建默认归属 + 每日列表按日期排 ═══════════
+  ['P150 无文件夹上下文的新建笔记落收件箱', (() => {
+    const v = read('web/src/views/NoteListView.vue')
+    if (v === null) return false
+    // 唯一的落点解析函数：先当前文件夹，否则收件箱 id（state/inbox.ts）。
+    if (!/async function createFolderTarget/.test(v)) return false
+    if (!v.includes('return inboxFolderId()')) return false
+    // 两个创建入口都必须走它（普通新建 + 从模板新建）。
+    if (!/createNoteInScope[\s\S]{0,1200}?await createFolderTarget\(\)/.test(v)) return false
+    if (!/createFromTemplate[\s\S]{0,900}?await createFolderTarget\(\)/.test(v)) return false
+    return true
+  })()],
+  ['P151 收件箱视图排除每日笔记', (() => {
+    const s = read('internal/services/noteService.go')
+    if (s === null) return false
+    // 系统文件夹分支里，放宽之后必须紧跟一条 NOT EXISTS（daily_notes）。
+    const i = s.indexOf('(folder_id = ? OR folder_id IS NULL)')
+    if (i < 0) return false
+    const body = s.slice(i, i + 700)
+    return body.includes('NOT EXISTS (SELECT 1 FROM daily_notes dn WHERE dn.note_id = notes.id)')
+  })()],
+  ['P152 每日笔记列表强制按日期排序', (() => {
+    const cur = read('internal/services/cursor.go')
+    const ns = read('internal/services/noteService.go')
+    if (cur === null || ns === null) return false
+    if (!/SortDaily ListSort = "daily"/.test(cur)) return false
+    if (!/case SortDaily:/.test(cur)) return false
+    // 服务端在 daily=1 时改写 p.Sort（游标规格与 ORDER BY 同源）。
+    if (!/if p\.Daily \{\s*p\.Sort = SortDaily\s*\}/.test(ns)) return false
+    if (!/sortColumn[\s\S]{0,400}?return "dn\.date"/.test(ns)) return false
+    // JOIN 与多取一列。
+    if (!ns.includes('JOIN daily_notes dn ON dn.note_id = notes.id')) return false
+    if (!ns.includes('dn.date AS daily_date')) return false
+    return true
+  })()],
+  ['P153 每日列表卡片显示映射日期', (() => {
+    const card = read('web/src/components/NoteCard.vue')
+    const list = read('web/src/views/NoteListView.vue')
+    const types = read('shared/types.ts')
+    if (card === null || list === null || types === null) return false
+    if (!/dailyDate\?: string/.test(card)) return false
+    if (!/showDailyDate/.test(card)) return false
+    if (!list.includes(':daily-date="dailyMode ? n.dailyDate')) return false
+    return /dailyDate\?: string/.test(types)
+  })()],
+  ['P154 移动目标含「回到收件箱」（NULL 的可见名字）', (() => {
+    const v = read('web/src/views/NoteListView.vue')
+    if (v === null) return false
+    return v.includes("text: '不归入文件夹（回到收件箱）'")
+  })()],
 ]
+
+// ══ 第三十九轮：手动排序（全局一条序 + 拖拽 + 菜单等价入口）═════════════════
+//
+// 判据一律**剥注释**（P148 的教训：文件头 `//` 注释里写着被期望的写法，剥不干净
+// 就是假绿；Vue 模板的 HTML 注释比代码还长，同样要剥）。
+const S39 = (s) =>
+  s === null
+    ? null
+    : s
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/<!--[\s\S]*?-->/g, '')
+        .replace(/^\s*\/\/.*$/gm, '')
+const V39 = (rel) => S39(read(rel))
+/** 从选择器所在处取到其后第一个顶格 `}`（CSS 规则块）。 */
+function rule39(s, sel) {
+  const i = s.indexOf(sel)
+  if (i < 0) return ''
+  const j = s.indexOf('\n}', i)
+  return j < 0 ? s.slice(i) : s.slice(i, j + 2)
+}
+
+checks.push(
+  ['P155 排序选项：manual 置于首位、没有方向、URL 认它', (() => {
+    const v = V39(LIST)
+    if (v === null) return false
+    // ① 类型白名单与选项表第一项
+    if (!/type SortKey = 'updated' \| 'created' \| 'title' \| 'manual'/.test(v)) return false
+    if (!/const SORT_OPTIONS: SortOption\[\] = \[\s*\{\s*key: 'manual',\s*text: '手动排序/.test(v)) return false
+    // ② manual 没有方向：order 归一 asc（tick 判断只此一个答案）
+    if (!v.includes("sortOrder.value = o.order ?? 'asc'")) return false
+    // ③ query() 不传 order（传了服务端也强制忽略，但 URL 不该留一个可猜的维度）
+    if (!v.includes("sortKey.value !== 'manual' && sortOrder.value !== 'desc'")) return false
+    // ④ URL 入站（刷新 / 分享后仍停在手动排序）
+    return /s === 'updated' \|\| s === 'created' \|\| s === 'title' \|\| s === 'manual'/.test(v)
+  })()],
+
+  ['P156 卡片三件套：把手 / 落点线 / 拖拽中态', (() => {
+    const c = V39('web/src/components/NoteCard.vue')
+    if (c === null) return false
+    // 三个 prop 与两个类绑定
+    for (const needle of [
+      'dragHandle?: boolean',
+      "dropSide?: 'top' | 'bottom' | null",
+      'dragging?: boolean',
+      "'card-drop-top': dropSide === 'top'",
+      "'card-dragging': dragging",
+      // 把手：唯一拖拽起点，且必须在卡片里就拦掉 pointerdown（否则与滑动 /
+      // 长按 / 下拉三类手势抢同一次按下，见 emits 处 drag-start 的说明）
+      'class="card-grip"',
+      "@pointerdown.stop=\"$emit('drag-start', note.uid, $event)\"",
+      'touch-action: none',
+      // 落点线是伪元素：不占布局、不参与 elementFromPoint 命中测试
+      '.card-drop-top::before',
+    ]) {
+      if (!c.includes(needle)) return false
+    }
+    return true
+  })()],
+
+  ['P157 把手显示与拖拽生效共用一个判据', (() => {
+    const v = V39(LIST)
+    if (v === null) return false
+    // 一条 computed，三处消费：卡片 prop、拖拽入口、右键菜单项
+    if (!/const manualDraggable = computed\(/.test(v)) return false
+    if (!v.includes("sortKey.value === 'manual' && !dailyMode.value && !selectMode.value")) return false
+    if (!v.includes('if (!manualDraggable.value) return')) return false
+    if (!v.includes(':drag-handle="manualDraggable"')) return false
+    return /\.\.\.\(manualDraggable\.value[\s\S]{0,200}?move-up/.test(v)
+  })()],
+
+  ['P158 邻居只在同一置顶段内取（钳制 + 跨段吸附）', (() => {
+    const v = V39(LIST)
+    if (v === null) return false
+    // 段界由 pinnedCount / sectionBounds 算，置顶段是数组前缀（ORDER BY 首键）
+    if (!/function pinnedCount\(\)/.test(v)) return false
+    if (!/function sectionBounds\(/.test(v)) return false
+    if (!v.includes('items.value[i].isPinned ? { lo: 0, hi: pc }')) return false
+    // 落点下标钳进本段
+    if (!v.includes('t = Math.max(lo, Math.min(hi, t))')) return false
+    // 跨段悬停时落点线吸附到段界（线画在哪就落哪，控件不说谎）
+    if (!v.includes('draggedPinned !== hoveredPinned')) return false
+    if (!v.includes('items.value[pc].uid')) return false
+    if (!v.includes('items.value[pc - 1].uid')) return false
+    return true
+  })()],
+
+  ['P159 reorder 契约：客户端只传前后邻居 uid', (() => {
+    const r = read('internal/routes/router.go')
+    const h = V39('internal/handlers/noteHandler.go')
+    const s = V39('internal/services/noteReorder.go')
+    const v = V39(LIST)
+    if (r === null || h === null || s === null || v === null) return false
+    if (!r.includes('notes.PUT("/:uid/reorder", noteH.Reorder)')) return false
+    // 服务端入参两个可选 uid；客户端 body 用同样的键名
+    if (!/PrevUID \*string .json:"prevUid"/.test(s)) return false
+    if (!/NextUID \*string .json:"nextUid"/.test(s)) return false
+    if (!h.includes('services.ReorderNoteInput')) return false
+    if (!v.includes('api.put(`/api/notes/${uid}/reorder`, body)')) return false
+    // 邻居缺省时不传键（只 prev = 插到末尾；只 next = 插到最前）
+    if (!v.includes('if (plan.prev) body.prevUid = plan.prev')) return false
+    return v.includes('if (plan.next) body.nextUid = plan.next')
+  })()],
+
+  ['P160 拖拽的菜单等价入口（4.13）', (() => {
+    const v = V39(LIST)
+    if (v === null) return false
+    if (!v.includes("{ key: 'move-up', text: '上移一位' }")) return false
+    if (!v.includes("{ key: 'move-down', text: '下移一位' }")) return false
+    // 两个入口走同一个 stepPlan / applyReorder，不另写一份位置推算
+    if (!/case 'move-up':[\s\S]{0,400}?stepPlan\(uid, -1\)/.test(v)) return false
+    if (!/case 'move-down':[\s\S]{0,400}?stepPlan\(uid, 1\)/.test(v)) return false
+    // 段界处给提示（不静默无反应）
+    return v.includes("notify(current?.isPinned ? '置顶段内已在最前' : '已经是当前段的最前一项')")
+  })()],
+
+  ['P161 乐观移动 + 失败回滚', (() => {
+    const v = V39(LIST)
+    if (v === null) return false
+    // 成功：本地 splice 重排，不 reload（reload 会清滚动位置与多选态）
+    if (!v.includes('const [moved] = arr.splice(i, 1)')) return false
+    if (!v.includes('const at = plan.index > i ? plan.index - 1 : plan.index')) return false
+    if (!v.includes('arr.splice(at, 0, moved)')) return false
+    // 失败：明确告知 + 回滚到服务端真值
+    if (!v.includes("notify(errText(e, '调整顺序失败'))")) return false
+    return /catch \(e\) \{[\s\S]{0,300}?reload\(\)/.test(v)
+  })()],
+
+  ['P162 position 字段：shared 类型与后端同源', (() => {
+    const t = V39('shared/types.ts')
+    const s = V39('internal/services/noteService.go')
+    if (t === null || s === null) return false
+    if (!/position\?: number/.test(t)) return false
+    // 只在 manual 模式 SELECT / 下发（omitempty，保四份模板字段集不变）
+    if (!/Position int64 .json:"position,omitempty"./.test(s)) return false
+    if (!/else if p\.Sort == SortManual/.test(s)) return false
+    return s.includes('&it.Position')
+  })()],
+
+  ['P163 拖拽期间禁用文本选择；ghost 不挡命中测试', (() => {
+    const v = V39(LIST)
+    if (v === null) return false
+    // 选区是文档级行为：类挂 body（scoped 样式必须 :global 才命中）
+    const sel = rule39(v, ':global(body.gnote-list-dragging),')
+    if (!sel.includes('user-select: none')) return false
+    const ghost = rule39(v, '.card-drag-ghost {')
+    if (!ghost.includes('pointer-events: none')) return false
+    // ghost 必须 Teleport 到 body（.shell-main 的 translateX 会篡夺 fixed 包含块）
+    if (!/class="card-drag-ghost"/.test(v)) return false
+    return /<Teleport to="body">[\s\S]{0,600}?card-drag-ghost/.test(v)
+  })()],
+
+  ['P164 卸载时收掉拖拽的全局状态', (() => {
+    const v = V39(LIST)
+    if (v === null) return false
+    // window 上的三个指针监听与 body 上的拖拽类不随组件销毁而消失
+    return /onBeforeUnmount\(\(\) => \{[\s\S]{0,900}?detachDrag\(\)[\s\S]{0,200}?setDraggingClass\(false\)/.test(v)
+  })()],
+)
 
 let fail = 0
 for (const [name, ok] of checks) {

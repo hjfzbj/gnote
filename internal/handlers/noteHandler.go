@@ -321,6 +321,26 @@ func (h *NoteHandler) Move(c *gin.Context) {
 	WriteData(c, n)
 }
 
+// Reorder 是 PUT /api/notes/:uid/reorder（第三十九轮：手动排序）。
+//
+// 请求体是**目标位置的前后邻居**（uid，可空），不是"目标序号"：序号在分页 +
+// 过滤视图下没有稳定含义（"第几篇"会随筛选变化），而"排到 A 和 B 之间"是用户在
+// 当时屏幕上看到的真实关系。位置由服务端算（中点插入 + 局部重排），
+// 客户端不传 position、也不算位置。
+func (h *NoteHandler) Reorder(c *gin.Context) {
+	var req services.ReorderNoteInput
+	if err := c.ShouldBindJSON(&req); err != nil {
+		WriteError(c, apierr.New(apierr.InvalidArgument, "请求体格式错误"))
+		return
+	}
+	n, err := services.ReorderNote(c.Request.Context(), h.db, c.Param("uid"), req, services.NowISO())
+	if err != nil {
+		WriteError(c, err)
+		return
+	}
+	WriteData(c, n)
+}
+
 // noteID 把 uid 解析成自增 id。
 func (h *NoteHandler) noteID(c *gin.Context) (int64, bool) {
 	n, err := services.GetNote(c.Request.Context(), h.db, c.Param("uid"))

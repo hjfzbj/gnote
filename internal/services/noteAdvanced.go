@@ -72,12 +72,17 @@ func DuplicateNote(ctx context.Context, d *sql.DB, uid, now string) (*Note, erro
 		if err != nil {
 			return err
 		}
+		// 【第三十九轮】手动排序：副本同样落全局序末尾（同 CreateNote 口径）。
+		pos, err := nextPosition(ctx, conn)
+		if err != nil {
+			return err
+		}
 		res, err := conn.ExecContext(ctx,
 			`INSERT INTO notes(uid, title, content, aliases, metadata, folder_id,
-			                   word_count, created_at, updated_at)
-			 VALUES(?, ?, ?, '', ?, ?, ?, ?, ?)`,
+			                   position, word_count, created_at, updated_at)
+			 VALUES(?, ?, ?, '', ?, ?, ?, ?, ?, ?)`,
 			newUID, src.Title+"副本", src.Content, src.Metadata, src.FolderID,
-			codePoints(src.Content), now, now)
+			pos, codePoints(src.Content), now, now)
 		if err != nil {
 			return err
 		}

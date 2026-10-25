@@ -107,10 +107,18 @@ func createDailyNote(ctx context.Context, conn *sql.Conn, date, now string, out 
 	}
 	// 正文为空（5.15.4 第 2 条）：不写日期标题行、不套模板、不写占位符。
 	// 标题取日期本身作为标识（同上条，非正文内容）。
+	//
+	// 【第三十九轮】手动排序：每日笔记也是普通笔记（第 38 轮口径），在"全部
+	// 笔记"里要占一个手动序位置 —— 落末尾（max + 1000）。每日笔记**列表自身**
+	// 不参与手动排序（SortDaily 按日期），两件事互不干扰。
+	pos, err := nextPosition(ctx, conn)
+	if err != nil {
+		return err
+	}
 	res, err := conn.ExecContext(ctx,
 		`INSERT INTO notes(uid, title, content, aliases, metadata, folder_id,
-		                   word_count, created_at, updated_at)
-		 VALUES(?, ?, '', '', '{}', NULL, 0, ?, ?)`, uid, date, now, now)
+		                   position, word_count, created_at, updated_at)
+		 VALUES(?, ?, '', '', '{}', NULL, ?, 0, ?, ?)`, uid, date, pos, now, now)
 	if err != nil {
 		return err
 	}

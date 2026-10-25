@@ -47,6 +47,23 @@ type NoteListItem struct {
 	UpdatedAt  string   `json:"updatedAt"`
 	Version    int      `json:"version"`
 	Tags       []TagRef `json:"tags"`
+	// 【第三十八轮】映射日期（`YYYY-MM-DD`），**只在每日笔记列表里下发**
+	// （`?daily=1`，此时 SQL 会多 SELECT 一列）。
+	//
+	// 为什么需要它：每日笔记的标题**允许用户改**（行业口径，见 5.15.4 第 2 条
+	// 的批注），而标题一旦改掉，列表里就再没有任何东西能说明"这是哪一天"——
+	// 用户把自己的一篇日记改名成「周报」，时间线上它就成了一篇无名笔记。
+	// 日期是映射里的客观事实，与标题无关，故单列一个字段回传。
+	//
+	// `omitempty`：普通列表根本不 SELECT 这一列，字段为零值不出现在响应里，
+	// 四份模板的字段集（5.2.1）不受影响。
+	DailyDate string `json:"dailyDate,omitempty"`
+	// 【第三十九轮】手动排序的位置值（`notes.position`），**只在 sort=manual
+	// 时 SELECT 并下发**（omitempty：普通列表零值不出现在响应里，5.2.1 四份模板
+	// 字段集不受影响）。存在的唯一理由是游标编码要拿"末条的 position"当第二
+	// 元素（3.3：游标与 ORDER BY 排序键一一对应）。前端拖拽不需要它 ——
+	// 邻居用 uid 表达，位置由服务端算（见 noteReorder.go）。
+	Position int64 `json:"position,omitempty"`
 }
 
 // Note 是单篇笔记的完整形态。
@@ -165,6 +182,14 @@ func sortColumn(s ListSort) string {
 		return "created_at"
 	case SortTitle:
 		return "title COLLATE NOCASE"
+	case SortDaily:
+		// 每日笔记列表：排映射日期。列在 daily_notes 上，故该模式的查询
+		// 必须 JOIN daily_notes（见 ListNotes 里的分支）。
+		return "dn.date"
+	case SortManual:
+		// 手动排序：全局一条 position 序（ migrations/005_note_position.sql ）。
+		// 置顶仍由 ORDER BY 的 is_pinned DESC 前置键负责，这里只出内层键。
+		return "position"
 	default:
 		return "updated_at"
 	}
@@ -180,6 +205,25 @@ func ListNotes(ctx context.Context, d *sql.DB, p ListParams) ([]NoteListItem, *s
 	// 相加的结果是 `ListSort` 而非 `string`，不能直接传给 `stmt string` 形参
 	// （两个都是命名类型，不满足"至少一个非命名"的可赋值条件）。显式转换。
 	defer db.NoteSlowQuery(time.Now(), "notes/list", "LIST notes sort="+string(p.Sort))
+	// 【第三十八轮】每日笔记上下文**强制按日期排序**，无视客户端传来的 sort。
+	//
+	// 理由（同回收站列表自带 SortSpec）：每日笔记的身份是日期，列表顺序唯一
+	// 有意义的就是日期；若沿用 sort=updated，补写旧日记会让它跳到最前面，
+	// 时间线被打乱。放在 DecodeCursor 之前改写，游标规格与 ORDER BY 因此
+	// 始终同源，不会出现"按 A 排序却发 B 的游标"。
+	if p.Daily {
+		p.Sort = SortDaily
+	}
+	// 【第三十九轮】手动排序只有一种方向：position 升序。
+	//
+	// `order=desc` 对手动序没有意义 —— "倒序的手动序"是把用户亲手拖出来的顺序
+	// 整个颠倒，那不是任何用户意图（行业里 Google Keep / OneNote 的手动序同样
+	// 没有升降序切换）。故服务端强制 Desc=false，与上面的 SortDaily 强制同源：
+	// 放在 DecodeCursor 之前，游标比较方向（op）与 ORDER BY 方向因此永远一致，
+	// 不会出现"按 position 升序排、却按降序发游标"。
+	if p.Sort == SortManual {
+		p.Desc = false
+	}
 	spec := sortSpecOf(p.Sort)
 	cur, ae := DecodeCursor(p.Cursor, spec)
 	if ae != nil {
@@ -188,6 +232,8 @@ func ListNotes(ctx context.Context, d *sql.DB, p ListParams) ([]NoteListItem, *s
 
 	where := []string{"deleted_at IS NULL"}
 	var args []interface{}
+	// join 非空 = 需要多 JOIN 一张表（目前只有每日笔记一种，见文末分支）。
+	var join string
 	switch p.Filter {
 	case "", "all":
 		where = append(where, "is_archived = 0")
@@ -232,6 +278,17 @@ func ListNotes(ctx context.Context, d *sql.DB, p ListParams) ([]NoteListItem, *s
 		if err := d.QueryRowContext(ctx, `SELECT is_system FROM folders WHERE id = ?`, *p.FolderID).
 			Scan(&isSystem); err == nil && isSystem != 0 {
 			where = append(where, "(folder_id = ? OR folder_id IS NULL)")
+			// 【第三十八轮】收件箱**不收每日笔记**。
+			//
+			// 每日笔记是独立的一条时间线（Craft 的 Daily Notes 自成一节、
+			// Obsidian 的日记有独立文件夹），它的归宿是「每日笔记」列表与
+			// 日历，不是"待整理"池。收件箱的语义是**可以被清空**的未归档区
+			// （Evernote 默认笔记本 / Bear 的 Notes）：只要每天点一次「今日
+			// 笔记」就永远多一条清不掉的东西，这个入口就废了。
+			//
+			// 走 `idx_daily_note`（note_id 上有索引）做一次探测，成本与上面
+			// 的 is_system 主键查询同级。只对系统文件夹放宽，普通文件夹严格相等。
+			where = append(where, "NOT EXISTS (SELECT 1 FROM daily_notes dn WHERE dn.note_id = notes.id)")
 		} else {
 			where = append(where, "folder_id = ?")
 		}
@@ -279,8 +336,17 @@ func ListNotes(ctx context.Context, d *sql.DB, p ListParams) ([]NoteListItem, *s
 	// 与 folderId / tagPrefix 同属"收窄"层 —— 前端在切到每日笔记时会先清掉
 	// 文件夹 / 标签收窄，避免出现"每日笔记 ∩ 某文件夹"这种界面上看不出来的交集
 	// （第 36 轮修过同一类问题：筛选与收窄叠加导致空列表）。
+	//
+	// 【第三十八轮】由 `id IN (子查询)` 改为 **JOIN**：排序键挪到了
+	// `daily_notes.date` 上（SortDaily），SELECT 也要多取这一列。JOIN 之后
+	// SQLite 可以驱动 daily_notes（date 是主键，天然有序）再按 notes 主键回表，
+	// 不需要为拿一个日期列付全表排序的代价。
+	//
+	// 1:1 假设：`daily_notes` 一天一行、一篇笔记一行（无任何端点能把已有笔记
+	// 补进映射表），故 JOIN 不会放大行数；这一点与 5.2.1 禁 JOIN 的理由
+	// （note_tags 是多值）不冲突。
 	if p.Daily {
-		where = append(where, "id IN (SELECT note_id FROM daily_notes)")
+		join = " JOIN daily_notes dn ON dn.note_id = notes.id"
 	}
 	op := "<"
 	if !p.Desc {
@@ -329,16 +395,33 @@ func ListNotes(ctx context.Context, d *sql.DB, p ListParams) ([]NoteListItem, *s
 	 * 置顶因此与"收藏"彻底分工：收藏是**集合**（侧边栏入口，列出所有收藏），
 	 * 置顶是**位置**（没有独立入口，只表现为排最前 + 卡片徽标）。二者不重复。
 	 */
+	// 【第三十八轮】每日笔记模式多 SELECT 一列映射日期（见 NoteListItem.DailyDate）。
+	// 只在 daily=1 时出现：普通列表的字段集与 5.2.1 的四份模板逐字一致。
+	// 扫描分支在下面按 p.Daily 分开写（列数不同，不能合成一个 Scan 调用）。
+	//
+	// 【第三十九轮】手动序同样多取一列 position：游标编码要拿"末条的 position"
+	// 当第二元素（3.3：游标与 ORDER BY 排序键一一对应）。与 daily_date 同款口径 ——
+	// 只在 manual 模式下多 SELECT，`omitempty` 保证普通列表的响应里不出现这个字段，
+	// 四份模板字段集不受影响。前端拖拽不需要它（邻居用 uid 表达，服务端算位置）。
+	// 注意 daily 与 manual 互斥（daily 会强制 SortDaily，见函数开头），两列不会同现。
+	extraCol := ""
+	var dailyDate sql.NullString
+	if p.Daily {
+		extraCol = ",\n       dn.date AS daily_date"
+	}
+	if p.Sort == SortManual {
+		extraCol += ",\n       position"
+	}
 	q := fmt.Sprintf(`SELECT id, uid, title,
        substr(content, 1, 200)  AS excerpt,
        is_pinned, is_favorite, is_archived,
        json_extract(metadata, '$.icon')  AS icon,
        json_extract(metadata, '$.cover') AS cover,
-       folder_id, created_at, updated_at, version
-FROM notes
+       folder_id, created_at, updated_at, version%s
+FROM notes%s
 WHERE %s
 ORDER BY is_pinned DESC, %s %s, id %s
-LIMIT ?`, strings.Join(where, " AND "), sortColumn(p.Sort), dir, dir)
+LIMIT ?`, extraCol, join, strings.Join(where, " AND "), sortColumn(p.Sort), dir, dir)
 	args = append(args, p.Limit+1)
 
 	rows, err := d.QueryContext(ctx, q, args...)
@@ -353,9 +436,23 @@ LIMIT ?`, strings.Join(where, " AND "), sortColumn(p.Sort), dir, dir)
 		var icon, cover sql.NullString
 		var folderID sql.NullInt64
 		var pinned, fav, arch int
-		if err := rows.Scan(&it.ID, &it.UID, &it.Title, &it.Excerpt, &pinned, &fav, &arch,
-			&icon, &cover, &folderID, &it.CreatedAt, &it.UpdatedAt, &it.Version); err != nil {
-			return nil, nil, err
+		dailyDate = sql.NullString{}
+		var scanErr error
+		if p.Daily {
+			scanErr = rows.Scan(&it.ID, &it.UID, &it.Title, &it.Excerpt, &pinned, &fav, &arch,
+				&icon, &cover, &folderID, &it.CreatedAt, &it.UpdatedAt, &it.Version, &dailyDate)
+		} else if p.Sort == SortManual {
+			scanErr = rows.Scan(&it.ID, &it.UID, &it.Title, &it.Excerpt, &pinned, &fav, &arch,
+				&icon, &cover, &folderID, &it.CreatedAt, &it.UpdatedAt, &it.Version, &it.Position)
+		} else {
+			scanErr = rows.Scan(&it.ID, &it.UID, &it.Title, &it.Excerpt, &pinned, &fav, &arch,
+				&icon, &cover, &folderID, &it.CreatedAt, &it.UpdatedAt, &it.Version)
+		}
+		if scanErr != nil {
+			return nil, nil, scanErr
+		}
+		if p.Daily && dailyDate.Valid {
+			it.DailyDate = dailyDate.String
 		}
 		it.IsPinned, it.IsFavorite, it.IsArchived = pinned != 0, fav != 0, arch != 0
 		if icon.Valid {
@@ -394,6 +491,14 @@ LIMIT ?`, strings.Join(where, " AND "), sortColumn(p.Sort), dir, dir)
 			curVals = []interface{}{pinVal, last.CreatedAt, last.ID}
 		case SortTitle:
 			curVals = []interface{}{pinVal, last.Title, last.ID}
+		case SortDaily:
+			// 第三个键必须是 ORDER BY 真正用的那个值（dn.date），不能拿
+			// CreatedAt 冒充 —— 补写旧日记时两者相差数月，游标会整页错位。
+			curVals = []interface{}{pinVal, last.DailyDate, last.ID}
+		case SortManual:
+			// 同理：必须拿 ORDER BY 真正用的 position，不能拿 UpdatedAt 冒充。
+			// position 无唯一约束（拖拽中点插入可能撞车），末键 id 保证单调。
+			curVals = []interface{}{pinVal, last.Position, last.ID}
 		default:
 			curVals = []interface{}{pinVal, last.UpdatedAt, last.ID}
 		}

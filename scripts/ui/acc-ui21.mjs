@@ -127,6 +127,18 @@ const tabState = () =>
     var txt = on ? (on.querySelector('.mtb-txt') ? on.querySelector('.mtb-txt').textContent.trim() : '') : ''
     return { on: txt, current: document.querySelectorAll('.mtb-btn[aria-current="page"]').length }
   })()`)
+/** 元素中心点（视口坐标）；找不到返回 null。 */
+const centerOf = async (sel) => {
+  const r = await rectOf(sel)
+  if (!r || r.w === 0 || r.h === 0) return null
+  return { x: r.l + Math.round(r.w / 2), y: r.t + Math.round(r.h / 2) }
+}
+/** 真实鼠标点击（ Teleport 到 body 的菜单用 el.click() 派发不到时走这条）。 */
+const mouseClick = async (x, y) => {
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y })
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 })
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 })
+}
 
 // ═══ A. 手机单列档：九个视图必须可见 ═══════════════════════════════════
 console.log('\n── A. 手机 390px：九个管理视图可见 ──')
@@ -395,6 +407,59 @@ step('E 再点一次 → 仍是同一篇（幂等，不重复创建）', uid1 ==
 
 const todayEditable = await count('.cm-content')
 step('E 今日笔记空页直接进编辑态（有编辑器）', todayEditable > 0, `cm=${todayEditable}`)
+
+/*
+ * 【第三十八轮】每日笔记列表的两条新口径：
+ *   ① 按**日期**倒序（身份即日期；补写旧日记不许跳到最前）；
+ *   ② 「⋯」菜单里**没有排序方式**（只有一种正确顺序，给改不动的控件等于撒谎）。
+ *
+ * 造三篇不同日期的日记再点「今日笔记」：不造数据的话，库里可能只有今天一篇，
+ * "倒序"永远成立，断言就是空的。日期取**过去**的固定值，与"今天"共同构成
+ * 一个可检验的序列（今天那篇由入口自动创建，排在最前）。
+ */
+for (const d of ['2026-05-04', '2026-05-09', '2026-05-14']) {
+  const mk = await api('POST', `/api/daily-notes/${d}`)
+  if (mk.status !== 200 && mk.status !== 201) {
+    console.log(`  造每日笔记 ${d} 失败: ${mk.status}`)
+  }
+}
+await go('/', 2400)
+await clickSide('今日笔记')
+await sleep(2600)
+const dailyDates = await evalJs(`(function(){
+  var cards = document.querySelectorAll('.list-body .card, .list-body .lv-row')
+  var out = []
+  for (var i = 0; i < cards.length; i++) {
+    var t = cards[i].querySelector('.card-title, .lv-title')
+    var s = t ? (t.textContent || '').trim() : ''
+    if (/^\\d{4}-\\d{2}-\\d{2}$/.test(s)) out.push(s)
+  }
+  return out
+})()`)
+const nonIncreasing = dailyDates.every((v, i) => i === 0 || dailyDates[i - 1] >= v)
+step(
+  'E 每日笔记列表按日期倒序（补写旧日记不跳最前）',
+  nonIncreasing && dailyDates.length >= 4,
+  JSON.stringify(dailyDates),
+)
+// ⋯ 菜单里不应出现「排序方式」
+{
+  const pos = await centerOf('.list-menu-btn')
+  if (pos) {
+    await mouseClick(pos.x, pos.y)
+    await sleep(400)
+    const hasSort = await evalJs(`(function(){
+      var items = document.querySelectorAll('.list-menu-item')
+      for (var i = 0; i < items.length; i++) {
+        if ((items[i].textContent || '').trim() === '排序方式') return true
+      }
+      return false
+    })()`)
+    step('E 每日笔记下「⋯」不显示排序方式（顺序唯一，不给改不动的控件）', hasSort === false, String(hasSort))
+    await mouseClick(800, 500)
+    await sleep(200)
+  }
+}
 
 // ── 清场：只删本轮新建的测试数据 ──────────────────────────────────────
 {

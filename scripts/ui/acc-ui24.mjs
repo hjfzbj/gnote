@@ -185,3 +185,7 @@ step('全程无 console.error', JSON.parse(errs).length === 0, errs)
 await fetch(`${BASE}/api/notes/${uid}/permanent`, { method: 'DELETE', headers: H }).catch(() => {})
 const pass = results.filter((r) => r.ok).length
 console.log(`\nVERIFY_UI24 ${pass}/${results.length} 通过（视口 ${WIDTH}）`)
+
+// 必须显式 close：launch() 返回的 chrome 子进程句柄会拉住 node 事件循环，
+// 少了这一句脚本跑完也不退出（回归脚本会整体卡死在本条）。
+cdp.close()

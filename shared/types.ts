@@ -124,6 +124,25 @@ export interface NoteListItem {
   updatedAt: string
   version: number
   tags: NoteTagRef[]
+  /**
+   * 映射日期（`YYYY-MM-DD`）——**只有每日笔记列表**（`GET /api/notes?daily=1`）
+   * 才会带上这个字段（后端在该模式下多 SELECT 一列）。
+   *
+   * 为什么需要它：每日笔记的标题允许用户自由改（行业口径），而标题一改，
+   * 列表里就再没有任何东西说明"这是哪一天"。日期是 `daily_notes` 映射里的
+   * 客观事实，与标题无关，故单列回传。
+   */
+  dailyDate?: string
+  /**
+   * 【第三十九轮】手动排序的位置值 —— **只有 `sort=manual` 模式**才会下发
+   * （后端在该模式下多 SELECT 一列，`omitempty`）。
+   *
+   * 前端**不参与位置计算**：中点插入 / 全表重排全在服务端，reorder 只传前后
+   * 邻居 uid。这个字段的用途只有两个：① 判据核对（acc-ui26 直接读它确认落点）；
+   * ② 调试。列表顺序由数组下标表达，渲染不读它 —— 读它就要在客户端复制一套
+   * "位置 → 序号"的映射，而那正是服务端独有的职责。
+   */
+  position?: number
 }
 
 /**

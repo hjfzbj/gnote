@@ -11,6 +11,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ChevronRight, Ellipsis, LayoutTemplate, ListChecks, PanelLeft, Plus, SquareCheckBig, X } from '@lucide/vue'
 import { api, ApiRequestError } from '../api/client'
 import { noteTitlePatch } from '../state/noteTitle'
+import { inboxFolderId } from '../state/inbox'
 import { ListFilter, ListViewMode, type NoteListItem } from '@shared/types'
 import NoteCard from '../components/NoteCard.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
@@ -362,16 +363,46 @@ const scopeTagName = ref('')
 const creating = ref(false)
 
 /**
+ * 【第三十八轮】新建笔记的**归属文件夹**。
+ *
+ * 行业口径（Evernote 的默认笔记本 / OneNote 的默认分区 / Joplin 的默认笔记本）：
+ * 新建必须落在一个**确定的容器**里。当前在某个文件夹里 → 那个文件夹（这是
+ * 4.3.1「单击 = 在当前文件夹下新建」的原口径，也是 Apple Notes / Notion 的行为）；
+ * 不在任何文件夹里（全部笔记 / 收件箱 / 标签收窄）→ **收件箱**。
+ *
+ * 为什么不再"谁都不属于"（folder_id = NULL）：无归属的笔记在界面上表现为
+ * "建在了全部笔记"—— 可全部笔记不是容器，是个筛选结果，用户没有办法把一篇
+ * 笔记"从全部笔记里移出来"，只能感受到"它好像没有家"。收件箱是系统准备好的
+ * 那个家（Evernote 同款：先落默认笔记本，用户再自行归档到各笔记本）。
+ *
+ * 标签收窄态同理：位置落收件箱，标签在建完后补打（见 createNoteInScope），
+ * 与 Bear 的"标签是横切维度、不影响笔记位置"一致。
+ *
+ * 取不到收件箱 id（树为空 / 请求失败）时返回 null —— 退回旧行为而不是报错：
+ * 宁可在库里留一篇无归属笔记，也不能让"新建"这个主操作失败。
+ */
+async function createFolderTarget(): Promise<number | null> {
+  if (scope.value.folderId !== null) return scope.value.folderId
+  return inboxFolderId()
+}
+
+/**
  * 新建按钮的悬浮提示要**说清建在哪** —— 同样一个"新建"，在"工作"文件夹里
- * 和在"全部笔记"里结果不同，不说明的话用户只能靠建完再看它出现在哪。
+ * 和在"收件箱"里结果不同，不说明的话用户只能靠建完再看它出现在哪。
+ *
+ * 【第三十八轮】无收窄时的落点从"谁都不属于"改为**收件箱**（见
+ * createFolderTarget），提示随之改口 —— 旧文案"新建笔记"不说是建在收件箱，
+ * 用户按 Evernote 的心智（新建进默认笔记本）本来就会猜对，但提示应该明说。
  *
  * 【第二十五轮】收藏 / 归档两档**不再显示新建按钮**（见 isSmartFilter），
  * 故这两条分支随之删除 —— 留着就是"给一个渲染不出来的控件写提示"。
  */
 const newBtnHint = computed(() => {
   if (scope.value.folderId !== null) return `在「${scopeFolderName.value || '该文件夹'}」下新建笔记`
-  if (scope.value.tagId !== null) return `新建笔记并打上「${scopeTagName.value || '该标签'}」标签`
-  return '新建笔记'
+  if (scope.value.tagId !== null || scope.value.tagName !== '') {
+    return `在「收件箱」下新建并打上「${scopeTagName.value || '该标签'}」标签`
+  }
+  return '在「收件箱」下新建笔记'
 })
 
 /**
@@ -446,9 +477,25 @@ function query(): string {
   const p = new URLSearchParams({ limit: String(PAGE_SIZE) })
   // "全部"不传 filter（后端恒带 is_archived=0 AND deleted_at IS NULL）。
   if (filter.value !== ListFilter.ALL) p.set('filter', filter.value)
-  // 4.4.1：中间栏顶部第②行的排序（服务端白名单，见 6.2）。
-  if (sortKey.value !== 'updated') p.set('sort', sortKey.value)
-  if (sortOrder.value !== 'desc') p.set('order', sortOrder.value)
+  // 【第三十八轮】每日笔记上下文**只有一种正确顺序：按日期**（后端会强制，
+  // 这里显式传是为了让 URL 与屏幕一致）。用户的 sort 偏好被临时让位，
+  // 退出每日笔记后自动恢复 —— 不修改 sortKey/sortOrder 本身。
+  if (dailyMode.value) {
+    p.set('sort', 'daily')
+    p.set('order', 'desc')
+  } else {
+    // 4.4.1：中间栏顶部第②行的排序（服务端白名单，见 6.2）。
+    if (sortKey.value !== 'updated') p.set('sort', sortKey.value)
+    /*
+     * 【第三十九轮】手动排序**不传 order**。
+     *
+     * 服务端对 manual 强制忽略 order（ListNotes 开头归一），传 asc 不会改变
+     * 结果；但 URL 里留着它会让"排序只有一条方向"这件事在地址栏上变成可猜的，
+     * 用户手改 `order=desc` 后再刷新，界面与 URL 各说各话。
+     * 不传 = 这一个维度不存在，比传一个被忽略的值诚实。
+     */
+    if (sortKey.value !== 'manual' && sortOrder.value !== 'desc') p.set('order', sortOrder.value)
+  }
   // 4.4.1：左栏文件夹树 / 标签的收窄（服务端过滤，见 6.2）。
   if (scope.value.folderId !== null) p.set('folderId', String(scope.value.folderId))
   // 有名字一律走 `tagPrefix`（命中整棵子树，含虚拟父节点）；
@@ -628,16 +675,11 @@ function setMode(m: Density): void {
 // 顶部只留三样：当前视图名（告知"我在哪"）、"选择"（批量操作的唯一入口）、
 // "⋯"（排序 + 展示方式两级菜单）。菜单项**当前项打勾** —— 触发器是纯文字时，
 // 没有勾选标记用户无法判断当前处于哪一项。
-type SortOption = { key: SortKey; order: SortOrder; text: string }
-
-const SORT_OPTIONS: SortOption[] = [
-  { key: 'updated', order: 'desc', text: '修改时间（新→旧）' },
-  { key: 'updated', order: 'asc', text: '修改时间（旧→新）' },
-  { key: 'created', order: 'desc', text: '创建时间（新→旧）' },
-  { key: 'created', order: 'asc', text: '创建时间（旧→新）' },
-  { key: 'title', order: 'asc', text: '标题（A→Z）' },
-  { key: 'title', order: 'desc', text: '标题（Z→A）' },
-]
+//
+// 【第三十九轮】`SortOption` / `SORT_OPTIONS` 移到下方"4.4.1 中间栏顶部第②行：
+// 排序"一节（与 sortKey / sortOrder / pickSort 同处）—— 手动排序加进来后，
+// 排序的全部定义（类型、选项表、当前值、选择动作）必须只有一处真源，
+// 分居文件两处必然漏改（第 34 轮判据滞后就是这么来的）。
 
 const VIEW_OPTIONS: { key: Density; text: string }[] = [
   { key: 'card', text: '卡片' },
@@ -690,13 +732,27 @@ function toggleBarMenu(): void {
   if (!barMenuOpen.value) barSub.value = null
 }
 
+/**
+ * 菜单里"当前项打勾"的判据。
+ *
+ * 【第三十九轮】抽成函数而不是在模板里写两遍 `sortKey === o.key && ...`：
+ * 手动排序没有方向，比它要多一个 `o.order === undefined` 分支，而模板里
+ * 同样的表达式出现两次（aria-checked 与 ✓ 文本）—— 复制两遍的判断，
+ * 改一处漏另一处时界面会"显示打着勾、实际选的是另一项"。
+ */
+function sortActive(o: SortOption): boolean {
+  return sortKey.value === o.key && (o.order === undefined || sortOrder.value === o.order)
+}
+
 function pickSort(o: SortOption): void {
-  if (sortKey.value === o.key && sortOrder.value === o.order) {
+  if (sortActive(o)) {
     barSub.value = null
     return
   }
   sortKey.value = o.key
-  sortOrder.value = o.order
+  // manual 没有方向：把 order 归一成 asc，让"当前项"判断与 URL 入站都只有
+  // 一个答案（不改成 asc 的话，上次用过的 desc 会让 tick 判错一次）。
+  sortOrder.value = o.order ?? 'asc'
   barSub.value = null
   reload()
 }
@@ -1045,8 +1101,9 @@ async function createNoteInScope(): Promise<void> {
    */
   const offlineDraftUid = generateUid()
   try {
+    const folderId = await createFolderTarget()
     const body: Record<string, unknown> = { uid: offlineDraftUid, title: '', content: '' }
-    if (scope.value.folderId !== null) body.folderId = scope.value.folderId
+    if (folderId !== null) body.folderId = folderId
     const r = await api.post<{ uid: string }>('/api/notes', body)
     const uid = r?.uid
     if (!uid) {
@@ -1161,14 +1218,22 @@ async function createFromTemplate(t: Template): Promise<void> {
   creating.value = true
   const uid = generateUid()
   try {
+    // 与 createNoteInScope 同口径：没有文件夹上下文时落**收件箱**（见 createFolderTarget）。
+    const folderId = await createFolderTarget()
+    // 模板变量 `{{folder}}` 要填**真实的归属名**：落在收件箱时就填「收件箱」
+    // （系统文件夹不可重命名，5.15.1），不能因为 scope 为空就填空串。
     const folder =
-      scope.value.folderId !== null ? await folderNameOf(scope.value.folderId) : ''
+      scope.value.folderId !== null
+        ? await folderNameOf(folderId as number)
+        : folderId !== null
+          ? '收件箱'
+          : ''
     const content = applyTemplateVars(t.content, '', folder)
     const body: Record<string, unknown> = {
       uid,
       title: '',
       content,
-      folderId: scope.value.folderId ?? undefined,
+      folderId: folderId ?? undefined,
       metadata: { templateId: t.id },
     }
     const r = await api.post<{ uid: string }>('/api/notes', body)
@@ -1386,6 +1451,260 @@ function onSwipeAction(uid: string, key: 'trash' | 'archive' | 'pin' | 'favorite
   void onMenuSelect(key)
 }
 
+// ── 【第三十九轮】手动排序：拖拽状态机 ──────────────────────────────────────
+//
+// 用户第三十八轮问"列表里能不能把某篇上移 / 下移"，第三十九轮裁定
+// **"做，全局任意列表可拖"**（全部笔记 / 文件夹 / 标签 / 收藏 / 归档，
+// 任何列表都能手动排；成本最高的那个选项）。
+//
+// 口径（与 6.2 / 3.3 / migrations/005 逐条对齐）：
+//   · 位置只有**一条全局序**（notes.position），每个列表视图都是它的过滤视图；
+//   · 位置值由**服务端**算（中点插入，间隔耗尽全表重排），客户端只传
+//     **前后邻居 uid**（PUT /api/notes/:uid/reorder）—— 不传"第几篇"，
+//     因为序号在分页 + 过滤视图下没有稳定含义；
+//   · **置顶仍前置**：ORDER BY 首键恒为 is_pinned DESC（cursor.go 的
+//     sortSpecOf），置顶段是数组的一个前缀。邻居必须在同一段内取，
+//     否则"落点线画在置顶段内、松手却落在非置顶段"—— 控件说了谎；
+//   · 每日笔记列表不参与（顺序即日期，第 38 轮口径），多选态不拖（与勾选抢手势）；
+//   · 拖拽**不动 updated_at**（服务端保证），所以列表不会因为拖了一次
+//     就在"修改时间"视图里跳到最前。
+//
+// 为什么不用 HTML5 Drag and Drop：与看板同一条理由（TasksView 的注释）——
+// 触屏不派发 dragstart / drop，Pointer Events 一套代码覆盖鼠标 / 触摸 / 笔。
+// 把手已设 `touch-action: none`（NoteCard），纵向拖动不会被浏览器滚动抢走。
+
+/** 被拖的笔记 uid（'' = 没有拖拽在进行）。 */
+const dragUid = ref('')
+/** 跟随层坐标（视口坐标，ghost 已 Teleport 到 body，语义正好对上）。 */
+const dragPos = ref({ x: 0, y: 0 })
+/** 当前落点卡片 + 落在这张卡的上半区还是下半区。 */
+const dropUid = ref('')
+const dropSide = ref<'top' | 'bottom' | null>(null)
+
+/** ghost 里显示的标题（被拖卡片已经半透明，标题要能在浮动层里读出来）。 */
+const dragTitle = computed(() => {
+  const n = items.value.find((x) => x.uid === dragUid.value)
+  return n?.title || '未命名'
+})
+
+/**
+ * 卡片上是否渲染拖拽把手。
+ *
+ * 三条闸与 onCardDragStart 里的**逐字相同**，且两边都必须读这一个值：
+ * 把手显示与拖拽生效是同一件事的两个面，分写两处就会出现"把手在每日笔记里
+ * 也显示、拖了却不动"—— 界面先给希望再收回，比没有把手更糟。
+ */
+const manualDraggable = computed(
+  () => sortKey.value === 'manual' && !dailyMode.value && !selectMode.value,
+)
+
+/**
+ * 拖拽期间给 body 挂一个类，全局禁用文本选择。
+ *
+ * 不设的后果很具体：鼠标拖过半张卡会把标题 / 摘要选中，松手后选区还在、
+ * 颜色反转一片，用户以为"列表坏了"；触屏长按更会弹出原生选区工具栏，
+ * 正好盖在 ghost 上。类挂在 body 而不是列表根：选区是文档级行为，
+ * 只有拖拽进行中这一小段时间生效（松手立即移除）。
+ */
+function setDraggingClass(on: boolean): void {
+  document.body.classList.toggle('gnote-list-dragging', on)
+}
+
+function detachDrag(): void {
+  window.removeEventListener('pointermove', onDragMove)
+  window.removeEventListener('pointerup', onDragUp)
+  window.removeEventListener('pointercancel', onDragUp)
+}
+
+function onCardDragStart(uid: string, e: PointerEvent): void {
+  /*
+   * 三道闸，缺一不可（判据抽成 manualDraggable，与把手显示共用）：
+   *   ① 只有**手动排序**下给拖。其他排序里位置改了列表也不动（服务端按
+   *      时间 / 标题排），拖了没反应比没有把手更糟；
+   *   ② 每日笔记列表不参与（顺序即日期）；
+   *   ③ 多选态不拖 —— 勾选与拖拽抢同一次按下，且批量操作条在时会误触。
+   */
+  if (!manualDraggable.value) return
+  if (items.value.length < 2) return
+  e.preventDefault()
+  dragUid.value = uid
+  dragPos.value = { x: e.clientX, y: e.clientY }
+  dropUid.value = ''
+  dropSide.value = null
+  setDraggingClass(true)
+  window.addEventListener('pointermove', onDragMove)
+  window.addEventListener('pointerup', onDragUp)
+  window.addEventListener('pointercancel', onDragUp)
+}
+
+function onDragMove(e: PointerEvent): void {
+  if (!dragUid.value) return
+  dragPos.value = { x: e.clientX, y: e.clientY }
+  /*
+   * 命中测试用 `elementFromPoint`（视口坐标）。ghost 必须
+   * `pointer-events: none`，否则它自己会被当成分割目标、落点恒为空 ——
+   * 看板实现里同一个坑（TasksView 的 onDragMove 注释）。
+   */
+  const el = document.elementFromPoint(e.clientX, e.clientY)
+  const card = el?.closest<HTMLElement>('.card')
+  const uid = card?.dataset.uid ?? ''
+  // 悬在自己身上 / 指针离开列表：不画落点线（松手 = 空操作）。
+  if (!uid || uid === dragUid.value) {
+    dropUid.value = ''
+    dropSide.value = null
+    return
+  }
+  const r = card!.getBoundingClientRect()
+  /*
+   * 上半区 / 下半区判据用**视口坐标中点**：不用 `e.offsetY` —— 指针跨到另一张
+   * 卡上时 offsetY 会相对新目标重算，且部分浏览器在 fast-scroll 下给 0。
+   * `r.top + r.height / 2` 是稳定的视口量。
+   */
+  let targetUid = uid
+  let side: 'top' | 'bottom' = e.clientY < r.top + r.height / 2 ? 'top' : 'bottom'
+
+  /*
+   * 【跨段吸附】悬停的卡与被拖的卡**不在同一置顶段**时，落点线吸附到段界。
+   *
+   * 不吸附会怎样：把一篇非置顶笔记拖到置顶卡的上半区，线画在置顶卡顶上，
+   * 松手后它却落在"最后一张置顶的下面"（置顶仍前置，服务端按 is_pinned 分段
+   * 排序）—— 线与结果差着一整段，这就是"控件说谎"。
+   *
+   * 吸附方向（与 dropPlan 的钳制语义逐字对应，保证"线画在哪就落哪"）：
+   *   · 非置顶篇伸进置顶段 → 画在**最后一张置顶的底边**（= 非置顶段首位之前）；
+   *   · 置顶篇伸进非置顶段 → 画在**第一张非置顶的顶边**（= 置顶段末位之后）。
+   * 顺带它把"置顶的排在最前、段内才能手排"这条规则演示了出来。
+   */
+  const draggedPinned = items.value.find((n) => n.uid === dragUid.value)?.isPinned ?? false
+  const hoveredPinned = items.value.find((n) => n.uid === uid)?.isPinned ?? false
+  if (draggedPinned !== hoveredPinned) {
+    const pc = pinnedCount()
+    if (draggedPinned && pc < items.value.length) {
+      targetUid = items.value[pc].uid
+      side = 'top'
+    } else if (!draggedPinned && pc > 0) {
+      targetUid = items.value[pc - 1].uid
+      side = 'bottom'
+    }
+  }
+
+  dropUid.value = targetUid
+  dropSide.value = side
+}
+
+async function onDragUp(): Promise<void> {
+  const uid = dragUid.value
+  const targetUid = dropUid.value
+  const side = dropSide.value
+  detachDrag()
+  setDraggingClass(false)
+  dragUid.value = ''
+  dropUid.value = ''
+  dropSide.value = null
+  if (!uid || !targetUid || !side) return
+  const plan = dropPlan(uid, targetUid, side)
+  // plan 为 null = 落点就是原位的前后一格（同段内没动），不必打请求。
+  if (!plan) return
+  await applyReorder(uid, plan)
+}
+
+/** 置顶段长度：ORDER BY 首键是 is_pinned DESC，置顶项必是数组的一个前缀。 */
+function pinnedCount(): number {
+  return items.value.reduce((n, it) => n + (it.isPinned ? 1 : 0), 0)
+}
+
+/**
+ * 第 i 项允许的插入下标区间（同置顶段内）。
+ *
+ * 置顶篇只能在 [0, pinnedCount) 内插，非置顶篇只能在 [pinnedCount, len) 内插。
+ * 为什么必须钳：服务端按 position 定序、按 is_pinned 分段，跨段发邻居时
+ * 服务端仍会算出一个位置，但渲染结果落在另一段 —— 用户看到的落点线与松手后
+ * 的实际位置不一致（这是"控件说谎"，比没有落点线更糟）。
+ */
+function sectionBounds(i: number): { lo: number; hi: number } {
+  const pc = pinnedCount()
+  return items.value[i].isPinned ? { lo: 0, hi: pc } : { lo: pc, hi: items.value.length }
+}
+
+/**
+ * 一次拖拽的落点方案：前后邻居 uid + 在 `items` 里的插入下标。
+ *
+ * `index` 是**取出被拖项之前**的下标（applyReorder 里再按 splice 语义换算）。
+ * 返回 null = 同段内原地未动（t 落在 i 或 i+1 上，prev / next 之一必然是自己）。
+ */
+interface DropPlan {
+  prev: string | null
+  next: string | null
+  index: number
+}
+
+function dropPlan(draggedUid: string, targetUid: string, side: 'top' | 'bottom'): DropPlan | null {
+  const arr = items.value
+  const i = arr.findIndex((n) => n.uid === draggedUid)
+  const j = arr.findIndex((n) => n.uid === targetUid)
+  if (i < 0 || j < 0) return null
+  // 落在目标卡之前（上半区）或之后（下半区）。
+  let t = side === 'top' ? j : j + 1
+  const { lo, hi } = sectionBounds(i)
+  t = Math.max(lo, Math.min(hi, t))
+  // 原位前后一格 = 空操作：此时 prev / next 里必有一个是自己，
+  // 传给服务端会被 400 挡回来（prevUid 不能是被移动的笔记自己）。
+  if (t === i || t === i + 1) return null
+  return {
+    prev: t > lo ? arr[t - 1].uid : null,
+    next: t < hi ? arr[t].uid : null,
+    index: t,
+  }
+}
+
+/**
+ * 右键 / 长按菜单的「上移一位 / 下移一位」（4.13：拖拽的等价入口）。
+ *
+ * 与 dropPlan 共用同一套邻居语义（同段钳制 + 段界处只给一个邻居），
+ * 只是目标位置由"悬停哪张卡"换成"本段内前后各走一格"。
+ * 触摸用户与键盘用户走这条路径 —— 把手是鼠标优先的精密操作（24px）。
+ */
+function stepPlan(uid: string, dir: -1 | 1): DropPlan | null {
+  const arr = items.value
+  const i = arr.findIndex((n) => n.uid === uid)
+  if (i < 0) return null
+  const { lo, hi } = sectionBounds(i)
+  const t = i + dir
+  if (t < lo || t >= hi) return null
+  return dir === -1
+    ? { prev: t > lo ? arr[t - 1].uid : null, next: arr[t].uid, index: t }
+    : { prev: arr[t].uid, next: t + 1 < hi ? arr[t + 1].uid : null, index: t + 1 }
+}
+
+/**
+ * 提交一次位置变更，并在**本地乐观重排**。
+ *
+ * 为什么不 reload：reload 会清滚动位置与多选态、还要闪一次刷新条，而顺序的
+ * 新真值就是"把这一篇移到 index"（服务端按邻居算位置，结果与之一一对应；
+ * 间隔耗尽触发全表重排时相对顺序不变，本地重排仍然正确）。
+ *
+ * 失败才 reload：回滚到服务端真值，并明确告知（位置操作没有"静默失败"的选项，
+ * 用户刚看着卡片换了位置，不告诉他就等于数据凭空消失）。
+ */
+async function applyReorder(uid: string, plan: DropPlan): Promise<void> {
+  const arr = items.value
+  const i = arr.findIndex((n) => n.uid === uid)
+  if (i < 0) return
+  const body: Record<string, unknown> = {}
+  if (plan.prev) body.prevUid = plan.prev
+  if (plan.next) body.nextUid = plan.next
+  try {
+    await api.put(`/api/notes/${uid}/reorder`, body)
+    const [moved] = arr.splice(i, 1)
+    // 插入下标按"取出之后"的数组算：目标在取出点之后时整体左移一格。
+    const at = plan.index > i ? plan.index - 1 : plan.index
+    arr.splice(at, 0, moved)
+  } catch (e) {
+    notify(errText(e, '调整顺序失败'))
+    reload()
+  }
+}
+
 /**
  * 4.11 / 5.9：右键 / 长按菜单的「版本历史」打开**该篇**的版本历史（模态框）。
  *
@@ -1411,6 +1730,10 @@ onBeforeUnmount(() => {
   unbindGestures = []
   document.removeEventListener('pointerdown', onDocPointerDown)
   window.removeEventListener('keydown', onDocKeydown)
+  // 【第三十九轮】拖拽中进行中卸载（切路由 / 关标签）：window 上的三个指针监听
+  // 与 body 上的拖拽类都不会随组件销毁而消失，会把下一次拖拽的全局状态带着走。
+  detachDrag()
+  setDraggingClass(false)
 })
 
 // ── 4.4.3.1 桌面端右键菜单（笔记列表项） ────────────────────────────────
@@ -1459,6 +1782,23 @@ const menuItems = computed<MenuItem[]>(() => {
     { key: 'duplicate', text: '复制副本' },
     { key: 'merge', text: '合并至…' },
     { key: 'move', text: '移动到…' },
+    /*
+     * 【第三十九轮】手动排序的两个**等价入口**（4.13：拖拽不是唯一路径）。
+     *
+     * 与把手同一个判据（manualDraggable）：只在"手动排序 + 非每日笔记 + 非多选"
+     * 时出现。为什么必须有：把手是 24px 的鼠标优先控件，触摸用户与键盘用户
+     * （读屏走菜单）够不着它；而"手动排序"这个功能若只有拖拽一条路，
+     * 在 4.13 的等价入口要求下是不完整的。
+     *
+     * 段界处（本段第一篇 / 最后一篇）**照常显示**、点了给提示，不置灰：
+     * 置灰会让用户以为菜单坏了，而提示本身就在说明"置顶的排在最前"这条规则。
+     */
+    ...(manualDraggable.value
+      ? [
+          { key: 'move-up', text: '上移一位' },
+          { key: 'move-down', text: '下移一位' },
+        ]
+      : []),
     { key: 'pin', text: n?.isPinned ? '取消置顶' : '置顶' },
     { key: 'favorite', text: n?.isFavorite ? '取消收藏' : '收藏' },
     { key: 'archive', text: n?.isArchived ? '取消归档' : '归档' },
@@ -1526,15 +1866,40 @@ async function onMenuSelect(key: string): Promise<void> {
          * 既能进也能出。只做一半会让"误移进文件夹"无法撤销到原状。
          * 批量 move 的后端契约要求 folderId 必填（6.x 已定），故这一项只在
          * 单篇菜单里给；批量"移到顶层"是低频需求，不为它改契约。
+         *
+         * 【第三十八轮】文案「移到顶层」→「回到收件箱」：本产品没有文件树，
+         * "顶层"在界面上不对应任何可见的目的地。第三十六轮起「收件箱 = 所有
+         * 未归入用户文件夹的笔记」，NULL 正是那个状态的库内表示 —— 说"回到
+         * 收件箱"用户立刻知道去哪找它，说"移到顶层"还要猜。
          */
         // 【第三十七轮】候选集现拉：左栏刚建的子文件夹必须立刻可选（见
         // refreshBatchTargets 的说明）。
         await refreshBatchTargets()
         openPicker('move', '移动到…', [
           ...folders.value.map((f) => ({ key: String(f.id), text: f.name })),
-          { key: '', text: '不归入文件夹（移到顶层）' },
+          { key: '', text: '不归入文件夹（回到收件箱）' },
         ])
         return
+      case 'move-up': {
+        // 手动排序的等价入口：与拖拽走同一个 applyReorder / stepPlan，
+        // 不另写一份位置推算（两份实现必然漂移，第 34 轮判据滞后同源）。
+        const plan = stepPlan(uid, -1)
+        if (!plan) {
+          notify(current?.isPinned ? '置顶段内已在最前' : '已经是当前段的最前一项')
+          return
+        }
+        await applyReorder(uid, plan)
+        return
+      }
+      case 'move-down': {
+        const plan = stepPlan(uid, 1)
+        if (!plan) {
+          notify(current?.isPinned ? '置顶段内已在最后' : '已经是当前段的最后一项')
+          return
+        }
+        await applyReorder(uid, plan)
+        return
+      }
       case 'pin':
         // 5.2：置顶 / 收藏不带 version（不存在"基于旧版本修改"语义），
         // body 为空即取反。
@@ -1613,7 +1978,7 @@ async function onPick(key: string): Promise<void> {
       // 不能写 `Number('')`（那是 0，会指向 id=0 这个不存在的文件夹 → 404）。
       const folderId = key === '' ? null : Number(key)
       await api.put(`/api/notes/${uid}/move`, { folderId })
-      notify(folderId === null ? '已移出文件夹' : '已移动')
+      notify(folderId === null ? '已回到收件箱' : '已移动')
     } else {
       const src = items.value.find((n) => n.uid === uid)
       const dst = items.value.find((n) => n.uid === key)
@@ -1709,11 +2074,41 @@ function openSidebar(): void {
 //
 // 取值严格对齐服务端白名单（`services.ParseSort` / `ParseOrder`）：
 // sort ∈ {updated, created, title}；order ∈ {desc, asc}（缺省 desc）。
-type SortKey = 'updated' | 'created' | 'title'
+type SortKey = 'updated' | 'created' | 'title' | 'manual'
 type SortOrder = 'desc' | 'asc'
+
+/**
+ * 【第三十九轮】`order` 改为**可选**：手动排序没有方向。
+ *
+ * 服务端对 `sort=manual` 强制忽略 `order`（ListNotes 开头把 Desc 归一为 false，
+ * 见 noteService.go），position 只有升序一条序。写成必填时就只能塞一个**假的**
+ * 方向进去，于是"当前项打勾"要多判一次 `order === 'asc'`、URL 入站也要多认
+ * 一个本不存在的组合 —— 为一个不存在维度写的代码，迟早会变成真 bug。
+ */
+type SortOption = { key: SortKey; order?: SortOrder; text: string }
 
 const sortKey = ref<SortKey>('updated')
 const sortOrder = ref<SortOrder>('desc')
+
+const SORT_OPTIONS: SortOption[] = [
+  /*
+   * 【第三十九轮】手动排序**排在选项第一位**。
+   *
+   * 位置理由：它是"设一次、长期有效"的那一档，时间 / 标题是"偶尔切一下"；
+   * 更要紧的是文本必须点明**怎么调**（拖动卡片）—— 不写这句话，用户选了
+   * "手动排序"却不知道顺序由谁决定，会以为功能坏了（列表不再按时间动）。
+   *
+   * 与「每日笔记不显示排序组」（第 38 轮）不冲突：那一组在 dailyMode 整组
+   * 隐藏，手动排序同样不参与每日笔记列表（后端 SortDaily 按日期）。
+   */
+  { key: 'manual', text: '手动排序（拖动卡片调整）' },
+  { key: 'updated', order: 'desc', text: '修改时间（新→旧）' },
+  { key: 'updated', order: 'asc', text: '修改时间（旧→新）' },
+  { key: 'created', order: 'desc', text: '创建时间（新→旧）' },
+  { key: 'created', order: 'asc', text: '创建时间（旧→新）' },
+  { key: 'title', order: 'asc', text: '标题（A→Z）' },
+  { key: 'title', order: 'desc', text: '标题（Z→A）' },
+]
 
 // ── 【第二十二轮 · 5.8.4】热图某天 → "该天创建"的笔记 ──────────────────
 //
@@ -1747,7 +2142,9 @@ function clearDateRange(): void {
 // 非法值一律忽略并回落默认，免得一个手改的 URL 让列表静默变成"空"。
 {
   const s = route.query.sort
-  if (s === 'updated' || s === 'created' || s === 'title') sortKey.value = s
+  // 【第三十九轮】manual 入站：分享 / 刷新后仍停在手动排序上（与 updated /
+  // created / title 同一条路径）。它不认 order（没有方向），故不做第二维判断。
+  if (s === 'updated' || s === 'created' || s === 'title' || s === 'manual') sortKey.value = s
   if (route.query.order === 'asc') sortOrder.value = 'asc'
 }
 
@@ -1974,7 +2371,16 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
               · 整块菜单的 `@mouseleave` 复位，从父项移进子菜单不会触发
                 （子菜单是菜单的子节点，仍在区内）。
           -->
-          <div class="list-menu-group" @mouseenter="barSub = 'sort'">
+          <!--
+            【第三十八轮】每日笔记上下文**不显示「排序方式」**。
+
+            每日笔记只有一种正确顺序 —— 按日期（身份即日期，见 ListParams.Daily
+            与 SortDaily 的注释）。把六种通用排序摆在这里，用户选「修改时间」后
+            得到的仍是日期序，勾号却打在「修改时间」上 —— 控件说了谎。
+            没有可选值时隐藏整组，比留一个只显示 ✓ 的组更诚实（同 4.3.2 的
+            "智能列表不提供创建入口"：给一个改不动的结果，不如不给控件）。
+          -->
+          <div v-if="!dailyMode" class="list-menu-group" @mouseenter="barSub = 'sort'">
             <button
               class="list-menu-item list-menu-parent"
               :class="{ 'list-menu-parent-open': barSub === 'sort' }"
@@ -1997,15 +2403,15 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
             >
               <button
                 v-for="o in SORT_OPTIONS"
-                :key="`${o.key}-${o.order}`"
+                :key="`${o.key}-${o.order ?? 'x'}`"
                 class="list-menu-item list-menu-sub"
                 type="button"
                 role="menuitemradio"
-                :aria-checked="sortKey === o.key && sortOrder === o.order"
+                :aria-checked="sortActive(o)"
                 @click="pickSort(o)"
               >
                 <span class="mi-tick" aria-hidden="true">{{
-                  sortKey === o.key && sortOrder === o.order ? '✓' : ''
+                  sortActive(o) ? '✓' : ''
                 }}</span>
                 <span class="mi-text">{{ o.text }}</span>
               </button>
@@ -2202,11 +2608,16 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
         :selectable="selectMode"
         :selected="selected.has(n.uid)"
         :current="n.uid === currentUid"
+        :daily-date="dailyMode ? n.dailyDate ?? '' : ''"
         @toggle-select="toggleSelect"
         @multi-select="onMultiSelect"
         @contextmenu="onCardContextMenu($event, n)"
         :swipe="n.uid === swipeUid ? swipeSide : null"
         @swipe-action="onSwipeAction"
+        :drag-handle="manualDraggable"
+        :drop-side="n.uid === dropUid ? dropSide : null"
+        :dragging="n.uid === dragUid"
+        @drag-start="onCardDragStart"
       />
 
       <WelcomeGuide v-if="showWelcome" />
@@ -2261,6 +2672,27 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
       @select="onMenuSelect"
       @close="menuOpen = false"
     />
+    <!--
+      【第三十九轮】拖拽跟随层（ghost）。
+
+      必须 Teleport 到 body：`.shell-main` 带 `translateX(rail-shift)`，变换后的
+      祖先会篡夺 `position: fixed` 的包含块（ContextMenu 与「⋯」菜单都是同一个
+      原因才 Teleport 的），坐标取自 clientX / clientY（视口坐标）——
+      Teleport 之后语义正好对上。
+
+      `pointer-events: none` 是硬性的：否则 elementFromPoint 会把它自己当成分割
+      目标，落点恒为空（看板实现里同一个坑）。
+    -->
+    <Teleport to="body">
+      <div
+        v-if="dragUid"
+        class="card-drag-ghost"
+        :style="{ left: dragPos.x + 'px', top: dragPos.y + 'px' }"
+        aria-hidden="true"
+      >
+        {{ dragTitle }}
+      </div>
+    </Teleport>
     <PickerDialog
       :open="pickerOpen"
       :title="pickerTitle"
@@ -2983,6 +3415,54 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
   50% {
     opacity: 1;
   }
+}
+
+/* ── 【第三十九轮】手动排序：拖拽跟随层 + 拖拽期间禁用文本选择 ──────────── */
+
+/*
+ * ghost：跟随光标的浮动层，内容是**被拖卡片的标题**。
+ *
+ * 三条硬规矩（与看板的 `.tv-drag-ghost` 同源，这里按列表情景调整）：
+ *   ① `pointer-events: none` —— 否则 elementFromPoint 把它自己当成分割目标，
+ *      落点恒为空（onDragMove 里的命中测试会失效）；
+ *   ② `transform: translate(-50%, -120%)` —— 浮动层坐在指针上方偏左，
+ *      不挡住指针正在指向的那半张卡（落点判据是上下半区，被挡住就永远判下半区）；
+ *   ③ Teleport 到 body（模板处）—— `.shell-main` 的 translateX 会篡夺 fixed
+ *      包含块，坐标是视口坐标，只有 Teleport 后两者语义才对上。
+ */
+.card-drag-ghost {
+  position: fixed;
+  z-index: 1100;
+  max-width: 240px;
+  padding: 6px 10px;
+  transform: translate(-50%, -120%);
+  border: 1px solid var(--c-accent);
+  border-radius: var(--radius-sm);
+  background: var(--c-surface);
+  box-shadow: var(--shadow-2);
+  color: var(--c-text);
+  font-size: var(--fs-14);
+  pointer-events: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/*
+ * 拖拽期间给 body 挂 `gnote-list-dragging`（见 setDraggingClass），全局禁用
+ * 文本选择：鼠标拖过半张卡会把标题 / 摘要选中，松手后一片颜色反转，
+ * 用户会以为"列表坏了"；触屏长按还会弹出原生选区工具栏盖住 ghost。
+ *
+ * 为什么用 `:global()`：选择器要命中 **body**，而 scoped 样式的作用域是本组件
+ * 的节点 —— 不 :global 的话这条规则永远匹配不到任何元素（而且不报错）。
+ * `*` 一并带上：UA 样式表给 `<a>` 设了 `cursor: pointer`，只改 body 的
+ * cursor 传不到卡片标题上，拖拽中的"抓住"感会时有时无。
+ */
+:global(body.gnote-list-dragging),
+:global(body.gnote-list-dragging *) {
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: grabbing;
 }
 
 @media (prefers-reduced-motion: reduce) {

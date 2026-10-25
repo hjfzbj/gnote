@@ -214,11 +214,19 @@ func CreateNote(ctx context.Context, d *sql.DB, in CreateNoteInput, now string) 
 				return apierr.New(apierr.UIDExists, "uid 已存在，请重新生成后重试")
 			}
 		}
+		// 【第三十九轮】手动排序：新笔记落全局序末尾（max + 1000）。
+		// 与"修改时间"视图里新笔记置顶不冲突 —— 那是另一个排序键的事；
+		// 手动序下顺序是用户排的，新来者不插队（Google Keep / OneNote 同款）。
+		// 取 MAX 必须在事务内（BEGIN IMMEDIATE 已串行化，见 nextPosition 注释）。
+		pos, err := nextPosition(ctx, conn)
+		if err != nil {
+			return err
+		}
 		res, err := conn.ExecContext(ctx,
 			`INSERT INTO notes(uid, title, content, aliases, metadata, folder_id,
-			                   word_count, created_at, updated_at)
-			 VALUES(?, ?, ?, '', ?, ?, ?, ?, ?)`,
-			uid, in.Title, content, metaJSON, in.FolderID, codePoints(content), now, now)
+			                   position, word_count, created_at, updated_at)
+			 VALUES(?, ?, ?, '', ?, ?, ?, ?, ?, ?)`,
+			uid, in.Title, content, metaJSON, in.FolderID, pos, codePoints(content), now, now)
 		if err != nil {
 			if strings.Contains(err.Error(), "UNIQUE") {
 				return apierr.New(apierr.UIDExists, "uid 已存在，请重新生成后重试")
