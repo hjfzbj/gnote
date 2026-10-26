@@ -584,9 +584,14 @@ const btnStyle = await evalJs(`(function(){
 step('I 选择文件按钮有样式（有背景/边框/高度）',
   btnStyle !== null && btnStyle.bg !== 'rgba(0, 0, 0, 0)' && btnStyle.bg !== 'transparent' && parseInt(btnStyle.bw, 10) >= 1 && btnStyle.h >= 32,
   JSON.stringify(btnStyle))
+// 【第四十 / 四十一轮 · 判据换锚】accept 不再逐字等于 `.zip,.md`：
+// 第四十轮起支持"散装 .md 与图片一起上传"（正文里的 ![](pics/a.png) 才能落地），
+// 故 accept 必然放宽到图片/文档。判据钉**约束仍在**（.zip 与 .md 都在白名单里），
+// 而不是钉某一份具体清单 —— 后者每次扩类型都要改判据。
 const acc = await attrOf('input[type="file"]', 'accept')
 const mult = await attrOf('input[type="file"]', 'multiple')
-step('I 隐藏 input 保留 accept 约束', acc === '.zip,.md', String(acc))
+step('I 隐藏 input 保留 accept 约束（含 .zip 与 .md）',
+  typeof acc === 'string' && acc.includes('.zip') && acc.includes('.md'), String(acc))
 step('I 隐藏 input 保留 multiple', mult !== null, String(mult))
 // 点击按钮 → 隐藏 input。
 //

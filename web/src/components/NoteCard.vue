@@ -5,7 +5,6 @@
 // 只切换样式类），避免"三种模式各写一份"导致的字段漂移。
 
 import { computed } from 'vue'
-import { GripVertical } from '@lucide/vue'
 import type { NoteListItem } from '@shared/types'
 
 const props = withDefaults(
@@ -66,28 +65,6 @@ const props = withDefaults(
      * （4.13：手势是快捷方式，菜单等价入口始终存在）。
      */
     swipe?: 'left' | 'right' | null
-    /**
-     * 【第三十九轮】是否渲染**拖拽把手**（手动排序的起点）。
-     *
-     * 只有三个条件同时成立时列表页才传 true：排序方式 = 手动排序、不是每日笔记
-     * 列表、不在多选态。做成 prop 而不是卡片自己判断，是因为这三个条件的所有权
-     * 都在列表页（卡片看不到 sortKey / dailyMode / selectMode），让卡片猜一遍
-     * 就会出现"把手在每日笔记里也显示"这类只在特定路径复现的问题。
-     *
-     * 把手是**唯一的拖拽起点**：卡片本体不响应拖拽（点卡片要能照常打开笔记，
-     * 4.3.2 的主路径不能为拖拽让路）。这与看板任务卡的把手是同一条口径
-     * （TasksView 的 `.tv-grip`）。
-     */
-    dragHandle?: boolean
-    /**
-     * 【第三十九轮】当前拖拽的**落点边**：拖拽者悬停在本卡的上半区 / 下半区。
-     *
-     * 只表达"松手后会插到哪"，不执行任何操作（与 4.3.2 滑动露按钮同款分工：
-     * 过程可见、松手才生效）。null = 本卡不是当前落点。
-     */
-    dropSide?: 'top' | 'bottom' | null
-    /** 【第三十九轮】本卡就是被拖的那张（降低不透明度，与 ghost 配合表意）。 */
-    dragging?: boolean
   }>(),
   {
     mode: 'card',
@@ -98,9 +75,6 @@ const props = withDefaults(
     deletedAt: null,
     dailyDate: '',
     swipe: null,
-    dragHandle: false,
-    dropSide: null,
-    dragging: false,
   },
 )
 
@@ -132,20 +106,6 @@ const emit = defineEmits<{
    * 同一个执行体，不存在第二份逻辑（4.13 的"等价入口"落到实处）。
    */
   (e: 'swipe-action', uid: string, key: 'trash' | 'archive' | 'pin' | 'favorite'): void
-  /**
-   * 【第三十九轮】把手上按下指针 → 开始拖拽（手动排序）。
-   *
-   * 卡片只报告"哪一篇、哪个指针事件"，状态机（移动 / 命中 / 落点 / 提交）全在
-   * 列表页 —— 与 `contextmenu` / `swipe-action` 同一条分工：卡片提供事实，
-   * 不提供执行。
-   *
-   * 为什么在**卡片里**就 `.stop`：列表页把左右滑、长按、下拉刷新三类手势挂在
-   * `.list-body` 上（M3.9），它们靠 pointerdown 起手。若让这个事件冒泡出去，
-   * 一次拖拽会同时触发滑动露出操作条、长按弹菜单 —— 三类手势与拖拽抢同一次
-   * 按下。在这里拦掉，拖拽期间列表页的手势状态机根本不会启动，不需要额外的
-   * "拖拽中禁用标志"。
-   */
-  (e: 'drag-start', uid: string, ev: PointerEvent): void
 }>()
 
 /**
@@ -246,11 +206,6 @@ const dailyDateText = computed(() => {
         'card-current': current,
         'card-swiped-left': swipe === 'left',
         'card-swiped-right': swipe === 'right',
-        // 【第三十九轮】手动排序：落点边高亮 + 被拖卡片半透明。
-        // 两条都是**过程反馈**，松手才真正改顺序（见 dropSide prop 的说明）。
-        'card-drop-top': dropSide === 'top',
-        'card-drop-bottom': dropSide === 'bottom',
-        'card-dragging': dragging,
       },
     ]"
     :data-uid="note.uid"
@@ -271,25 +226,6 @@ const dailyDateText = computed(() => {
       </label>
 
       <div class="card-head">
-        <!--
-          【第三十九轮】手动排序的拖拽把手。
-
-          放在标题之前（卡片 / 列表两态同一位置）："排顺序"的入口贴着被排的对象，
-          行业通行（Notion 块把手、看板卡把手都在对象左缘）。
-
-          `@pointerdown.stop` 是硬性的：见 emits 处 drag-start 的说明 —— 不拦的话
-          一次拖拽会同时触发列表页的滑动 / 长按 / 下拉三类手势。
-        -->
-        <button
-          v-if="dragHandle"
-          class="card-grip"
-          type="button"
-          title="拖动调整顺序"
-          aria-label="拖动调整顺序"
-          @pointerdown.stop="$emit('drag-start', note.uid, $event)"
-        >
-          <GripVertical :size="14" aria-hidden="true" />
-        </button>
         <span v-if="note.icon" class="card-icon" aria-hidden="true">{{ note.icon }}</span>
         <router-link class="card-title" :to="`/note/${note.uid}`">{{ title }}</router-link>
       </div>
@@ -578,88 +514,6 @@ const dailyDateText = computed(() => {
 .card-current {
   box-shadow: inset 2px 0 0 var(--c-accent);
 }
-
-/* ── 【第三十九轮】手动排序：把手 / 落点线 / 拖拽中态 ──────────────────────
- *
- * 三件套的分工（与 4.3.2 滑动露按钮同一原则：**过程可见、松手才生效**）：
- *   · 把手 = 起点，只在"手动排序 + 非每日笔记 + 非多选"时渲染（prop 由列表页判）；
- *   · 落点线 = 悬停上半区 / 下半区各一条 3px 强调线，预告"松手后插到哪"；
- *   · 半透明 = 被拖的那一张让位，配合跟随光标的 ghost（ghost 在列表页）。
- */
-
-/*
- * 把手：24×24 的图标按钮，**无底无框**，悬停才出一层浅底。
- *
- * 不用 `--tap-min`（36/48）：把手是**鼠标优先**的精密操作（4.5 的触摸下限
- * 面向"手指直接点的目标"），48px 会把 320px 中间栏里的标题挤走；触摸用户
- * 的等价入口是右键 / 长按菜单里的「上移一位 / 下移一位」（4.13），不靠把手。
- */
-.card-grip {
-  flex: 0 0 auto;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--c-muted);
-  cursor: grab;
-  /*
-   * 4.3.6 明文：**拖拽类手势必须设 `touch-action: none`**，否则移动端浏览器
-   * 会把纵向拖动判成滚动、把手永远拖不出第一步（看板把手同款，实测过）。
-   * 注意只设在把手上，卡片本体仍是 `auto` —— 列表的滚动不能被拖拽废掉。
-   */
-  touch-action: none;
-  /* 拖动时不要选中文字：触屏长按会弹原生选区工具栏，盖住 ghost。 */
-  user-select: none;
-  -webkit-user-select: none;
-}
-.card-grip:hover {
-  color: var(--c-text);
-  background: var(--c-hover);
-}
-.card-grip:active {
-  cursor: grabbing;
-}
-
-/*
- * 落点线：3px 强调色，贴在被悬停卡片的顶边 / 底边。
- *
- * 用 `::before` / `::after` 而不是插一个真实元素：不占布局、不参与 flex 计算，
- * 也不会在 DOM 里多出一个可能干扰 `elementFromPoint` 命中测试的节点
- * （命中测试要找到 `.card` 才能算 uid，多一层包裹不会影响 closest，但少一层
- * 就少一分风险）。`pointer-events: none` 同理。
- *
- * `z-index: 2` 压过 `.card-swipe`（z-index 1）：两态不会同时出现（把手只在
- * 非多选 + 手动排序下渲染，滑动是移动端手势），但层级仍应明确。
- */
-.card-drop-top::before,
-.card-drop-bottom::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  height: 3px;
-  background: var(--c-accent);
-  z-index: 2;
-  pointer-events: none;
-}
-.card-drop-top::before {
-  top: 0;
-}
-.card-drop-bottom::after {
-  bottom: 0;
-}
-
-/* 被拖的那张让位：0.4 是"仍在原处、但已不算数"的观感，再低就看不清原文。 */
-.card-dragging {
-  opacity: 0.4;
-}
-
-/* 4.6 / 4.13：reduced-motion 不影响这里（三条规则都不含动画），留空说明理由。 */
 
 /*
  * 紧凑：单行更密 —— [标题] [元信息]，无摘要、无边框、无背景、小字号。

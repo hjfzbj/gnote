@@ -58,11 +58,14 @@ type NoteListItem struct {
 	// `omitempty`：普通列表根本不 SELECT 这一列，字段为零值不出现在响应里，
 	// 四份模板的字段集（5.2.1）不受影响。
 	DailyDate string `json:"dailyDate,omitempty"`
-	// 【第三十九轮】手动排序的位置值（`notes.position`），**只在 sort=manual
+	// 【第三十九轮 → 第四十轮改为视图级】手动排序的位置值，**只在 sort=manual
 	// 时 SELECT 并下发**（omitempty：普通列表零值不出现在响应里，5.2.1 四份模板
-	// 字段集不受影响）。存在的唯一理由是游标编码要拿"末条的 position"当第二
-	// 元素（3.3：游标与 ORDER BY 排序键一一对应）。前端拖拽不需要它 ——
-	// 邻居用 uid 表达，位置由服务端算（见 noteReorder.go）。
+	// 字段集不受影响）。存在的唯一理由是游标编码要拿"末条的位置"当第二元素
+	// （3.3：游标与 ORDER BY 排序键一一对应）。前端不需要它 —— 邻居用 uid 表达，
+	// 位置由服务端算（见 viewOrder.go）。
+	//
+	// 第四十轮起它**不再是 notes 的列**，而是 `COALESCE(view_note_order.position,
+	// notes.id + 偏移)`：同一篇在不同视图里可以有不同的位置值。
 	Position int64 `json:"position,omitempty"`
 }
 
@@ -118,6 +121,13 @@ type ListParams struct {
 	Filter    string
 	From      string
 	To        string
+	// ViewKey 是【第四十轮】手动排序的**视图标识**：同一批 notes 在不同视图里
+	// 各自保存一份顺序，互不干扰（顺序是视图的属性，不是笔记的属性）。
+	//
+	// 由 DeriveViewKey 从上面的收窄条件推导，客户端不传；空串表示不接受手动排序
+	// （每日笔记视图即如此）。取值形如 `all` / `folder:3` / `tag:5` /
+	// `filter:favorite`，详见 viewOrder.go。
+	ViewKey string
 	// Daily 为 true 时只返回**每日笔记**（`daily_notes` 里有映射的那些）。
 	//
 	// 【第三十七轮】给侧边栏「今日笔记」一个真正的列表上下文：它原先只是一个
@@ -187,53 +197,27 @@ func sortColumn(s ListSort) string {
 		// 必须 JOIN daily_notes（见 ListNotes 里的分支）。
 		return "dn.date"
 	case SortManual:
-		// 手动排序：全局一条 position 序（ migrations/005_note_position.sql ）。
+		// 手动排序：按**当前视图**的位置序（migrations/006_view_note_order.sql）。
 		// 置顶仍由 ORDER BY 的 is_pinned DESC 前置键负责，这里只出内层键。
-		return "position"
+		//
+		// 没在该视图里排过的笔记没有 view_note_order 行，用 id + 大偏移兜底：
+		// 偏移足以盖过任何中点插入产生的值（那些值从 1000 起步），于是未排序的
+		// 按创建序整体排在已排序的后面 —— 延续"新内容不插队"的既定口径。
+		// 兜底值单调（id 唯一递增），游标因此仍严格单调，分页不会重漏。
+		return manualPosExpr
 	default:
 		return "updated_at"
 	}
 }
 
-// ListNotes 返回一页笔记与下一页游标（3.3）。
+// buildWhere 由 ListParams 构造列表的 WHERE 片段、绑定参数与需要的 JOIN。
 //
-// 多取一条判断是否还有下一页：len(items) == limit+1 时截断并把最后一条
-// （即被截断的那条的前一条）作为游标。
-func ListNotes(ctx context.Context, d *sql.DB, p ListParams) ([]NoteListItem, *string, error) {
-	// 9.7 运行期自检：列表是 9.2 明列的热路径（1 万行列表面 P95 < 50 ms），整段计一次时。
-	// `ListSort` 是**命名**字符串类型（`type ListSort string`），与无类型常量
-	// 相加的结果是 `ListSort` 而非 `string`，不能直接传给 `stmt string` 形参
-	// （两个都是命名类型，不满足"至少一个非命名"的可赋值条件）。显式转换。
-	defer db.NoteSlowQuery(time.Now(), "notes/list", "LIST notes sort="+string(p.Sort))
-	// 【第三十八轮】每日笔记上下文**强制按日期排序**，无视客户端传来的 sort。
-	//
-	// 理由（同回收站列表自带 SortSpec）：每日笔记的身份是日期，列表顺序唯一
-	// 有意义的就是日期；若沿用 sort=updated，补写旧日记会让它跳到最前面，
-	// 时间线被打乱。放在 DecodeCursor 之前改写，游标规格与 ORDER BY 因此
-	// 始终同源，不会出现"按 A 排序却发 B 的游标"。
-	if p.Daily {
-		p.Sort = SortDaily
-	}
-	// 【第三十九轮】手动排序只有一种方向：position 升序。
-	//
-	// `order=desc` 对手动序没有意义 —— "倒序的手动序"是把用户亲手拖出来的顺序
-	// 整个颠倒，那不是任何用户意图（行业里 Google Keep / OneNote 的手动序同样
-	// 没有升降序切换）。故服务端强制 Desc=false，与上面的 SortDaily 强制同源：
-	// 放在 DecodeCursor 之前，游标比较方向（op）与 ORDER BY 方向因此永远一致，
-	// 不会出现"按 position 升序排、却按降序发游标"。
-	if p.Sort == SortManual {
-		p.Desc = false
-	}
-	spec := sortSpecOf(p.Sort)
-	cur, ae := DecodeCursor(p.Cursor, spec)
-	if ae != nil {
-		return nil, nil, ae
-	}
-
-	where := []string{"deleted_at IS NULL"}
-	var args []interface{}
+// 【第四十轮】提取为独立方法：视图级手动排序要用**同一套过滤条件**校验"邻居是否
+// 属于当前视图"（否则前端拿别处的 uid 来当邻居，会在视图里 silently 插出错位）。
+// 抽出来之后 ListNotes 与 noteReorder 只有一处真相，不会漂移。
+func (p ListParams) buildWhere(ctx context.Context, d *sql.DB) (where []string, args []interface{}, join string, err error) {
+	where = []string{"deleted_at IS NULL"}
 	// join 非空 = 需要多 JOIN 一张表（目前只有每日笔记一种，见文末分支）。
-	var join string
 	switch p.Filter {
 	case "", "all":
 		where = append(where, "is_archived = 0")
@@ -251,7 +235,7 @@ func ListNotes(ctx context.Context, d *sql.DB, p ListParams) ([]NoteListItem, *s
 	case "pinned":
 		where = append(where, "is_archived = 0", "is_pinned = 1")
 	default:
-		return nil, nil, apierr.New(apierr.InvalidArgument, "未知 filter: "+p.Filter)
+		return nil, nil, "", apierr.New(apierr.InvalidArgument, "未知 filter: "+p.Filter)
 	}
 	if p.FolderID != nil {
 		/*
@@ -348,6 +332,48 @@ func ListNotes(ctx context.Context, d *sql.DB, p ListParams) ([]NoteListItem, *s
 	if p.Daily {
 		join = " JOIN daily_notes dn ON dn.note_id = notes.id"
 	}
+	return where, args, join, nil
+}
+
+// ListNotes 返回一页笔记与下一页游标（3.3）。
+//
+// 多取一条判断是否还有下一页：len(items) == limit+1 时截断并把最后一条
+// （即被截断的那条的前一条）作为游标。
+func ListNotes(ctx context.Context, d *sql.DB, p ListParams) ([]NoteListItem, *string, error) {
+	// 9.7 运行期自检：列表是 9.2 明列的热路径（1 万行列表面 P95 < 50 ms），整段计一次时。
+	// `ListSort` 是**命名**字符串类型（`type ListSort string`），与无类型常量
+	// 相加的结果是 `ListSort` 而非 `string`，不能直接传给 `stmt string` 形参
+	// （两个都是命名类型，不满足"至少一个非命名"的可赋值条件）。显式转换。
+	defer db.NoteSlowQuery(time.Now(), "notes/list", "LIST notes sort="+string(p.Sort))
+	// 【第三十八轮】每日笔记上下文**强制按日期排序**，无视客户端传来的 sort。
+	//
+	// 理由（同回收站列表自带 SortSpec）：每日笔记的身份是日期，列表顺序唯一
+	// 有意义的就是日期；若沿用 sort=updated，补写旧日记会让它跳到最前面，
+	// 时间线被打乱。放在 DecodeCursor 之前改写，游标规格与 ORDER BY 因此
+	// 始终同源，不会出现"按 A 排序却发 B 的游标"。
+	if p.Daily {
+		p.Sort = SortDaily
+	}
+	// 【第四十轮】手动排序只有一种方向：视图内 position 升序。
+	//
+	// `order=desc` 对手动序没有意义 —— "倒序的手动序"是把用户亲手排出来的顺序
+	// 整个颠倒，那不是任何用户意图（行业里 Google Keep / OneNote 的手动序同样
+	// 没有升降序切换）。故服务端强制 Desc=false，与上面的 SortDaily 强制同源：
+	// 放在 DecodeCursor 之前，游标比较方向（op）与 ORDER BY 方向因此永远一致，
+	// 不会出现"按 position 升序排、却按降序发游标"。
+	if p.Sort == SortManual {
+		p.Desc = false
+	}
+	spec := sortSpecOf(p.Sort)
+	cur, ae := DecodeCursor(p.Cursor, spec)
+	if ae != nil {
+		return nil, nil, ae
+	}
+
+	where, args, join, err := p.buildWhere(ctx, d)
+	if err != nil {
+		return nil, nil, err
+	}
 	op := "<"
 	if !p.Desc {
 		op = ">"
@@ -402,15 +428,21 @@ func ListNotes(ctx context.Context, d *sql.DB, p ListParams) ([]NoteListItem, *s
 	// 【第三十九轮】手动序同样多取一列 position：游标编码要拿"末条的 position"
 	// 当第二元素（3.3：游标与 ORDER BY 排序键一一对应）。与 daily_date 同款口径 ——
 	// 只在 manual 模式下多 SELECT，`omitempty` 保证普通列表的响应里不出现这个字段，
-	// 四份模板字段集不受影响。前端拖拽不需要它（邻居用 uid 表达，服务端算位置）。
+	// 四份模板字段集不受影响。前端不需要它（邻居用 uid 表达，服务端算位置）。
 	// 注意 daily 与 manual 互斥（daily 会强制 SortDaily，见函数开头），两列不会同现。
+	//
+	// 【第四十轮】改为视图级：位置来自 view_note_order（LEFT JOIN），没排过的
+	// 笔记走 id 兜底，表达式与 sortColumn 的 manual 分支逐字一致。
 	extraCol := ""
 	var dailyDate sql.NullString
 	if p.Daily {
 		extraCol = ",\n       dn.date AS daily_date"
 	}
 	if p.Sort == SortManual {
-		extraCol += ",\n       position"
+		extraCol += ",\n       " + manualPosExpr + " AS pos"
+		// JOIN 的 view_key 占位符在文本上位于 WHERE 之前，必须第一个绑定。
+		join += " LEFT JOIN view_note_order vno ON vno.note_id = notes.id AND vno.view_key = ?"
+		args = append([]interface{}{p.ViewKey}, args...)
 	}
 	q := fmt.Sprintf(`SELECT id, uid, title,
        substr(content, 1, 200)  AS excerpt,

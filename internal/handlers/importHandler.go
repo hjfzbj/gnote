@@ -37,8 +37,11 @@ func NewImportHandler(d *sql.DB, dataDir string) *ImportHandler {
 
 // Create 是 POST /api/import（6.5）。
 //
-// 接受 **ZIP 或若干 .md**（散装上传）。字段名不限 —— 前端可能用 `file` 也可能用
-// `files`，逐个遍历 form.File 比绑定固定字段名更稳，且不需要为此约定一套名字。
+// 接受 **ZIP 或若干 .md**（散装上传）。散装时还可以同时上传正文引用的资源文件
+// （图片等），由 services.loadImportSource 登记为可引用资源，与 ZIP 内资源走
+// 同一套落盘 / 去重 / 改写逻辑（第四十轮）。
+// 字段名不限 —— 前端可能用 `file` 也可能用 `files`，逐个遍历 form.File 比绑定
+// 固定字段名更稳，且不需要为此约定一套名字。
 func (h *ImportHandler) Create(c *gin.Context) {
 	policyRaw := firstNonEmpty(c.Query("assetPolicy"), c.PostForm("assetPolicy"))
 	cleanupRaw := firstNonEmpty(c.Query("cleanup"), c.PostForm("cleanup"))
@@ -48,6 +51,22 @@ func (h *ImportHandler) Create(c *gin.Context) {
 		return
 	}
 	cleanup, ae := services.ParseCleanup(cleanupRaw)
+	if ae != nil {
+		WriteError(c, ae)
+		return
+	}
+	// 第四十一轮：导入落点与"正文 #标签"开关。
+	//
+	// folderId：散装 .md 导入到哪个文件夹（空 = 落顶层，即收件箱里"无归属"那档）。
+	// 行业口径：Apple Notes 先选文件夹再 File → Import，Joplin 导入到当前选中笔记本；
+	// 本系统原来**只有收件箱一个可能**，且界面上不提示，用户只能事后一辆辆搬。
+	inlineTags, ae := services.ParseInlineTags(firstNonEmpty(c.Query("inlineTags"), c.PostForm("inlineTags")))
+	if ae != nil {
+		WriteError(c, ae)
+		return
+	}
+	targetFolder, ae := services.ParseTargetFolderID(c.Request.Context(), h.db,
+		firstNonEmpty(c.Query("folderId"), c.PostForm("folderId")))
 	if ae != nil {
 		WriteError(c, ae)
 		return
@@ -99,11 +118,13 @@ func (h *ImportHandler) Create(c *gin.Context) {
 	}
 
 	jobID := services.StartImport(c.Request.Context(), h.db, services.ImportParams{
-		DataDir:     h.dataDir,
-		AssetPolicy: policy,
-		Cleanup:     cleanup,
-		TempDir:     tmpDir,
-		Files:       moved,
+		DataDir:        h.dataDir,
+		AssetPolicy:    policy,
+		Cleanup:        cleanup,
+		TempDir:        tmpDir,
+		Files:          moved,
+		TargetFolderID: targetFolder,
+		InlineTags:     inlineTags,
 	})
 	c.JSON(http.StatusAccepted, apierr.DataBody(gin.H{"jobId": jobID}))
 }

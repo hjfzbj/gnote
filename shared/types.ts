@@ -134,13 +134,18 @@ export interface NoteListItem {
    */
   dailyDate?: string
   /**
-   * 【第三十九轮】手动排序的位置值 —— **只有 `sort=manual` 模式**才会下发
-   * （后端在该模式下多 SELECT 一列，`omitempty`）。
+   * 手动排序的位置值 —— **只有 `sort=manual` 模式**才会下发（后端在该模式下
+   * 多 SELECT 一列，`omitempty`）。
    *
-   * 前端**不参与位置计算**：中点插入 / 全表重排全在服务端，reorder 只传前后
-   * 邻居 uid。这个字段的用途只有两个：① 判据核对（acc-ui26 直接读它确认落点）；
-   * ② 调试。列表顺序由数组下标表达，渲染不读它 —— 读它就要在客户端复制一套
-   * "位置 → 序号"的映射，而那正是服务端独有的职责。
+   * 【第四十轮】语义是**视图内**位置：同一个 view_key（全部笔记 / 某文件夹 /
+   * 某标签 / 收藏 / 归档）内的一条序，跨视图互不相干（见 migrations/006）。
+   * 未在视图内排过的笔记，下发的值是 `note_id + 1e9` 的兜底值 —— 它保证
+   * "未排序的整体排在已排序后面"且严格单调（游标不重不漏），但**不是**真实
+   * 存储值，不要拿它做区间推理。
+   *
+   * 前端**不参与位置计算**：视图内中点插入 / 该视图重排全在服务端，reorder 只
+   * 传前后邻居 uid。这个字段的用途只有两个：① 判据核对（acc-ui26 读它确认
+   * 视图级别没有互相干扰）；② 调试。列表顺序由数组下标表达，渲染不读它。
    */
   position?: number
 }
@@ -456,6 +461,22 @@ export interface ImportJob {
   error?: string
   notes: ImportNoteStats | null
   assets: ImportAssetStats | null
+  /**
+   * 提交时**实际生效**的附加选项（第四十二轮）。
+   *
+   * 报告里要回显它而不是读页面上的复选框：导入是异步的，用户可能在任务跑完
+   * 之前就改了选项、刷新了页面 —— 那时面板状态与这次导入无关。
+   */
+  options?: ImportOptionsEcho
   uidConflicts: number
   warnings?: string[]
+}
+
+/** POST /api/import 的选项在报告里的回显。 */
+export interface ImportOptionsEcho {
+  assetPolicy: 'import' | 'local' | 'keep'
+  cleanup: boolean
+  inlineTags: boolean
+  /** 提交时选定的落点（null = 收件箱 / 顶层）。 */
+  folderId: number | null
 }

@@ -41,6 +41,27 @@ func splitFrontmatter(content string) (fm *frontmatter, rest string) {
 		return nil, content
 	}
 	block := content[loc[2]:loc[3]]
+	// **严格判定：不是 YAML 形态就不当 frontmatter。**
+	//
+	// 【第四十二轮】fmBlockRe 原来只要求"开头 ---、中间任意、再见 ---"，
+	// 于是一篇以 Markdown 分隔线开头的笔记：
+	//
+	//	---
+	//	这是引言
+	//	---
+	//	# 标题
+	//
+	// 会被整段当成 frontmatter 剥掉 —— 「这是引言」既没进正文、也没进
+	// metadata.custom（那行不匹配 kvRe，在下面的循环里被 continue 丢掉），
+	// 是**静默丢正文**。用户口径"正文一个字都不能少"，这属于最不可接受的
+	// 失败形态（报告全绿、内容消失）。
+	//
+	// 行业口径一致：Obsidian / Typora / Jekyll 都在 YAML 解析失败时把整段
+	// 当普通正文，原文照留。本系统不引 YAML 依赖，用"形态判定"达成同样的
+	// 保守性：宁可多留几行 ---（可渲染成分隔线），也不能吃掉一个字。
+	if !looksLikeYAML(block) {
+		return nil, content
+	}
 	rest = content[loc[1]:]
 	fm = &frontmatter{RawBlock: content[loc[0]:loc[1]], Custom: map[string]string{}}
 
@@ -79,6 +100,42 @@ func splitFrontmatter(content string) (fm *frontmatter, rest string) {
 
 var kvRe = regexp.MustCompile(`^([A-Za-z0-9_\-\.]+)\s*:\s*(.*)$`)
 var listItemRe = regexp.MustCompile(`^\s*-\s+(.*)$`)
+var fmCommentRe = regexp.MustCompile(`^\s*#`)
+
+// looksLikeYAML 判断 `---` 之间的区块是否真是 YAML 键值形态。
+//
+// 判定规则（宽松但不含糊）：非空行必须全部落在
+//   - `key: value` / `key:`（值在下面的缩进列表里）
+//   - 列表项 `- x`
+//   - 缩进行（嵌套 map、多行字符串 `|` `>` 的续行）
+//   - YAML 注释 `# …`
+//
+// 且**至少有一行是 `key: value`** —— 只有列表项或只有注释的区块不当
+// frontmatter（否则一篇以列表开头的笔记会被吞掉表头）。
+//
+// 键名限定 `[A-Za-z0-9_\-.]`：中文正文里"注意: 这里"这种行因此不会被误认成
+// 键值对，正是我们想要的保守方向。
+func looksLikeYAML(block string) bool {
+	hasKV := false
+	for _, ln := range strings.Split(block, "\n") {
+		t := strings.TrimRight(ln, "\r")
+		if strings.TrimSpace(t) == "" {
+			continue
+		}
+		if fmCommentRe.MatchString(t) {
+			continue
+		}
+		if t[0] == ' ' || t[0] == '\t' {
+			continue
+		}
+		if kvRe.MatchString(t) {
+			hasKV = true
+			continue
+		}
+		return false
+	}
+	return hasKV
+}
 
 func appendFMValue(fm *frontmatter, key, v string) {
 	if v == "" {
@@ -255,35 +312,27 @@ func isFileEmbed(target string) bool {
 
 // ── 行内 #tag（5.11.6）───────────────────────────────────────────────
 
-// extractInlineTags 提取行内 `#tag`，写入 tags 并**从正文中移除**该 token。
+// collectInlineTags 收集正文里的行内 `#tag`（**正文一个字都不改**）。
 //
-// 为什么必须移除：本系统标签是**元数据**，留在正文会造成语义混乱且不被渲染
-// （渲染器会把 #读书 当成一个普通文本甚至标题）。
-func extractInlineTags(content string) (string, []string) {
+// 【第四十二轮反转】原实现（`extractInlineTags`）把命中的 token **从正文里删掉**
+// 再建标签，理由是"本系统标签是元数据，留在正文会影响渲染"。代价被实测出来了：
+// 一份中文技术文档里的 `#1：原实现…`、`#17/`、`#3）` 与标签语法同形，一次性
+// 建了 34 个垃圾标签，而且表格里的编号引用**直接从正文消失** —— 用户看到的是
+// "取字"，不是"样式没对上"。
+//
+// 新口径：识别可以，改正文不行。标签建起来，正文原样留着。这也与行业做法一致
+// （Obsidian Importer 的能力叫 "move inline tags to **properties**" —— 动作是
+// 搬运元数据，而不是拿正文做筹码）。残留的 `#读书` 在正文里渲染成普通文本，
+// 是可接受的代价；丢字不可接受。
+//
+// 注：识别范围仍然严格（见下方 isTagBoundary / validTagName 的注释），
+// `[章节](#章节)` 这类锚点不会被当成标签。
+func collectInlineTags(content string) []string {
 	scan := stripCode(content)
 	if !strings.Contains(scan, "#") {
-		return content, nil
+		return nil
 	}
-	// **必须按 rune 遍历，绝不能按字节。**
-	//
-	// 按字节遍历 + `rune(b)` 判断，等于把 UTF-8 字节序列按 Latin-1 逐个解释：
-	// 汉字"内"的第三字节 0x85、"标"的第二字节 0xA0 在 Latin-1 下正是
-	// unicode.IsSpace 的成员（U+0085 NEL / U+00A0 NBSP），于是扫描在汉字中间停住，
-	// 标签被拦腰截断成 `行\xe5\x86` 这样的**非法 UTF-8 串**。
-	//
-	// 后果很隐蔽：正文里的 token 确实被删掉了（C 组"#tag 已移除"仍绿），
-	// 但写进 tags 表的是一个损坏的名字 —— 用户看到"行?"这种标签，
-	// 且它永远搜不到、点不开。中文用户几乎必然踩到（内/标/前/存/空 等常见字
-	// 的 UTF-8 编码里都含 0x85 或 0xA0）。
 	rs := []rune(scan)
-	// off[k] = 第 k 个 rune 在 scan 中的字节起点（末项为总字节数）。
-	// stripCode 只做等长替换（非换字符 → 空格），故这些偏移对 content 同样有效。
-	off := make([]int, len(rs)+1)
-	for k := range rs {
-		off[k+1] = off[k] + utf8.RuneLen(rs[k])
-	}
-	type hit struct{ start, end int }
-	var hits []hit
 	seen := map[string]bool{}
 	var tags []string
 
@@ -294,8 +343,7 @@ func extractInlineTags(content string) (string, []string) {
 		// 必须位于行首或前一个字符是空白 / 全角起首标点。
 		//
 		// **半角 `(` 与 `[` 绝不能放进允许集** —— 它们正好是 `](` 的括回字符，
-		// 放进来的话 `[章节](#章节)` 这类**锚点链接**会被当成行内标签：
-		// `#章节` 被抽成标签并从正文里删掉，链接退化成 `[章节]()`，正文被静默破坏。
+		// 放进来的话 `[章节](#章节)` 这类**锚点链接**会被当成行内标签。
 		// 只保留全角 `（` `“`，它们对应中文行文里的 `（#读书）` 这类写法。
 		if k > 0 && !isTagBoundary(rs[k-1]) {
 			continue
@@ -316,23 +364,15 @@ func extractInlineTags(content string) (string, []string) {
 			seen[name] = true
 			tags = append(tags, name)
 		}
-		hits = append(hits, hit{off[k], off[m]})
 		k = m - 1
 	}
-	if len(hits) == 0 {
-		return content, nil
-	}
-	// 顺序跳过每个命中区间重建正文（hits 已按位置递增收集）。
-	// 用"跳过"而不是"原地删除"：后者会让后续偏移全部失效。
-	var b strings.Builder
-	last := 0
-	for _, h := range hits {
-		b.WriteString(content[last:h.start])
-		last = h.end
-	}
-	b.WriteString(content[last:])
-	return b.String(), tags
+	return tags
 }
+
+// ── 行内 #tag 的识别边界（共用）─────────────────────────────────────
+//
+// 以下三条约束源自 5.11.6 与第四十一轮实测，改动前请先读注释：
+// 它们决定"哪些 # 后面算标签名"，放宽任何一条都会把正文里的普通文字误判成标签。
 
 // isTagBoundary 判断 `#` 的前一个字符是否可以起一个行内标签。
 func isTagBoundary(prev rune) bool {

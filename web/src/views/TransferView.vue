@@ -20,16 +20,73 @@ import { pushToast } from '../ui/toast'
 
 // ── 导入 ────────────────────────────────────────────────────────────────
 
-const files = ref<File[]>([])
+/**
+ * 已选文件。`rel` 是**目录选择**时浏览器给的相对路径（`docs/a.md`），
+ * 散装文件选择时为空串。
+ *
+ * 为什么不是"完整路径"：File API 出于安全**不暴露本机绝对路径** ——
+ * 这是所有网页端导入器的共同限制（Apple Notes / Joplin 的网页版同样只给名字），
+ * 不是本系统的取舍。能给的都给了：文件名、大小、以及选文件夹时的相对路径
+ * （相对路径能看出目录结构，比裸文件名有用得多）。
+ */
+interface PickedFile {
+  file: File
+  rel: string
+}
+
+const picked = ref<PickedFile[]>([])
 /** 隐藏的 file input（【第二十五轮】样式化文件选择：由按钮 programmatic click 触发）。 */
 const fileInput = ref<HTMLInputElement | null>(null)
-const assetPolicy = ref<'import' | 'local' | 'keep'>('import')
-const cleanup = ref(true)
+/** 选文件夹用的 input（`webkitdirectory`）：拿到 `webkitRelativePath`。 */
+const dirInput = ref<HTMLInputElement | null>(null)
+/** 资源处理：缺省 `local`（见下方 ASSET_POLICIES 的注释）。 */
+const assetPolicy = ref<AssetPolicy>('local')
+/**
+ * 第三方语法转换：缺省**关**（第四十二轮）。
+ *
+ * 关掉时 `[[双链]]` 原样留在正文里（不渲染成链接，也不丢字）；打开才会转换，
+ * 且未命中的 wiki 会降级成纯文本（丢语法）。口径是"格式不兼容也应当原样保留，
+ * 需要转化的提供选项"，所以缺省不转。
+ */
+const cleanup = ref(false)
+/** 正文 `#标签` 识别：缺省**关**，且打开后也**不改动正文**（第四十二轮）。 */
+const inlineTags = ref(false)
+/** 导入落点：`''` = 收件箱（顶层无归属），否则文件夹 id。 */
+const targetFolder = ref('')
 const jobId = ref<string | null>(null)
 const job = ref<ImportJob | null>(null)
 const submitting = ref(false)
 /** 轮询定时器（页面卸载必须清掉，否则离开后还在打接口）。 */
 let pollTimer = 0
+
+/** 单次上限（与后端 MaxImportFiles 对齐，超出直接说清楚）。 */
+const MAX_FILES = 2000
+
+/** 文件夹树节点（只取导入落点 / 导出范围用得上的字段）。 */
+interface FolderTreeNode {
+  id: number
+  name: string
+  isSystem?: boolean
+  children?: FolderTreeNode[]
+}
+interface FolderOption {
+  id: number
+  name: string
+  isSystem: boolean
+}
+
+/** 展平后的文件夹（含子孙，prefix 用「父 / 子」拼出来）。 */
+const folders = ref<FolderOption[]>([])
+const tags = ref<{ id: number; name: string }[]>([])
+
+/**
+ * 可作导入落点的文件夹：**排除系统文件夹**。
+ *
+ * 收件箱也是系统文件夹，但它在落点选项里单独出现一次（值 = 空串 = 顶层无归属），
+ * 这样"导入到收件箱"与"导入到某个文件夹"是两个语义不同的选项，
+ * 不会因为收件箱的 id 恰好也是文件夹而出现两个长得一样的条目。
+ */
+const notebookOptions = computed(() => folders.value.filter((f) => !f.isSystem))
 
 /** 阶段文案（5.11.3.5）：phase → 中文说明。 */
 const PHASE_TEXT: Record<string, string> = {
@@ -49,23 +106,138 @@ function pickFiles(): void {
   fileInput.value?.click()
 }
 
+/** 选整个文件夹（保留目录结构：散装的 `note.md` 旁边的图片也能一起带上）。 */
+function pickFolder(): void {
+  dirInput.value?.click()
+}
+
+function takeFiles(list: FileList | null, fromDir: boolean): void {
+  if (!list || list.length === 0) return
+  const next = [...picked.value]
+  // 去重键：名字 + 大小 + 修改时间 —— 三个都相同几乎必然是同一个文件。
+  const seen = new Set(next.map((p) => `${p.file.name}|${p.file.size}|${p.file.lastModified}`))
+  for (const f of Array.from(list)) {
+    const key = `${f.name}|${f.size}|${f.lastModified}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    const rel = fromDir ? (f as File & { webkitRelativePath?: string }).webkitRelativePath || '' : ''
+    next.push({ file: f, rel })
+  }
+  picked.value = next.slice(0, MAX_FILES)
+}
+
 function onPick(ev: Event): void {
   const input = ev.target as HTMLInputElement
-  files.value = input.files ? Array.from(input.files) : []
+  takeFiles(input.files, false)
+  // 清空 value：否则"同一个文件再选一次"不触发 change（浏览器认为没变化）。
+  input.value = ''
+}
+
+function onPickDir(ev: Event): void {
+  const input = ev.target as HTMLInputElement
+  takeFiles(input.files, true)
+  input.value = ''
+}
+
+function removeAt(i: number): void {
+  const next = [...picked.value]
+  next.splice(i, 1)
+  picked.value = next
+}
+
+function clearPicked(): void {
+  picked.value = []
+}
+
+/** 人类可读体积（只用于清单展示，1 位小数够）。 */
+function fmtSize(n: number): string {
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / 1024 / 1024).toFixed(1)} MB`
+}
+
+/** 落点名字（结果报告里说清"导到哪了"）。 */
+const targetLabel = computed(() => {
+  if (targetFolder.value === '') return '收件箱'
+  const hit = folders.value.find((f) => String(f.id) === targetFolder.value)
+  return hit ? hit.name : '所选文件夹'
+})
+
+/**
+ * 报告里的落点：**用提交时的值**，不读当前下拉。
+ *
+ * 用户看完报告顺手把「导入到」改一下，报告就会改口说"导入到工作" —— 那是
+ * 假话。`job.options.folderId` 是发起请求那一刻的快照。
+ */
+const reportTargetLabel = computed(() => {
+  const o = job.value?.options
+  if (!o) return targetLabel.value
+  if (o.folderId === null || o.folderId === undefined) return '收件箱'
+  const hit = folders.value.find((f) => f.id === o.folderId)
+  return hit ? hit.name : `文件夹 #${o.folderId}`
+})
+
+/** 资源处理的三档（按**干预强度**递增，与后端 assetPolicy 一一对应）。 */
+type AssetPolicy = 'import' | 'local' | 'keep'
+interface AssetPolicyOption {
+  value: AssetPolicy
+  label: string
+  desc: string
+}
+
+/**
+ * 三档资源策略的逐项说明（第四十二轮：从下拉改成单选项）。
+ *
+ * 为什么是"干预强度"这个顺序：`local` 是缺省，因为它只做**不联网的必要动作**
+ * （把随包的图片落盘，否则正文里的相对路径指向不存在的文件 = 内容缺失）；
+ * `import` 多做了"联网抓取"，属于附加动作，必须用户自己勾；
+ * `keep` 是"我什么都不要你动"，连落盘都不要。
+ *
+ * 行业依据：Obsidian 的 Importer 在导入前有 output options 页并要求预览；
+ * Joplin 导入 Evernote 时让用户选"简化 markdown"还是"保留 HTML"，
+ * 原话是"文字永远完整导入，但复杂格式可能丢失，需要保留就换一种导入格式"——
+ * 也就是说**转换程度是用户选的，不是导入器替用户定的**。
+ */
+const ASSET_POLICIES: AssetPolicyOption[] = [
+  {
+    value: 'local',
+    label: '只收录随包 / 随选的本地资源（默认）',
+    desc: '不联网。ZIP 里的图片、和 .md 一起选中的图片会落盘并改写链接；正文里的 http 外链保持不动。',
+  },
+  {
+    value: 'import',
+    label: '另外把外链图片也下载到本地',
+    desc: '会联网抓取正文里的 http(s) 图片与内嵌的 data: 图片，断网也能看；耗时最长，抓不到的保留原链接并记入失败清单。',
+  },
+  {
+    value: 'keep',
+    label: '什么都不动，正文完全保持原样',
+    desc: '连随包图片也不落盘、链接一个字都不改写。只想把文字搬进来时选它，图片仍指向原地址。',
+  },
+]
+
+/** 报告里回显选项时用的短名。 */
+function assetPolicyLabel(v: string): string {
+  return ASSET_POLICIES.find((p) => p.value === v)?.label.split('（')[0] ?? v
 }
 
 async function submitImport(): Promise<void> {
-  if (files.value.length === 0) {
+  if (picked.value.length === 0) {
     pushToast('请先选择文件', 'error')
     return
   }
   submitting.value = true
   try {
     const fd = new FormData()
-    for (const f of files.value) fd.append('files', f)
+    for (const p of picked.value) fd.append('files', p.file)
     // 字段名不限（后端逐个遍历 form.File），这里统一用 files。
-    const qs = `assetPolicy=${encodeURIComponent(assetPolicy.value)}&cleanup=${cleanup.value ? 'on' : 'off'}`
-    const r = await api.post<{ jobId: string }>(`/api/import?${qs}`, fd, {
+    const qs = new URLSearchParams({
+      assetPolicy: assetPolicy.value,
+      cleanup: cleanup.value ? 'on' : 'off',
+      inlineTags: inlineTags.value ? 'on' : 'off',
+    })
+    if (targetFolder.value !== '') qs.set('folderId', targetFolder.value)
+    const r = await api.post<{ jobId: string }>(`/api/import?${qs.toString()}`, fd, {
       headers: {},
     })
     jobId.value = r.jobId
@@ -156,25 +328,22 @@ function exportFailuresCsv(): void {
 const exportScope = ref<'all' | 'folder' | 'tag'>('all')
 const exportMode = ref<'archive' | 'portable'>('archive')
 const scopeId = ref('')
-const folders = ref<{ id: number; name: string }[]>([])
-const tags = ref<{ id: number; name: string }[]>([])
 
 async function loadScopeOptions(): Promise<void> {
   try {
     const [tree, tagList] = await Promise.all([
-      api.get<{ id: number; name: string }[]>('/api/folders/tree'),
+      api.get<FolderTreeNode[]>('/api/folders/tree'),
       api.get<{ id: number; name: string }[]>('/api/tags'),
     ])
     // 树是嵌套结构，展平出全部文件夹（含子孙，5.11.0：folder 递归包含）。
-    const flat: { id: number; name: string }[] = []
-    const walk = (list: { id: number; name: string; children?: unknown[] }[], prefix: string): void => {
+    const flat: FolderOption[] = []
+    const walk = (list: FolderTreeNode[], prefix: string): void => {
       for (const f of list) {
-        flat.push({ id: f.id, name: prefix + f.name })
-        const kids = (f.children ?? []) as { id: number; name: string; children?: unknown[] }[]
-        walk(kids, prefix + f.name + ' / ')
+        flat.push({ id: f.id, name: prefix + f.name, isSystem: f.isSystem === true })
+        walk((f.children ?? []) as FolderTreeNode[], prefix + f.name + ' / ')
       }
     }
-    walk((tree ?? []) as { id: number; name: string }[], '')
+    walk(tree ?? [], '')
     folders.value = flat
     tags.value = (tagList ?? []) as { id: number; name: string }[]
   } catch {
@@ -231,9 +400,12 @@ async function doExport(): Promise<void> {
     <section class="tr-card" aria-labelledby="tr-import-h">
       <div class="tr-card-head">
         <h2 id="tr-import-h">导入</h2>
-        <span v-if="files.length > 0" class="tr-chip">已选 {{ files.length }} 个文件</span>
+        <span v-if="picked.length > 0" class="tr-chip">已选 {{ picked.length }} 个文件</span>
       </div>
-      <p class="tr-desc">支持本系统导出的 ZIP 包，或散装的 <code>.md</code> 文件。单次上限 2000 个文件。</p>
+      <p class="tr-desc">
+        支持本系统导出的 ZIP 包，或散装的 <code>.md</code> 文件（可同时选中正文引用的图片等资源，一并导入）。
+        单次上限 {{ MAX_FILES }} 个文件。
+      </p>
       <!--
         【第二十五轮】文件选择改为**有样式的按钮 + 隐藏的 input**。
 
@@ -247,59 +419,132 @@ async function doExport(): Promise<void> {
         约束不丢），由按钮的 click 转发触发 —— programmatic click 对
         display:none 的 file input 有效，这是把文件选择器挂到自定义
         按钮上的通行做法。
+
+        【第四十一轮】**"选了 1 个文件"之外必须能看到是哪个文件**：
+        加了一个清单（文件名 / 相对路径 + 体积 + 逐条移除），并补一个
+        "选择文件夹"入口（`webkitdirectory`）—— 选目录时浏览器会给
+        `webkitRelativePath`，这是网页端**唯一**能拿到的路径信息
+        （File API 出于安全不给本机绝对路径，Apple Notes / Joplin 的
+        网页端同样如此）。给不了路径就给结构 + 体积 + 可移除，
+        这比一个计数有用得多。
       -->
       <div class="tr-row">
         <button type="button" class="tr-btn" @click="pickFiles">选择文件…</button>
+        <button type="button" class="tr-btn" @click="pickFolder">选择文件夹…</button>
         <input
           ref="fileInput"
           type="file"
           multiple
-          accept=".zip,.md"
+          accept=".zip,.md,.markdown,.mdown,.mkd,.png,.jpg,.jpeg,.gif,.webp,.svg,.avif,.bmp,.pdf,.mp3,.mp4,.webm,.wav,.txt,.json,.csv"
           class="tr-file-hidden"
           @change="onPick"
         />
-        <span v-if="files.length > 0" class="tr-files">已选 {{ files.length }} 个文件</span>
+        <input
+          ref="dirInput"
+          type="file"
+          multiple
+          webkitdirectory
+          class="tr-file-hidden"
+          @change="onPickDir"
+        />
+        <span v-if="picked.length > 0" class="tr-files">已选 {{ picked.length }} 个文件</span>
         <span v-else class="tr-files tr-files-none">未选择文件</span>
+        <button v-if="picked.length > 0" type="button" class="tr-btn" @click="clearPicked">清空</button>
       </div>
 
+      <ul v-if="picked.length > 0" class="tr-filelist">
+        <li v-for="(p, i) in picked" :key="p.rel + p.file.name + i" class="tr-fileitem">
+          <span class="tr-fname" :title="p.rel || p.file.name">{{ p.rel || p.file.name }}</span>
+          <span class="tr-fsize">{{ fmtSize(p.file.size) }}</span>
+          <button type="button" class="tr-fdel" :aria-label="`移除 ${p.rel || p.file.name}`" @click="removeAt(i)">
+            ×
+          </button>
+        </li>
+      </ul>
+      <p class="tr-hint tr-hint-block">
+        浏览器不给网页本机完整路径（安全限制）；选文件夹时会显示相对路径。
+      </p>
+
       <!--
-        【第二十九轮 · 控件层重做】两个下拉收进统一的字段网格：
-        标签在上、控件在下（横排是宽屏特权），下拉用 `appearance: none` +
-        主题色 chevron —— 原生箭头在不同系统上形状/内边距都不同，与
-        `--c-border` 的控件语言对不上（用户实测"下拉框太丑"）。
-        选项文案同时收短：长括号说明移到字段下方的提示行，避免撑破控件。
+        【第四十二轮 · 导入选项改为「默认最简 + 勾选式附加」】
+
+        口径（用户要求）：最简单的导入 = 把笔记正文**原封不动**搬进来；其它
+        一切（识别图片、下载外链、建标签、转语法）都是**附加动作**，必须由
+        用户显式选择，默认一个都不做。
+
+        行业依据：
+         · Obsidian Importer 在导入前有独立的 output options 页并要求预览示例，
+           它的 "move inline tags to properties" 是**选项**而不是默认；
+         · Joplin 导入 Evernote 让用户选「简化 markdown」还是「保留 HTML」，
+           原话是"文字永远完整导入，但复杂格式可能丢失"——转换程度由用户定；
+         · 两家共同点：**没勾的东西绝不替用户做**。
+
+        形态：资源三档是互斥的「干预强度」阶梯，用 radio；标签与语法转换是
+        两个正交的附加能力，用 checkbox。原来四个下拉里有两个只提供"开启 /
+        关闭"两种取值，把开关藏进菜单本身就是"看不懂"的一部分。
       -->
       <div class="tr-grid">
         <label class="tr-field">
-          <span class="tr-label">资源策略</span>
+          <span class="tr-label">导入到</span>
           <span class="tr-select-wrap">
-            <select v-model="assetPolicy" class="tr-select">
-              <option value="import">下载并转为本地附件</option>
-              <option value="local">保留本地相对路径</option>
-              <option value="keep">保留外链原样</option>
+            <select v-model="targetFolder" class="tr-select">
+              <option value="">收件箱（默认）</option>
+              <option v-for="f in notebookOptions" :key="f.id" :value="String(f.id)">{{ f.name }}</option>
             </select>
             <ChevronDown class="tr-chevron" :size="16" aria-hidden="true" />
           </span>
-          <span class="tr-hint">import 会下载外链图片；local / keep 不下载</span>
-        </label>
-        <label class="tr-field">
-          <span class="tr-label">第三方语法转换</span>
-          <span class="tr-select-wrap">
-            <select v-model="cleanup" class="tr-select">
-              <option :value="true">开启</option>
-              <option :value="false">关闭</option>
-            </select>
-            <ChevronDown class="tr-chevron" :size="16" aria-hidden="true" />
+          <span class="tr-hint">
+            散装文件落这里；ZIP 备份包按包内文件夹还原结构
           </span>
-          <span class="tr-hint">转换 Frontmatter / [[wiki]] / #tag</span>
         </label>
       </div>
 
+      <fieldset class="tr-opts">
+        <legend class="tr-legend">资源处理</legend>
+        <label v-for="p in ASSET_POLICIES" :key="p.value" class="tr-opt">
+          <input
+            v-model="assetPolicy"
+            type="radio"
+            name="tr-asset-policy"
+            :value="p.value"
+            class="tr-radio"
+          />
+          <span class="tr-opt-body">
+            <span class="tr-opt-title">{{ p.label }}</span>
+            <span class="tr-opt-desc">{{ p.desc }}</span>
+          </span>
+        </label>
+      </fieldset>
+
+      <fieldset class="tr-opts">
+        <legend class="tr-legend">附加处理（默认全都不做）</legend>
+        <label class="tr-opt">
+          <input v-model="inlineTags" type="checkbox" class="tr-radio" />
+          <span class="tr-opt-body">
+            <span class="tr-opt-title">从正文识别 <code>#标签</code> 并建成标签</span>
+            <span class="tr-opt-desc">
+              <strong>正文一个字都不改</strong>，只是把认出来的词建成标签。只认独立的
+              <code>#词</code>；<code>#1：</code>、<code>#3）</code> 这类编号也可能被误认成标签。
+            </span>
+          </span>
+        </label>
+        <label class="tr-opt">
+          <input v-model="cleanup" type="checkbox" class="tr-radio" />
+          <span class="tr-opt-body">
+            <span class="tr-opt-title">把第三方语法转成本站格式</span>
+            <span class="tr-opt-desc">
+              <code>[[双链]]</code> → 站内链接、<code>![[图片]]</code> → 附件；没找到对应笔记的
+              链接会被降级成纯文本（丢掉 <code>[[ ]]</code>）。不勾选则原文照留，报告里会说明
+              正文有多少处这类语法。
+            </span>
+          </span>
+        </label>
+      </fieldset>
+
       <div class="tr-actions">
-        <button type="button" class="tr-btn primary" :disabled="submitting || files.length === 0" @click="submitImport">
-          {{ submitting ? '提交中…' : '开始导入' }}
+        <button type="button" class="tr-btn primary" :disabled="submitting || picked.length === 0" @click="submitImport">
+          {{ submitting ? '提交中…' : `开始导入（导入到${targetLabel}）` }}
         </button>
-        <!-- 已选数量在上面文件选择行已提示，这里不再重复；无文件时按钮本身就是禁用态。 -->
       </div>
 
       <!-- 进度区（5.11.3.5 阶段文案）。 -->
@@ -322,7 +567,19 @@ async function doExport(): Promise<void> {
             <h3>导入结果</h3>
             <p>
               笔记：共 {{ job.notes.total }} 篇，新建 {{ job.notes.created }} 篇，跳过 {{ job.notes.skipped }} 篇；
-              uid 冲突 {{ job.uidConflicts }} 篇。
+              uid 冲突 {{ job.uidConflicts }} 篇；<strong>落点：{{ reportTargetLabel }}</strong>。
+            </p>
+            <!--
+              【第四十二轮】回显**本次生效**的选项。
+
+              导入是异步的：提交后可能切页、刷新，回来时面板上的勾选已经不在了。
+              不回显的话，报告里的「保留外链 N 个」「M 处非 GFM 语法」就无从解读
+              —— 用户会当成 bug。数据源是 job.options（服务端快照），不是本地的 ref。
+            -->
+            <p v-if="job.options" class="tr-hint">
+              本次选项：资源「{{ assetPolicyLabel(job.options.assetPolicy) }}」
+              · 正文 <code>#标签</code> {{ job.options.inlineTags ? '已识别（正文未改动）' : '未识别' }}
+              · 第三方语法 {{ job.options.cleanup ? '已转换' : '原样保留' }}
             </p>
             <div v-if="job.assets" class="tr-report">
               <p>
@@ -562,6 +819,70 @@ async function doExport(): Promise<void> {
   line-height: 1.5;
   color: var(--c-muted);
 }
+/*
+ * 【第四十二轮】导入选项：从"四个下拉"改成"单选卡 + 复选卡"。
+ *
+ * 每张卡是「标题 + 一句人话解释」的上下两行，而不是把解释塞进 <option> ——
+ * 下拉展开一次只能看一行，且选项文案一长就被截；解释型选项注定看不懂。
+ * 卡片形态让三档资源策略的**差异**能并排比较，这正是"看不懂"要解决的问题。
+ */
+.tr-opts {
+  border: 0;
+  margin: 0 0 var(--sp-4);
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.tr-legend {
+  padding: 0;
+  margin-bottom: var(--sp-2);
+  font-size: var(--fs-12);
+  line-height: 1.5;
+  color: var(--c-muted);
+}
+.tr-opt {
+  display: flex;
+  gap: var(--sp-2);
+  align-items: flex-start;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  min-width: 0;
+}
+.tr-opt:hover {
+  background: var(--c-surface-2);
+}
+.tr-radio {
+  margin: 3px 0 0;
+  flex: none;
+  accent-color: var(--c-accent);
+  cursor: pointer;
+}
+.tr-opt-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.tr-opt-title {
+  font-size: var(--fs-14);
+  line-height: 1.5;
+  color: var(--c-text);
+}
+.tr-opt-desc {
+  font-size: var(--fs-12);
+  line-height: 1.6;
+  color: var(--c-muted);
+}
+.tr-opt-desc code {
+  font-size: inherit;
+  padding: 0 2px;
+  border-radius: var(--radius-xs);
+  background: var(--c-surface-2);
+}
 .tr-select-wrap {
   position: relative;
   display: block;
@@ -630,6 +951,69 @@ async function doExport(): Promise<void> {
 }
 .tr-files-none {
   color: var(--c-muted);
+}
+/*
+ * 已选文件清单（第四十一轮）。
+ *
+ * 只用一条 200px 的滚动区：导入一次可能是 2000 个文件，清单不能把页面撑到
+ * 看不见"开始导入"按钮；同时它是**只读回执**（能看见选了什么），不做成表格
+ * —— 文件没有需要对齐比较的列，两栏（名字 + 体积）足够。
+ */
+.tr-filelist {
+  margin: 0 0 var(--sp-3);
+  padding: var(--sp-2);
+  max-height: 200px;
+  overflow-y: auto;
+  list-style: none;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-bg);
+}
+.tr-fileitem {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 3px var(--sp-2);
+  font-size: var(--fs-12);
+  color: var(--c-text);
+  border-radius: var(--radius-xs);
+}
+.tr-fileitem:hover {
+  background: var(--c-surface-2);
+}
+.tr-fname {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+}
+.tr-fsize {
+  flex: 0 0 auto;
+  color: var(--c-muted);
+  font-variant-numeric: tabular-nums;
+}
+.tr-fdel {
+  flex: 0 0 auto;
+  /* 24×24 是清单内的小热区下限；这里不套 --tap-min，否则一行就有 44px 高。 */
+  width: 24px;
+  height: 24px;
+  line-height: 1;
+  font-size: var(--fs-16);
+  color: var(--c-muted);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+}
+.tr-fdel:hover {
+  color: var(--c-danger);
+  background: var(--c-surface);
+}
+.tr-hint-block {
+  display: block;
+  margin: 0 0 var(--sp-4);
 }
 .tr-file-hidden {
   /* 藏在 DOM 里但保留 accept / multiple 约束，由按钮 programmatic click 触发。 */

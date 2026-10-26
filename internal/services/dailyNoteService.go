@@ -21,6 +21,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"time"
 
 	"notes/internal/apierr"
@@ -108,17 +109,13 @@ func createDailyNote(ctx context.Context, conn *sql.Conn, date, now string, out 
 	// 正文为空（5.15.4 第 2 条）：不写日期标题行、不套模板、不写占位符。
 	// 标题取日期本身作为标识（同上条，非正文内容）。
 	//
-	// 【第三十九轮】手动排序：每日笔记也是普通笔记（第 38 轮口径），在"全部
-	// 笔记"里要占一个手动序位置 —— 落末尾（max + 1000）。每日笔记**列表自身**
-	// 不参与手动排序（SortDaily 按日期），两件事互不干扰。
-	pos, err := nextPosition(ctx, conn)
-	if err != nil {
-		return err
-	}
+	// 【第四十轮】不再占手动序位置：位置是视图级的，只在用户显式排序时写入。
+	// 每日笔记**列表自身**不参与手动排序（SortDaily 按日期），在"全部笔记"等
+	// 其他视图里则按 id 兜底排在已排序内容的后面。
 	res, err := conn.ExecContext(ctx,
 		`INSERT INTO notes(uid, title, content, aliases, metadata, folder_id,
-		                   position, word_count, created_at, updated_at)
-		 VALUES(?, ?, '', '', '{}', NULL, ?, 0, ?, ?)`, uid, date, pos, now, now)
+		                   word_count, created_at, updated_at)
+		 VALUES(?, ?, '', '', '{}', NULL, 0, ?, ?)`, uid, date, now, now)
 	if err != nil {
 		return err
 	}
@@ -144,6 +141,10 @@ func GetOrCreateToday(ctx context.Context, d *sql.DB, now string) (*DailyNoteRes
 }
 
 // ── 范围查询 ─────────────────────────────────────────────────────────
+
+// monthDayRe 是"月-日"的格式（`01-31` / `12-09`）。与 dateRe 分开定义：
+// 它只被"往年今天"用，语义是"一年中的第几天"，不是完整日期。
+var monthDayRe = regexp.MustCompile(`^(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$`)
 
 // ListDailyNotes 按月范围查询每日笔记映射（5.15.4 / 5.8.4 日历视图）。
 //
@@ -181,8 +182,46 @@ func ListDailyNotes(ctx context.Context, d *sql.DB, from, to string) ([]DailyNot
 	return out, rows.Err()
 }
 
-// ── 辅助 ─────────────────────────────────────────────────────────────
+// ListDailyNotesOnMonthDay 是"往年今天"（On This Day）的数据源：**同月同日**的
+// 每日笔记（前端再把本年那条剔掉 —— 它就是列表顶部的"今天"）。
+//
+// 【第四十一轮】行业口径：每日笔记的回顾机制不是"把全部日记再列一遍"，而是
+// "把往年的同一天推到你面前"。Day One 的 On This Day 就是这一条；没有它，
+// 日记列表只是一个按日期倒序的流水账，越写越没人翻。
+//
+// 为什么必须单独一个查询：列表端点（`GET /api/notes?daily=1`）按 `daily_notes.date`
+// 倒序**游标分页**，往年同一天的那条笔记在几千行之外 —— 前端不可能靠已加载的
+// 那一页找到它。
+//
+// 为什么是全表扫描也接受：`substr(date, 6, 5) = ?` 用不上主键索引，但
+// `daily_notes` 一天最多一行（主键约束），一年 365 行，十年 3650 行；
+// 为它加一列生成列 + 索引要动迁移与**全部写入路径**，收益（几千行 → 十几行）
+// 与代价完全不成比例。这与"热图/日历限 366 天"是同一套取舍：小表直扫。
+func ListDailyNotesOnMonthDay(ctx context.Context, d *sql.DB, md string) ([]DailyNoteItem, error) {
+	if !monthDayRe.MatchString(md) {
+		return nil, apierr.New(apierr.InvalidArgument, "md 必须是 MM-DD")
+	}
+	rows, err := d.QueryContext(ctx,
+		`SELECT dn.date, n.uid, n.title, n.word_count, n.updated_at
+		   FROM daily_notes dn JOIN notes n ON n.id = dn.note_id
+		  WHERE substr(dn.date, 6, 5) = ? AND n.deleted_at IS NULL
+		  ORDER BY dn.date DESC`, md)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []DailyNoteItem{}
+	for rows.Next() {
+		var it DailyNoteItem
+		if err := rows.Scan(&it.Date, &it.UID, &it.Title, &it.WordCount, &it.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
 
+// ── 辅助 ─────────────────────────────────────────────────────────────
 // validDailyDate 校验 YYYY-MM-DD 且是真实存在的日期（排除 2026-02-30）。
 func validDailyDate(s string) bool {
 	if !dateRe.MatchString(s) {

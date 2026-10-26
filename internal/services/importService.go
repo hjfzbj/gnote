@@ -1,4 +1,4 @@
-package services
+﻿package services
 
 import (
 	"archive/zip"
@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -87,6 +88,23 @@ type ImportAssetStats struct {
 	Failed       []ImportAssetFailure `json:"failed"`
 }
 
+// ImportOptionsEcho 回显本次导入**实际生效**的附加选项（第四十二轮）。
+//
+// 导入是异步任务：用户提交后可能切页、刷新，或者隔一会儿才回来看结果 ——
+// 面板上的勾选状态那时已经没了。"这次到底下没下载外链 / 转没转第三方语法 /
+// 有没有从正文认标签"必须能从报告里读出来，否则报告里那些「保留原链接」
+// 「N 处非 GFM 语法」就无从解读（用户会以为是 bug）。
+type ImportOptionsEcho struct {
+	AssetPolicy string `json:"assetPolicy"`
+	Cleanup     bool   `json:"cleanup"`
+	InlineTags  bool   `json:"inlineTags"`
+	// FolderID 是提交时选定的落点（null = 收件箱 / 顶层）。
+	//
+	// 报告里的落点必须用**提交时的值**，不能用前端当前的下拉状态：用户看完
+	// 报告顺手改一下「导入到」，报告就会改口说"导入到工作"—— 那是假话。
+	FolderID *int64 `json:"folderId"`
+}
+
 // ImportReport 是 GET /api/import/:jobId 在 done 状态下返回的完整报告。
 //
 // 比 5.11.3.6 的示例多两个字段，均为该节正文**要求**但示例 schema 里没列的：
@@ -94,13 +112,14 @@ type ImportAssetStats struct {
 //     5.11.3.4 要求资源超限时"在报告中提示分批"。没有承载字段就无法落地这两条。
 //   - `uidConflicts`：5.11.2 要求 uid 冲突"必须在导入报告中列为 uid 冲突项"。
 type ImportReport struct {
-	Status       string            `json:"status"`
-	Progress     ImportProgress    `json:"progress"`
-	Error        string            `json:"error,omitempty"`
-	Notes        *ImportNoteStats  `json:"notes"`
-	Assets       *ImportAssetStats `json:"assets"`
-	UIDConflicts int               `json:"uidConflicts"`
-	Warnings     []string          `json:"warnings,omitempty"`
+	Status       string             `json:"status"`
+	Progress     ImportProgress     `json:"progress"`
+	Error        string             `json:"error,omitempty"`
+	Notes        *ImportNoteStats   `json:"notes"`
+	Assets       *ImportAssetStats  `json:"assets"`
+	Options      *ImportOptionsEcho `json:"options,omitempty"`
+	UIDConflicts int                `json:"uidConflicts"`
+	Warnings     []string           `json:"warnings,omitempty"`
 }
 
 // ── 任务对象 ─────────────────────────────────────────────────────────
@@ -109,14 +128,15 @@ type ImportReport struct {
 //
 // 导出给 HTTP 的字段直接由 JSON tag 决定；带小写字段的均为内部状态。
 type ImportJob struct {
-	ID           string            `json:"id"`
-	Status       string            `json:"status"`
-	Progress     ImportProgress    `json:"progress"`
-	Error        string            `json:"error,omitempty"`
-	Notes        *ImportNoteStats  `json:"notes"`
-	Assets       *ImportAssetStats `json:"assets"`
-	UIDConflicts int               `json:"uidConflicts"`
-	Warnings     []string          `json:"warnings,omitempty"`
+	ID           string             `json:"id"`
+	Status       string             `json:"status"`
+	Progress     ImportProgress     `json:"progress"`
+	Error        string             `json:"error,omitempty"`
+	Notes        *ImportNoteStats   `json:"notes"`
+	Assets       *ImportAssetStats  `json:"assets"`
+	Options      *ImportOptionsEcho `json:"options,omitempty"`
+	UIDConflicts int                `json:"uidConflicts"`
+	Warnings     []string           `json:"warnings,omitempty"`
 
 	cancelFlag int32 // atomic：用户请求取消
 	doneCh     chan struct{}
@@ -148,30 +168,110 @@ type ImportParams struct {
 	Cleanup     bool   // 5.11.6 的第三方语法转换开关
 	TempDir     string // 本次导入的临时目录（上传物与下载物都在此）
 	Files       []ImportFileRef
+	// TargetFolderID 是**用户显式选择的落点**（收件箱 = 收件箱文件夹的 id）。
+	//
+	// 语义（第四十一轮）：**散装 .md 落这里**；ZIP 备份包仍按包内 metadata 的
+	// 文件夹路径还原结构 —— 否则"导出 → 导回"不再是等价往返（5.11.2 验收 B②）。
+	// 也就是说包内已有归属时以包内为准，包内没有归属（散装、或包内就是顶层笔记）
+	// 时才用这个显式落点。
+	//
+	// nil = 没指定（散装笔记落顶层，也就是收件箱里的"无归属"那一档）。
+	TargetFolderID *int64
+	// InlineTags 是否从正文提取 `#tag` 当标签（默认 **false**，第四十一轮改的）。
+	//
+	// 为什么默认关：正文里的 `#` 极容易与正常文本撞车 —— 实测一份中文技术文档
+	// 导入后建了 34 个垃圾标签（`#1：原实现打开瞬间是`、`#17/`、`#3）`），
+	// 而且是**先把匹配到的文字从正文里删掉再建标签**，属于静默破坏正文。
+	// 行业口径：Obsidian / Joplin / Apple Notes 的导入器都只搬**元数据**里的标签
+	// （frontmatter tags / notebook / ENEX tags），从不从正文猜；Want 从正文提取
+	// 是 Bear / Obsidian 的编辑期语法，不是导入期的行为。
+	InlineTags bool
 }
 
-// ParseAssetPolicy 解析 assetPolicy（5.11.3）。空串按 import 处理。
+// ParseAssetPolicy 解析 assetPolicy（5.11.3）。
+//
+// 【第四十二轮】缺省从 `import` 改成 **`local`**。
+//
+// 口径："最简单的导入就是把笔记正文原封不动地搬进来，其它全是附加动作"。
+// 三档按**干预强度**递增：
+//
+//	local （缺省）只落盘随包 / 随选的本地资源，**不联网**
+//	import        另外把正文里的 http(s) 外链与 data: URI 也抓下来
+//	keep          什么都不落盘，正文连 URL 都不改写
+//
+// 缺省取 local 而不是 keep：随包 / 随选的图片是**内容本身**，不落盘正文就会
+// 指向不存在的文件（内容是空的）；而下载外链是**联网抓取**，属于附加动作，
+// 按"默认不替用户做决定"的原则必须显式勾选。要完全一字不动就选 keep。
 func ParseAssetPolicy(raw string) (string, *apierr.Error) {
 	switch strings.TrimSpace(raw) {
-	case "", "import":
-		return "import", nil
-	case "local":
+	case "", "local":
 		return "local", nil
+	case "import":
+		return "import", nil
 	case "keep":
 		return "keep", nil
 	}
 	return "", apierr.New(apierr.InvalidArgument, "assetPolicy 只能是 import / local / keep")
 }
 
-// ParseCleanup 解析 cleanup（5.11.6）。空串按 on 处理。
+// ParseCleanup 解析 cleanup（5.11.6）。
+//
+// 【第四十二轮】缺省从 `on` 改成 **`off`**。
+//
+// 这条转换**不是等价的**：`[[笔记名]]` 未命中时会被降级成纯文本（`[[A|显示]]`
+// → `显示`），也就是**丢掉了原始语法**。用户口径说得很清楚："格式有错误或者
+// 与现有系统不兼容，也应当原样保留；若需要转化的，应当提供转化选项"。
+// 所以缺省必须是"不转"，转换由用户勾选。
+//
+// 代价是缺省下 `[[wiki]]` 在正文里不渲染成链接 —— 报告里会显式警告处数，
+// 用户看到警告可以去重导一次并勾上转换。
 func ParseCleanup(raw string) (bool, *apierr.Error) {
 	switch strings.TrimSpace(raw) {
-	case "", "on":
-		return true, nil
-	case "off":
+	case "", "off":
 		return false, nil
+	case "on":
+		return true, nil
 	}
 	return false, apierr.New(apierr.InvalidArgument, "cleanup 只能是 on / off")
+}
+
+// ParseInlineTags 解析 inlineTags（第四十一轮）。空串按 off 处理。
+//
+// 默认 **off**：正文 `#xxx` 与中文文档里的编号引用（`#1：…`）无法可靠区分，
+// 猜错的代价是"正文被删掉一段 + 多出一堆垃圾标签"，猜对只是省一次手动打标。
+// 详见 ImportParams.InlineTags 的注释。
+func ParseInlineTags(raw string) (bool, *apierr.Error) {
+	switch strings.TrimSpace(raw) {
+	case "", "off":
+		return false, nil
+	case "on":
+		return true, nil
+	}
+	return false, apierr.New(apierr.InvalidArgument, "inlineTags 只能是 on / off")
+}
+
+// ParseTargetFolderID 解析 folderId（第四十一轮）：把散装笔记导入到指定文件夹。
+//
+// 空串 = 未指定（nil），散装笔记落顶层（= 收件箱里"无归属"那一档）。
+// 给了就必须是**存在的文件夹**：静默忽略一个打错的 id 会让用户以为导入到了
+// 那个文件夹，实际却落在收件箱 —— 导入是批量动作，事后一辆辆搬的成本很高。
+func ParseTargetFolderID(ctx context.Context, d *sql.DB, raw string) (*int64, *apierr.Error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, nil
+	}
+	id, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || id <= 0 {
+		return nil, apierr.New(apierr.InvalidArgument, "folderId 必须是正整数")
+	}
+	var one int
+	if err := d.QueryRowContext(ctx, `SELECT 1 FROM folders WHERE id = ?`, id).Scan(&one); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, apierr.New(apierr.NotFound, "目标文件夹不存在")
+		}
+		return nil, apierr.New(apierr.Internal, "查询目标文件夹失败")
+	}
+	return &id, nil
 }
 
 // ── 启动与查询 ───────────────────────────────────────────────────────
@@ -347,6 +447,12 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 
 	j.setStatus(ImportParsing)
 	j.setIndeterminate()
+	// 必须持写锁写 Options：GetImportJob 在另一 goroutine 里读它（`-race` 会报）。
+	importMu.Lock()
+	j.Options = &ImportOptionsEcho{
+		AssetPolicy: p.AssetPolicy, Cleanup: p.Cleanup, InlineTags: p.InlineTags,
+		FolderID: p.TargetFolderID}
+	importMu.Unlock()
 
 	src, err := loadImportSource(p)
 	if err != nil {
@@ -354,6 +460,27 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 		return
 	}
 	defer src.Close()
+
+	// 【第四十二轮】散装导入里"看着像笔记但不是 Markdown"的文件，不许静默吞掉。
+	//
+	// `.txt` 之类被选中后既不成为笔记、报告里也不提一句，用户只会看到
+	// "导入成功，但我的笔记没多" —— 这是最难自查的一类失败。本系统笔记正文
+	// 以 Markdown 存储，不替用户做格式转换（那是另一个选项维度，见 5.11.6），
+	// 但**必须说清楚发生了什么**。
+	if src.zr == nil {
+		var noteLike []string
+		for _, f := range p.Files {
+			switch strings.ToLower(filepath.Ext(f.Name)) {
+			case ".txt", ".text", ".html", ".htm", ".rtf", ".docx", ".pdf":
+				noteLike = append(noteLike, f.Name)
+			}
+		}
+		if len(noteLike) > 0 {
+			j.warn(fmt.Sprintf(
+				"有 %d 个文件不是 Markdown（%s），未作为笔记导入：本系统笔记正文以 Markdown 存储，不自动转换格式。需要的话请先在源工具里导出为 .md",
+				len(noteLike), strings.Join(noteLike, "、")))
+		}
+	}
 
 	if len(src.notes) > MaxImportFiles {
 		finish(ImportFailed, fmt.Sprintf("单次导入不得超过 %d 个文件，请分批导入", MaxImportFiles))
@@ -398,21 +525,36 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 	}
 	j.UIDConflicts = conflicts
 
-	// 转换：wiki 链接 → /note/<uid>；行内 #tag 提取并移除（5.11.6）
+	// 两个**互相独立**的附加转换（5.11.6）：语法转换（cleanup）与行内标签
+	// 识别（inlineTags）。
+	//
+	// 【第四十二轮】原来这两件事挤在一个 `if !p.Cleanup { continue }` 之后 ——
+	// 关掉语法转换就会连标签识别一起跳过。于是"只开标签识别、不开语法转换"
+	// 这种完全合理的组合**静默失效**（用户勾了复选框，一个标签都没建，报告也不提）。
+	// 拆成两个独立判断后，四种组合都能各自生效。
 	wikiUsed := 0
 	for _, n := range src.notes {
 		body := n.body
-		if !p.Cleanup {
-			wikiUsed += countWikiSyntax(body)
-			continue
-		}
-		{
+		if p.Cleanup {
 			var used int
 			body, used = convertWiki(body, uidByTitle, true)
 			wikiUsed += used
-			var inline []string
-			body, inline = extractInlineTags(body)
-			n.tags = append(n.tags, inline...)
+		} else {
+			wikiUsed += countWikiSyntax(body)
+		}
+		// 【第四十一轮】行内 #tag **默认不识别**（p.InlineTags 默认 false）。
+		//
+		// 这一步原先无条件执行，代价被实测出来了：一份中文技术文档导入后
+		// 建了 34 个垃圾标签（`#1：原实现打开瞬间是`、`#17/`、`#3）`），
+		// 而且它**先把命中的文字从正文删掉**再加标签 —— 表格里的 `#1：…`
+		// 编号引用直接消失，属于静默破坏正文。行业口径（Obsidian / Joplin /
+		// Apple Notes 的导入器）都只搬元数据标签，正文 #tag 是编辑期语法。
+		// 想要的用户可以在导入面板显式勾选。
+		//
+		// 【第四十二轮】即使勾选，也**只建标签、不动正文**（collectInlineTags）。
+		// 用户口径："正文一个字都不能少" —— 识别是附加动作，改正文不是。
+		if p.InlineTags {
+			n.tags = append(n.tags, collectInlineTags(body)...)
 		}
 		n.body = body
 	}
@@ -431,7 +573,7 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 			break
 		}
 		j.setProgress(i+1, len(src.notes))
-		ok, err := createImportedNote(ctx, d, n, p.DataDir)
+		ok, err := createImportedNote(ctx, d, n, p.DataDir, p.TargetFolderID)
 		if err != nil {
 			j.warn(fmt.Sprintf("%s 导入失败：%v", n.path, err))
 			continue
@@ -458,7 +600,19 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 			uidMap[k] = v
 		}
 	}
+	// 【第四十二轮】keep = **什么都不动**，包内的 attachments 也不例外。
+	//
+	// 原来这一段不受策略约束：用户选「什么都不动」，包内附件照样落盘、正文
+	// 照样被改写成 /api/attachments/…（第二趟的 resRelative 分支认了 keep，
+	// 这里没认）。选项名与行为相反，正是用户报"资源策略看不懂"的一半原因 ——
+	// 看不看得懂倒是其次，**选了不算数**才是真问题。
+	if p.AssetPolicy == "keep" {
+		assetStats.KeptOriginal += len(src.attachments)
+	}
 	for _, am := range src.attachments {
+		if p.AssetPolicy == "keep" {
+			break
+		}
 		if j.cancelled() {
 			break
 		}
@@ -587,6 +741,17 @@ type importSource struct {
 	attachments []ExportAttachMeta
 	zr          *zip.Reader
 	zf          *os.File
+	// loose 是【第四十轮】散装上传时的**附带资源**索引：条目名（`/` 归一化、
+	// path.Clean 之后）→ 磁盘临时路径。
+	//
+	// 背景：用户多选 `note.md + img.png`（或整个文件夹里的图片一起选中）时，
+	// 浏览器只给文件名、不给目录结构，而正文里的引用可能写作 `img.png`、
+	// `images/img.png`、甚至 `./img.png`。ZIP 分支靠包内完整路径精确匹配，
+	// 散装分支没有包内目录这回事，只能靠文件名索引。
+	//
+	// 见 loadImportSource 的散装分支：每个附带文件按**完整名**与**基名**各登记
+	// 一次（后者仅在无冲突时），resolveLoose 再按"完整名 → 基名"两级回落。
+	loose map[string]string
 }
 
 // safeZipName 校验导入包内条目名的合法性（5.11.3.3 + 第 10 章「路径穿越」）。
@@ -624,7 +789,8 @@ func safeZipName(name string) (string, error) {
 
 func (s *importSource) Open(name string) (io.ReadCloser, int64, error) {
 	if s.zr == nil {
-		return nil, 0, fmt.Errorf("不是 ZIP 包")
+		// 【第四十轮】散装导入（无 ZIP）：只在附带资源索引里找。
+		return s.openLoose(name)
 	}
 	// 5.11.3.3：先规范化再匹配。非法名一律拒绝，绝不让未校验的名字进到 f.Open()。
 	want, err := safeZipName(name)
@@ -641,7 +807,42 @@ func (s *importSource) Open(name string) (io.ReadCloser, int64, error) {
 			return rc, int64(f.UncompressedSize64), err
 		}
 	}
-	return nil, 0, fmt.Errorf("包内未找到")
+	// 包里没有：可能是"ZIP 里的 md + 同时散装上传的图片"，回落到散装索引。
+	// 反过来不成立（散装源没有 zr，上面就返回了）。
+	return s.openLoose(name)
+}
+
+// openLoose 从散装附带资源里开一个文件。
+//
+// 两级回落：先按**规范化全名**（`images/a.png`），再按**基名**（`a.png`）。
+// 后者是为散装上传的现实服务的：浏览器给的文件名不带目录，而正文里的引用
+// 通常带目录前缀；不回落的话"多选一堆图片"这个最自然的操作会全部失败。
+// 基名只在**无冲突**时才登记（见 loadImportSource），所以回落不会张冠李戴。
+func (s *importSource) openLoose(name string) (io.ReadCloser, int64, error) {
+	if len(s.loose) == 0 {
+		return nil, 0, fmt.Errorf("包内未找到")
+	}
+	want, err := safeZipName(name)
+	if err != nil {
+		return nil, 0, err
+	}
+	p, ok := s.loose[want]
+	if !ok {
+		p, ok = s.loose[path.Base(want)]
+	}
+	if !ok {
+		return nil, 0, fmt.Errorf("包内未找到")
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, 0, fmt.Errorf("读取附带资源失败")
+	}
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("读取附带资源失败")
+	}
+	return f, st.Size(), nil
 }
 
 func (s *importSource) Close() {
@@ -650,22 +851,24 @@ func (s *importSource) Close() {
 	}
 }
 
-// Has 判断包内是否存在某条目。
-func (s *importSource) Has(name string) bool {
-	if s.zr == nil {
-		return false
-	}
-	for _, f := range s.zr.File {
-		if f.Name == name {
-			return true
-		}
+var mdHeadingRe = regexp.MustCompile(`(?m)^#\s+(.+?)\s*$`)
+
+// loadImportSource 解析上传物：ZIP 或散装 .md。
+// isMarkdownName 判定文件名是否属于 Markdown 家族。
+//
+// 【第四十二轮】原来只认 `.md`：`.markdown` / `.mdown` / `.mkd` 同样是
+// Markdown（Obsidian / Joplin / Typora 都按同一族处理），拖进来时却被当成
+// 非笔记文件 —— 散装导入里被登记成"资源"，ZIP 里被直接跳过，正文根本没进库。
+// 用户看到的是"导入成功，但一篇笔记都没多"。口径是"正文不能遗漏"，
+// 那就不该按扩展名的写法把人挡在外面。
+func isMarkdownName(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".md", ".markdown", ".mdown", ".mkd":
+		return true
 	}
 	return false
 }
 
-var mdHeadingRe = regexp.MustCompile(`(?m)^#\s+(.+?)\s*$`)
-
-// loadImportSource 解析上传物：ZIP 或散装 .md。
 func loadImportSource(p ImportParams) (*importSource, error) {
 	src := &importSource{}
 	// ZIP 判定：恰好一个 .zip 结尾的文件。
@@ -727,7 +930,7 @@ func loadImportSource(p ImportParams) (*importSource, error) {
 			if err != nil {
 				continue
 			}
-			if !strings.EqualFold(filepath.Ext(nm), ".md") {
+			if !isMarkdownName(nm) {
 				continue
 			}
 			names = append(names, nm)
@@ -743,9 +946,19 @@ func loadImportSource(p ImportParams) (*importSource, error) {
 		return src, nil
 	}
 
-	// 散装 .md
+	// 散装 .md（可同时附带图片等资源）
+	//
+	// 【第四十轮】原先非 .md 的上传物被**静默忽略**：用户把 `note.md` 和几张
+	// 图片一起选中上传，正文里的 `![x](img.png)` 全部退化为"包内未找到"，
+	// 报告里只写一句失败原因，用户不知道是自己少传了什么还是功能不支持。
+	// 现在把附带文件登记成可引用资源（src.loose），与 ZIP 内资源走同一套
+	// 落盘 / 去重 / 改写逻辑（rewriteNoteAssets 的 resRelative 分支只认 src.Open）。
+	//
+	// 只登记**非 .md** 文件：.md 是笔记本身，重复登记会让两篇笔记抢同一个条目。
+	// 顺序固定（按文件名排序）：同名文件以先登记者为准，行为可复现。
+	sort.Slice(loose, func(a, b int) bool { return loose[a].Name < loose[b].Name })
 	for _, f := range loose {
-		if !strings.EqualFold(filepath.Ext(f.Name), ".md") {
+		if !isMarkdownName(f.Name) {
 			continue
 		}
 		raw, err := os.ReadFile(f.Path)
@@ -754,6 +967,33 @@ func loadImportSource(p ImportParams) (*importSource, error) {
 		}
 		pn := buildPendingLoose(f.Name, string(raw), f.ModTime)
 		src.notes = append(src.notes, pn)
+	}
+	for _, f := range loose {
+		if isMarkdownName(f.Name) {
+			continue
+		}
+		if classified := classifyURL(f.Name); classified != resRelative {
+			// 极少数情况（文件名长得像 URL / 绝对路径）不入索引，避免误命中。
+			continue
+		}
+		safe, serr := safeZipName(f.Name)
+		if serr != nil {
+			continue
+		}
+		if src.loose == nil {
+			src.loose = map[string]string{}
+		}
+		if _, dup := src.loose[safe]; !dup {
+			src.loose[safe] = f.Path
+		}
+		// 基名别名：正文常写 `images/a.png` 或 `./a.png`，而上传文件名只有
+		// `a.png`。**只在无冲突时**登记（两个目录下同名文件时，基名回落会
+		// 张冠李戴，宁可让那几处引用报"未找到"由用户自己带目录重传）。
+		if base := path.Base(safe); base != safe {
+			if _, dup := src.loose[base]; !dup {
+				src.loose[base] = f.Path
+			}
+		}
 	}
 	if len(src.notes) == 0 {
 		return nil, apierr.New(apierr.InvalidArgument, "没有找到可导入的 .md 文件")
@@ -784,7 +1024,7 @@ func buildPendingFromZip(zr *zip.Reader, name string, metaByUID map[string]Expor
 	// 包内 uid = notes/<uid>.md 的文件名主干
 	base := strings.TrimSuffix(path.Base(name), ".md")
 	n := &pendingNote{path: name, uidMap: map[string]string{}, meta: map[string]interface{}{}}
-	body := string(raw)
+	body := stripBOM(string(raw))
 	fm, rest := splitFrontmatter(body)
 	if fm != nil {
 		n.title = fm.Title
@@ -843,6 +1083,7 @@ func buildPendingFromZip(zr *zip.Reader, name string, metaByUID map[string]Expor
 
 func buildPendingLoose(name, body string, mtime time.Time) *pendingNote {
 	n := &pendingNote{path: name, uidMap: map[string]string{}, meta: map[string]interface{}{}}
+	body = stripBOM(body)
 	fm, rest := splitFrontmatter(body)
 	if fm != nil {
 		n.title = fm.Title
@@ -877,16 +1118,54 @@ func buildPendingLoose(name, body string, mtime time.Time) *pendingNote {
 	return n
 }
 
-// titleFromBody 取正文首行 `# 标题`。
+// titleFromBody 取正文**开头**的一级标题作为笔记标题。
+//
+// 顺序口径（第四十一轮核对过行业做法）：frontmatter 的 `title` → 正文开头的一级
+// 标题 → 文件名。三者都取不到才用「未命名」，与 Obsidian（文件名优先）和
+// Joplin / Evernote（导出包自带标题字段）的次序一致 —— 本系统标题与正文分离，
+// 所以「正文里的 H1」是比文件名更好的语义来源。
+//
+// **只在开头找**：原先用 `(?m)^#\s+` 在**全文**里找第一个 H1，一篇以表格 / 引言
+// 开头、中间才出现 `##`/`#` 的文档会取到正文中部的小标题当标题。改成只看开头
+// 连续的非空块（最多 frontmatter 之后的 30 行），够覆盖"标题写在最上面"这个
+// 真实用法，又不会被正文中部带偏。
 //
 // **保留在 content 中**：正文本身就该有这个标题行（用户写的时候就有），
 // 抽出来只是填 notes.title 字段，删掉它反而破坏正文。
 func titleFromBody(body string) string {
-	m := mdHeadingRe.FindStringSubmatch(body)
-	if m == nil {
-		return ""
+	lines := strings.Split(body, "\n")
+	limit := len(lines)
+	if limit > titleScanLines {
+		limit = titleScanLines
 	}
-	return strings.TrimSpace(m[1])
+	for i := 0; i < limit; i++ {
+		line := strings.TrimSpace(strings.TrimSuffix(lines[i], "\r"))
+		if m := mdHeadingRe.FindStringSubmatch(line); m != nil {
+			return compactSpace(m[1])
+		}
+	}
+	return ""
+}
+
+// titleScanLines 是 titleFromBody 的扫描窗口（行）。
+//
+// 30 行：frontmatter 最多几行、空行与引用块几行，标题通常就在这个范围内。
+const titleScanLines = 30
+
+// stripBOM 去掉 UTF-8 BOM。
+//
+// 为什么必须剥：带 BOM 的文件首字符是 U+FEFF，`^#\s+` 这个行首锚点匹配不上
+// 「BOM + # 标题」的第一行 —— 于是标题退化成了文件名。实测一份 Windows 上
+// 保存的文档（`\ufeff# M3 第 5 批 验证步骤…`）导入后标题是那段又长又没信息量的
+// 文件名，用户报的"标题是乱取的"就是这个。BOM 只该出现在文件头部，故只在
+// 解析入口剥一次，正文内部不动。
+func stripBOM(s string) string {
+	return strings.TrimPrefix(s, "\ufeff")
+}
+
+// compactSpace 把连续空白压成一个空格并去掉首尾空白。
+func compactSpace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func dedupStrings(in []string) []string {
@@ -906,7 +1185,12 @@ func dedupStrings(in []string) []string {
 // ── 第一趟：建笔记 ───────────────────────────────────────────────────
 
 // createImportedNote 创建一篇导入笔记（含文件夹与标签的复用/新建）。
-func createImportedNote(ctx context.Context, d *sql.DB, n *pendingNote, dataDir string) (bool, error) {
+//
+// target 是用户显式选择的落点（第四十一轮）：**包内已有文件夹归属时以包内为准**
+// （保证"导出 → 导回"等价往返），包内没有归属时（散装 .md、或包内本来就是顶层
+// 笔记）才落到 target；target 为 nil 则落顶层。
+func createImportedNote(ctx context.Context, d *sql.DB, n *pendingNote, dataDir string,
+	target *int64) (bool, error) {
 	if n.uid == "" {
 		return false, fmt.Errorf("uid 为空")
 	}
@@ -927,28 +1211,26 @@ func createImportedNote(ctx context.Context, d *sql.DB, n *pendingNote, dataDir 
 		if err != nil {
 			return err
 		}
+		// 第四十一轮：包内没有归属 → 用用户显式选定的落点。
+		if fid == nil && target != nil {
+			fid = target
+		}
 		// 显式转 interface{}：typed nil 指针交给 driver 虽也能被转成 NULL，
 		// 但依赖驱动内部行为，写出来更明确。
 		var folderID interface{}
 		if fid != nil {
 			folderID = *fid
 		}
-		// 【第三十九轮】手动排序：导入的笔记同样落全局序末尾（max + 1000）。
-		// 逐篇取 max（idx_notes_position，O(log n)）：一批共用同一个 base 会
-		// 让整批同 position，虽仍按 id 有序，但后面的手动排序视图里它们会
-		// 挤成看不见间隔的一团，第一拖动就触发全批重排。
-		pos, err := nextPosition(ctx, conn)
-		if err != nil {
-			return err
-		}
+		// 【第四十轮】手动排序改为视图级：导入的笔记同样不占位置，位置只在
+		// 用户显式排序时写入。
 		res, err := conn.ExecContext(ctx,
 			`INSERT INTO notes(uid, title, content, aliases, metadata, folder_id,
-			                   is_pinned, is_favorite, is_archived, position,
+			                   is_pinned, is_favorite, is_archived,
 			                   word_count, created_at, updated_at)
-			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			n.uid, n.title, n.body, strings.Join(n.aliases, " "), string(metaJSON),
 			folderID, boolInt(n.isPinned), boolInt(n.isFav), boolInt(n.isArch),
-			pos, codePoints(n.body), n.created, n.updated)
+			codePoints(n.body), n.created, n.updated)
 		if err != nil {
 			if strings.Contains(err.Error(), "UNIQUE") {
 				// uid 撞车（并发导入同一包）→ 换一个新 uid 而不是整包失败
@@ -960,18 +1242,14 @@ func createImportedNote(ctx context.Context, d *sql.DB, n *pendingNote, dataDir 
 					n.uidMap[n.srcUID] = nu
 				}
 				n.uid = nu
-				// 重取一次位置：上一条 INSERT 失败未占位，但取新值更直白。
-				if pos, err = nextPosition(ctx, conn); err != nil {
-					return err
-				}
 				res, err = conn.ExecContext(ctx,
 					`INSERT INTO notes(uid, title, content, aliases, metadata, folder_id,
-					                   is_pinned, is_favorite, is_archived, position,
+					                   is_pinned, is_favorite, is_archived,
 					                   word_count, created_at, updated_at)
-					 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 					n.uid, n.title, n.body, strings.Join(n.aliases, " "), string(metaJSON),
 					folderID, boolInt(n.isPinned), boolInt(n.isFav), boolInt(n.isArch),
-					pos, codePoints(n.body), n.created, n.updated)
+					codePoints(n.body), n.created, n.updated)
 				if err != nil {
 					return err
 				}
@@ -1256,7 +1534,9 @@ func rewriteNoteAssets(ctx context.Context, d *sql.DB, p ImportParams, n *pendin
 			rc, size, err := src.Open(rel)
 			if err != nil {
 				st.KeptOriginal++
-				failed[r.url] = "包内未找到"
+				// 文案要点出**两种可能**：ZIP 里没有 / 散装导入时没一起选上。
+				// 只写"包内未找到"会让散装用户以为程序把文件弄丢了。
+				failed[r.url] = "未找到该资源（ZIP 包内与同时上传的文件中都没有）"
 				continue
 			}
 			a, err := saveImportAsset(ctx, d, p.DataDir, p.TempDir, rc, size,

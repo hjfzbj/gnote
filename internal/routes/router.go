@@ -205,6 +205,9 @@ func New(d Deps) *gin.Engine {
 		daily := api.Group("/daily-notes")
 		{
 			daily.POST("/today", dailyH.Today)
+			// 【第四十一轮】"往年今天"。GET 树里目前只有根 ""，加静态段不会与
+			// POST /:date 冲突；仍按上面的规矩排在通配段之前。
+			daily.GET("/on-this-day", dailyH.OnThisDay)
 			daily.POST("/:date", dailyH.ByDate)
 			daily.GET("", dailyH.Range)
 		}

@@ -32,16 +32,18 @@ func NewNoteHandler(d *sql.DB) *NoteHandler { return &NoteHandler{db: d} }
 // `/api/folders/:id/path`（参数）就是同样的混排，运行正常。
 
 // List 是 GET /api/notes（游标分页）。
-func (h *NoteHandler) List(c *gin.Context) {
+// listParamsFromQuery 从查询参数构造 ListParams。
+//
+// 【第四十轮】提取为独立函数：手动排序端点要用**同一套收窄条件**推导视图标识并
+// 校验邻居是否属于当前视图，与 List 各解析一份必然漂移。
+func listParamsFromQuery(c *gin.Context) (services.ListParams, *apierr.Error) {
 	sortKey, ae := services.ParseSort(c.Query("sort"))
 	if ae != nil {
-		WriteError(c, ae)
-		return
+		return services.ListParams{}, ae
 	}
 	limit, ae := services.ParseLimit(c.Query("limit"))
 	if ae != nil {
-		WriteError(c, ae)
-		return
+		return services.ListParams{}, ae
 	}
 	p := services.ListParams{
 		Cursor: c.Query("cursor"),
@@ -59,16 +61,14 @@ func (h *NoteHandler) List(c *gin.Context) {
 	if v := c.Query("folderId"); v != "" {
 		id, err := strconv.ParseInt(v, 10, 64)
 		if err != nil {
-			WriteError(c, apierr.New(apierr.InvalidArgument, "folderId 必须是整数"))
-			return
+			return services.ListParams{}, apierr.New(apierr.InvalidArgument, "folderId 必须是整数")
 		}
 		p.FolderID = &id
 	}
 	if v := c.Query("tagId"); v != "" {
 		id, err := strconv.ParseInt(v, 10, 64)
 		if err != nil {
-			WriteError(c, apierr.New(apierr.InvalidArgument, "tagId 必须是整数"))
-			return
+			return services.ListParams{}, apierr.New(apierr.InvalidArgument, "tagId 必须是整数")
 		}
 		p.TagID = &id
 	}
@@ -76,6 +76,18 @@ func (h *NoteHandler) List(c *gin.Context) {
 	// 传的是标签**完整名**（如 `工作/会议`），命中它及其全部子标签。
 	if v := strings.TrimSpace(c.Query("tagPrefix")); v != "" {
 		p.TagPrefix = v
+	}
+	// 【第四十轮】视图标识由服务端从收窄条件推导，客户端不传。
+	p.ViewKey = services.DeriveViewKey(p)
+	return p, nil
+}
+
+// List 是 GET /api/notes。
+func (h *NoteHandler) List(c *gin.Context) {
+	p, ae := listParamsFromQuery(c)
+	if ae != nil {
+		WriteError(c, ae)
+		return
 	}
 	items, cursor, err := services.ListNotes(c.Request.Context(), h.db, p)
 	if err != nil {
@@ -321,19 +333,28 @@ func (h *NoteHandler) Move(c *gin.Context) {
 	WriteData(c, n)
 }
 
-// Reorder 是 PUT /api/notes/:uid/reorder（第三十九轮：手动排序）。
+// Reorder 是 PUT /api/notes/:uid/reorder（手动排序，第四十轮改为视图级）。
 //
-// 请求体是**目标位置的前后邻居**（uid，可空），不是"目标序号"：序号在分页 +
-// 过滤视图下没有稳定含义（"第几篇"会随筛选变化），而"排到 A 和 B 之间"是用户在
-// 当时屏幕上看到的真实关系。位置由服务端算（中点插入 + 局部重排），
-// 客户端不传 position、也不算位置。
+// 请求体是**当前列表视图里**目标位置的前后邻居（uid，可空），不是"目标序号"：
+// 序号在分页 + 过滤视图下没有稳定含义（"第几篇"会随筛选变化），而"排到 A 和 B
+// 之间"是用户在当时屏幕上看到的真实关系。位置由服务端算（中点插入 + 视图内重排），
+// 客户端不传位置、也不算位置。
+//
+// **视图从查询参数推导**（folderId / tagId / filter …，与 GET /api/notes 同一套）：
+// 顺序按视图分片存放，在「工作」标签里排的序不会影响「重要」标签。邻居必须属于
+// 同一视图，否则 404 —— 宁可报错也不把顺序插到用户看不见的地方。
 func (h *NoteHandler) Reorder(c *gin.Context) {
 	var req services.ReorderNoteInput
 	if err := c.ShouldBindJSON(&req); err != nil {
 		WriteError(c, apierr.New(apierr.InvalidArgument, "请求体格式错误"))
 		return
 	}
-	n, err := services.ReorderNote(c.Request.Context(), h.db, c.Param("uid"), req, services.NowISO())
+	p, ae := listParamsFromQuery(c)
+	if ae != nil {
+		WriteError(c, ae)
+		return
+	}
+	n, err := services.ReorderNoteInView(c.Request.Context(), h.db, p.ViewKey, p, c.Param("uid"), req)
 	if err != nil {
 		WriteError(c, err)
 		return

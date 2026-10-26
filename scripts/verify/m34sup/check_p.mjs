@@ -390,7 +390,9 @@ const checks = [
     // sortSpecOf 的三个分支（SortCreated / SortTitle / default）首键都必须是 SortKeyInt
     return (s.match(/SortKeyInt, SortKey(?:Time|Text)/g) || []).length >= 3
   })()],
-  ['P69 当前高亮 prop 已传递',  has(LIST, ':current="n.uid === currentUid"')],
+  // 【第四十一轮 · 判据换锚】列表改为 `listRows` 统一渲染（每日笔记要按月分组，
+  // 卡片不能再直接 `v-for="n in items"`），别名由 `n.` 变成 `row.note.`。
+  ['P69 当前高亮 prop 已传递',  has(LIST, ':current="row.note.uid === currentUid"')],
   ['P70 卡片声明 current prop', has('web/src/components/NoteCard.vue', 'current?: boolean')],
   ['P71 卡片摘要两行截断',      (() => {
     const s = read('web/src/components/NoteCard.vue') || ''
@@ -835,7 +837,8 @@ const checks = [
     if (card === null || list === null || types === null) return false
     if (!/dailyDate\?: string/.test(card)) return false
     if (!/showDailyDate/.test(card)) return false
-    if (!list.includes(':daily-date="dailyMode ? n.dailyDate')) return false
+    // 【第四十一轮 · 判据换锚】渲染行的别名由 `n.` 变成 `row.note.`
+    if (!list.includes(':daily-date="dailyMode ? row.note.dailyDate')) return false
     return /dailyDate\?: string/.test(types)
   })()],
   ['P154 移动目标含「回到收件箱」（NULL 的可见名字）', (() => {
@@ -845,9 +848,15 @@ const checks = [
   })()],
 ]
 
-// ══ 第三十九轮：手动排序（全局一条序 + 拖拽 + 菜单等价入口）═════════════════
+// ══ 第四十轮：手动排序改为**视图级**（顺序是视图的属性，不是笔记的属性）═════
 //
-// 判据一律**剥注释**（P148 的教训：文件头 `//` 注释里写着被期望的写法，剥不干净
+// 口径变迁与判据同批反转（上一轮 P155–P164 断言的是"全局一条序 + 拖拽"，
+// 全部作废、不保留 —— 留着就是断言一个已被删除的实现）：
+//   · 第三十九轮：`notes.position` 全局一条序，任何列表都能拖；
+//   · 第四十轮用户裁定：**按容器 / 视图排序，不同视图之间互不干扰**；
+//     交互只保留菜单「上移一位 / 下移一位」，整套拖拽移除。
+//
+// 判据一律**剥注释**（P148 的教训：文件头注释里写着被期望的写法，剥不干净
 // 就是假绿；Vue 模板的 HTML 注释比代码还长，同样要剥）。
 const S39 = (s) =>
   s === null
@@ -857,109 +866,172 @@ const S39 = (s) =>
         .replace(/<!--[\s\S]*?-->/g, '')
         .replace(/^\s*\/\/.*$/gm, '')
 const V39 = (rel) => S39(read(rel))
-/** 从选择器所在处取到其后第一个顶格 `}`（CSS 规则块）。 */
-function rule39(s, sel) {
-  const i = s.indexOf(sel)
-  if (i < 0) return ''
-  const j = s.indexOf('\n}', i)
-  return j < 0 ? s.slice(i) : s.slice(i, j + 2)
+/** SQL 文件的注释是 `--` 行注释，同样要剥（迁移里的大段注释会念出被禁的写法）。 */
+const V39sql = (rel) => {
+  const s = read(rel)
+  return s === null ? null : s.replace(/^\s*--.*$/gm, '')
 }
 
 checks.push(
-  ['P155 排序选项：manual 置于首位、没有方向、URL 认它', (() => {
+  ['P155 排序选项：manual 首位、无方向、提示语与真实交互一致', (() => {
     const v = V39(LIST)
     if (v === null) return false
     // ① 类型白名单与选项表第一项
     if (!/type SortKey = 'updated' \| 'created' \| 'title' \| 'manual'/.test(v)) return false
     if (!/const SORT_OPTIONS: SortOption\[\] = \[\s*\{\s*key: 'manual',\s*text: '手动排序/.test(v)) return false
-    // ② manual 没有方向：order 归一 asc（tick 判断只此一个答案）
+    // ② 提示语必须点明**怎么调**，且与现在的交互逐字对应：拖拽已移除，
+    //    文案里若还写"拖动卡片"就是在给用户指路一个不存在的控件
+    if (v.includes('拖动卡片')) return false
+    if (!v.includes('手动排序（上移 / 下移调整）')) return false
+    // ③ manual 没有方向：order 归一 asc（tick 判断只此一个答案）
     if (!v.includes("sortOrder.value = o.order ?? 'asc'")) return false
-    // ③ query() 不传 order（传了服务端也强制忽略，但 URL 不该留一个可猜的维度）
+    // ④ query 不传 order（传了服务端也强制忽略，但 URL 不该留一个可猜的维度）
     if (!v.includes("sortKey.value !== 'manual' && sortOrder.value !== 'desc'")) return false
-    // ④ URL 入站（刷新 / 分享后仍停在手动排序）
+    // ⑤ URL 入站（刷新 / 分享后仍停在手动排序）
     return /s === 'updated' \|\| s === 'created' \|\| s === 'title' \|\| s === 'manual'/.test(v)
   })()],
 
-  ['P156 卡片三件套：把手 / 落点线 / 拖拽中态', (() => {
+  ['P156 拖拽已整条移除（反向判据：不许回潮）', (() => {
     const c = V39('web/src/components/NoteCard.vue')
-    if (c === null) return false
-    // 三个 prop 与两个类绑定
-    for (const needle of [
-      'dragHandle?: boolean',
-      "dropSide?: 'top' | 'bottom' | null",
+    const v = V39(LIST)
+    if (c === null || v === null) return false
+    // 卡片侧：三个 prop / 两个落点线类 / 把手 / 拖拽中态全都要消失
+    for (const gone of [
+      'dragHandle',
+      'dropSide',
       'dragging?: boolean',
-      "'card-drop-top': dropSide === 'top'",
-      "'card-dragging': dragging",
-      // 把手：唯一拖拽起点，且必须在卡片里就拦掉 pointerdown（否则与滑动 /
-      // 长按 / 下拉三类手势抢同一次按下，见 emits 处 drag-start 的说明）
-      'class="card-grip"',
-      "@pointerdown.stop=\"$emit('drag-start', note.uid, $event)\"",
-      'touch-action: none',
-      // 落点线是伪元素：不占布局、不参与 elementFromPoint 命中测试
-      '.card-drop-top::before',
+      'card-drop-top',
+      'card-drop-bottom',
+      'card-dragging',
+      'card-grip',
+      'drag-start',
+      'GripVertical',
     ]) {
-      if (!c.includes(needle)) return false
+      if (c.includes(gone)) return false
+    }
+    // 列表侧：状态机 / ghost / 全局禁用选区的类 / 指针监听全都要消失。
+    // 注意 `elementFromPoint` **不在**清单里：M3.9 的滑动手势（cardUidAt）本来
+    // 就靠它做命中测试，那是与拖拽无关的另一套逻辑，禁掉就是误伤。
+    for (const gone of [
+      'dragUid',
+      'dropSide',
+      'dragPos',
+      'dragTitle',
+      'card-drag-ghost',
+      'gnote-list-dragging',
+      'onCardDragStart',
+      'onDragMove',
+      'detachDrag',
+    ]) {
+      if (v.includes(gone)) return false
     }
     return true
   })()],
 
-  ['P157 把手显示与拖拽生效共用一个判据', (() => {
+  ['P157 菜单入口的唯一判据（手动排序 + 非每日笔记）', (() => {
     const v = V39(LIST)
     if (v === null) return false
-    // 一条 computed，三处消费：卡片 prop、拖拽入口、右键菜单项
-    if (!/const manualDraggable = computed\(/.test(v)) return false
-    if (!v.includes("sortKey.value === 'manual' && !dailyMode.value && !selectMode.value")) return false
-    if (!v.includes('if (!manualDraggable.value) return')) return false
-    if (!v.includes(':drag-handle="manualDraggable"')) return false
-    return /\.\.\.\(manualDraggable\.value[\s\S]{0,200}?move-up/.test(v)
+    // 一条 computed，一处消费（menuItems）；卡片不再需要任何排序 prop
+    if (!/const manualSortable = computed\(\(\) => sortKey\.value === 'manual' && !dailyMode\.value\)/.test(v)) {
+      return false
+    }
+    if (!/\.\.\.\(manualSortable\.value[\s\S]{0,300}?move-up/.test(v)) return false
+    // 段界处给提示而不是静默（点了没反应会被当成功能坏了）
+    return v.includes("notify(current?.isPinned ? '置顶段内已在最前' : '已经是当前段的最前一项')")
   })()],
 
-  ['P158 邻居只在同一置顶段内取（钳制 + 跨段吸附）', (() => {
+  ['P158 邻居只在同一置顶段内取（段界给提示）', (() => {
     const v = V39(LIST)
     if (v === null) return false
     // 段界由 pinnedCount / sectionBounds 算，置顶段是数组前缀（ORDER BY 首键）
     if (!/function pinnedCount\(\)/.test(v)) return false
     if (!/function sectionBounds\(/.test(v)) return false
     if (!v.includes('items.value[i].isPinned ? { lo: 0, hi: pc }')) return false
-    // 落点下标钳进本段
-    if (!v.includes('t = Math.max(lo, Math.min(hi, t))')) return false
-    // 跨段悬停时落点线吸附到段界（线画在哪就落哪，控件不说谎）
-    if (!v.includes('draggedPinned !== hoveredPinned')) return false
-    if (!v.includes('items.value[pc].uid')) return false
-    if (!v.includes('items.value[pc - 1].uid')) return false
-    return true
+    // stepPlan：目标下标越出本段即为 null（调用方据此给提示）
+    if (!v.includes('function stepPlan(uid: string, dir: -1 | 1): MovePlan | null')) return false
+    if (!v.includes('if (t < lo || t >= hi) return null')) return false
+    // 段界处只给一个邻居（插到本段最前 / 最后）
+    return v.includes('prev: t > lo ? arr[t - 1].uid : null') && v.includes('next: t + 1 < hi ? arr[t + 1].uid : null')
   })()],
 
-  ['P159 reorder 契约：客户端只传前后邻居 uid', (() => {
+  ['P159 reorder 契约：邻居 uid + 视图身份参数', (() => {
     const r = read('internal/routes/router.go')
     const h = V39('internal/handlers/noteHandler.go')
-    const s = V39('internal/services/noteReorder.go')
+    const s = V39('internal/services/viewOrder.go')
     const v = V39(LIST)
     if (r === null || h === null || s === null || v === null) return false
     if (!r.includes('notes.PUT("/:uid/reorder", noteH.Reorder)')) return false
     // 服务端入参两个可选 uid；客户端 body 用同样的键名
     if (!/PrevUID \*string .json:"prevUid"/.test(s)) return false
     if (!/NextUID \*string .json:"nextUid"/.test(s)) return false
-    if (!h.includes('services.ReorderNoteInput')) return false
-    if (!v.includes('api.put(`/api/notes/${uid}/reorder`, body)')) return false
+    if (!h.includes('services.ReorderNoteInView')) return false
+    // **视图身份必须随请求走**：不带收窄参数时服务端推出 view_key=all，
+    // 在文件夹里点"上移"就改到全部笔记的顺序上去了 —— 视图隔离的命门。
+    if (!/function buildQuery\(\): URLSearchParams/.test(v)) return false
+    if (!v.includes('api.put(`/api/notes/${uid}/reorder?${q.toString()}`, body)')) return false
+    // 只带视图身份：limit / sort / order 与位置无关，不发（发了就是噪音）
+    if (!v.includes("q.delete('limit')") || !v.includes("q.delete('sort')")) return false
     // 邻居缺省时不传键（只 prev = 插到末尾；只 next = 插到最前）
     if (!v.includes('if (plan.prev) body.prevUid = plan.prev')) return false
     return v.includes('if (plan.next) body.nextUid = plan.next')
   })()],
 
-  ['P160 拖拽的菜单等价入口（4.13）', (() => {
-    const v = V39(LIST)
-    if (v === null) return false
-    if (!v.includes("{ key: 'move-up', text: '上移一位' }")) return false
-    if (!v.includes("{ key: 'move-down', text: '下移一位' }")) return false
-    // 两个入口走同一个 stepPlan / applyReorder，不另写一份位置推算
-    if (!/case 'move-up':[\s\S]{0,400}?stepPlan\(uid, -1\)/.test(v)) return false
-    if (!/case 'move-down':[\s\S]{0,400}?stepPlan\(uid, 1\)/.test(v)) return false
-    // 段界处给提示（不静默无反应）
-    return v.includes("notify(current?.isPinned ? '置顶段内已在最前' : '已经是当前段的最前一项')")
+  ['P160 视图级存储：view_note_order 建表 + 废弃 notes.position', (() => {
+    const m = V39sql('internal/db/migrations/006_view_note_order.sql')
+    const s = V39('internal/services/noteService.go')
+    const t = V39('internal/db/migrate_test.go')
+    if (m === null || s === null || t === null) return false
+    // ① 顺序按视图分片存：主键 (view_key, note_id)
+    if (!/CREATE TABLE IF NOT EXISTS view_note_order/.test(m)) return false
+    if (!m.includes('PRIMARY KEY (view_key, note_id)')) return false
+    // ② 笔记彻底删除时顺序行自动消失（比"记得清理"更不易漏）
+    if (!m.includes('ON DELETE CASCADE')) return false
+    // ③ 顺序不再是笔记的属性：列必须删掉，否则会诱导后来的实现继续用它
+    if (!/ALTER TABLE notes DROP COLUMN position/.test(m)) return false
+    // ④ 列表侧：manual 分支 LEFT JOIN 顺序表，排序列用同一表达式
+    if (!s.includes('LEFT JOIN view_note_order vno ON vno.note_id = notes.id AND vno.view_key = ?')) return false
+    if (!s.includes('return manualPosExpr')) return false
+    if (!s.includes('args = append([]interface{}{p.ViewKey}, args...)')) return false
+    // ⑤ 迁移测试的清单里两者都要在（漏登记就是"建了但没人验"）
+    return t.includes('"view_note_order"') && t.includes('"idx_vno_key_pos"')
   })()],
 
-  ['P161 乐观移动 + 失败回滚', (() => {
+  ['P161 视图键由收窄条件推导，与 WHERE 同源', (() => {
+    const s = V39('internal/services/viewOrder.go')
+    const n = V39('internal/services/noteService.go')
+    const h = V39('internal/handlers/noteHandler.go')
+    if (s === null || n === null || h === null) return false
+    if (!/func DeriveViewKey\(p ListParams\) string/.test(s)) return false
+    // 每个收窄维度都必须反映进 view_key，否则两个不同可见集合会共用一份顺序
+    for (const needle of ['"tag:"', '"tagp:"', '"folder:"', '"f:"']) {
+      if (!s.includes(needle)) return false
+    }
+    // 每日笔记视图不支持手动排序（顺序即日期）
+    if (!s.includes('当前视图不支持手动排序')) return false
+    // 邻居校验复用**同一套** WHERE：抽成 buildWhere，两处只有一处真相
+    if (!/func \(p ListParams\) buildWhere\(/.test(n)) return false
+    if (!s.includes('p.buildWhere(ctx, d)')) return false
+    // 推导发生在参数解析里（客户端不传 view_key，服务端说了算）
+    return h.includes('p.ViewKey = services.DeriveViewKey(p)')
+  })()],
+
+  ['P162 position 字段：语义是视图内位置', (() => {
+    const t = V39('shared/types.ts')
+    const s = V39('internal/services/noteService.go')
+    if (t === null || s === null) return false
+    if (!/position\?: number/.test(t)) return false
+    // 只在 manual 模式 SELECT / 下发（omitempty，保四份模板字段集不变）
+    if (!/Position int64 .json:"position,omitempty"/.test(s)) return false
+    if (!/else if p\.Sort == SortManual/.test(s)) return false
+    if (!s.includes('&it.Position')) return false
+    // 注释里必须写明"视图内"与 view_key，否则下一个读代码的人会以为是全局序。
+    // 这一条**故意读未剥注释的原文**：断言的对象就是注释本身（其余判据必须剥，
+    // 否则注释能替代码"作证"）。
+    const raw = read('shared/types.ts')
+    return raw !== null && raw.includes('视图内') && raw.includes('view_key')
+  })()],
+
+  ['P163 乐观移动 + 失败回滚', (() => {
     const v = V39(LIST)
     if (v === null) return false
     // 成功：本地 splice 重排，不 reload（reload 会清滚动位置与多选态）
@@ -971,35 +1043,189 @@ checks.push(
     return /catch \(e\) \{[\s\S]{0,300}?reload\(\)/.test(v)
   })()],
 
-  ['P162 position 字段：shared 类型与后端同源', (() => {
-    const t = V39('shared/types.ts')
-    const s = V39('internal/services/noteService.go')
-    if (t === null || s === null) return false
-    if (!/position\?: number/.test(t)) return false
-    // 只在 manual 模式 SELECT / 下发（omitempty，保四份模板字段集不变）
-    if (!/Position int64 .json:"position,omitempty"./.test(s)) return false
-    if (!/else if p\.Sort == SortManual/.test(s)) return false
-    return s.includes('&it.Position')
+  ['P164 重排只动该视图；跨视图邻居被拒', (() => {
+    const s = V39('internal/services/viewOrder.go')
+    if (s === null) return false
+    // ① 间隔耗尽只重排**本视图**（视图级模型的核心收益：成本随视图大小而非库大小）
+    if (!/func renumberView\(ctx context\.Context, conn \*sql\.Conn, viewKey string\) error/.test(s)) {
+      return false
+    }
+    if (!s.includes('WHERE vno.view_key = ?')) return false
+    // ② 邻居必须属于当前视图（拿别处的 uid 当邻居 = 插到一个用户看不见的位置）
+    if (!s.includes('邻居笔记不存在或不在当前列表中')) return false
+    if (!s.includes('笔记不存在或不在当前列表中')) return false
+    // ③ 位置只写顺序表：不 UPDATE notes（不动 updated_at / version）
+    if (!s.includes('INSERT INTO view_note_order(view_key, note_id, position) VALUES(?, ?, ?)')) return false
+    return s.includes('ON CONFLICT(view_key, note_id) DO UPDATE SET position = excluded.position')
   })()],
+)
 
-  ['P163 拖拽期间禁用文本选择；ghost 不挡命中测试', (() => {
+// ── 第四十一轮：导入（落点 / 标题 / 标签）+ 创建入口 + 排序按视图记忆 ────
+//
+// 这一组全部是"用户实测报上来的"体验问题，每一条都钉住**行为口径**而不是
+// 某个实现细节，避免下一轮重构成另一种写法时判据假红。
+checks.push(
+  // 聚合视图不给创建入口。旧口径是"收藏 / 归档两档不给"，用户指出
+  // "全部笔记第二栏不该有创建按钮" —— 判定改成"有没有容器上下文"。
+  ['P165 创建入口只属于容器：全部笔记（无收窄）不给新建 / 从模板', (() => {
     const v = V39(LIST)
     if (v === null) return false
-    // 选区是文档级行为：类挂 body（scoped 样式必须 :global 才命中）
-    const sel = rule39(v, ':global(body.gnote-list-dragging),')
-    if (!sel.includes('user-select: none')) return false
-    const ghost = rule39(v, '.card-drag-ghost {')
-    if (!ghost.includes('pointer-events: none')) return false
-    // ghost 必须 Teleport 到 body（.shell-main 的 translateX 会篡夺 fixed 包含块）
-    if (!/class="card-drag-ghost"/.test(v)) return false
-    return /<Teleport to="body">[\s\S]{0,600}?card-drag-ghost/.test(v)
+    if (!/const noCreateEntry = computed\(/.test(v)) return false
+    // 两枚按钮都由 noCreateEntry 判显隐
+    const hits = v.match(/v-if="!noCreateEntry"/g) || []
+    if (hits.length !== 2) return false
+    // 旧的 isSmartFilter 判显隐必须消失（否则"全部笔记"仍有按钮）
+    if (/v-if="!isSmartFilter"/.test(v)) return false
+    // 判定要素：无文件夹收窄 / 无标签收窄 / 全部筛选 / 无日期区间
+    return v.includes('scope.value.folderId === null') &&
+      v.includes('scope.value.tagId === null') &&
+      v.includes('dateRangeLabel.value === \'\'')
   })()],
 
-  ['P164 卸载时收掉拖拽的全局状态', (() => {
+  // 排序键**按视图分别记忆**（行业：Notion 的 Sort 属于 view settings；
+  // Apple Notes 每个文件夹可单独覆盖全局排序）。此前的排序键是内存单份，
+  // 在「工作」选手动、切「全部」再切回会丢。
+  ['P166 排序键按视图记忆（写入 localStorage，视图变了才重读）', (() => {
     const v = V39(LIST)
     if (v === null) return false
-    // window 上的三个指针监听与 body 上的拖拽类不随组件销毁而消失
-    return /onBeforeUnmount\(\(\) => \{[\s\S]{0,900}?detachDrag\(\)[\s\S]{0,200}?setDraggingClass\(false\)/.test(v)
+    if (!v.includes('gnote.sort.byView')) return false
+    if (!v.includes('function applySortIfViewChanged')) return false
+    if (!v.includes('lastSortView')) return false
+    // 必须在 reload 的第一件事里调用，且早于 buildQuery —— 否则首帧用的是
+    // 上一个视图的排序键（写存储失败时表现为"点了没反应"）。
+    if (!/function reload\(\): void \{\s*applySortIfViewChanged\(\)/.test(v)) return false
+    // 视图键必须与后端 view_key 同构（folder: / tag: / tagp: / all）
+    return v.includes("'tagp:'") || v.includes('`tagp:')
+  })()],
+
+  // 列表页的「导入到此…」：落点语义是**容器**，标签视图不给
+  // （导入的笔记没有标签，落进去就"消失"，与收藏/归档不给创建入口同理）。
+  ['P167 「导入到此…」只在容器上下文出现，且显式带落点与开关', (() => {
+    const v = V39(LIST)
+    if (v === null) return false
+    if (!v.includes('importHereFolderId !== null')) return false
+    if (!/const importHereFolderId = computed/.test(v)) return false
+    // 参数必须显式写死默认口径：不猜正文标签
+    return v.includes("inlineTags: 'off'") && v.includes('folderId: String(folderId)')
+  })()],
+
+  // 导入页：文件选择要给"清单"而不是计数（浏览器不给绝对路径是安全限制，
+  // 但相对路径 + 体积 + 可移除是能给且更有用的信息）。
+  ['P168 导入页：文件清单 + 选文件夹 + 落点选择器 + 行内标签默认关', (() => {
+    const tv = V39('web/src/views/TransferView.vue')
+    if (tv === null) return false
+    if (!tv.includes('tr-filelist')) return false
+    if (!tv.includes('webkitdirectory')) return false
+    // 默认值：不提取正文 #tag（用户实测 34 个垃圾标签）
+    if (!/const inlineTags = ref\(false\)/.test(tv)) return false
+    // 落点：默认收件箱（空串 = 包内无归属时落顶层），可显式选文件夹
+    if (!/const targetFolder = ref\(''\)/.test(tv)) return false
+    return tv.includes("qs.set('folderId'")
+  })()],
+
+  // 服务端：包内归属优先、显式落点兜底（保证导出→导回等价往返）
+  ['P169 导入落点：包内归属优先，散装才用用户选定位置', (() => {
+    const s = V39('internal/services/importService.go')
+    if (s === null) return false
+    if (!s.includes('TargetFolderID *int64')) return false
+    if (!s.includes('InlineTags bool')) return false
+    // 兜底必须发生在 ensureFolderPath 之后（先认包内的目录结构）
+    return /if fid == nil && target != nil \{\s*fid = target/.test(s)
+  })()],
+
+  // 每日笔记的回顾结构：按月分组（可折叠）+ 往年今天。
+  ['P170 每日笔记：按月分组 + 往年今天（卡片仍为 list-body 直接子节点）', (() => {
+    const v = V39(LIST)
+    if (v === null) return false
+    if (!v.includes('const listRows = computed<DailyListRow[]>')) return false
+    if (!/v-for="row in listRows"/.test(v)) return false
+    // 反向：卡片不许再直接 v-for 整个 items（那会绕过分组）
+    if (/v-for="n in items"/.test(v)) return false
+    if (!v.includes('onThisDayRows')) return false
+    if (!v.includes('daily-otd')) return false
+    // 打平而非包 wrapper：`.list-body > .card` 这类直接子节点规则不能被破坏
+    return !/class="daily-group"/.test(v)
+  })()],
+
+  ['P171 往年今天端点：MM-DD 窄查询 + 只认未删除', (() => {
+    if (!has('internal/routes/router.go', 'daily.GET("/on-this-day"')) return false
+    const s = V39('internal/services/dailyNoteService.go')
+    if (s === null) return false
+    if (!s.includes('func ListDailyNotesOnMonthDay')) return false
+    if (!s.includes('substr(dn.date, 6, 5) = ?')) return false
+    if (!s.includes('monthDayRe.MatchString(md)')) return false
+    return s.includes('n.deleted_at IS NULL')
+  })()],
+
+  // ── 第四十二轮：默认最简 + 附加操作全部显式勾选 ──────────────────────
+  //
+  // 用户口径："最简单的导入就是把笔记正文原封不动地搬进来。然后其它附加的
+  // 额外操作（识别图片、下载外链、建标签）都应该提供选项。"
+  // 三条缺省值就是这条口径的落点，任何一条被改回去都必须在这里红。
+  ['P172 服务端缺省 = 最简（不转语法 / 不联网 / 不猜标签）', (() => {
+    const s = V39('internal/services/importService.go')
+    if (s === null) return false
+    const cut = (from, to) => {
+      const i = s.indexOf(from)
+      const j = i < 0 ? -1 : s.indexOf(to, i + from.length)
+      return i >= 0 && j > i ? s.slice(i, j) : ''
+    }
+    const cl = cut('func ParseCleanup', 'func ParseInlineTags')
+    const ap = cut('func ParseAssetPolicy', 'func ParseCleanup')
+    const it = cut('func ParseInlineTags', 'func ParseTargetFolderID')
+    if (!cl || !ap || !it) return false
+    if (!/case "", "off":\s*return false, nil/.test(cl)) return false
+    if (!/case "", "local":\s*return "local", nil/.test(ap)) return false
+    if (!/case "", "off":\s*return false, nil/.test(it)) return false
+    // 反向：缺省绝不能还是"转换开 / 下载外链"
+    if (/case "", "on":\s*return true, nil/.test(cl)) return false
+    return !/case "", "import":\s*return "import", nil/.test(ap)
+  })()],
+
+  // 正文一个字都不能少：勾选行内标签识别也只建标签，不动正文。
+  ['P173 行内标签只建标签、不改正文（旧的删正文实现必须消失）', (() => {
+    const c = V39('internal/services/importConvert.go')
+    const s = V39('internal/services/importService.go')
+    if (c === null || s === null) return false
+    if (!c.includes('func collectInlineTags(content string) []string')) return false
+    if (c.includes('func extractInlineTags(')) return false
+    if (!/n\.tags = append\(n\.tags, collectInlineTags\(body\)\.\.\.\)/.test(s)) return false
+    // 反向：识别不能被 cleanup 的提前 return 连带跳过（否则勾了个寂寞）
+    return !/if !p\.Cleanup \{\s*wikiUsed \+= countWikiSyntax\(body\)\s*continue/.test(s)
+  })()],
+
+  // 不是 YAML 就不当 frontmatter —— 否则"--- 引言 ---"开头的正文会被整段吞掉。
+  ['P174 Frontmatter 严格判定：不是 YAML 就不剥（不吞正文）', (() => {
+    const c = V39('internal/services/importConvert.go')
+    if (c === null) return false
+    if (!c.includes('func looksLikeYAML(block string) bool')) return false
+    return /if !looksLikeYAML\(block\) \{\s*return nil, content/.test(c)
+  })()],
+
+  ['P175 导入页选项为勾选式、缺省最简，且报告回显本次生效的选项', (() => {
+    const tv = V39('web/src/views/TransferView.vue')
+    if (tv === null) return false
+    if (!/const assetPolicy = ref<AssetPolicy>\('local'\)/.test(tv)) return false
+    if (!/const cleanup = ref\(false\)/.test(tv)) return false
+    if (!/const inlineTags = ref\(false\)/.test(tv)) return false
+    if (!tv.includes('v-model="assetPolicy"')) return false
+    if (!/type="radio"/.test(tv)) return false
+    if (!/v-model="inlineTags" type="checkbox"/.test(tv)) return false
+    if (!/v-model="cleanup" type="checkbox"/.test(tv)) return false
+    // 反向：三项不许再做成下拉（"开启/关闭"藏进菜单是"看不懂"的一半原因）
+    if (/<option value="import">/.test(tv)) return false
+    if (/<option :value="true">开启/.test(tv)) return false
+    // 异步任务：报告必须回显服务端快照，而不是读页面上的 ref
+    return tv.includes('job.options') && tv.includes('assetPolicyLabel')
+  })()],
+
+  ['P176 assetPolicy=keep 连包内 attachments 都不落盘（选了必须算数）', (() => {
+    const s = V39('internal/services/importService.go')
+    if (s === null) return false
+    if (!/if p\.AssetPolicy == "keep" \{\s*assetStats\.KeptOriginal \+= len\(src\.attachments\)/.test(s)) {
+      return false
+    }
+    return /if p\.AssetPolicy == "keep" \{\s*break\s*\}/.test(s)
   })()],
 )
 

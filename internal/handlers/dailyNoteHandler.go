@@ -67,3 +67,19 @@ func (h *DailyNoteHandler) Range(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, apierr.NewListBody(items, nil))
 }
+
+// OnThisDay 是 GET /api/daily-notes/on-this-day?md=MM-DD（5.15 每日笔记的回顾）。
+//
+// 【第四十一轮】"往年今天"：同月同日的日记，**跨年**。返回本年那条是故意的
+// —— 服务层只回答"这一天有哪些日记"，"本年那条要不要显示"是展示决策，
+// 由前端做（列表顶部已经有"今天"了，再在回顾条里重复一次是噪音）。
+//
+// 与 Range 同样不走游标分页：命中的行数 = 有日记的年数（通常个位数）。
+func (h *DailyNoteHandler) OnThisDay(c *gin.Context) {
+	items, err := services.ListDailyNotesOnMonthDay(c.Request.Context(), h.db, c.Query("md"))
+	if err != nil {
+		WriteError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, apierr.NewListBody(items, nil))
+}

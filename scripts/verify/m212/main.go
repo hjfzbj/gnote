@@ -448,6 +448,17 @@ func postFiles(f *fixture, path, query string, fields map[string]string,
 
 // ── 导入任务轮询 ──────────────────────────────────────────────────────
 
+// pngStub 是"看起来像 PNG"的最小字节序列。
+//
+// Upload 的魔数白名单只认文件头，而 C9 验的是"同时上传的附带文件被当成资源
+// 落盘并改写链接"，不是解码图片本身，故给到 IHDR 之前即可。
+var pngStub = []byte{
+	0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a,
+	0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R',
+	0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+	0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
+}
+
 type importNotes struct {
 	Total   int `json:"total"`
 	Created int `json:"created"`
@@ -482,8 +493,17 @@ type importJobDTO struct {
 	} `json:"progress"`
 	Notes        *importNotes  `json:"notes"`
 	Assets       *importAssets `json:"assets"`
+	Options      *importOpts   `json:"options"`
 	UIDConflicts int           `json:"uidConflicts"`
 	Warnings     []string      `json:"warnings"`
+}
+
+// importOpts 是报告里回显的"本次生效选项"（第四十二轮）。
+type importOpts struct {
+	AssetPolicy string `json:"assetPolicy"`
+	Cleanup     bool   `json:"cleanup"`
+	InlineTags  bool   `json:"inlineTags"`
+	FolderID    *int64 `json:"folderId"`
 }
 
 func jobOf(b []byte) *importJobDTO {
@@ -569,6 +589,35 @@ func importLoose(f *fixture, files map[string]string, query string) (*importJobD
 	r, err := postFiles(f, "/api/import", query, nil, parts)
 	if err != nil || statusOf(r) != 202 {
 		check(false, "夹具：上传散装 .md → 202", fmt.Sprintf("err=%v status=%d", err, statusOf(r)))
+		return nil, false
+	}
+	var created struct {
+		Data struct {
+			JobID string `json:"jobId"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(bodyOf(r), &created)
+	if created.Data.JobID == "" {
+		check(false, "夹具：拿到 jobId", trim(string(bodyOf(r))))
+		return nil, false
+	}
+	j := pollImport(f, created.Data.JobID)
+	if j == nil {
+		check(false, "夹具：轮询导入任务", "无响应")
+		return nil, false
+	}
+	return j, true
+}
+
+// importLooseRaw 上传任意 parts 并等到终态。
+//
+// 与 importLoose 的区别只有一个：内容按 []byte 给（散装导入可以**同时**带图片
+// 等二进制资源，见第四十轮的 C9）。分成两个函数而不是给 importLoose 加参数，
+// 是为了不动既有用例的调用点。
+func importLooseRaw(f *fixture, parts []uploadPart, query string) (*importJobDTO, bool) {
+	r, err := postFiles(f, "/api/import", query, nil, parts)
+	if err != nil || statusOf(r) != 202 {
+		check(false, "夹具：上传散装文件 → 202", fmt.Sprintf("err=%v status=%d", err, statusOf(r)))
 		return nil, false
 	}
 	var created struct {
@@ -1182,12 +1231,23 @@ func partB(f *fixture) {
 // ── C. 散装 .md 与第三方语法转换（5.11.6）─────────────────────────────
 
 func partC(f *fixture) {
-	// C1 Frontmatter → title / tags / aliases；[[wiki]] → /note/<uid>；行内 #tag 提取并移除
+	// C1 Frontmatter → title / tags / aliases；[[wiki]] → /note/<uid>
+	//
+	// 【第四十一轮 · 判据反转】行内 `#tag` **默认不再提取**（`inlineTags` 缺省 off）。
+	// 旧断言（"从正文移除并进 tags 表"）已被设计删除，必须同批反转 —— 留着就是
+	// 拿断言钉死一个不存在的行为。反转后的口径：
+	//   · 正文里的 `#行内标签` **原样保留**（用户实测：中文技术文档里的 `#1：`、
+	//     `#17/`、`#3）` 被当标签抽走并删字，一次导入建了 34 个垃圾标签）；
+	//   · 标签只认**元数据**（frontmatter `tags:` / metadata.json）；
+	//   · 开关打开（`inlineTags=on`）时旧行为才恢复，见 C3c。
 	files := map[string]string{
 		"甲.md": "---\ntitle: 甲标题\naliases: [甲别名]\ntags: [来自前置]\nicon: 📘\n---\n\n甲正文\n\n见 [[乙标题]] 与 #行内标签 结束\n",
 		"乙.md": "# 乙标题\n\n乙正文\n",
 	}
-	j, ok := importLoose(f, files, "")
+	// 【第四十二轮】必须显式 `cleanup=on`：缺省已改为 **off**（不转换）。
+	// 这一组测的是"转换**开**的时候对不对"，所以要把开关打开再测；
+	// 缺省口径另由 C14 钉住。
+	j, ok := importLoose(f, files, "cleanup=on")
 	if !ok {
 		return
 	}
@@ -1216,9 +1276,9 @@ func partC(f *fixture) {
 		// Frontmatter 必须被剥离
 		check(!strings.Contains(content, "---\ntitle:") && !strings.Contains(content, "aliases:"),
 			"C1 Frontmatter 整段被剥离（不留在正文）", trim(content))
-		// 行内 #tag 被移除
-		check(!strings.Contains(content, "#行内标签"),
-			"C3 行内 #tag 从正文移除（本系统标签是元数据）", trim(content))
+		// 【第四十一轮反转】行内 #tag **留在正文里**（不提取 ⇒ 不删字）
+		check(strings.Contains(content, "#行内标签"),
+			"C3 行内 #tag 原样保留在正文（默认不提取，不删字）", trim(content))
 		tags, _ := n["tags"].([]interface{})
 		names := map[string]bool{}
 		for _, t := range tags {
@@ -1228,24 +1288,25 @@ func partC(f *fixture) {
 				}
 			}
 		}
-		check(names["来自前置"] && names["行内标签"],
-			"C3 行内 #tag 与 Frontmatter tags 都进了 tags 表",
+		check(names["来自前置"] && !names["行内标签"],
+			"C3 只认元数据：Frontmatter tags 进表、行内 #tag 不进表",
 			fmt.Sprintf("tags=%v", names))
 		// C3b 标签名必须是**合法 UTF-8**。
 		//
 		// 曾经的 bug：行内标签扫描按字节遍历 + rune(b) 判断，等于把 UTF-8 字节
 		// 按 Latin-1 解释 —— 汉字"内"的 0x85、"标"的 0xA0 被当成空白，
-		// 标签被拦腰截断成 "行\xe5\x86"。这条断言不依赖任何具体用词，
-		// 直接钉住"名字不得损坏"这个本质特征。
+		// 标签被拦腰截断成 "行\xe5\x86"。默认关闭行内提取后，这条断言仍钉住
+		// "落库的标签名不得损坏"这个本质特征（此处来源是 frontmatter）。
 		allValid := true
 		for nm := range names {
 			if !utf8.ValidString(nm) || strings.ContainsRune(nm, '\uFFFD') {
 				allValid = false
 			}
 		}
-		check(allValid && len(names) >= 2,
-			"C3b 提取出的标签名均为合法 UTF-8（不得被字节级扫描截断）",
+		check(allValid && len(names) == 1,
+			"C3b 落库标签名均为合法 UTF-8（不得被字节级扫描截断）",
 			fmt.Sprintf("tags=%v", names))
+
 		// wiki 链接
 		if yi != "" {
 			check(strings.Contains(content, "/note/"+yi),
@@ -1260,7 +1321,7 @@ func partC(f *fixture) {
 		"notes/丙.md":    []byte("丙正文\n\n![[pic.png]]\n"),
 		"notes/pic.png": pngBytes(),
 	})
-	j4, ok := importZip(f, zdata, "")
+	j4, ok := importZip(f, zdata, "cleanup=on")
 	if !ok {
 		return
 	}
@@ -1330,7 +1391,10 @@ func partC(f *fixture) {
 	files7 := map[string]string{
 		"锚.md": "锚点测试\n\n见 [目录](#目录) 与 [外节](#外节)\n\n普通标签 #真标签 结束\n",
 	}
-	j7, ok := importLoose(f, files7, "")
+	// 【第四十二轮】这一组的目的是"识别**范围**正确"，所以必须把开关打开
+	// （缺省 off 时根本不扫正文，锚点当然安全 —— 那是结构性安全，测不出范围）。
+	// 打开后要求：正文**一个字都不少**、锚点不进 tags、真标签进 tags。
+	j7, ok := importLoose(f, files7, "inlineTags=on")
 	if !ok {
 		return
 	}
@@ -1351,6 +1415,10 @@ func partC(f *fixture) {
 		c7, _ := n7["content"].(string)
 		check(strings.Contains(c7, "[目录](#目录)") && strings.Contains(c7, "[外节](#外节)"),
 			"C7 [文本](#锚点) 的锚点不被当标签删除（链接完好）", trim(c7))
+		// 【第四十二轮】即使开了识别，正文也**不改动** —— 识别是附加动作，
+		// 不是拿正文做筹码。这条断言钉住"勾了也不会少字"。
+		check(strings.Contains(c7, "#真标签"),
+			"C7 inlineTags=on 时正文里的 #真标签 仍原样保留（只建标签、不改正文）", trim(c7))
 		tags7, _ := n7["tags"].([]interface{})
 		badTag := false
 		for _, t := range tags7 {
@@ -1369,7 +1437,7 @@ func partC(f *fixture) {
 			}
 		}
 		check(!badTag && goodTag,
-			"C7 锚点未进 tags 表、真正的行内标签仍被提取",
+			"C7 inlineTags=on：真标签进表、锚点不进表（识别范围正确）",
 			fmt.Sprintf("tags=%v", tags7))
 	}
 
@@ -1378,7 +1446,7 @@ func partC(f *fixture) {
 		"块甲.md": "块甲正文\n",
 		"块乙.md": "块乙正文\n\n引用 ![[块甲#^abc123]] 结束\n",
 	}
-	j8, ok := importLoose(f, files8, "")
+	j8, ok := importLoose(f, files8, "cleanup=on")
 	if !ok {
 		return
 	}
@@ -1405,6 +1473,269 @@ func partC(f *fixture) {
 		check(!strings.Contains(c8, "^abc123"),
 			"C8 块 id 不残留在正文里", trim(c8))
 	}
+
+	// C9 散装 .md **同时上传的图片**必须被导入并改写正文链接（第四十轮）
+	//
+	// 此前非 .md 的上传物被**静默忽略**：用户把 `note.md` 与图片一起选中上传，
+	// 正文里的 `![x](pics/a.png)` 全部退化成"包内未找到"，而用户不知道自己少做
+	// 了什么。现在的口径与 ZIP 包内资源完全一致（同一套落盘 / 去重 / 改写），
+	// 且**按基名回落**（浏览器给的文件名不带目录，正文里的引用常带目录前缀）。
+	files9 := []uploadPart{
+		{field: "file", filename: "散装图.md",
+			data: []byte("散装图片测试\n\n![图](pics/a.png)\n\n![缺](missing.png)\n")},
+		{field: "file", filename: "pics/a.png", data: pngStub},
+	}
+	j9, ok9 := importLooseRaw(f, files9, "")
+	if !ok9 {
+		return
+	}
+	check(j9.Status == "done", "C9 散装 .md 带图片导入 → done",
+		fmt.Sprintf("status=%s err=%s", j9.Status, j9.Error))
+	var looseUID string
+	var seen []string
+	for _, uid := range listNotesAll(f) {
+		if n := getNote(f, uid); n != nil {
+			t, _ := n["title"].(string)
+			seen = append(seen, t)
+			if c, _ := n["content"].(string); strings.Contains(c, "散装图片测试") {
+				looseUID = uid
+			}
+		}
+	}
+	if looseUID == "" {
+		check(false, "C9 找到散装图笔记",
+			fmt.Sprintf("扫了 %d 篇（%v）notes=%+v warnings=%v",
+				len(seen), seen, j9.Notes, j9.Warnings))
+	} else {
+		c9, _ := getNote(f, looseUID)["content"].(string)
+		check(strings.Contains(c9, "/api/attachments/") && !strings.Contains(c9, "pics/a.png"),
+			"C9 同时上传的图片被导入为附件、正文链接改写为本系统地址", trim(c9))
+		check(strings.Contains(c9, "missing.png"),
+			"C9 没上传的引用原样保留（不静默删除、不伪造成功）", trim(c9))
+	}
+	if j9.Assets == nil {
+		check(false, "C9 导入报告含资源统计", "assets 为空")
+	} else {
+		check(j9.Assets.FromPackage >= 1,
+			"C9 导入报告把附带图片计入 fromPackage",
+			fmt.Sprintf("fromPackage=%d failed=%d", j9.Assets.FromPackage, len(j9.Assets.Failed)))
+		missingReported := false
+		for _, fl := range j9.Assets.Failed {
+			if strings.Contains(fl.URL, "missing.png") {
+				missingReported = true
+			}
+		}
+		check(missingReported, "C9 未找到的资源进失败清单（报告里说得清）",
+			fmt.Sprintf("failed=%v", j9.Assets.Failed))
+	}
+
+	// ── C10【第四十一/四十二轮】行内标签开关：缺省不识别，on 时只建标签 ──
+	//
+	// 用户实测："导入笔记还创建一堆标签" —— 正文里的 `#1：原实现…`、`#17/`、
+	// `#3）` 被当标签抽走，一次导入建了 34 个垃圾标签**且正文缺字**。故默认 off，
+	// 但**能力不能凭空消失**（方案书 5.11.6 表达过"行内标签可提取"），故留开关。
+	//
+	// 【第四十二轮】开关打开后的行为也改了：旧实现会把命中的 token **从正文删掉**，
+	// 现在只建标签、正文一字不改。口径是"正文一个字都不能少"——识别是附加动作。
+	files10 := map[string]string{
+		"开.md": "开关测试\n\n正文里有 #中文标签 与 #二号标签 两个\n",
+	}
+	j10, ok10 := importLoose(f, files10, "inlineTags=on")
+	if !ok10 {
+		return
+	}
+	check(j10.Status == "done", "C10 inlineTags=on 导入 → done",
+		fmt.Sprintf("status=%s err=%s", j10.Status, j10.Error))
+	onUID := ""
+	for _, uid := range listNotesAll(f) {
+		if n := getNote(f, uid); n != nil {
+			if c, _ := n["content"].(string); strings.Contains(c, "开关测试") {
+				onUID = uid
+			}
+		}
+	}
+	if onUID == "" {
+		check(false, "C10 找到开关测试笔记", fmt.Sprintf("notes=%+v warnings=%v", j10.Notes, j10.Warnings))
+	} else {
+		n10 := getNote(f, onUID)
+		c10, _ := n10["content"].(string)
+		check(strings.Contains(c10, "#中文标签"),
+			"C10 inlineTags=on → 正文一字不改（只建标签，不再拿正文当筹码）", trim(c10))
+		names10 := map[string]bool{}
+		tags10, _ := n10["tags"].([]interface{})
+		for _, t := range tags10 {
+			if tm, ok := t.(map[string]interface{}); ok {
+				if nm, _ := tm["name"].(string); nm != "" {
+					names10[nm] = true
+				}
+			}
+		}
+		valid10 := true
+		for nm := range names10 {
+			if !utf8.ValidString(nm) || strings.ContainsRune(nm, '\uFFFD') {
+				valid10 = false
+			}
+		}
+		check(names10["中文标签"] && names10["二号标签"] && valid10,
+			"C10 inlineTags=on → 提取出的标签名合法且完整", fmt.Sprintf("tags=%v", names10))
+	}
+
+	// C10b 开关取值必须严格（空 / off → false，on → true，其它 400）：
+	// 宽松解析会让 `inlineTags=maybe` 静默变成 true —— 那等于默认值又回到了 on。
+	badR, errB := postFiles(f, "/api/import", "inlineTags=maybe", nil,
+		[]uploadPart{{field: "file", filename: "y.md", data: []byte("y")}})
+	if errB != nil {
+		check(false, "C10b inlineTags 非法值 → 400", fmt.Sprintf("err=%v", errB))
+	} else {
+		check(statusOf(badR) == 400, "C10b inlineTags 非法值 → 400",
+			fmt.Sprintf("status=%d body=%s", statusOf(badR), trim(string(bodyOf(badR)))))
+	}
+
+	// ── C11【第四十一轮】导入落点 folderId ────────────────────────────────
+	//
+	// 行业口径（Apple Notes：先在侧栏选文件夹再 File → Import；Joplin：导入到
+	// **当前选中笔记本**）：落点是**用户显式选的**，不是"永远进收件箱"。
+	// 用户实测"点开始导入，并没有提示导入到哪里"就是这么来的。
+	folderID := createFolder(f, "落点测试夹", nil)
+	if folderID != nil {
+		files11 := map[string]string{"落点.md": "落点测试\n\n正文\n"}
+		j11, ok11 := importLoose(f, files11, fmt.Sprintf("folderId=%d", *folderID))
+		if !ok11 {
+			return
+		}
+		check(j11.Status == "done", "C11 带 folderId 导入 → done",
+			fmt.Sprintf("status=%s err=%s", j11.Status, j11.Error))
+		gotID := int64(-1)
+		for _, uid := range listNotesAll(f) {
+			n := getNote(f, uid)
+			if n == nil {
+				continue
+			}
+			if c, _ := n["content"].(string); strings.Contains(c, "落点测试") {
+				if fid, ok := n["folderId"].(float64); ok {
+					gotID = int64(fid)
+				}
+			}
+		}
+		check(gotID == *folderID, "C11 散装 .md 落到显式选定的文件夹",
+			fmt.Sprintf("want=%d got=%d", *folderID, gotID))
+
+		// 不存在的文件夹必须 404：静默落到收件箱会让用户以为"导入到某文件夹"生效了。
+		r11, err11 := postFiles(f, "/api/import", "folderId=99999999", nil,
+			[]uploadPart{{field: "file", filename: "z.md", data: []byte("z")}})
+		if err11 != nil {
+			check(false, "C11 不存在的 folderId → 404", fmt.Sprintf("err=%v", err11))
+		} else {
+			check(statusOf(r11) == 404, "C11 不存在的 folderId → 404",
+				fmt.Sprintf("status=%d body=%s", statusOf(r11), trim(string(bodyOf(r11)))))
+		}
+	}
+
+	// ── C12【第四十一轮】标题提取的三个真实坑 ─────────────────────────────
+	//
+	// ① BOM：带 UTF-8 BOM 的文件首字符是 U+FEFF，`(?m)^#\s+` 的行首锚点匹配不上
+	//    "BOM + # 标题" ⇒ 标题退化成文件名（用户报的"标题是乱取的"之一）。
+	// ② 只认**开头**的一级标题：全文找第一个 H1 会被正文中部的小标题抢走。
+	files12 := map[string]string{
+		"bom.md": "\ufeff# BOM 标题\n\n正文\n",
+		"中部.md": "第一行不是标题\n\n" + strings.Repeat("填充行\n", 40) + "\n# 中部小标题\n",
+	}
+	j12, ok12 := importLoose(f, files12, "")
+	if !ok12 {
+		return
+	}
+	check(j12.Status == "done", "C12 BOM / 长前置导入 → done",
+		fmt.Sprintf("status=%s err=%s", j12.Status, j12.Error))
+	titles12 := map[string]bool{}
+	for _, uid := range listNotesAll(f) {
+		if n := getNote(f, uid); n != nil {
+			if t, _ := n["title"].(string); t != "" {
+				titles12[t] = true
+			}
+		}
+	}
+	check(titles12["BOM 标题"], "C12 BOM 不阻断开头的 H1 取标题（否则退化成文件名）",
+		fmt.Sprintf("titles=%v", titles12))
+	check(titles12["中部"], "C12 正文中部（30 行外）的 H1 不抢标题（回落文件名）",
+		fmt.Sprintf("titles=%v", titles12))
+	check(!titles12["中部小标题"], "C12 中部小标题没有被当成标题",
+		fmt.Sprintf("titles=%v", titles12))
+
+	// ── C13【第四十二轮】不是 YAML 就不当 frontmatter（正文一个字都不能少）──
+	//
+	// 原来的正则只要求"开头 ---、中间任意、再见 ---"，于是：
+	//
+	//	---
+	//	这是引言，不是 frontmatter
+	//	---
+	//	# 真标题
+	//
+	// 会被整段剥掉 ——「这是引言」既不在正文里、也没进 metadata.custom（那行
+	// 不匹配 key: value，在解析循环里被丢弃）。报告全绿、内容消失，属于最不
+	// 可接受的失败形态。行业口径一致：Obsidian / Typora / Jekyll 在 YAML
+	// 解析失败时都把整段当普通正文。
+	files13 := map[string]string{
+		"分隔线.md": "---\n这是引言，不是 frontmatter\n---\n\n# 真标题\n\n正文\n",
+	}
+	j13, ok13 := importLoose(f, files13, "")
+	if !ok13 {
+		return
+	}
+	var c13 string
+	for _, uid := range listNotesAll(f) {
+		if n := getNote(f, uid); n != nil {
+			if c, _ := n["content"].(string); strings.Contains(c, "这是引言") {
+				c13 = c
+			}
+		}
+	}
+	check(c13 != "", "C13 非 YAML 的 --- 区块不被当 frontmatter 剥掉（正文没被吞）",
+		fmt.Sprintf("notes=%+v warnings=%v", j13.Notes, j13.Warnings))
+	check(strings.Contains(c13, "# 真标题") && strings.Contains(c13, "正文"),
+		"C13 那一段原文完整保留（含分隔线后的标题行与正文）", trim(c13))
+
+	// ── C14【第四十二轮】缺省 = 最简：三项附加处理一个都不做 ────────────────
+	//
+	// 口径（用户原话）："最简单的导入就是把笔记正文原封不动地搬进来。然后其它
+	// 附加的额外操作，都应该提供选项。"
+	//
+	// 既要看报告回显的 options（服务端认知），也要看**正文实际长什么样**
+	// （只看 options 会假绿：字段填对、行为没跟上照样绿）。
+	files14 := map[string]string{
+		"缺省.md": "缺省测试\n\n遗留 [[未建笔记]] 与 #可能的标签\n\n![外](http://127.0.0.1/a.png)\n",
+	}
+	j14, ok14 := importLoose(f, files14, "")
+	if !ok14 {
+		return
+	}
+	if j14.Options == nil {
+		check(false, "C14 报告回显本次生效的选项", "options 为 null")
+	} else {
+		check(j14.Options.AssetPolicy == "local" && !j14.Options.Cleanup && !j14.Options.InlineTags,
+			"C14 缺省选项 = 只收本地资源 / 不转语法 / 不认正文标签",
+			fmt.Sprintf("options=%+v", *j14.Options))
+	}
+	var c14 string
+	for _, uid := range listNotesAll(f) {
+		if n := getNote(f, uid); n != nil {
+			if c, _ := n["content"].(string); strings.Contains(c, "缺省测试") {
+				c14 = c
+			}
+		}
+	}
+	check(strings.Contains(c14, "[[未建笔记]]"),
+		"C14 缺省不转语法：[[wiki]] 原样留在正文（宁可不可点，也不丢语法）", trim(c14))
+	check(strings.Contains(c14, "#可能的标签"),
+		"C14 缺省不认标签：正文 #标签 原样保留", trim(c14))
+	check(strings.Contains(c14, "http://127.0.0.1/a.png"),
+		"C14 缺省不改写外链地址", trim(c14))
+	if j14.Assets != nil {
+		check(j14.Assets.Downloaded == 0,
+			"C14 缺省不联网：外链一张都没下载",
+			fmt.Sprintf("downloaded=%d keptOriginal=%d", j14.Assets.Downloaded, j14.Assets.KeptOriginal))
+	} else {
+		check(false, "C14 报告含 assets 统计", "assets 为 null")
+	}
 }
 
 // ── D. 资源导入策略与 SSRF 防护（5.11.3 / 5.11.3.1）──────────────────
@@ -1419,7 +1750,10 @@ func partD(f *fixture) {
 			"![绝对路径](/Users/me/a.png)\n" +
 			"![ftp](ftp://example.com/y.png)\n",
 	}
-	j, ok := importLoose(f, files, "")
+	// 【第四十二轮】必须显式 `assetPolicy=import`：缺省已改为 **local**
+	// （不联网）。缺省下外链根本不进入下载流程，`downloaded==0` 会变成
+	// "没尝试"而不是"被拦下" —— 那样的断言是**假绿**，测不出 SSRF 是否生效。
+	j, ok := importLoose(f, files, "assetPolicy=import")
 	if !ok {
 		return
 	}
@@ -1500,6 +1834,73 @@ func partD(f *fixture) {
 	rd3, _ := postFiles(f, "/api/import", "", nil, nil)
 	check(statusOf(rd3) == 400,
 		"D5 没有上传任何文件 → 400", fmt.Sprintf("status=%d", statusOf(rd3)))
+
+	// ── D6【第四十二轮】keep 必须连**包内 attachments** 都不落盘 ──────────
+	//
+	// 原来第一趟处理包内 attachments 的循环不受 assetPolicy 约束：用户选
+	// 「什么都不动」，附件照样落盘、正文照样被改写成 /api/attachments/…
+	// 选项名与行为相反 —— "选了不算数"比"看不懂选项"更严重。
+	meta6 := `{"app":"notes","version":"1","exportedAt":"2024-01-01T00:00:00Z",` +
+		`"notes":[{"uid":"keepn1","title":"keepatt 正文","folder":"","tags":[]}],` +
+		`"attachments":[{"uid":"keepa1","file":"attachments/keepa1.png","filename":"p.png",` +
+		`"mimeType":"image/png","size":68,"noteUid":"keepn1"}]}`
+	zdata6 := buildZip(map[string][]byte{
+		"metadata.json":          []byte(meta6),
+		"notes/keepn1.md":        []byte("keepatt 正文\n\n![p](attachments/keepa1.png)\n"),
+		"attachments/keepa1.png": pngBytes(),
+	})
+	j6, ok6 := importZip(f, zdata6, "assetPolicy=keep")
+	if !ok6 {
+		return
+	}
+	if j6.Assets == nil {
+		check(false, "D6 报告含 assets 统计", "assets 为 null")
+	} else {
+		check(j6.Assets.FromPackage == 0 && j6.Assets.Downloaded == 0,
+			"D6 keep：包内附件也不落盘（选的档位必须算数）",
+			fmt.Sprintf("pkg=%d dl=%d data=%d", j6.Assets.FromPackage,
+				j6.Assets.Downloaded, j6.Assets.FromDataUri))
+	}
+	var c6 string
+	for _, uid := range listNotesAll(f) {
+		if n := getNote(f, uid); n != nil {
+			if c, _ := n["content"].(string); strings.Contains(c, "keepatt 正文") {
+				c6 = c
+			}
+		}
+	}
+	check(strings.Contains(c6, "attachments/keepa1.png"),
+		"D6 keep：正文链接保持原样（不改写成 /api/attachments/）", trim(c6))
+
+	// ── D7【第四十二轮】.markdown / .mdown 同样按笔记导入 ─────────────────
+	//
+	// 原来只认 `.md`：`.markdown` / `.mdown` 被归入"非笔记文件"——散装时被
+	// 登记成资源、正文根本没进库，用户看到的是"导入成功但笔记没多"。
+	files7d := map[string]string{
+		"扩展名.markdown": "# 扩展名标题\n\n正文\n",
+		"老写法.mdown":   "老写法\n\n正文\n",
+	}
+	j7d, ok7d := importLoose(f, files7d, "")
+	if !ok7d {
+		return
+	}
+	if j7d.Notes == nil {
+		check(false, "D7 报告含 notes 统计", "notes 为 null")
+	} else {
+		check(j7d.Notes.Total == 2 && j7d.Notes.Created == 2,
+			"D7 .markdown / .mdown 都按笔记导入（不再当成资源）",
+			fmt.Sprintf("total=%d created=%d status=%s err=%s",
+				j7d.Notes.Total, j7d.Notes.Created, j7d.Status, j7d.Error))
+	}
+	var hasExt bool
+	for _, uid := range listNotesAll(f) {
+		if n := getNote(f, uid); n != nil {
+			if t, _ := n["title"].(string); t == "扩展名标题" {
+				hasExt = true
+			}
+		}
+	}
+	check(hasExt, "D7 .markdown 的正文 H1 仍能取到标题", fmt.Sprintf("notes=%+v", j7d.Notes))
 }
 
 // ── E. 任务状态机与取消（5.11.3.5 / 6.5）─────────────────────────────

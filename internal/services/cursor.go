@@ -51,20 +51,19 @@ const (
 	// 与回收站列表自带 SortSpec（[deleted_at, id]，不吃 sort 参数）是同一类
 	// 情形：**视图自己有唯一的正确顺序**时，不把通用排序键硬套上去。
 	SortDaily ListSort = "daily"
-	// 【第三十九轮】SortManual 是**手动排序**键：按 `notes.position` 升序
-	// （用户拖出来的顺序），置顶仍前置（设计书 1673–1686：置顶是排序优先级）。
+	// 【第三十九轮 → 第四十轮改为视图级】SortManual 是**手动排序**键：按
+	// **当前视图**内的位置序（`view_note_order.position`）升序，置顶仍前置
+	// （设计书 1673–1686：置顶是排序优先级）。
 	//
-	// 口径（用户第三十八轮提问、第三十九轮裁定"全局任意列表可拖"）：
-	//   · position 是**全局一条序**，不按文件夹分段 —— 同一篇在"全部笔记"与
-	//     "工作"文件夹里必须是同一个相对位置，否则"移动文件夹"要重排位置、
-	//     两个列表对同一篇给出不同顺序；
-	//   · 每个列表视图都是这条全局序的**过滤视图**：在标签视图里把一篇拖到
-	//     最前，它全局序上落在该标签内前一篇与后一篇之间；
+	// 口径（用户第三十八轮提问，第四十轮定夺"顺序是视图的属性，不是笔记的属性"）：
+	//   · 每个列表视图（全部笔记 / 某文件夹 / 某标签 / 收藏 / 归档）各自保存一份
+	//     位置序，一个视图里排的序不影响任何其他视图；
+	//   · 没排过的笔记按 id 兜底排在已排序的后面（"新来者不插队"）；
 	//   · 方向唯一（升序），`order` 参数被忽略（见 ListNotes 里的强制）；
 	//   · 每日笔记列表不参与（SortDaily 按日期，日期即身份，第 38 轮口径）。
 	//
-	// 数值方案与冲突重排见 migrations/005_note_position.sql 与
-	// services/noteReorder.go。
+	// 数据模型与冲突重排见 migrations/006_view_note_order.sql 与
+	// services/viewOrder.go。
 	SortManual ListSort = "manual"
 )
 
@@ -90,8 +89,8 @@ func sortSpecOf(s ListSort) SortSpec {
 		// 第二个键是**日期文本**（YYYY-MM-DD），字典序即时间序。
 		return SortSpec{Keys: []SortKey{SortKeyInt, SortKeyText, SortKeyInt}}
 	case SortManual:
-		// 三个键全是整数：is_pinned、position、id。position 唯一性不保证
-		// （拖拽中点插入可能撞车，撞车时按 id 决胜），故 id 仍是末键。
+		// 三个键全是整数：is_pinned、视图内位置、id。位置唯一性不保证
+		// （中点插入可能撞车，撞车时按 id 决胜），故 id 仍是末键。
 		return SortSpec{Keys: []SortKey{SortKeyInt, SortKeyInt, SortKeyInt}}
 	default:
 		return SortSpec{Keys: []SortKey{SortKeyInt, SortKeyTime, SortKeyInt}}

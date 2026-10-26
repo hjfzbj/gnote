@@ -68,3 +68,23 @@ export async function dailyDateOf(uid: string): Promise<string | null> {
   const hit = rows.find((r) => r.uid === uid)
   return hit ? hit.date : null
 }
+
+/**
+ * 【第四十一轮】"往年今天"：**同月同日、往年**的每日笔记（Day One 的 On This Day）。
+ *
+ * 为什么要单独请求：每日笔记列表按日期倒序**游标分页**，往年同一天的那条在
+ * 几千行之外 —— 靠"已加载的那一页"永远碰不到它。故走后端一个按 `MM-DD`
+ * 过滤的窄查询（见 `ListDailyNotesOnMonthDay`），与列表分页完全解耦。
+ *
+ * 本年那条**在这里就剔掉**：它就是列表最上面的"今天"，在回顾条里再出现一次
+ * 是噪音。`today` 由调用方按浏览器本地日期给出（与 `dailyDateOf` 同源口径）——
+ * 只有"月-日"参与过滤，跨时区最多差一天，不影响"往年"这个语义。
+ */
+export async function onThisDayRows(today: string): Promise<DailyRow[]> {
+  const md = today.slice(5)
+  const rows = (await api.get<DailyRow[]>(`/api/daily-notes/on-this-day?md=${md}`)) ?? []
+  const year = today.slice(0, 4)
+  return rows
+    .filter((r) => r.date.slice(0, 4) !== year)
+    .sort((a, b) => b.date.localeCompare(a.date))
+}
