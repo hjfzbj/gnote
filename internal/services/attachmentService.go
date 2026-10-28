@@ -158,7 +158,7 @@ func Upload(ctx context.Context, d *sql.DB, p UploadParams) (*Attachment, error)
 		// 排空剩余字节：不排空会让同一 multipart 连接的后续读取错位。
 		_, _ = io.Copy(io.Discard, p.Src)
 		return nil, apierr.New(apierr.MimeNotAllowed,
-			"不支持的文件类型: "+mimeType+"（5.10.1 白名单）")
+			"不支持的文件类型 "+mimeType+"：本站只接受图片（PNG/JPEG/GIF/WebP/AVIF）、PDF 与纯文本")
 	}
 
 	// ── 2) 磁盘预检（5.10.3）─────────────────────────────────────────

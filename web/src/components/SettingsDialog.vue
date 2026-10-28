@@ -648,7 +648,7 @@ function goto(path: string): void {
 
               <h4 class="st-h4 st-h4-2">时区</h4>
               <p class="st-desc st-desc-2">
-                决定"今日笔记"与统计按哪一天归组（5.8.1）。修改时区<strong>不重写</strong>历史
+                决定"每日笔记"与统计按哪一天归组（5.8.1）。修改时区<strong>不重写</strong>历史
                 记录 —— 历史日期是当时的事实。
               </p>
               <select
@@ -932,12 +932,32 @@ function goto(path: string): void {
   background: rgba(0, 0, 0, 0.45);
   padding: 16px;
 }
+/*
+ * 窗体尺寸**按内容不浮动**（第四十七轮）。
+ *
+ * 用户原话："设置窗体在点击左侧的分类按钮后，窗体高度有的高，有的低，窗体尺寸
+ * 实时根据内容变化，这个体验很差。"
+ *
+ * 根因只有一行：这里原本只有 `max-height`，没有 `height` —— 盒子是
+ * content-sized 的，于是切分类时高度跟着内容跳。
+ *
+ * 行业口径（macOS 系统设置、VS Code 设置、Notion / Linear 的 Preferences）：
+ * 设置窗是**固定尺寸的多面板容器**，内容区内部滚动，窗体本身在切分类时一动不动。
+ * 理由不只是"好看"：切分类是最高频操作，窗体每变一次高度，左侧导航项的位置就
+ * 跟着跳一次，鼠标要重新瞄准 —— 这是可测量的交互成本，不是审美偏好。
+ *
+ * 取值：`min(660px, 100dvh - 32px)`。
+ *   · 660 是"大多数分类的内容都能装下"的实测高度（最长的「外观」约 620）；
+ *   · 用 `dvh` 而不是 `vh`：移动端地址栏 / 键盘变化时按可视高度收，避免窗体
+ *     底部被键盘盖住（与属性面板 `max-height: 72dvh` 同一理由）；
+ *   · `- 32px` 与遮罩的 `padding: 16px` 同源，窗体永不贴边。
+ */
 .st-box {
   position: relative;
   display: flex;
   flex-direction: column;
   width: min(780px, 100%);
-  max-height: calc(100dvh - 32px);
+  height: min(660px, calc(100dvh - 32px));
   background: var(--c-bg);
   border: 1px solid var(--c-border);
   border-radius: var(--radius-lg);

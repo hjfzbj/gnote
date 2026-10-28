@@ -7,7 +7,7 @@
 //   ② "全部笔记点击后，第二栏不要有创建按钮" → 聚合视图不给新建 / 从模板；
 //   ③ "排序是不是基于视图？不同视图各不冲突" → 排序键**按视图记忆**
 //      （「工作」里选手动、切「全部」再切回，「工作」仍是手动）；
-//   ④ "今日笔记第二栏平铺全部合理吗" → 按月分组（可折叠）+ 顶部「往年今天」。
+//   ④ "每日笔记第二栏平铺全部合理吗" → 按月分组（可折叠）+ 顶部「往年今天」。
 //
 // 判据（全部 DOM / 接口实测，不读源码）：
 //   1. 进入每日笔记：出现月分组标题，且分组数 = 不同月份数
@@ -138,7 +138,19 @@ async function clickSideLink(text) {
   return ok === true
 }
 
-const cardCount = () => ev("document.querySelectorAll('.card:not(.card-skeleton)').length")
+// 【第四十四轮】数**可见**卡片，不是数 DOM 里的卡片。
+//
+// 该轮把月分组的折叠从"从数组里剔掉这些行"改成"保留 DOM、加一个 display:none 的
+// 类"（理由：旧实现折叠一次要销毁/重建该月全部卡片，三年的日记连续点几个月份
+// 标题会明显卡）。于是 `querySelectorAll('.card').length` 折叠前后**不变** ——
+// 旧断言会假红，而"收起"真正该验的是**看不见了**（`offsetParent === null` 即
+// 自身或祖先 display:none），这比数节点更贴近用户看到的东西。
+const cardCount = () =>
+  ev(
+    "Array.prototype.filter.call(document.querySelectorAll('.card:not(.card-skeleton)')," +
+      'function(e){return e.offsetParent !== null}).length',
+  )
+
 const monthLabels = () =>
   ev(
     "Array.prototype.map.call(document.querySelectorAll('.daily-month .daily-month-label'),function(e){return (e.textContent||'').trim()})",
@@ -208,7 +220,7 @@ async function pickSort(text) {
 }
 
 // ── 1–2 每日笔记：月分组 + 折叠 ───────────────────────────────────────
-step('进入每日笔记上下文', await clickSideLink('今日笔记'))
+step('进入每日笔记上下文', await clickSideLink('每日笔记'))
 await sleep(1400)
 
 const labels = (await monthLabels()) ?? []
@@ -331,6 +343,14 @@ const transfer = await ev(`(function(){
     boxChecked: boxes.filter(function(b){return b.checked}).length,
     legends: Array.prototype.map.call(document.querySelectorAll('.tr-legend'), function(e){return e.textContent.trim()}),
     multiple: Array.prototype.some.call(document.querySelectorAll('input[type=file]'), function(i){return i.multiple}),
+    // 第四十三轮：来源卡（互斥单选）+ 导出范围档数
+    sourceCount: document.querySelectorAll('.tr-source').length,
+    sourceLabels: Array.prototype.map.call(document.querySelectorAll('.tr-source-title'), function(e){return e.textContent.trim()}),
+    sourceChecked: (document.querySelector('.tr-source.is-on .tr-source-title')||{}).textContent || '',
+    exportOptions: Array.prototype.map.call(
+      document.querySelectorAll('[aria-labelledby="tr-export-h"] select'),
+      function(s){ return s.options.length }
+    ),
   };
 })()`)
 step('导入页有文件选择与「选择文件夹」两个入口', transfer.fileInputs >= 2 && transfer.dirInputs >= 1,
@@ -339,15 +359,27 @@ step('文件选择支持多选（清单的前提）', transfer.multiple === true
 step('「导入到」选择器默认收件箱', transfer.targetValue === '' && (transfer.firstOption ?? '').includes('收件箱'),
   `value=${JSON.stringify(transfer.targetValue)} first=${transfer.firstOption}`)
 step('主按钮文案点明落点', transfer.submit.includes('导入到收件箱'), transfer.submit.trim())
-// 第四十二轮：只剩「导入到」一个下拉；资源三档是 radio，两项附加处理是 checkbox。
+// 第四十二轮：只剩「导入到」一个下拉；资源三档是 radio，附加处理是 checkbox。
 step('只有「导入到」一个下拉（其余不再是开关藏进菜单）', transfer.selects === 1, `selects=${transfer.selects}`)
 step('资源处理是三档单选', transfer.radioCount === 3, `radios=${transfer.radioCount} checked=${JSON.stringify(transfer.radioChecked)}`)
 step('资源处理默认「只收录随包 / 随选的本地资源」', transfer.radioChecked.length === 1 && transfer.radioChecked[0] === 'local',
   JSON.stringify(transfer.radioChecked))
-step('两项附加处理是勾选框且**默认都不勾**', transfer.boxCount === 2 && transfer.boxChecked === 0,
+// 第四十三轮：三项附加处理（#标签 / 语法转换 / frontmatter keep），默认全不勾。
+step('附加处理是勾选框且**默认都不勾**', transfer.boxCount === 3 && transfer.boxChecked === 0,
   `boxes=${transfer.boxCount} checked=${transfer.boxChecked}`)
-step('两组选项各有分组标题', (transfer.legends ?? []).includes('资源处理') && (transfer.legends ?? []).some((x) => String(x).includes('附加处理')),
+step('三组选项各有分组标题（来源 / 资源处理 / 附加处理）',
+  (transfer.legends ?? []).includes('从哪儿导入') &&
+  (transfer.legends ?? []).includes('资源处理') &&
+  (transfer.legends ?? []).some((x) => String(x).includes('附加处理')),
   JSON.stringify(transfer.legends))
+// 第四十三轮：来源卡 —— 用户要的是"先把从哪个软件导入占上位、每个来源有专门逻辑"。
+step('四张来源卡齐备（普通 / Obsidian / Joplin / Notion）',
+  transfer.sourceCount === 4 &&
+  ['普通导入', 'Obsidian', 'Joplin', 'Notion'].every((x) => transfer.sourceLabels.includes(x)),
+  JSON.stringify(transfer.sourceLabels))
+step('默认来源是「普通导入」（不预设任何第三方口径）', transfer.sourceChecked === '普通导入', transfer.sourceChecked)
+step('导出范围至少 8 档（全部 / 收件箱 / 归档 / 收藏 / 每日 / 单夹 / 多夹 / 标签 / 手选）',
+  (transfer.exportOptions?.[0] ?? 0) >= 8, JSON.stringify(transfer.exportOptions))
 
 // ── 8b 真的选一个文件：清单要出现**文件名 + 体积**（用户报的核心体验问题）──
 //
@@ -385,6 +417,61 @@ if (!pick?.nodeId) {
   step('清单里显示文件名与体积', !!list && list.text.includes('示例笔记.md') && /\d/.test(list.text),
     list ? list.text.slice(0, 80) : 'null')
   step('清单每项可移除', !!list && list.hasRemove === 1, list ? `fdel=${list.hasRemove}` : 'null')
+}
+
+// ── 9 真的跑完一次导入：**页面不能白、必须有提示** ─────────────────────
+//
+// 【第四十三轮】用户实测报的原话是"导入完成后没有提示，直接对应的第三栏变白，
+// 但实际发现导入已经成功"。根因是 `GetImportJob` 用 `append([]T(nil), 空集合…)`
+// 复制失败清单：空切片变成 nil，JSON 编码成 `null`，模板里的
+// `job.assets.failed.length` 抛 TypeError → Vue 渲染中断 → 整页空白。
+//
+// 这条判据只有**真的提交并等到终态**才看得见（前面几节都停在"选了文件"）。
+if (pick?.nodeId) {
+  // **先滚到按钮**：导入面板很长，主按钮在视口下方 1700px 处；
+  // 直接按 rect 派发鼠标事件会点在视口外（实测踩过：什么都发生不了）。
+  await ev(
+    "(function(){var b=document.querySelector('[aria-labelledby=\"tr-import-h\"] .tr-btn.primary');" +
+      "if(!b)return false;b.scrollIntoView({block:'center'});return true})()",
+  )
+  await sleep(400)
+  const clicked = await clickPlain('[aria-labelledby="tr-import-h"] .tr-btn.primary')
+  if (!clicked) {
+    step('点「开始导入」', false, '按钮未命中')
+  } else {
+    // 等终态：报告区出现「导入结果」或出现"导入失败"。
+    let done = false
+    for (let i = 0; i < 40; i += 1) {
+      await sleep(500)
+      done = await ev(
+        "(function(){var t=document.body.textContent||'';return t.indexOf('导入结果')>=0||t.indexOf('导入失败')>=0})()",
+      )
+      if (done) break
+    }
+    step('导入在 20 秒内到达终态', done === true, `done=${done}`)
+    const after = await ev(`(function(){
+      var cards = document.querySelectorAll('.tr-card').length;
+      var report = document.querySelector('.tr-report');
+      var toast = Array.prototype.map.call(document.querySelectorAll('.toast-text'), function(e){return (e.textContent||'').trim()});
+      var bodyLen = (document.body.textContent||'').length;
+      return {
+        cards: cards,
+        hasReport: !!report,
+        reportText: report ? (report.textContent||'').replace(/\\s+/g,' ').trim().slice(0, 120) : '',
+        toasts: toast,
+        bodyLen: bodyLen,
+      };
+    })()`)
+    // 白屏的最硬指标：卡片没了、正文长度塌了。
+    step('导入完成后页面没白（导入 / 导出两张卡片仍在）', after.cards >= 2, `cards=${after.cards}`)
+    step('导入完成后有结果报告', after.hasReport === true, after.reportText)
+    step(
+      '导入完成有 toast 提示（不再"什么都没说"）',
+      (after.toasts ?? []).some((t) => String(t).includes('导入完成')),
+      JSON.stringify(after.toasts),
+    )
+    step('报告写明落点', after.reportText.includes('落点'), after.reportText)
+  }
 }
 
 const errs = await ev('window.__errs || []')

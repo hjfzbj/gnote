@@ -45,6 +45,47 @@ export default defineConfig({
   build: {
     manifest: true,
 
+    /*
+     * 【第五十轮】**构建目标定为 es2021**，不跟 Vite 默认的"新基线"走。
+     *
+     * 起因：用户用手机浏览器（国产内核，UA 里是 Chrome 91）从局域网打开，
+     * 页面全白、服务端日志里连一条 `/assets/*.js` 都没有。那一档属于"内核没
+     * 执行模块脚本"（由 index.html 的 `nomodule` 守卫与启动护栏确诊）；但还有
+     * 更常见的一档：**认识模块、不认识新语法** —— 浏览器会拉到整个 bundle 却在
+     * 解析期抛 SyntaxError，表现同样是白屏，且错误只在设备控制台里。
+     *
+     * Vite 8 的默认目标跟着"baseline widely available"走（chrome 107+ 一带），
+     * 对一个**自托管的、要在家用手机和平板上打开**的笔记应用是过高的假设。
+     *
+     * ⚠️ 这个值**不能再往下调**，实测（同一份源码，只改 target，量入口静态闭包
+     * gzip）：
+     *
+     *   target   首屏闭包   入口静态依赖
+     *   es2017   327.9 KB   + cm6-vendor(182) + md-vendor(83)   ← 破 250 KB 闸门
+     *   es2019   145.6 KB   + md-vendor
+     *   es2020   144.9 KB   + md-vendor
+     *   es2021   144.6 KB   + md-vendor                          ← 选它
+     *   es2022    61.7 KB   无（保持懒加载）
+     *   esnext    61.7 KB   无
+     *
+     * 原因：`es2022` 才原生支持**私有类字段 / 类静态块**，而 `cm6-vendor` 与
+     * `md-vendor` 是 config 里强制命名的分组（见下方 codeSplitting）。目标低于
+     * es2022 时，Rolldown 要把这些包降级成 WeakMap 辅助代码，**无法再干净地
+     * 切分**，于是把整个分组直接抬进入口 —— 首屏多背 265 KB gzip。
+     *
+     * 为什么停在 es2021 而不是退到 es2022：用户那台设备的 UA 是 **Chrome 91**，
+     * 它完整支持 ES2021、但**不支持 ES2022**（静态类块要 Chrome 94）。
+     * 选 es2021 = 让这台设备拿到"原生可跑、无需降级"的产物；代价是首屏 145 KB
+     * （仍远低于 9.5 的 250 KB 闸门），且多出来的那 83 KB 是 `md-vendor`
+     * —— 列表/预览本来就要用的 markdown 管线，只是提前一个 RTT 拿到。
+     *
+     * 真要再把首屏压回 62 KB，只有两条路，都已被否决：
+     *   · 把 target 抬到 es2022 —— 等于放弃对 Chrome 91 这一档的兼容；
+     *   · 删掉 `md-vendor` 分组（实测 62.3 KB）—— 那会把 markdown-it 的
+     *     长期缓存文件名绑到相邻 chunk 上，为 83 KB 的第一帧牺牲缓存设计。
+     */
+    target: 'es2021',
+
     // 【M0 实测】默认 500 kB 阈值会在 mermaid 那个 662 kB 的**异步** chunk 上报警。
     // 该 chunk 只在用户插入 Mermaid 代码块时才按需加载，与 2.3 的"首屏主包
     // < 250 KB gzip"无关（gzip 后 143 kB，且不在入口静态闭包里）。

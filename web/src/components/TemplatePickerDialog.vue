@@ -10,6 +10,7 @@
 // 为什么不内联在列表页里：新建入口在中间栏顶部（320px 宽），而模板预览需要
 // 至少 400px 的正文区；做成模态框才能在两个尺寸下都成立。
 import { computed, onMounted, ref } from 'vue'
+import { X } from '@lucide/vue'
 import { api, ApiRequestError } from '../api/client'
 import type { Template } from '@shared/types'
 import { pushToast } from '../ui/toast'
@@ -71,7 +72,10 @@ function onKeydown(e: KeyboardEvent): void {
         <p class="tp-where">
           将建在{{ props.folderName ? `「${props.folderName}」` : '默认位置（未收窄文件夹）' }}
         </p>
-        <button type="button" class="tp-close" aria-label="关闭" @click="emit('close')">✕</button>
+        <!-- 【第四十七轮 · 图标统一】`✕` 字符改为 lucide `X`，与全站其他关闭按钮同源。 -->
+        <button type="button" class="tp-close" aria-label="关闭" @click="emit('close')">
+          <X :size="16" />
+        </button>
       </header>
 
       <div class="tp-body">
@@ -158,6 +162,12 @@ function onKeydown(e: KeyboardEvent): void {
   position: absolute;
   top: 12px;
   right: 12px;
+  /* 图标形态（第四十七轮）：`✕` 字符改用 lucide `X` 后，必须显式居中 ——
+   * 字符时代靠按钮 UA 的 `text-align: center` 居中，SVG 是替换元素，
+   * 默认按基线对齐，垂直方向会偏下。 */
+  display: flex;
+  align-items: center;
+  justify-content: center;
   width: var(--tap-min);
   height: var(--tap-min);
   border: 0;

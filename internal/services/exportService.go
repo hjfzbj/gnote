@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"notes/internal/apierr"
@@ -30,6 +31,16 @@ const MaxExportNotes = 50000
 // ── 参数解析 ─────────────────────────────────────────────────────────
 
 // ParseExportScope 解析 scope（5.11.0）。空串按 all 处理。
+//
+// 【第四十三轮】新增四个视图级 scope，理由：导出的**粒度必须与列表页能看到的
+// 范围同构**。此前只有 all / folder / tag，于是"导出收件箱""导出已归档"
+// 这两件列表页一秒钟就能筛出来的事，用户只能先全部导出再自己挑 ——
+// 行业里 Apple Notes / Joplin 的导出范围都直接跟着侧栏视图走。
+//
+//	· `inbox`    收件箱（`is_system` 文件夹 + `folder_id IS NULL`，排除每日笔记）
+//	· `archived` 已归档
+//	· `favorite` 收藏（口径同列表：`is_archived = 0` 才进收藏）
+//	· `ids`      多选批量（`ids=1,2,3`），供列表页「选择 → 导出所选」
 func ParseExportScope(raw string) (string, *apierr.Error) {
 	switch strings.TrimSpace(raw) {
 	case "", "all":
@@ -38,8 +49,83 @@ func ParseExportScope(raw string) (string, *apierr.Error) {
 		return "folder", nil
 	case "tag":
 		return "tag", nil
+	case "inbox":
+		return "inbox", nil
+	case "archived":
+		return "archived", nil
+	case "favorite":
+		return "favorite", nil
+	case "ids":
+		return "ids", nil
+	case "daily":
+		return "daily", nil
+	case "folders":
+		// 【第四十三轮】多个文件夹批量导出（`folderIds=1,2`）。
+		//
+		// 用户口径："可以是一个文件夹，可以是多个文件夹，也就是可以批量选择导出"。
+		// 每个文件夹各自**递归包含子孙**（与单文件夹口径一致），合并去重 ——
+		// 选了父又选子不会导出两遍。
+		return "folders", nil
 	}
-	return "", apierr.New(apierr.InvalidArgument, "scope 只能是 all / folder / tag")
+	return "", apierr.New(apierr.InvalidArgument,
+		"scope 只能是 all / folder / tag / inbox / archived / favorite / daily / folders / ids")
+}
+
+// ParseExportIDs 解析 `ids=1,2,3`（scope=ids 时使用）。
+//
+// 空串、全非法、超过上限一律 400 —— "导出一个空包"与"参数写错了"在用户看来
+// 是两件事，静默返回空 ZIP 会让人以为数据没了。
+func ParseExportIDs(raw string) ([]int64, *apierr.Error) {
+	out, ae := parseIDList(raw, "ids", "笔记 id")
+	if ae != nil {
+		return nil, ae
+	}
+	return out, nil
+}
+
+// ParseExportFolderIDs 解析 `folderIds=1,2`（scope=folders 时使用）。
+func ParseExportFolderIDs(raw string) ([]int64, *apierr.Error) {
+	out, ae := parseIDList(raw, "folderIds", "文件夹 id")
+	if ae != nil {
+		return nil, ae
+	}
+	if len(out) > maxExportFolders {
+		return nil, apierr.New(apierr.InvalidArgument,
+			fmt.Sprintf("单次最多选择 %d 个文件夹", maxExportFolders))
+	}
+	return out, nil
+}
+
+// maxExportFolders 防止一次勾上千个文件夹（每条都要递归子树）。
+const maxExportFolders = 500
+
+func parseIDList(raw, name, what string) ([]int64, *apierr.Error) {
+	parts := strings.Split(raw, ",")
+	seen := make(map[int64]bool, len(parts))
+	out := make([]int64, 0, len(parts))
+	for _, p := range parts {
+		s := strings.TrimSpace(p)
+		if s == "" {
+			continue
+		}
+		v, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || v <= 0 {
+			return nil, apierr.New(apierr.InvalidArgument, name+" 必须是逗号分隔的"+what)
+		}
+		if seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	if len(out) == 0 {
+		return nil, apierr.New(apierr.InvalidArgument, name+" 不能为空")
+	}
+	if len(out) > MaxExportNotes {
+		return nil, apierr.New(apierr.InvalidArgument,
+			fmt.Sprintf("单次导出不得超过 %d 项", MaxExportNotes))
+	}
+	return out, nil
 }
 
 // ParseExportMode 解析 mode（5.11.1）。空串按 archive 处理。
@@ -112,10 +198,11 @@ type ExportAttachMeta struct {
 
 // ExportParams 是一次导出的全部输入。
 type ExportParams struct {
-	Scope   string // all / folder / tag
-	ID      int64  // scope=folder 时为 folderId，scope=tag 时为 tagId
-	Mode    string // archive / portable
-	DataDir string // {DATA_DIR}，用于定位附件物理文件
+	Scope   string  // all / folder / tag / inbox / archived / favorite / ids
+	ID      int64   // scope=folder 时为 folderId，scope=tag 时为 tagId
+	IDs     []int64 // scope=ids 时的笔记 id 列表（多选批量）
+	Mode    string  // archive / portable
+	DataDir string  // {DATA_DIR}，用于定位附件物理文件
 }
 
 // ExportResult 是导出的汇总（供 handler 写响应头 / 日志）。
@@ -129,7 +216,13 @@ type ExportResult struct {
 // 写入顺序与 5.11.1 的目录树一致：metadata.json → notes/ → attachments/ → README.txt。
 // 全程不落临时文件。
 func WriteExport(ctx context.Context, d *sql.DB, w io.Writer, p ExportParams) (*ExportResult, error) {
-	ids, err := ResolveExportNotes(ctx, d, p.Scope, p.ID)
+	var ids []int64
+	var err error
+	if p.Scope == "ids" {
+		ids, err = ResolveExportNotesByIDs(ctx, d, p.IDs)
+	} else {
+		ids, err = ResolveExportNotes(ctx, d, p.Scope, p.ID)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -267,8 +360,101 @@ func ResolveExportNotes(ctx context.Context, d *sql.DB, scope string, id int64) 
 		return queryIDs(ctx, d, `SELECT n.id FROM notes n
 			JOIN note_tags nt ON nt.note_id = n.id
 			WHERE n.deleted_at IS NULL AND nt.tag_id = ? ORDER BY n.id`, id)
+	case "inbox":
+		// 口径必须与列表页**逐字一致**（ListParams.buildWhere 的系统文件夹分支）：
+		// `is_system` 文件夹放宽为「等于它 或 未归入」，并排除每日笔记。
+		// 只放宽一处（比如忘了 NOT EXISTS）就会导出用户明确不想导的日记。
+		return queryIDs(ctx, d, `SELECT notes.id FROM notes
+			WHERE notes.deleted_at IS NULL AND notes.is_archived = 0
+			  AND (notes.folder_id IN (SELECT id FROM folders WHERE is_system = 1)
+			       OR notes.folder_id IS NULL)
+			  AND NOT EXISTS (SELECT 1 FROM daily_notes dn WHERE dn.note_id = notes.id)
+			ORDER BY notes.id`)
+	case "archived":
+		return queryIDs(ctx, d, `SELECT id FROM notes
+			WHERE deleted_at IS NULL AND is_archived = 1 ORDER BY id`)
+	case "favorite":
+		// 与 4.10 的收藏筛选一致：**不含已归档**（归档笔记不与筛选叠加出现）。
+		return queryIDs(ctx, d, `SELECT id FROM notes
+			WHERE deleted_at IS NULL AND is_archived = 0 AND is_favorite = 1 ORDER BY id`)
+	case "daily":
+		// 每日笔记整份导出（第四十三轮）：列表页的「每日笔记」视图能整份看到，
+		// 导出就该能整份拿走。JOIN 而非子查询：一天一篇，行数等于日记篇数。
+		return queryIDs(ctx, d, `SELECT n.id FROM notes n
+			JOIN daily_notes dn ON dn.note_id = n.id
+			WHERE n.deleted_at IS NULL ORDER BY dn.date DESC`)
 	}
 	return nil, apierr.New(apierr.InvalidArgument, "未知 scope: "+scope)
+}
+
+// ResolveExportNotesByIDs 校验并过滤用户显式选中的笔记（scope=ids）。
+// **不存在的 id 直接丢掉而不是报错**：多选后另一台设备删了一篇是很常见的，
+// 为此整批失败会让用户反复重试却永远成功不了。全都不存在时返回空切片，
+// 由 handler 判空后返回 400（"选中的笔记都不在了"必须说出来，不能给空包）。
+func ResolveExportNotesByIDs(ctx context.Context, d *sql.DB, ids []int64) ([]int64, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	ph := make([]string, 0, len(ids))
+	args := make([]interface{}, 0, len(ids))
+	for _, id := range ids {
+		ph = append(ph, "?")
+		args = append(args, id)
+	}
+	return queryIDs(ctx, d, `SELECT id FROM notes WHERE deleted_at IS NULL
+		AND id IN (`+strings.Join(ph, ",")+`) ORDER BY id`, args...)
+}
+
+// ResolveExportFolders 求出多个文件夹（各自递归子文件夹）下的全部笔记。
+//
+// 与单文件夹口径完全一致，只多一步**合并去重**：同时勾了父文件夹和它的子
+// 文件夹时，不能把子文件夹里的笔记导出两遍（ZIP 里会出现两条相同 uid 的
+// notes/<uid>.md —— 后一条覆盖前一条，看起来"少了几篇"）。
+func ResolveExportFolders(ctx context.Context, d *sql.DB, folderIDs []int64) ([]int64, error) {
+	if len(folderIDs) == 0 {
+		return nil, nil
+	}
+	ph := make([]string, 0, len(folderIDs))
+	args := make([]interface{}, 0, len(folderIDs))
+	for _, id := range folderIDs {
+		ph = append(ph, "?")
+		args = append(args, id)
+	}
+	var n int
+	if err := d.QueryRowContext(ctx,
+		`SELECT count(*) FROM folders WHERE id IN (`+strings.Join(ph, ",")+`)`, args...).
+		Scan(&n); err != nil {
+		return nil, err
+	}
+	if n != len(folderIDs) {
+		return nil, apierr.New(apierr.NotFound, "有文件夹不存在（可能已被删除）")
+	}
+	all, err := loadFolderChildren(ctx, d)
+	if err != nil {
+		return nil, err
+	}
+	set := map[int64]bool{}
+	var walk func(int64)
+	walk = func(fid int64) {
+		if set[fid] {
+			return
+		}
+		set[fid] = true
+		for _, c := range all[fid] {
+			walk(c)
+		}
+	}
+	for _, id := range folderIDs {
+		walk(id)
+	}
+	phs := make([]string, 0, len(set))
+	nargs := make([]interface{}, 0, len(set))
+	for fid := range set {
+		phs = append(phs, "?")
+		nargs = append(nargs, fid)
+	}
+	return queryIDs(ctx, d, `SELECT id FROM notes WHERE deleted_at IS NULL
+		AND folder_id IN (`+strings.Join(phs, ",")+`) ORDER BY id`, nargs...)
 }
 
 func queryIDs(ctx context.Context, d *sql.DB, q string, args ...interface{}) ([]int64, error) {
@@ -612,6 +798,81 @@ func mustJSON(v interface{}) []byte {
 		return []byte(`{"version":1}`)
 	}
 	return b
+}
+
+// ── 单篇导出（PDF / Word）用的小工具 ────────────────────────────────
+
+// FolderPathOf 返回某文件夹的完整路径（"工作/项目A"）。folderID 为 nil 或
+// 找不到时返回空串 —— 导出文档的元信息里少一行路径不是错误。
+func FolderPathOf(ctx context.Context, d *sql.DB, folderID *int64) string {
+	if folderID == nil {
+		return ""
+	}
+	_, pathOf, err := loadFolderPaths(ctx, d)
+	if err != nil {
+		return ""
+	}
+	return pathOf[*folderID]
+}
+
+// AttachmentUIDFromURL 从附件链接里取出 uid。
+//
+// 支持正文里实际会出现的两种形态：
+//   - `/api/attachments/<uid>/content`（markdown-it 渲染后的图片地址）
+//   - `attachment://<uid>`（导入时归一化出的内部形态）
+//
+// 取不到时返回空串，调用方降级成普通链接 —— **不猜**。
+func AttachmentUIDFromURL(url string) string {
+	const prefix = "/api/attachments/"
+	if i := strings.Index(url, prefix); i >= 0 {
+		tail := url[i+len(prefix):]
+		end := strings.IndexAny(tail, "/?#\"' )>")
+		if end < 0 {
+			end = len(tail)
+		}
+		if uid := tail[:end]; isUIDLike(uid) {
+			return uid
+		}
+		return ""
+	}
+	if strings.HasPrefix(url, "attachment://") {
+		uid := strings.TrimPrefix(url, "attachment://")
+		if isUIDLike(uid) {
+			return uid
+		}
+	}
+	return ""
+}
+
+// SafeExportFileName 把笔记标题转成跨平台安全的文件名（不含扩展名）。
+//
+// Windows 的非法字符集是 `\ / : * ? " < > |`，外加结尾的空格与点；标题里出现
+// "#1 计划"、"a/b 对比" 这类内容非常常见，不清理会让浏览器把文件存成 `_`。
+func SafeExportFileName(title string) string {
+	t := strings.TrimSpace(title)
+	if t == "" {
+		return "note"
+	}
+	repl := func(r rune) rune {
+		switch r {
+		case '\\', '/', ':', '*', '?', '"', '<', '>', '|':
+			return '_'
+		}
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}
+	t = strings.Map(repl, t)
+	t = strings.TrimRight(t, " .")
+	// 文件名过长会让某些文件系统直接失败（Windows 单段 255 上限，中文按 3 字节）。
+	if len([]rune(t)) > 80 {
+		t = string([]rune(t)[:80])
+	}
+	if t == "" {
+		return "note"
+	}
+	return t
 }
 
 // ── portable 模式的链接重写（5.11.1）────────────────────────────────

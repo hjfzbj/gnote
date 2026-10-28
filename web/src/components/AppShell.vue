@@ -26,8 +26,9 @@
 
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ChevronRight } from '@lucide/vue'
 import { railShiftPx as railShiftState } from '../state/layout'
+// 【第五十三轮】抽屉开合升成共享 ref：手机底栏的「菜单」键要能切换（见 state/drawer.ts）。
+import { drawerOpen as shellDrawerOpen } from '../state/drawer'
 import NoteListView from '../views/NoteListView.vue'
 import SidebarNav from './SidebarNav.vue'
 import SettingsDialog from './SettingsDialog.vue'
@@ -40,6 +41,8 @@ import { bindingFor, matches } from '../composables/useKeybindings'
 import { onEdgeSwipe } from '../composables/useGestures'
 import { pushToast } from '../ui/toast'
 import { ListFilter, type Template } from '@shared/types'
+// 【第五十二轮】沉浸把手的图标换成**单个方向箭头**（行业标准，见把手那段注释）。
+import { PanelLeftOpen } from '@lucide/vue'
 
 /** 5.16：纯本地 UI 状态，不进 preferences 白名单。 */
 const LS_COLLAPSED = 'ui:sidebar-collapsed'
@@ -74,7 +77,17 @@ const router = useRouter()
 
 const collapsed = ref(false)
 const pinned = ref(false)
-const drawerOpen = ref(false)
+/*
+ * 【第五十三轮】**抽屉开合升成共享 ref**（`state/drawer.ts`）。
+ *
+ * 手机底栏的「菜单」键要能"再点一次收起"，就必须读到开合状态 —— 而它只认识
+ * 事件，不认识本组件的局部 state。旧实现里底栏只会发 `gnote:open-sidebar`，
+ * 于是连点两次的净效果仍是"开着"，用户只能去点遮罩才能收回（第 2 条实测）。
+ *
+ * 写入者仍是本组件（点遮罩 / Esc / 边缘滑动 / 固定侧边栏），底栏只调
+ * `toggleDrawer()`；所有权没有扩散，只是从"私有"变成"可观察"。
+ */
+const drawerOpen = shellDrawerOpen
 /** 沉浸模式：只显示编辑区。窄屏（≤ 1080px）不启用（那里本来就是单列）。 */
 const zenMode = ref(false)
 const listRef = ref<InstanceType<typeof NoteListView> | null>(null)
@@ -217,11 +230,30 @@ function onCreateFromTemplate(ev: Event): void {
   listRef.value?.createFromTemplate({ id: d.id, name: d.name ?? '', content: d.content } as Template)
 }
 
+/**
+ * 【第四十四轮】日历视图点某一天 → 把**第二栏切到「每日笔记」上下文**。
+ *
+ * 用户实测的完整路径与问题：点日历上的某天 → 自动创建/打开当天的每日笔记 →
+ * **第二栏变成「全部笔记」** → 编辑完必须去点第一栏「每日笔记」，列表里才刷出
+ * 刚建的那篇 → 再点「全部笔记」，那篇才在全部笔记里出现。
+ *
+ * 根因是"三处说三件事"：第三栏已经是一篇**每日笔记**，第二栏却停在"全部笔记"，
+ * 第一栏高亮也在"全部笔记"上。行业口径（Craft 的 Daily Notes、Day One 的日历 +
+ * 条目列表）是**打开日记时列表就是日记列表** —— 两侧上下文必须同源。
+ *
+ * 日历视图是路由视图，拿不到列表实例，故沿用 `gnote:open-folder` 的同一条事件惯例
+ * 转发（见本文件既有注释：视图 → 外壳 → 列表）。
+ */
+function onOpenDailyList(): void {
+  listRef.value?.setDaily(true)
+}
+
 onMounted(() => {
   window.addEventListener('gnote:open-folder', onOpenFolder)
   window.addEventListener('gnote:narrow-tag', onNarrowTag)
   window.addEventListener('gnote:create-from-template', onCreateFromTemplate)
   window.addEventListener('gnote:open-sidebar', onOpenSidebar)
+  window.addEventListener('gnote:daily-list', onOpenDailyList)
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('resize', onViewportResize)
   window.addEventListener('gnote:command', onCommand)
@@ -247,43 +279,37 @@ watch(pinned, (v) => localStorage.setItem(LS_PINNED, v ? '1' : '0'))
 watch(zenMode, (v) => localStorage.setItem(LS_ZEN, v ? '1' : '0'))
 
 /*
- * 【M3 第 4 批 · 第十一轮】回到空态时**自动退出沉浸模式**。
+ * 【第四十四轮】**删掉了"离开笔记就清 zenMode"那条 watch。**
  *
- * `zenMode` 只在 `editorOpen` 为真时才生效（沉浸是"写笔记时"的形态：
- * 没有笔记在编辑时收起两栏，屏幕上什么都没有）。于是它有一个隐蔽的
- * 后效应：用户在某次会话里进过沉浸模式，状态被写进 localStorage，
- * **`shell-zen` 却在空态下一律不生效** —— 界面看起来完全正常。
- * 然后点「新建」，`editorOpen` 一变 true，两栏**瞬间一起消失**。
+ * 它原本是为了修一个具体的坑：`zenMode` 只在 `editorOpen` 为真时生效，于是在
+ * 空态下"状态在、效果不可见、也无从退出"，用户下次点「新建」时两栏瞬间消失
+ * （"点新建就莫名折叠"）。
  *
- * 用户看到的是"点新建 → 第一栏第二栏莫名其妙自动折叠"，而实际上这个
- * 状态是上一次留下的、且在此期间**完全不可见、也无从退出**（空态下
- * 沉浸模式的开关本身就是禁用/无意义的）。
- *
- * 修法：离开笔记（回到空态 / 其他视图）时把 `zenMode` 清掉。
- * 换篇（`/note/A` → `/note/B`）不触发，沉浸模式在连续写作中照常保持。
+ * 现在沉浸模式**在所有场景都生效**（见 `toggleZen`），那个"不可见状态"根本
+ * 不存在了 —— 无论在哪个页面开启，界面都立刻是收起态，左缘的恢复条也立刻出现。
+ * 再保留这条 watch 反而有害：用户在沉浸态从笔记页切到「标签管理」，会被
+ * 无缘无故踢出沉浸模式。
  */
-watch(
-  editorOpen,
-  (open) => {
-    if (!open && zenMode.value) zenMode.value = false
-  },
-  /*
-   * `immediate: true` **不能省**。
-   *
-   * 没有它时，这个 watch 只在 `editorOpen` **发生变化**时才跑。而"上次进过沉浸
-   * 模式"这个状态是躺在 localStorage 里的：用户关掉页面时可能在笔记页（zen 生效），
-   * 下次打开停在首页（空态，`editorOpen` 从一开始就是 false，**从未变化**）→
-   * 回调不触发 → 那个 zenMode 一直留着，直到用户"打开一篇笔记再退出来"才被清掉。
-   *
-   * 于是首次点欢迎向导的「创建笔记」时，`editorOpen` 一变 true，zenMode 立刻生效
-   * —— 用户看到的就是"一篇笔记都没有时点创建，第一栏第二栏莫名其妙自动折叠隐藏"。
-   * 加 immediate 后，启动时若不在笔记页就当场清掉，这条路径不再成立。
-   */
-  { immediate: true },
-)
 
 function toggleCollapsed(): void {
   collapsed.value = !collapsed.value
+}
+
+/**
+ * 【第四十七轮】**平板横屏档（840–1080px）"固定侧边栏"**：抽屉 → 常驻占位栏。
+ *
+ * 4.2 断点表与 4.4.4 都写着这一档"**可固定或折叠**，用户选择存 localStorage"，
+ * 但此前 `pinned` 只有读取（`localStorage.getItem === '1'`）**没有任何写入入口**，
+ * 那个 '1' 永远写不进去 ⇒ 这一档实际退化成"只有抽屉"。而 iPad 横屏（1024px）
+ * 上 Apple Notes / Notion 都是常驻三栏，抽屉态是明显低于行业口径的。
+ *
+ * 同时关抽屉：`pinned` 让 `.shell-side` 从 `absolute` 变回流内占位，而抽屉的
+ * 遮罩（`.shell-mask`，`v-if="drawerOpen"`）不会自动消失 —— 不关的话，用户点完
+ * "固定"看到的是一层半透明黑盖在常驻侧边栏上，还得再去点一次遮罩。
+ */
+function pinSidebar(): void {
+  pinned.value = true
+  drawerOpen.value = false
 }
 
 /**
@@ -293,14 +319,21 @@ function toggleCollapsed(): void {
  * 退出时也不需要重建它 —— 两个状态各管一件事，合成一个布尔值就会出现
  * "从沉浸模式退出来，侧边栏从 56px 变回 240px"这种用户没要求的变化。
  *
- * 只在**编辑器打开**时才有意义：没有笔记在编辑时收起两栏，屏幕上是空的。
- * 故未打开笔记时点击给出明确说明 —— 静默无反应会被判成"按钮坏了"。
+ * 【第四十四轮 · 用户要求评审"沉浸模式是否只在打开笔记时可用"】**改成全部场景可用。**
+ *
+ * 旧口径是"没打开笔记时收起两栏，屏幕上是空的"，所以未打开笔记时点它会弹一句
+ * "先打开一篇笔记"。这条理由只在"第三栏什么都没有"时成立，而本系统的第三栏
+ * **永远有内容**：空态有欢迎引导、九个管理视图（任务 / 看板 / 日历 / 图谱 /
+ * 回收站 / 标签 / 模板 / 附件 / 导入导出）各自是一整块内容。在这些场景里，
+ * 收起两栏恰恰是"让我专心看这块东西"，与写长文时的诉求一模一样。
+ *
+ * 行业口径也一致：VS Code 的 Zen Mode、Notion 的"全宽 + 隐藏侧栏"、Obsidian
+ * 的 Toggle left sidebar 都**不检查当前打开了什么** —— 它是布局动作，不是文档动作。
+ *
+ * 代价与补偿：既然它随时可用，就必须保证**随时可退出** —— 左缘的恢复条
+ * （`.shell-rail`）因此在沉浸态常驻，任何页面都能一步出来。
  */
 function toggleZen(): void {
-  if (!zenMode.value && !editorOpen.value) {
-    pushToast('先打开一篇笔记，再进入沉浸模式', 'info')
-    return
-  }
   /*
    * 【M3 第 4 批 · 响应式 · 第四轮】进入沉浸模式**必须同时关掉抽屉**。
    *
@@ -524,7 +557,10 @@ async function onSelectTag(id: number | null, name: string): Promise<void> {
  */
 const railShiftPx = computed<string>(() => {
   // 沉浸模式：两栏一并收起，第三栏**完全移到最左侧**（左缘 = 0），位移为 0。
-  if (zenMode.value && editorOpen.value) return '0px'
+  // 【第四十四轮】判据去掉 `&& editorOpen`，与 `shell-zen` 类同源 —— 沉浸模式
+  // 现在在**所有场景**都生效（见 toggleZen），这里若仍绑着"有没有打开笔记"，
+  // 在管理视图里进沉浸会留下一整条 240px 的空白轨道。
+  if (zenMode.value) return '0px'
   // 桌面端中间栏常驻 320px；左栏展开 240 / 折叠 56。
   /*
    * 【第三十六轮】管理视图态**第二栏已收起**（见上方 `forceMid`），轨道只剩
@@ -651,7 +687,7 @@ async function onNavigate(key: NavKey): Promise<void> {
           void router.push(dailyNoteTarget(r.uid, r.content))
         }
       } catch (e) {
-        pushToast(e instanceof ApiRequestError ? e.message || '打开今日笔记失败' : '打开今日笔记失败', 'error')
+        pushToast(e instanceof ApiRequestError ? e.message || '打开每日笔记失败' : '打开每日笔记失败', 'error')
       }
       return
     }
@@ -737,6 +773,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('gnote:narrow-tag', onNarrowTag)
   window.removeEventListener('gnote:create-from-template', onCreateFromTemplate)
   window.removeEventListener('gnote:open-sidebar', onOpenSidebar)
+  window.removeEventListener('gnote:daily-list', onOpenDailyList)
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('resize', onViewportResize)
   window.removeEventListener('gnote:command', onCommand)
@@ -766,34 +803,90 @@ onBeforeUnmount(() => {
       'shell-editor': editorOpen,
       'shell-main-open': mainOpen,
       'shell-view': viewOpen && !forceMid,
-      'shell-zen': zenMode && editorOpen,
+      'shell-zen': zenMode,
     }"
   >
     <!-- 4.4.4：抽屉打开时的遮罩（Tablet Portrait / Phone 必带）。 -->
     <div v-if="drawerOpen" class="shell-mask" @click="closeDrawer" />
 
     <!--
-      【M3 第 4 批 · UI 修复】沉浸模式的**恢复入口**：屏幕左边缘一条很窄的竖条。
+      【M3 第 4 批 · UI 修复】沉浸模式的**恢复入口**：屏幕左侧中部一枚贴边把手。
 
-      三条硬性要求：
-        ① **必须常驻**：收起两栏后，如果没有这条，用户就只剩"再点一次同一个
-           按钮"这一条退路，而那个按钮此刻已经被收进去了 —— 等于把自己锁死在
-           沉浸模式里（这是自绘折叠最常见的致命缺陷）。
-        ② **要窄**：它的作用是"存在"，不是"显示信息"。取 24px —— 足够鼠标命中
-           （4.5 桌面端 36px 是**按钮**的最小尺寸，这条是**停靠带**，且它同时
-           提供键盘可达的等价按钮，故不受该约束），又不明显挤占正文宽度。
-        ③ **要能认出来**：带一条右侧分隔线与一个展开图标，鼠标悬停时底色变化，
-           `aria-label` 与 `title` 都写"退出沉浸模式"，不能只放一根无标识的线。
+      ── 【第五十三轮 · 第九版：清空重来】────────────────────────────────
+
+      用户原话："那个沉浸模式下左侧悬停和 hover 样式，现在越改越离谱，当前样式
+      全部重来，重搞，看看还有没有其它方案，要求符合侧边栏标准，符合行业标准，
+      hover 是可以是退出沉浸模式的图标，确保语义正确。"
+
+      前八版的病历（每一版都是被一句具体的话否掉的，记在这里避免第九次回潮）：
+
+        44 轮  4px 短竖线 + hover 长成页签        "太淡，客户体验不好"
+        46 轮  20×56 + 1px 半透明描边             "像没画完的框"
+        47 轮  26×64 贴边玻璃耳                   常态就是屏上最亮的一块
+        48 轮  5×64 线 → 22×72 页签 + 玻璃        形对了，随后被要求"更炫酷"
+        49 轮  hover 去掉箭头，改"炫酷"           去掉了唯一的方向信息
+        50 轮  圆盘 + 锥形弧光 + 呼吸辉光          形状过关，材质被否
+        51 轮  玻璃球（三层光）                    材质过关，被要求换图标
+        52 轮  32×48 圆角矩形 + ChevronLeft        被要求"换一套专业点的"
+
+      **八版的共同错误是同一个：把一枚"界面结构开关"当成了视觉作品在做。**
+      每一版都在加东西（渐变 → 玻璃 → 锥形弧光 → 呼吸辉光 → 内底反光），
+      而行业里这个位置什么都没有 —— 它就是**一条边**。
+
+      成熟文档/编辑器产品的实际做法（逐家核对界面）：
+
+        · **VS Code**：活动栏与侧栏之间那条 4px 的 `sash`，鼠标移上去变成
+          `col-resize` 光标；"显示侧栏"是活动栏顶部一个 `PanelLeft` 图标钮；
+        · **Obsidian**：侧栏右缘一条极细的分隔，hover 才浮出一枚小圆角方钮；
+        · **Notion**：侧栏右缘中部 hover 才出现的「«」，无底色无阴影；
+        · **Figma**：面板边缘一条 1px 线，hover 变宽成拖动条；
+        · **Linear**：完全不提供边缘把手，只在顶栏给 `PanelLeft` 钮；
+        · **JetBrains**：侧栏边缘一条 `StripeButton`，常态是一条 3px 的浅条，
+          hover 才出现图标与浅底。
+
+      共同点只有三条：**贴边、常态是一条线、hover 才出现图标与浅底**。
+      JetBrains 的 `StripeButton` 是这里最贴切的参照（它就是"侧栏贴边按钮"的
+      专有控件）：常态一条浅色窄条，鼠标进来才长出一个带浅底的小方块，
+      上面是要执行的动作图标 —— 语义与形态都是这一档的标准答案。
+
+      所以第九版把前面所有"作品化"的装饰全部删掉：
+        · 删 `backdrop-filter`（玻璃）—— 8px 宽的东西不需要模糊，它只是白烧 GPU；
+        · 删 `conic-gradient` + `@property --rail-spin`（弧光）；
+        · 删 `::after` 呼吸辉光与 `gnote-rail-breathe`；
+        · 删 back-out 过冲曲线（`cubic-bezier(.34,1.4,.64,1)` 会让人以为按钮在"弹"）。
+
+      只留三段：
+        ① **常态 = 一条贴边竖条**：6×48，`--c-muted` 30% 半透明，右缘 3px 圆角。
+           它读作"这里有一条缝"，安静到可以忽略 —— 这正是它该有的存在感。
+        ② **hover / focus-visible = 长成一枚页签**：34×48、右缘圆角 10、
+           `--c-surface` 底 + 1px `--c-border` + 一层浅影，图标淡入。
+           形变同时把左边的 6px 让成 0（`translateX` 不动，宽度从右往左长），
+           读作"从边上抽出来"，而不是"弹出来"。
+        ③ **图标 = `PanelLeftOpen`**。这是语义的关键：本按钮做的是
+           "**把左侧栏显示出来**"，行业里这件事的图标就是 `PanelLeftOpen`
+           （VS Code 的 Toggle Primary Side Bar / Obsidian / JetBrains 一致），
+           而 `ChevronLeft` 只表示"向左"，`Ellipsis` 表示"更多操作"，
+           `X` 表示"关闭当前对象" —— 三者都不准确。
+           沉浸态 = 侧栏被藏起来，所以"展开侧栏"就是"退出沉浸"，一个图标
+           同时说清两件事，不需要第二个符号。
+
+      三条硬性要求（历版不变，继续保留）：
+        ① **必须常驻**：收起两栏后如果它也消失，用户就没有任何退路
+           （自绘折叠最常见的致命缺陷）；
+        ② **要窄**：它的作用是"存在"，不是"显示信息"；
+        ③ **要能认出来**：`aria-label`/`title` 写"显示侧边栏（退出沉浸模式）"。
     -->
     <button
-      v-if="zenMode && editorOpen"
+      v-if="zenMode"
       class="shell-rail"
       type="button"
-      aria-label="退出沉浸模式，恢复侧边栏与列表"
-      title="退出沉浸模式（恢复侧边栏与列表）"
+      aria-label="退出沉浸模式，显示侧边栏"
+      title="显示侧边栏（退出沉浸模式）"
       @click="toggleZen"
     >
-      <ChevronRight :size="18" />
+      <span class="shell-rail-tab" aria-hidden="true">
+        <PanelLeftOpen class="shell-rail-ico" :size="16" />
+      </span>
     </button>
 
     <!--
@@ -808,15 +901,17 @@ onBeforeUnmount(() => {
       以为那 19px 属于中间列，从而把内边距被遮挡误判成"没有内边距"。
       按钮进导航自身的 flex 行之后，位置由容器决定，不再可能偏移或遮挡。
     -->
-    <aside class="shell-side" :aria-label="'侧边栏'">
+    <aside id="gnote-sidebar" class="shell-side" aria-label="侧边栏">
       <SidebarNav
         :collapsed="collapsed"
         :pinned="pinned"
+        :zen="zenMode"
         @navigate="onNavigate"
         @select-folder="onSelectFolder"
         @select-tag="onSelectTag"
         @toggle-collapse="toggleCollapsed"
         @toggle-zen="toggleZen"
+        @pin="pinSidebar"
         @expand="collapsed = false"
       />
     </aside>
@@ -1049,11 +1144,47 @@ onBeforeUnmount(() => {
   display: flex;
 }
 
+/*
+ * 抽屉遮罩。
+ *
+ * ── 【第五十三轮 · 性能评审】用户问："侧边栏弹出后覆盖在主页上方、主页变暗，
+ *    这个功能存在性能问题，请评审是否性能存在问题。我看有的是让主页变模糊，
+ *    看看行业标准做法是什么，怎么样性能最好。"
+ *
+ * 结论：**变暗是这两种做法里便宜的那个，模糊是贵的那个。** 逐条说清：
+ *
+ *   ① 纯色遮罩（现在这条）= 一层全屏的 alpha 填充。合成器只需要在最后一步把
+ *      这一层与下面的内容做一次 blend，**每帧一次全屏 blend，现代移动 GPU 上
+ *      基本是免费的**，而且这个层在抽屉滑动的 180ms 里内容是静止的（缓存下来
+ *      直接复用），不会重新采样底图。
+ *
+ *   ② `backdrop-filter: blur()` = 每次重绘都要把底下的像素重新采样一遍
+ *      （读回 → 高斯模糊 → 合成）。全屏面积的模糊在安卓中端机上是**抽屉卡顿
+ *      的头号原因**：1080×2340 的背景每一帧都要过一遍模糊核，还得为它单独开
+ *      一个 backdrop root（会打断已有的合成层，浏览器因此常常被迫整页重绘）。
+ *      它只在**小面积**上划算（顶栏 / 一枚按钮 / 一张小卡片），因为模糊的
+ *      代价与面积成正比，而"高级感"的收益在面积超过几百像素后就不再增长了。
+ *
+ *   ③ 行业标准也正是这么分的：Material Design 3 的 modal drawer 用 **scrim**
+ *      （黑色 32%，无模糊，且明确写着"不要给 scrim 加模糊"）；iOS 的
+ *      `UISheetPresentationController` / `UIContextMenu` 在**全屏**遮罩上只做
+ *      变暗，模糊只用于 `UIBlurEffect` 的小控件；Notion / Obsidian / Bear 的
+ *      移动端抽屉全是纯色变暗。**没有任何一家给全屏抽屉遮罩做模糊。**
+ *
+ *   ④ 真正会掉帧的不是遮罩，是"遮罩出现时底下还在滚动"。iOS 的触摸事件会穿透
+ *      遮罩落到 body 上，抽屉滑开之后手指仍在滑动 → 底下的列表跟着滚（橡皮筋
+ *      回弹），视觉上读作"遮罩在抖"。故这里补 `touch-action: none`：一行声明，
+ *      让遮罩自己吃掉手势，零成本。
+ *
+ * 也就是说：**当前实现已经是最省的那一档**，需要修的只有第 ④ 条。
+ */
 .shell-mask {
   position: absolute;
   inset: 0;
-  background: rgba(0, 0, 0, 0.35);
+  background: rgb(0 0 0 / 35%);
   z-index: calc(var(--z-drawer, 100) - 1);
+  /* 手指落在遮罩上时不要穿透到底下的列表（见上面第 ④ 条）。 */
+  touch-action: none;
 }
 
 /*
@@ -1069,45 +1200,114 @@ onBeforeUnmount(() => {
 }
 
 /*
- * 左边缘的恢复条：24px 竖条，贴在窗口最左边（Fitts 定律里屏幕边缘命中成本最低）。
- * 悬停时底色变浅、图标转强调色 —— 没有反馈的话它就是一条静态分隔线。
- */
-/*
- * 【M3 第 4 批 · UI 修复】沉浸模式的恢复入口：**浮在第三栏之上**，不再占流内 24px。
+ * 沉浸模式的恢复入口：左侧贴边的**页签**（第九版，版本史见模板处）。
  *
- * 四条硬性要求（对标 VS Code / Notion / Bear 折叠侧栏后的"显示侧栏"把手）：
- *   ① **不要边框**：它是一条停靠把手，不是一栏。旧实现的 `border-right` 让
- *      左侧凭空多出一条竖线，视觉上像是"还有一栏没收干净"；
- *   ② **不要占位**：旧实现是 `flex: 0 0 24px` 的流内元素，第三栏因此永远
- *      左移 24px —— 用户报的"第三栏没有完全平移到最左侧，留有一小段宽度"
- *      就是它。改为 `position: absolute` 后第三栏左缘真正落到 0；
- *   ③ **狭长 + 居中**：宽 24px、上下贯通（Fitts 定律：屏幕边缘命中成本最低），
- *      箭头垂直居中；
- *   ④ **透明**：常态 `opacity: 0.55` 不抢正文注意力，hover 才变实并转强调色。
+ * 结构只有两层：外层 `.shell-rail` 是固定的命中区（44 × 72，`position: absolute`），
+ * 内层 `.shell-rail-tab` 才是被看见的那个东西。命中区比可见体大得多，是为了让
+ * "贴着屏幕最左缘"这条 Fitts 定律优势真正成立 —— 鼠标往左甩不会打空。
+ *
+ * 三条硬性要求（历版不变）：
+ *   ① **不要边框**（指 `border-right` 那种"栏的分隔线"）：它是一条停靠把手，
+ *      不是一栏。旧实现让左侧凭空多出一条贯通竖线，像"还有一栏没收干净"；
+ *   ② **不占流内空间**：旧实现是 `flex: 0 0 24px` 的流内元素，第三栏因此永远
+ *      左移 24px（用户报的"第三栏没有完全平移到最左侧"就是它）；
+ *   ③ **常态极轻**：它的作用是"存在"，不是"显示信息"。
  */
 .shell-rail {
   position: absolute;
   left: 0;
-  top: 0;
-  bottom: 0;
-  width: 24px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 44px;
+  height: 72px;
   /* 高于第三栏（第三栏 z-index 为 auto），低于抽屉（--z-drawer）。 */
   z-index: var(--z-sticky, 10);
   display: flex;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
   padding: 0;
   border: 0;
   background: transparent;
   color: var(--c-muted);
-  opacity: 0.55;
   cursor: pointer;
-  transition: opacity var(--transition), color var(--transition);
 }
-.shell-rail:hover,
-.shell-rail:focus-visible {
+
+/*
+ * 本体：常态 6 × 48 的贴边竖条，hover 长成 34 × 48 的页签。
+ *
+ * 宽度**从右往左长**（`left: 0` + 只改 `width`），不是以中线向两侧张：它贴在
+ * 屏幕最左缘，居中张开会有一半行程落在视口外，看起来像"没长出来"。
+ *
+ * 只过渡 `width / border-radius / background-color / box-shadow` 四个属性，
+ * 且都在同一个盒子上 —— 把手是绝对定位的固定尺寸热区的子元素，几何变化不影响
+ * 任何兄弟节点（正文在另一条流里，一个像素都不动），因此不触发布局。
+ *
+ * **没有 `backdrop-filter`**：6px 宽的东西后面什么也看不见，模糊既不产生体积感
+ * 也不产生可读性，只让合成器每帧多采样一次底图。前几版把"玻璃"当成高级感的
+ * 来源，在这个面积上是纯粹的 GPU 开销。
+ */
+.shell-rail-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 6px;
+  height: 48px;
+  border-radius: 0 3px 3px 0;
+  /* `--c-muted` 的 30%：在 6 套主题里与正文底色都有明确明度差，是"一眼能看见、
+   * 又不构成一条边"的位置。`--c-border` 太淡（44 轮被判"太淡"），实色太抢
+   * （47 轮被判"屏上最亮的一块"）。 */
+  background: color-mix(in srgb, var(--c-muted) 30%, transparent);
+  color: var(--c-muted);
+  transition:
+    width 160ms var(--transition),
+    border-radius 160ms var(--transition),
+    background-color 160ms var(--transition),
+    box-shadow 160ms var(--transition);
+}
+
+/*
+ * 图标：常态完全不可见（6px 宽也放不下 16px 字形），hover 才淡入。
+ *
+ * 图标是 `PanelLeftOpen` —— "把左侧栏显示出来"。这是本按钮做的事，也是
+ * VS Code / Obsidian / JetBrains 里同一个动作的同一个图标（语义论证见模板注释）。
+ */
+.shell-rail-ico {
+  opacity: 0;
+  transition: opacity 120ms var(--transition);
+}
+
+.shell-rail:hover .shell-rail-tab,
+.shell-rail:focus-visible .shell-rail-tab {
+  width: 34px;
+  border-radius: 0 10px 10px 0;
+  background: var(--c-surface);
+  color: var(--c-text);
+  /* 一层浅影 + 内发丝环：页签是"从边上抽出来的一张纸片"，需要一条边界和
+   * 一丁点浮起。不要多余的光（历次被否的都不是缺光，而是光太多）。 */
+  box-shadow:
+    inset 0 0 0 1px var(--c-border),
+    0 2px 8px rgb(0 0 0 / 10%);
+}
+.shell-rail:hover .shell-rail-ico,
+.shell-rail:focus-visible .shell-rail-ico {
   opacity: 1;
-  color: var(--c-accent);
+}
+
+/* 键盘聚焦要有可见轮廓（4.13 要求焦点圈可见）。
+ * `outline-offset` 取**负值**：把手贴着 `left: 0`，正偏移画在盒子外面的那圈
+ * 左边会被视口边界裁掉，看起来像"焦点圈缺一边"。 */
+.shell-rail:focus-visible {
+  outline: 2px solid var(--c-accent);
+  outline-offset: -2px;
+  border-radius: 8px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shell-rail-tab,
+  .shell-rail-ico {
+    transition: none;
+  }
 }
 
 /*

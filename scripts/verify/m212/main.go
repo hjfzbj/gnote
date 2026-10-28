@@ -1,4 +1,4 @@
-// Command m212 是第 7 批（M2.12 导入导出）的黑盒验证程序。
+﻿// Command m212 是第 7 批（M2.12 导入导出）的黑盒验证程序。
 //
 // 用法：go run ./scripts/verify/m212
 //
@@ -107,6 +107,10 @@ func run() error {
 	partE(f)
 	fmt.Println("\n=== F. 索引重建与规模上限（5.11.5 / 3.3）===")
 	partF(f)
+	fmt.Println("\n=== G. 来源软件 / 正文改写边界 / 导出粒度（第四十三轮）===")
+	partG(f)
+	fmt.Println("\n=== H. SPA 回退的 HTTP 语义（第四十四轮）===")
+	partH(f)
 	return nil
 }
 
@@ -472,13 +476,14 @@ type importAssetFail struct {
 }
 
 type importAssets struct {
-	Total        int               `json:"total"`
-	Downloaded   int               `json:"downloaded"`
-	FromPackage  int               `json:"fromPackage"`
-	FromDataUri  int               `json:"fromDataUri"`
-	Deduped      int               `json:"deduped"`
-	KeptOriginal int               `json:"keptOriginal"`
-	Failed       []importAssetFail `json:"failed"`
+	Total           int               `json:"total"`
+	Downloaded      int               `json:"downloaded"`
+	FromPackage     int               `json:"fromPackage"`
+	FromDataUri     int               `json:"fromDataUri"`
+	Deduped         int               `json:"deduped"`
+	KeptOriginal    int               `json:"keptOriginal"`
+	SkippedExternal int               `json:"skippedExternal"`
+	Failed          []importAssetFail `json:"failed"`
 }
 
 type importJobDTO struct {
@@ -498,8 +503,9 @@ type importJobDTO struct {
 	Warnings     []string      `json:"warnings"`
 }
 
-// importOpts 是报告里回显的"本次生效选项"（第四十二轮）。
+// importOpts 是报告里回显的"本次生效选项"（第四十二轮 / 第四十三轮加 source）。
 type importOpts struct {
+	Source      string `json:"source"`
 	AssetPolicy string `json:"assetPolicy"`
 	Cleanup     bool   `json:"cleanup"`
 	InlineTags  bool   `json:"inlineTags"`
@@ -2063,4 +2069,410 @@ func partF(f *fixture) {
 	check(j3.Status == "failed" && strings.Contains(j3.Error, "2000"),
 		"F3 超过 2000 个文件 → failed 且说明分批（3.3 硬上限）",
 		fmt.Sprintf("status=%s err=%s", j3.Status, j3.Error))
+}
+
+// ── G. 第四十三轮：来源软件 / 正文改写边界 / 导出粒度 ─────────────────
+
+// exportMeta 拉一次导出包并解出 metadata.json（顺带返回 HTTP 状态）。
+//
+// 返回 status：200 正常；400/404 直接回传；-1 压缩包损坏；-2 缺 metadata.json。
+func exportMeta(f *fixture, query string) (*metaJSON, int) {
+	r, err := fget(f, "/api/export?"+query)
+	if err != nil {
+		return nil, 0
+	}
+	st := statusOf(r)
+	if st != 200 {
+		return nil, st
+	}
+	zr := openZip(bodyOf(r))
+	if zr == nil {
+		return nil, -1
+	}
+	b, ok := zipRead(zr, "metadata.json")
+	if !ok {
+		return nil, -2
+	}
+	return metaOf(b), st
+}
+
+func metaHasUID(m *metaJSON, uid string) bool {
+	for _, n := range m.Notes {
+		if n.UID == uid {
+			return true
+		}
+	}
+	return false
+}
+
+// noteIDOf 用列表接口把 uid 换成数值 id（导出参数要 id）。
+func noteIDOf(f *fixture, uid string) int64 {
+	r, err := fget(f, "/api/notes?limit=200")
+	if err != nil || statusOf(r) != 200 {
+		return 0
+	}
+	var v struct {
+		Data []struct {
+			ID  int64  `json:"id"`
+			UID string `json:"uid"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(bodyOf(r), &v)
+	for _, n := range v.Data {
+		if n.UID == uid {
+			return n.ID
+		}
+	}
+	return 0
+}
+
+func partG(f *fixture) {
+	// ── G0 空失败清单必须序列化成 `[]`，不能是 `null` ──────────────────
+	//
+	// 这是用户实测"导入完成后第三栏变白"的根因：`GetImportJob` 若用
+	// `append([]T(nil), 空集合…)` 复制，结果仍是 nil → JSON `null` →
+	// 前端 `assets.failed.length` 抛 TypeError → Vue 整页渲染中断。
+	// 前端已加兜底，但**服务端的契约也不能留这个洞**（任何客户端都会踩）。
+	j0, ok0 := importLoose(f, map[string]string{"g0.md": "# G0\n\n纯文本，无资源\n"}, "")
+	if !ok0 {
+		return
+	}
+	if r0, err := fget(f, "/api/import/"+j0.ID); err == nil {
+		raw := string(bodyOf(r0))
+		check(strings.Contains(raw, `"failed":[]`) && !strings.Contains(raw, `"failed":null`),
+			"G0 无失败资源时 assets.failed 是 [] 而不是 null（null 会让前端整页崩）",
+			raw)
+	}
+
+	// ── G1 参数白名单：来源与 frontmatter 都只认列出的值 ────────────────
+	//
+	// 前端每加一个来源就对应一段真实归一化逻辑；后端放行任意字符串会让
+	// "选了但它不认识"变成静默的普通导入 —— 用户以为专门适配生效了。
+	r1, _ := postFiles(f, "/api/import", "source=foobar", nil,
+		[]uploadPart{{field: "files", filename: "a.md", data: []byte("# 甲\n")}})
+	check(statusOf(r1) == 400, "G1 未知 source → 400",
+		fmt.Sprintf("status=%d", statusOf(r1)))
+	r2, _ := postFiles(f, "/api/import", "frontmatter=maybe", nil,
+		[]uploadPart{{field: "files", filename: "a.md", data: []byte("# 甲\n")}})
+	check(statusOf(r2) == 400, "G1 未知 frontmatter → 400",
+		fmt.Sprintf("status=%d", statusOf(r2)))
+
+	// ── G2 普通超链接不是资源 ──────────────────────────────────────────
+	//
+	// 用户口径："除了处理资源文件会改正文，其余一律不改"。`[参考](https://…)`
+	// 是正文里的超链接，把它下载成附件并改写 URL 属于改错东西 —— 链接会从
+	// "能点的网页"变成一个 PDF/文件。只有 `![]()` 嵌入与指向包内资源文件的
+	// 链接（.pdf/.mp3/…）才算资源。
+	linkBody := "链接测试\n\n请看 [参考文档](https://example.com/page) 与 ![真图](https://example.com/a.png)\n"
+	j2, ok := importLoose(f, map[string]string{"链接.md": linkBody}, "assetPolicy=import")
+	if !ok {
+		return
+	}
+	var linkUID string
+	for _, uid := range listNotesAll(f) {
+		if n := getNote(f, uid); n != nil {
+			if c, _ := n["content"].(string); strings.Contains(c, "链接测试") {
+				linkUID = uid
+			}
+		}
+	}
+	if linkUID == "" {
+		check(false, "G2 找到链接测试笔记", fmt.Sprintf("notes=%+v", j2.Notes))
+	} else {
+		c, _ := getNote(f, linkUID)["content"].(string)
+		check(strings.Contains(c, "https://example.com/page"),
+			"G2 普通超链接原样保留（不被下载成附件、URL 不被改写）", trim(c))
+		// 嵌入的那张是**外链图片**，`assetPolicy=import` 下会真的去抓；抓不到
+		// 就保留原地址并进失败清单。这里只钉"它确实被当成资源处理了" ——
+		// 是否抓到取决于网络，不是这条判据要管的事（SSRF/超时在 D 组）。
+		hitEmbed := false
+		if j2.Assets != nil {
+			for _, fl := range j2.Assets.Failed {
+				if fl.URL == "https://example.com/a.png" {
+					hitEmbed = true
+				}
+			}
+		}
+		check(hitEmbed || !strings.Contains(c, "https://example.com/a.png"),
+			"G2 嵌入图片（![]）仍按策略处理（外链失败则保留原地址并进失败清单）",
+			fmt.Sprintf("content=%s failed=%+v", trim(c), j2.Assets))
+	}
+	if j2.Assets == nil {
+		check(false, "G2 报告含 assets 统计", "assets 为 null")
+	} else {
+		// 只有 1 个嵌入资源参与处理；普通链接不该进 total。
+		check(j2.Assets.Total == 1,
+			"G2 资源计数只算嵌入/资源文件，普通超链接不参与",
+			fmt.Sprintf("total=%d failed=%v", j2.Assets.Total, j2.Assets.Failed))
+	}
+
+	// ── G3 Joplin 的 :/<id>.png → 包内 resources/<id>.png ──────────────
+	//
+	// 这是"选来源"唯一真正必须做的事：Joplin 的 Markdown 导出把附件放在
+	// resources/ 并把正文写成 `:/<32位id>.png`，不归一化就**每个附件都找不到**。
+	joplinZip := buildZip(map[string][]byte{
+		"joplin.md":         []byte("Joplin 测试\n\n![图](:/abc.png)\n"),
+		"resources/abc.png": pngStub,
+	})
+	j3, ok := importZip(f, joplinZip, "source=joplin")
+	if !ok {
+		return
+	}
+	if j3.Assets == nil || j3.Assets.FromPackage != 1 {
+		check(false, "G3 Joplin 的 :/id 链接映射到 resources/ 并落盘",
+			fmt.Sprintf("assets=%+v", j3.Assets))
+	} else {
+		check(true, "G3 Joplin 的 :/id 链接映射到 resources/ 并落盘",
+			fmt.Sprintf("fromPackage=%d", j3.Assets.FromPackage))
+	}
+
+	// ── G4 frontmatter：剥离但原文留档；keep 时正文不动 ────────────────
+	//
+	// 键名用 ASCII：`looksLikeYAML` 只认 `[A-Za-z0-9_\-.]` 开头的键（中文键
+	// `作者: 某人` 不被识别 → 整段按正文保留）。这是**刻意的保守方向**：
+	// 正文里的"注意: 这里"不该被当成 YAML 吃掉。
+	fm := "---\ntitle: FM 标题\ntags: [甲元数据标签]\nauthor: 某人\n---\n\n正文内容\n"
+	j4, ok := importLoose(f, map[string]string{"fm.md": fm}, "")
+	if !ok {
+		return
+	}
+	var fmUID string
+	for _, uid := range listNotesAll(f) {
+		if n := getNote(f, uid); n != nil {
+			if t, _ := n["title"].(string); t == "FM 标题" {
+				fmUID = uid
+			}
+		}
+	}
+	if fmUID == "" {
+		check(false, "G4 frontmatter 的 title 进 notes.title", fmt.Sprintf("notes=%+v", j4.Notes))
+	} else {
+		n := getNote(f, fmUID)
+		c, _ := n["content"].(string)
+		check(!strings.Contains(c, "---\ntitle:"),
+			"G4 默认（strip）：YAML 段从正文移走", trim(c))
+		raw := ""
+		if md, ok := n["metadata"].(map[string]interface{}); ok {
+			raw, _ = md["frontmatterRaw"].(string)
+		}
+		check(strings.Contains(raw, "author: 某人") && strings.Contains(raw, "title: FM 标题"),
+			"G4 默认（strip）：整段 YAML 原文进 metadata.frontmatterRaw（一个字都不丢）",
+			fmt.Sprintf("raw=%q meta=%v", raw, n["metadata"]))
+	}
+
+	// keep：正文一个字不动，但那几行会作为普通文本显示在正文里。
+	j5, ok := importLoose(f, map[string]string{"fmkeep.md": fm}, "frontmatter=keep")
+	if !ok {
+		return
+	}
+	var keepUID string
+	for _, uid := range listNotesAll(f) {
+		if n := getNote(f, uid); n != nil {
+			if c, _ := n["content"].(string); strings.Contains(c, "正文内容") &&
+				strings.Contains(c, "author: 某人") {
+				keepUID = uid
+			}
+		}
+	}
+	if keepUID == "" {
+		check(false, "G4 frontmatter=keep 时正文保留 YAML 段",
+			fmt.Sprintf("notes=%+v", j5.Notes))
+	} else {
+		check(true, "G4 frontmatter=keep 时正文保留 YAML 段（原样搬运）", keepUID)
+	}
+
+	// ── G5 导出粒度：范围必须与列表页能看到的视图同构 ──────────────────
+	noFolder := newNoteIn(f, "G5 无归属", "x", nil)
+	fa := createFolder(f, "G5 甲", nil)
+	var sub *int64
+	if fa != nil {
+		sub = createFolder(f, "G5 子", fa)
+	}
+	inA := newNoteIn(f, "G5 甲中", "x", fa)
+	var inSub *noteDTO
+	if sub != nil {
+		inSub = newNoteIn(f, "G5 子中", "x", sub)
+	}
+	arch := newNoteIn(f, "G5 归档", "x", nil)
+	if arch != nil {
+		archiveNote(f, arch.UID)
+	}
+	fav := newNoteIn(f, "G5 收藏", "x", nil)
+	if fav != nil {
+		_, _ = fput(f, "/api/notes/"+fav.UID+"/favorite", `{"value":true}`)
+	}
+	if noFolder == nil || inA == nil {
+		return
+	}
+
+	// inbox：含"未归入"那篇（这是收件箱里最多的一类），不含归档与别处的笔记
+	if m, st := exportMeta(f, "scope=inbox"); st != 200 || m == nil {
+		check(false, "G5 scope=inbox 导出成功", fmt.Sprintf("status=%d", st))
+	} else {
+		check(metaHasUID(m, noFolder.UID) && !metaHasUID(m, inA.UID) &&
+			(arch == nil || !metaHasUID(m, arch.UID)),
+			"G5 inbox 范围 = 未归档 + 未归入（与列表口径一致）",
+			fmt.Sprintf("n=%d hasNoFolder=%v hasInA=%v",
+				len(m.Notes), metaHasUID(m, noFolder.UID), metaHasUID(m, inA.UID)))
+	}
+	// ids：只含点名的两篇
+	idA, idB := noteIDOf(f, noFolder.UID), noteIDOf(f, inA.UID)
+	if idA > 0 && idB > 0 {
+		q := fmt.Sprintf("scope=ids&ids=%d,%d", idA, idB)
+		if m, st := exportMeta(f, q); st != 200 || m == nil {
+			check(false, "G5 scope=ids 导出成功", fmt.Sprintf("status=%d", st))
+		} else {
+			check(len(m.Notes) == 2 && metaHasUID(m, noFolder.UID) && metaHasUID(m, inA.UID),
+				"G5 ids 范围只导出点名的那两篇", fmt.Sprintf("n=%d", len(m.Notes)))
+		}
+	}
+	// folders：两个文件夹（含子文件夹）合并，且不重复
+	if fa != nil && sub != nil {
+		q := fmt.Sprintf("scope=folders&folderIds=%d,%d", *fa, *sub)
+		if m, st := exportMeta(f, q); st != 200 || m == nil {
+			check(false, "G5 scope=folders 导出成功", fmt.Sprintf("status=%d", st))
+		} else {
+			dup := false
+			seen := map[string]bool{}
+			for _, n := range m.Notes {
+				if seen[n.UID] {
+					dup = true
+				}
+				seen[n.UID] = true
+			}
+			check(!dup && inSub != nil && metaHasUID(m, inSub.UID) && metaHasUID(m, inA.UID),
+				"G5 多文件夹导出：各自递归子文件夹、父与子同选不重复",
+				fmt.Sprintf("n=%d dup=%v", len(m.Notes), dup))
+		}
+	}
+	// archived / favorite / daily 三档至少能出包
+	if arch != nil {
+		if m, st := exportMeta(f, "scope=archived"); st != 200 || m == nil {
+			check(false, "G5 scope=archived 导出成功", fmt.Sprintf("status=%d", st))
+		} else {
+			check(metaHasUID(m, arch.UID),
+				"G5 archived 范围包含已归档笔记", fmt.Sprintf("n=%d", len(m.Notes)))
+		}
+	}
+	if fav != nil {
+		if m, st := exportMeta(f, "scope=favorite"); st != 200 || m == nil {
+			check(false, "G5 scope=favorite 导出成功", fmt.Sprintf("status=%d", st))
+		} else {
+			check(metaHasUID(m, fav.UID),
+				"G5 favorite 范围包含收藏笔记", fmt.Sprintf("n=%d", len(m.Notes)))
+		}
+	}
+	// 参数错误必须 400/404，不能给空包
+	if _, st := exportMeta(f, "scope=ids"); st != 400 {
+		check(false, "G5 scope=ids 缺 ids → 400", fmt.Sprintf("status=%d", st))
+	} else {
+		check(true, "G5 scope=ids 缺 ids → 400", "status=400")
+	}
+	if _, st := exportMeta(f, "scope=folders&folderIds=999999"); st != 404 {
+		check(false, "G5 不存在的文件夹 → 404（不给空包）", fmt.Sprintf("status=%d", st))
+	} else {
+		check(true, "G5 不存在的文件夹 → 404（不给空包）", "status=404")
+	}
+	if _, st := exportMeta(f, "scope=nope"); st != 400 {
+		check(false, "G5 未知 scope → 400", fmt.Sprintf("status=%d", st))
+	} else {
+		check(true, "G5 未知 scope → 400", "status=400")
+	}
+}
+
+// partH SPA 回退的 HTTP 语义（第四十四轮）。
+//
+// 起因是实跑抓到的一条控制台报错："Failed to load resource: 404"。追下去发现
+// **整个站点**（`/` 与所有深链）都是以 404 状态码返回 index.html 的：Gin 的
+// `NoRoute` 在调用处理器**之前**就把状态码设成了 404，处理器写 body 并不会改回来。
+// 浏览器不看状态码决定要不要解析 body，所以界面上一点都看不出来 —— 代价全在
+// 外部：反代 / 监控 / 预渲染把它记成 404，控制台里那条假报错又会淹掉真报错。
+//
+// 这里钉三条**互斥**的语义，缺一条都会让另一条失守：
+//   · 前端路由路径 → 200（回退是"由前端解释"，不是"资源不存在"）；
+//   · 真实静态文件 → 200 + immutable（Vite 产物带内容哈希）；
+//   · `/api` 前缀 → 404 + JSON（绝不能回退成 HTML，否则前端拿 HTML 去解析 JSON）。
+func partH(f *fixture) {
+	type probe struct {
+		path   string
+		label  string
+		detail string
+	}
+	cases := []probe{
+		{"/", "H1 根路径 → 200（不是 404）", "直接访问首页必须是成功响应"},
+		{"/note/abc123", "H2 深链 /note/<uid> → 200（SPA 回退）", "刷新深链拿到 404 会被反代 / 监控记成资源不存在"},
+		{"/tags", "H3 视图路由 /tags → 200", "九个视图路由都要能直接访问"},
+	}
+	for _, cs := range cases {
+		r, err := do(f.c, http.MethodGet, f.base+cs.path, "", f.tok)
+		if err != nil || r == nil {
+			check(false, cs.label, "请求失败")
+			continue
+		}
+		check(r.Status == 200, cs.label, fmt.Sprintf("%s；实测 status=%d", cs.detail, r.Status))
+	}
+	// 入口页必须 no-cache（它是唯一没有内容哈希的入口）。
+	if r, err := do(f.c, http.MethodGet, f.base+"/", "", f.tok); err == nil && r != nil {
+		check(r.Header.Get("Cache-Control") == "no-cache",
+			"H4 入口页 Cache-Control = no-cache", "实测 " + r.Header.Get("Cache-Control"))
+	} else {
+		check(false, "H4 入口页 Cache-Control = no-cache", "请求失败")
+	}
+	// `/api` 必须 404 + JSON：回退成 HTML 的话前端 fetch 会在 JSON.parse 处炸，
+	// 报错位置离真正的原因（路径写错）很远，是最难排查的一类失效。
+	if r, err := do(f.c, http.MethodGet, f.base+"/api/nope", "", f.tok); err == nil && r != nil {
+		ct := r.Header.Get("Content-Type")
+		ok := r.Status == 404 && strings.Contains(ct, "application/json") &&
+			!strings.Contains(string(r.Body), "<div id=\"app\">")
+		check(ok, "H5 /api 未知路径 → 404 + JSON（不得回退成 HTML）",
+			fmt.Sprintf("status=%d content-type=%s", r.Status, ct))
+	} else {
+		check(false, "H5 /api 未知路径 → 404 + JSON（不得回退成 HTML）", "请求失败")
+	}
+	// 未知静态路径（如旧版本的 chunk）→ 200 + index.html：前端会重新加载入口，
+	// 而不是让用户对着一个 404 页面。
+	if r, err := do(f.c, http.MethodGet, f.base+"/assets/does-not-exist.js", "", f.tok); err == nil && r != nil {
+		check(r.Status == 200, "H6 未知静态路径 → 200（回退入口页，不是 404）",
+			fmt.Sprintf("status=%d", r.Status))
+	} else {
+		check(false, "H6 未知静态路径 → 200（回退入口页，不是 404）", "请求失败")
+	}
+
+	/*
+	 * 【第四十五轮】导出下载的双路由（用户实测"下载不下来"）。
+	 *
+	 * 迅雷的"高级集成"在系统网络层按「GET + 第一段路径 = export」把
+	 * `/api/export` 拦成 204 空响应（`statusText` 就是它自己的名字），然后自己
+	 * 去下那个包 —— 用户看到的是"另存为里叫 export.txt / 提示无法从网站上提取
+	 * 文件 / 同时弹出迅雷"，而服务端日志里那次请求是 200 + 完整 ZIP。
+	 *
+	 * 实测还发现第二层：换路径不够。同一条新路径返回 404 JSON 时照常放行，
+	 * 返回 200 + ZIP 时被拦 —— 它认的是**响应像不像下载**（zip MIME +
+	 * `Content-Disposition: attachment`）。所以浏览器通道不声明自己是下载。
+	 *
+	 * 两条断言必须成对：浏览器通道**不打**下载头，契约路由**必须打**。
+	 * 只断言其中一条，另一条被改坏时没人知道（要么用户下不了，要么脚本拿不到名字）。
+	 */
+	if r, err := do(f.c, http.MethodGet, f.base+"/api/exports/download?scope=all", "", f.tok); err == nil && r != nil {
+		ct := r.Header.Get("Content-Type")
+		cd := r.Header.Get("Content-Disposition")
+		isZip := len(r.Body) > 2 && r.Body[0] == 'P' && r.Body[1] == 'K'
+		check(r.Status == 200 && isZip && strings.Contains(ct, "vnd.gnote.export") && cd == "",
+			"H7 浏览器导出通道 → 200 + ZIP，且不带任何下载声明（绕开下载器嗅探）",
+			fmt.Sprintf("status=%d content-type=%q disposition=%q bytes=%d", r.Status, ct, cd, len(r.Body)))
+	} else {
+		check(false, "H7 浏览器导出通道 → 200 + ZIP，且不带任何下载声明", "请求失败")
+	}
+	if r, err := do(f.c, http.MethodGet, f.base+"/api/export?scope=all", "", f.tok); err == nil && r != nil {
+		ct := r.Header.Get("Content-Type")
+		cd := r.Header.Get("Content-Disposition")
+		isZip := len(r.Body) > 2 && r.Body[0] == 'P' && r.Body[1] == 'K'
+		check(r.Status == 200 && isZip &&
+			strings.Contains(ct, "application/zip") &&
+			strings.Contains(cd, "attachment") && strings.Contains(cd, ".zip"),
+			"H8 契约路由 /api/export 仍发标准头（脚本 / 第三方不受影响）",
+			fmt.Sprintf("status=%d content-type=%q disposition=%q", r.Status, ct, cd))
+	} else {
+		check(false, "H8 契约路由 /api/export 仍发标准头", "请求失败")
+	}
 }

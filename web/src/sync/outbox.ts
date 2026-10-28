@@ -11,6 +11,8 @@
 // 队列不是操作日志，而是"每篇笔记一个待落库快照"。保存动作是整篇 PUT，因此
 // 同一篇笔记的多次改动只保留最后一次（中间态合并、最后一次胜出）。
 
+import { generateUuidV4 } from '../state/uid'
+
 const DRAFT_PREFIX = 'draft:'
 /** 篇数上限（5.17.4）。主约束是字节预算，篇数是副约束。 */
 const MAX_ITEMS = 20
@@ -82,15 +84,30 @@ interface DraftRecord {
  * 每标签页一个 clientId（5.17.6）：存 sessionStorage —— 刷新保持、新标签不同。
  *
  * 若草稿 key 只含 uid，两个标签会互相覆盖草稿，在离线场景下这就是丢内容。
+ *
+ * 【第五十轮 · 真机白屏的真因】这里原先直接调 `crypto.randomUUID()`，而本函数
+ * 是在**模块顶层**求值的（`export const CLIENT_ID = clientIdOf()`）。`randomUUID`
+ * 只存在于**安全上下文**（HTTPS / localhost），局域网明文地址 `http://192.168.x.x`
+ * 下它是 `undefined` ⇒ TypeError ⇒ 整个入口模块图求值失败 ⇒ 一片空白，且服务端
+ * 日志里连一条 `/assets/*.js` 之外的线索都没有（请求全 200，因为是**执行期**崩的）。
+ * 改用 `generateUuidV4()`（内部按 randomUUID → getRandomValues → Math.random 降级）。
+ *
+ * `sessionStorage` 也包了 try：隐私模式 / 站点数据被禁时它是**抛错**而不是返回
+ * null。同样因为这里是顶层执行，"抛一次就白屏"的代价远大于"退化成内存内唯一"。
  */
 function clientIdOf(): string {
   const KEY = 'gnote:clientId'
-  let v = sessionStorage.getItem(KEY)
-  if (!v) {
-    v = crypto.randomUUID()
-    sessionStorage.setItem(KEY, v)
+  try {
+    const v = sessionStorage.getItem(KEY)
+    if (v) return v
+    const created = generateUuidV4()
+    sessionStorage.setItem(KEY, created)
+    return created
+  } catch {
+    // sessionStorage 不可用：本次页面内保持唯一即可（刷新后会是新 id，
+    // 代价只是旧草稿在本标签页内不再被复用 —— 不丢内容，只是少一次命中）。
+    return generateUuidV4()
   }
-  return v
 }
 
 export const CLIENT_ID = clientIdOf()

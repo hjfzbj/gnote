@@ -45,17 +45,19 @@ import {
   ArrowLeftRight,
   CalendarDays,
   ChartColumn,
-  ChevronsLeft,
-  ChevronsRight,
   Clock,
   Columns2,
   FileText,
   FolderTree,
   Inbox,
   LayoutTemplate,
+  Maximize2,
+  Minimize2,
   Network,
   PanelLeftClose,
+  PanelLeftOpen,
   Paperclip,
+  Pin,
   Plus,
   Settings,
   SquareCheck,
@@ -104,6 +106,12 @@ const emit = defineEmits<{
    * 二者目标不同（省横向空间 vs 进入写作），行业里也是两个独立入口。
    */
   (e: 'toggle-zen'): void
+  /**
+   * 【第四十七轮】平板横屏档（840–1080px）"固定侧边栏"：抽屉 → 占位栏。
+   * 4.2 / 4.4.4 要求这一档"可固定或折叠，用户选择存 localStorage"，
+   * 此前只有读取没有写入入口（`pinned` 永远为 false），故补这个上报事件。
+   */
+  (e: 'pin'): void
   /** 折叠态点击"文件夹 / 标签"图标：请求恢复展开态（层级信息无法用图标表达）。 */
   (e: 'expand'): void
 }>()
@@ -118,8 +126,19 @@ const props = withDefaults(
      * 折叠它没有任何可见效果（抽屉本就靠遮罩关闭）。
      */
     pinned?: boolean
+    /**
+     * 【第四十四轮】沉浸模式**当前是否开启**。
+     *
+     * 只用于按钮自己的状态表达（图标 `Maximize2` ⇄ `Minimize2` + `aria-pressed`）。
+     * 状态仍归 AppShell —— 这里收的是**只读**副本，导航不写它。
+     *
+     * 为什么需要：沉浸模式开启了，按钮却仍显示"进入"的图标与文案，用户无法从
+     * 按钮判断"再点一下会回到哪"。而侧边栏在沉浸态是 `display: none`，这个按钮
+     * 只在折叠（56px 图标条）而非沉浸时可见 —— 折叠态没有文字，图标就是唯一线索。
+     */
+    zen?: boolean
   }>(),
-  { collapsed: false, pinned: false },
+  { collapsed: false, pinned: false, zen: false },
 )
 
 /*
@@ -230,7 +249,7 @@ interface QuickEntry extends Entry {
 const QUICK: QuickEntry[] = [
   {
     key: 'today',
-    text: '今日笔记',
+    text: '每日笔记',
     icon: CalendarDays,
     /*
      * 【第二十七轮】提示必须写清"不存在则创建"，否则这项读起来像"筛选出今天的笔记"。
@@ -238,10 +257,30 @@ const QUICK: QuickEntry[] = [
      * 它是 5.15.4 的**每日笔记**入口：按用户时区算今天，取当天那篇，没有就当场
      * 建一篇（标题 = 日期、正文为空、直接进编辑态）。幂等 —— 第二次点打开的还是
      * 同一篇，不会堆出一堆"今天"。
+     *
+     * 【第四十四轮 · 统一叫法】名称从「今日笔记」改成**「每日笔记」**：第一栏叫
+     * "今日笔记"、第二栏列表标题叫"每日笔记"，同一个东西两个名字，用户会以为是
+     * 两种不同的列表（用户实测原话："每日笔记作为统一叫法，不要第一栏叫今日笔记，
+     * 第二栏叫每日笔记"）。行业里也没有"今日笔记"这个词 —— Obsidian 是 Daily
+     * Notes、Logseq 是 Journals、Day One 是 Daily Entries。
      */
-    hint: '今日笔记：打开今天这一篇（首次点击自动创建，标题为日期）',
+    hint: '每日笔记：打开今天这一篇（首次点击自动创建，标题为日期）',
   },
-  { key: 'inbox', text: '收件箱', icon: Inbox },
+  {
+    key: 'inbox',
+    text: '收件箱',
+    icon: Inbox,
+    /*
+     * 【第四十四轮】收件箱的口径必须写在入口上。
+     *
+     * 用户实测问："给收件箱里的笔记加了标签后它仍在收件箱里，这对吗？"——
+     * **对的**：收件箱是"位置"（未归入任何文件夹的笔记都在这里），标签是另一
+     * 个维度，打标签不改变位置（Apple Notes 的 Inbox / Evernote 的默认笔记本
+     * 同此）。但按钮上只有"收件箱"三个字，用户无从知道这条口径，于是把"打标签
+     * 后还在"当成了 bug。提示语是这一条口径唯一的可见出口。
+     */
+    hint: '收件箱：还没归入任何文件夹的笔记（打标签不改变位置）',
+  },
   { key: 'all', text: '全部笔记', icon: FileText },
   { key: 'favorite', text: '收藏', icon: Star },
   { key: 'archived', text: '归档', icon: Archive },
@@ -1019,32 +1058,61 @@ watch(tree, (t) => {
 
         ① **图标条折叠**：第一栏 240px → 56px 纯图标（无文字），列表与编辑区
            宽度不变。这是"省横向空间"的入口，对应 `toggle-collapse`。
-        ② **沉浸模式**：第一栏 + 第二栏一起收起，只留编辑区，屏幕左边缘留一条
-           很窄的恢复条。这是"进入写作"的入口，对应 `toggle-focus`。
+        ② **沉浸模式**：第一栏 + 第二栏一起收起，只留内容区。这是"进入写作"的
+           入口，对应 `toggle-zen`。
 
         两个按钮都用**图标 + title**，不放文字：标题行只有 56px（折叠态）/
         240px（展开态）宽，放文字会让两个按钮在折叠态直接溢出。
-        图标取"点下去的动作"语义（`ChevronsLeft` 收 / `ChevronsRight` 开），
-        与 Notion / Obsidian 的侧边栏折叠同一语汇。
+
+        【第四十四轮 · 图标重选（用户要求评审）】原来两个按钮用的是
+        `ChevronsLeft/Right`（折叠）与 `PanelLeftClose`（沉浸）—— 一个"双箭头"、
+        一个"面板图标"，在 56px 图标条里形状相近、语义都不指向自己的动作。
+
+        现在按**动作的对象**分开：
+          · 折叠 = `PanelLeftClose` / `PanelLeftOpen` —— 对象是"左面板"本身，
+            收起来变成图标条，放开来回到 240px，与 VS Code / Notion 的
+            侧栏开关同一语汇；
+          · 沉浸 = `Maximize2` / `Minimize2` —— 对象是"内容区"，两栏一起让位、
+            内容占满整屏；这也是全屏播放器"退出全屏"的图标，用户无需学习。
+
+        两者形状差异明显（面板 vs 四向箭头），折叠态没有文字也分得清。
+        **不能再让"沉浸"用面板类图标**：那会与折叠按钮成为同一家族的两枚
+        近似图标，而它们的后果完全不同（一个是变窄，一个是全消失）。
       -->
       <button
         class="side-collapse"
         type="button"
         :aria-label="collapsed ? '展开侧边栏（显示文字）' : '折叠侧边栏（只留图标）'"
         :aria-expanded="!collapsed"
-        :title="collapsed ? '展开侧边栏（Ctrl/⌥ 无，纯点击）' : '折叠侧边栏：只留图标'"
+        :title="collapsed ? '展开侧边栏：恢复文字与层级' : '折叠侧边栏：只留图标'"
         @click="emit('toggle-collapse')"
       >
-        <component :is="collapsed ? ChevronsRight : ChevronsLeft" :size="18" />
+        <component :is="collapsed ? PanelLeftOpen : PanelLeftClose" :size="18" />
       </button>
       <button
         class="side-collapse side-collapse-focus"
         type="button"
-        aria-label="沉浸模式：只显示笔记"
-        title="沉浸模式：收起侧边栏与列表，只留笔记"
+        :aria-pressed="zen"
+        aria-label="沉浸模式：只显示内容区"
+        :title="zen ? '退出沉浸模式：恢复侧边栏与列表' : '沉浸模式：收起侧边栏与列表，只留内容区'"
         @click="emit('toggle-zen')"
       >
-        <PanelLeftClose :size="18" />
+        <component :is="zen ? Minimize2 : Maximize2" :size="18" />
+      </button>
+      <!--
+        【第四十七轮】平板横屏（840–1080px）的「固定侧边栏」入口。
+        见样式区 `.side-head .side-pin` 处的说明：这一档按 4.2 / 4.4.4 应"可固定
+        或折叠"，而此前偏好无法被设置、也就永远固定不了。
+      -->
+      <button
+        v-if="!pinned"
+        class="side-collapse side-pin"
+        type="button"
+        aria-label="固定侧边栏"
+        title="固定侧边栏：让它常驻占位（平板横屏档）"
+        @click="emit('pin')"
+      >
+        <Pin :size="18" />
       </button>
     </div>
     <div class="side-scroll">
@@ -1322,10 +1390,23 @@ watch(tree, (t) => {
 /*
  * 折叠态（56px 图标条）：侧边栏窄到装不下"右对齐 + 内边距"的那种排布，
  * 按钮改为**居中** —— 图标条的惯例是内容居中，右对齐会在左侧留一块死区。
+ *
+ * 【第四十四轮】**两个按钮在图标条里竖排，一个都不能少。**
+ *
+ * 旧实现在折叠态把「沉浸模式」按钮整个 `display: none` 掉了，理由是"折叠后再点
+ * 收起全部是重复动作"。这个理由站不住：折叠（240 → 56px）与沉浸（两栏全消失）
+ * 是**两个不同的结果**，用户先折叠再进沉浸是完全正常的路径。实际后果是用户报的
+ * "把第一栏折叠后，必须先展开第一栏，才能点沉浸模式按钮"。
+ *
+ * 竖排而不是并排：图标条只有 56px，两个 48px 触摸目标并排放不下（横向溢出后
+ * 右半个按钮被裁掉，比藏起来更难用）。
  */
 .side-collapsed .side-head {
+  flex-direction: column;
   justify-content: center;
-  padding: 0;
+  gap: 2px;
+  height: auto;
+  padding: 4px 0;
 }
 .side-collapse {
   /* 【移动优先】基础态**隐藏**：抽屉形态下侧边栏不占布局流，折叠它没有意义。
@@ -1395,6 +1476,38 @@ watch(tree, (t) => {
 @media (min-width: 1081px) {
   .side-collapse {
     display: inline-flex;
+  }
+}
+
+/*
+ * ── 「固定侧边栏」（仅 840–1080px 的抽屉态）─────────────────────────────
+ *
+ * 【第四十七轮 · 响应式审查补缺】4.2 / 4.4.4 写明 Tablet Landscape
+ * （840–1080px）"**可固定或折叠**，用户选择存 localStorage"，但此前**没有任何
+ * 入口能设置这个偏好** —— `pinned` 只是从 localStorage 读，永远读不到 `'1'`，
+ * 于是这一档实际等于"只能抽屉"，而 iPad 横屏（1024）上 Apple Notes / Notion
+ * 都是常驻三栏。一个写在方案书里的能力，实现里却不可达，等于没做。
+ *
+ * 按钮只在**抽屉态**出现（`v-if="!pinned"` 已保证），且只在 840–1080 这一档
+ * 可见：< 840 是平板竖屏 / 手机，固定会把正文挤到 320px 以下，方案书也不要求；
+ * ≥ 1081 侧边栏本来就常驻，"固定"没有意义。
+ *
+ * 断点仍全部用 `min-width` 叠加表达（4.1 禁止 `max-width`）：
+ *   基础 → 隐藏；≥ 840 → 显示；≥ 1081 → 再隐藏。
+ * 用 `.side-head .side-pin`（0,2,0）而不是裸 `.side-pin`：后者与 `.side-collapse`
+ * 同级，会被上面那条 ≥1081 的 `.side-collapse` 规则按源序反超。
+ */
+.side-head .side-pin {
+  display: none;
+}
+@media (min-width: 840px) {
+  .side-head .side-pin {
+    display: inline-flex;
+  }
+}
+@media (min-width: 1081px) {
+  .side-head .side-pin {
+    display: none;
   }
 }
 .side-scroll {
@@ -1556,11 +1669,22 @@ watch(tree, (t) => {
   padding: 4px 6px 6px;
 }
 /*
- * 沉浸模式按钮：与"图标条折叠"同一行、同一规格，只在**展开态**有意义。
- * 折叠态（56px）下再点"收起全部"是重复动作，故隐藏 —— 留一个点了没变化的
- * 按钮比没有更糟（与 ≤1080px 抽屉态隐藏折叠按钮同一口径）。
+ * 【第四十四轮】「沉浸模式」按钮在折叠态**保留**（旧实现把它藏起来，导致
+ * "先展开才能进沉浸"）。两个按钮在图标条里竖排，规则见上方 `.side-collapsed .side-head`。
+ *
+ * 【第四十六轮 · 用户口径】这里**不再**给沉浸按钮单独上一层底。第四十四轮给过
+ * `.side-collapsed .side-collapse-focus { background: var(--c-surface) }`，理由是
+ * "折叠态没有文字，两枚图标要靠有没有底区分主次"。实测下来效果相反：侧栏底色是
+ * `--c-surface-2`（paper 主题 #ebeae8），白底（#ffffff）在上面是一块**比周围更亮**
+ * 的方块，两枚按钮从"一对同级动作"变成"一个被选中的按钮 + 一个普通按钮"，
+ * 用户原话是"有个白色背景和其它的不协调"。
+ *
+ * 现在两枚按钮视觉完全一致：同为透明底、`--c-muted` 图标、hover 时描边 + 转正文色。
+ * 区分靠**图标形状**（面板 vs 四向箭头）与 `title`，不靠底色 —— 底色在这个位置
+ * 表达的语义是"被选中"，而折叠/沉浸都不是开关状态（沉浸虽有 `aria-pressed`，
+ * 但它进入后整条侧栏都消失了，不留可见的"选中"样式）。
+ *
+ * 判据是**反向**的（P187 ③）：这条规则若存在，既不许 `display: none`，也不许声明
+ * `background`。别把它加回来。
  */
-.side-collapsed .side-collapse-focus {
-  display: none;
-}
 </style>

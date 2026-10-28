@@ -72,13 +72,13 @@ func DuplicateNote(ctx context.Context, d *sql.DB, uid, now string) (*Note, erro
 		if err != nil {
 			return err
 		}
-	// 【第四十轮】副本同样不占位置：手动序是视图级的，位置只在用户显式排序时写入。
-	res, err := conn.ExecContext(ctx,
-		`INSERT INTO notes(uid, title, content, aliases, metadata, folder_id,
+		// 【第四十轮】副本同样不占位置：手动序是视图级的，位置只在用户显式排序时写入。
+		res, err := conn.ExecContext(ctx,
+			`INSERT INTO notes(uid, title, content, aliases, metadata, folder_id,
 		                   word_count, created_at, updated_at)
 		 VALUES(?, ?, ?, '', ?, ?, ?, ?, ?)`,
-		newUID, src.Title+"副本", src.Content, src.Metadata, src.FolderID,
-		codePoints(src.Content), now, now)
+			newUID, src.Title+"副本", src.Content, src.Metadata, src.FolderID,
+			codePoints(src.Content), now, now)
 		if err != nil {
 			return err
 		}
@@ -265,8 +265,10 @@ func MergeNotes(ctx context.Context, d *sql.DB, in MergeInput, now string) (*Not
 			}
 			return apierr.New(apierr.VersionConflict, "笔记已在其他设备被修改")
 		}
-		// 合并前先把 target 的当前内容入历史，让合并可回滚
-		if err := recordVersion(ctx, conn, tgt.ID, tgt.Title, tgt.Content, now); err != nil {
+		// 合并前先把 target 的当前内容入历史，让合并可回滚。
+		// `force=true`：合并是不可逆操作（source 随后进回收站），这一版必须留下，
+		// 不能被 15 分钟去重窗口吞掉（理由见 recordVersion 的注释）。
+		if err := recordVersion(ctx, conn, tgt.ID, tgt.Title, tgt.Content, now, true); err != nil {
 			return err
 		}
 		merged := tgt.Content + "\n\n" + src.Content

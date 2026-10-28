@@ -24,8 +24,8 @@
 // 同时本组件成为**全局键位的派发点**：14 个动作里属于"应用级"的那几个
 // （命令面板 / 快捷键参考 / 搜索 / 导航前进后退）在这里落到具体动作上，
 // 编辑器内的四个由 NoteEditorView 自己接。
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import ConnectionBar from './components/ConnectionBar.vue'
 import SearchPanel from './components/SearchPanel.vue'
 import CommandPalette from './components/CommandPalette.vue'
@@ -43,6 +43,32 @@ import { type ToastItem, subscribeToasts, dismissToast, pushToast } from './ui/t
 import { copyContent, downloadMarkdown } from './sync/backup'
 
 const router = useRouter()
+const route = useRoute()
+
+/**
+ * 【第五十二轮】底部导航栏的显示条件。
+ *
+ * 判据只有一条：**这个页面有没有"底栏要去的地方"**。
+ *
+ *   · 登录 / 首次设置 / 修改密码：都还没有导航上下文，底栏的五个位置里
+ *     "列表/任务"会被路由守卫弹回来、"菜单"没有外壳可开 —— 全是死键。
+ *     用户实测反馈的第一条就是"登录页面底下就已经有一排按钮"。
+ *   · 打印页（`/print/:uid`）：产物是一份文档，不是应用界面。
+ *   · **笔记详情页（`/note/:uid`）**：下钻到内容 = 全屏。这是移动端的行业口径
+ *     （Apple Notes / Notion / Bear / 语雀在详情页都收起 tab bar），也是
+ *     原先"App 底栏 101px + 编辑器操作栏 56px 叠成 156px"的解法。
+ *
+ * 其余页面（列表 / 任务 / 收藏 / 回收站 / 标签 / 图谱 …）都保留 —— 它们是
+ * 平级的一级视图，底栏是回到列表的**唯一常驻入口**（要打开侧栏抽屉才能回，
+ * 多一步）。
+ */
+const showTabBar = computed(() => {
+  const p = route.path
+  if (p === '/login' || p === '/setup' || p === '/change-password') return false
+  if (p.startsWith('/print/')) return false
+  if (p.startsWith('/note/')) return false
+  return true
+})
 
 const status = ref<SyncStatus>({ state: 'synced', reason: null, pending: 0, attempt: 0 })
 const conflict = ref<ConflictPayload | null>(null)
@@ -320,7 +346,12 @@ function onEscalateDownload(): void {
       100% 高度的底部）被挤出可视区，表现为"黄条一出现，状态栏就空白了"。
       必须用 flex 列容器让视图区吃掉剩余高度。
     -->
-    <div id="main-content" class="app-main" tabindex="-1">
+    <div
+      id="main-content"
+      class="app-main"
+      :class="{ 'has-tabbar': showTabBar }"
+      tabindex="-1"
+    >
       <router-view />
     </div>
 
@@ -336,10 +367,13 @@ function onEscalateDownload(): void {
 
     <!--
       4.3.1 底部导航栏（M3.9 第 6 批）：根级挂载，与连接状态条同性质 ——
-      它要在**任何页面**（列表 / 编辑器 / 图谱 / 设置）都出现，挂在任何页面内
-      都会让"切到别的页面导航栏就没了"。显隐由组件内的 CSS 断点控制（< 840px）。
+      它要在**一级页面**（列表 / 任务 / 各管理视图）都出现，挂在任何页面内
+      都会让"切到别的页面导航栏就没了"。
+
+      【第五十二轮】显隐改由 `showTabBar` 按路由判定（登录页 / 笔记详情页 /
+      打印页不渲染、不占高度），断点仍由组件内 CSS 控制（< 600px）。
     -->
-    <MobileTabBar />
+    <MobileTabBar :show="showTabBar" />
 
     <!--
       5.17.3 冲突弹窗的**根级兜底**：编辑器页有自己那一份（能重试 PUT），
@@ -417,19 +451,25 @@ function onEscalateDownload(): void {
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
-  /*
-   * 【M3 第 6 批 · 4.3.1】为底部导航栏**预留空间**。
-   *
-   * 导航栏是 `position: fixed`，不占流；不给容器留出高度的话，它会盖住
-   * 页面最底部那一截（编辑器状态栏 / 列表最后一张卡片 / "加载更多"按钮）。
-   *
-   * 移动优先：基础态（< 840px）留出 56px + safe-area + 浏览器工具栏，
-   * ≥ 840px 归零（那一档导航栏不出现）。数值与 MobileTabBar 的 padding 同口径。
-   */
-  padding-bottom: calc(100px + env(safe-area-inset-bottom, 0px));
 }
-@media (min-width: 840px) {
-  .app-main {
+/*
+ * 【第五十二轮】为底部导航栏预留空间，**只在底栏真的存在时**。
+ *
+ * 旧写法是无条件 `padding-bottom: calc(100px + env(...))`，两个后果：
+ *   ① 100px 里的 44px 是"浏览器工具栏"的估算值，Android 上白占（底栏实际
+ *      101px 高，占 852px 屏幕的 12%）；
+ *   ② 笔记页与登录页根本没有底栏，却仍然留出 100px —— 用户看到的
+ *      "页面没有全屏"就是这块空白：底栏隐藏了，空位还在。
+ *
+ * 现在由 `has-tabbar` 精确控制（`showTabBar` 与组件渲染是同一个判定），
+ * 数值与 MobileTabBar 的 `height: 56px` 同源，safe-area 也只算一次。
+ * ≥ 600px 底栏不出现（4.2），归零。
+ */
+.app-main.has-tabbar {
+  padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px));
+}
+@media (min-width: 600px) {
+  .app-main.has-tabbar {
     padding-bottom: 0;
   }
 }

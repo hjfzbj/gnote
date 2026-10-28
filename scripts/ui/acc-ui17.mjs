@@ -16,7 +16,7 @@
 //   ⑥ 第三栏空态在**可见区内**居中（#7，量真渲染出来的那个空态）
 //   ⑥b 任务空态不含任何按钮（#7，静态判——库里有任务就永远不是空态）
 //   ⑦ 列表栏空态 / 欢迎引导**垂直居中**（#7）
-//   ⑧ 今日笔记：第二次点击仍能打开（#3）
+//   ⑧ 每日笔记：第二次点击仍能打开（#3）
 //   ⑨ 移动到… 的目标 = 文件夹树，且含「不归入文件夹」（#5，双向移动）
 //   ⑩ 侧边栏「任务」图标 ≠ 列表栏「多选」图标（#4）
 //
@@ -297,12 +297,12 @@ if (listEmpty) {
   skip('列表栏空态', '当前列表不是空态')
 }
 
-// ══ ⑧ 今日笔记第二次点击仍有效（#3）═══════════════════════════════════
+// ══ ⑧ 每日笔记第二次点击仍有效（#3）═══════════════════════════════════
 await go('/', 1800)
 const clickToday = async () => {
   const ok = await evalJs(`(function(){
     var btns = Array.from(document.querySelectorAll('.side-item, .side-quick button, .side button, button'));
-    var hit = btns.filter(function(b){ return (b.textContent || '').indexOf('今日笔记') >= 0 })[0];
+    var hit = btns.filter(function(b){ return (b.textContent || '').indexOf('每日笔记') >= 0 })[0];
     if (!hit) return false;
     hit.click();
     return true;
@@ -313,7 +313,7 @@ const clickToday = async () => {
 const first = await clickToday()
 const p1 = await pathOf()
 // 第二条路径更难：**先打开另一篇笔记**（同路由 `/note/:uid` 只换 param），
-// 再点今日笔记 —— 组件被复用而非重建，最容易"点了没反应"。
+// 再点每日笔记 —— 组件被复用而非重建，最容易"点了没反应"。
 await go('/note/' + uidA, 2200)
 const second = await clickToday()
 const p2 = await pathOf()
@@ -322,16 +322,16 @@ await go('/tasks', 1800)
 const third = await clickToday()
 const p3 = await pathOf()
 if (!first || !second || !third) {
-  skip('今日笔记二次点击', '没找到「今日笔记」入口')
+  skip('每日笔记二次点击', '没找到「每日笔记」入口')
 } else {
-  step('首次点今日笔记 → 打开一篇', p1.startsWith('/note/'), p1)
-  step('从另一篇笔记切回 → 今日笔记仍打开（#3）', p2 === p1, `${p1} -> ${p2}`)
-  step('从任务视图切回 → 今日笔记仍打开（#3）', p3 === p1, `${p1} -> ${p3}`)
+  step('首次点每日笔记 → 打开一篇', p1.startsWith('/note/'), p1)
+  step('从另一篇笔记切回 → 每日笔记仍打开（#3）', p2 === p1, `${p1} -> ${p2}`)
+  step('从任务视图切回 → 每日笔记仍打开（#3）', p3 === p1, `${p1} -> ${p3}`)
 }
-// 今日笔记是幂等的：连点两次不得建出第二篇。
+// 每日笔记是幂等的：连点两次不得建出第二篇。
 const dailyTwice = await api('POST', '/api/daily-notes/today')
 const uidToday = dailyTwice.json?.data?.uid ?? dailyTwice.json?.uid ?? null
-step('今日笔记幂等（连点不建第二篇）', uidToday === p1.slice('/note/'.length), `uid=${uidToday}`)
+step('每日笔记幂等（连点不建第二篇）', uidToday === p1.slice('/note/'.length), `uid=${uidToday}`)
 
 // ══ ⑨ 移动到… 的目标 = 文件夹树（#5）══════════════════════════════════
 const folders = await api('GET', '/api/folders/tree')

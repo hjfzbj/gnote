@@ -25,6 +25,7 @@ import {
 } from '@lucide/vue'
 import type { EditorView } from '@codemirror/view'
 import { runCommand, type CommandName } from '../editor/commands'
+import { copyText } from '../ui/clipboard'
 
 const props = defineProps<{
   /** 编辑器实例：命令直接作用于它（组件不复制正文，避免两份真源）。 */
@@ -139,15 +140,12 @@ async function copySelection(): Promise<void> {
   const { from, to } = v.state.selection.main
   if (from === to) return
   const text = v.state.sliceDoc(from, to)
-  try {
-    await navigator.clipboard.writeText(text)
-  } catch {
-    // 剪贴板不可用（非安全上下文 / 权限拒绝）：退回选中原文本，用户仍可
-    // 自己按 Ctrl+C。**不静默失败** —— 什么都不发生会被当成按钮坏了。
-    v.focus()
-    return
-  }
+  // 走共享降级链（clipboard → execCommand）。此前直接调 `navigator.clipboard`
+  // 在局域网 HTTP（非安全上下文）下 clipboard 整个不存在，复制**静默失效**：
+  // execCommand 不受安全上下文限制，这条兜底在这里才是真正能用的那条。
+  const ok = await copyText(text)
   v.focus()
+  if (!ok) return
 }
 
 async function cutSelection(): Promise<void> {
@@ -156,9 +154,8 @@ async function cutSelection(): Promise<void> {
   const { from, to } = v.state.selection.main
   if (from === to) return
   const text = v.state.sliceDoc(from, to)
-  try {
-    await navigator.clipboard.writeText(text)
-  } catch {
+  const ok = await copyText(text)
+  if (!ok) {
     v.focus()
     return
   }

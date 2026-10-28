@@ -847,7 +847,7 @@ func partF(root string) {
 		"F6 快速访问与视图分两组（4.4.1：六项固定、视图单列）",
 		"分组缺失")
 	missing := ""
-	for _, k := range []string{"今日笔记", "收件箱", "全部笔记", "收藏", "归档", "回收站"} {
+	for _, k := range []string{"每日笔记", "收件箱", "全部笔记", "收藏", "归档", "回收站"} {
 		if !strings.Contains(side, k) {
 			missing += k + " "
 		}
@@ -894,9 +894,17 @@ func partF(root string) {
 		"F12 小于等于 840px 恒为抽屉：pinned 也不再占位（4.4.4）",
 		"窄屏下侧边栏仍占栏：内容区会被挤没")
 
-	// ── 4.2：≤ 840px 编辑/预览二选一，不分屏 ──
-	check(strings.Contains(base, ".shell-editor .shell-main") &&
-		strings.Contains(base, ".shell:not(.shell-editor) .shell-mid"),
+	// ── 4.2：窄屏编辑/预览二选一，不分屏 ──
+	//
+	// 【第四十四轮 · 判据换锚】原判据钉 `.shell-editor .shell-main` /
+	// `.shell:not(.shell-editor) .shell-mid` —— 那是"只有编辑器才算第三栏有内容"
+	// 时代的写法。第二十七轮已改为 `.shell-main-open`（编辑器 ∨ 九个视图路由），
+	// 起因是 `/tags`、`/templates` 在 390px 下 `.shell-main` 恒为 `display:none`，
+	// 点「标签管理」后管理器一个像素都看不见。判据一直停在旧选择器上，成了假红。
+	//
+	// 实质没变：窄屏同一时刻只显示一栏（有东西要显示就显示第三栏，否则第二栏）。
+	check(strings.Contains(base, ".shell-main-open .shell-main") &&
+		strings.Contains(base, ".shell:not(.shell-main-open) .shell-mid"),
 		"F13 窄屏按路由二选一显示中间栏或右侧（4.2：不分屏）",
 		"两栏同屏会挤成两条窄缝")
 
@@ -925,7 +933,11 @@ func partF(root string) {
 	check(strings.Contains(side, "noteCount"),
 		"F16 树与标签都显示笔记数（4.4.1 / 5.15.2）",
 		"缺 noteCount")
-	check(strings.Contains(side, "side-foot") && strings.Contains(side, "写作热图"),
+	// 【第四十四轮 · 判据换锚】底部段里的"写作热图"在 M3 第 5 批就不再是文字，
+	// 改成了挂 `WritingStatsPanel` 组件（真正画热图）。判据仍按字面找那四个字，
+	// 而它只剩在注释里 —— stripComments 之后一个字都不剩，于是长期假红。
+	// 钉组件本身：文字可以被改写，组件不会凭空出现。
+	check(strings.Contains(side, "side-foot") && strings.Contains(side, "WritingStatsPanel"),
 		"F17 ④底部固定段：写作热图迷你 + 设置（4.4.1）",
 		"底部段缺失")
 
@@ -1209,26 +1221,71 @@ func partT(root string) {
 //
 // 这是覆盖审查的典型缺口：范围里写了，实现也做了，但没有任何断言看着它。
 func partV(root string) {
-	tk := stripComments(readFile(filepath.Join(root, "web/src/styles/tokens.css")))
+	// 【第四十四轮】`stripComments` 只剥 `<!-- -->` 与 `//` **行**注释 —— 那是为
+	// Vue/TS 写的。CSS 用的是 `/* */`，而 tokens.css 里的块注释极密（每个主题块
+	// 前面一整段取值理由），不剥干净会出现两种假判据：
+	//   · 正向：注释里写着 `--c-text:` → 计数被判成"这个主题块存在"（假绿）；
+	//   · 反向：`--c-outline: #59636e;   /* 6.1:1 */` 按 `;` 切开后，第二段的名字
+	//     变成 `/* 6.1:1 vs #ffffff */ --c-outline-active`，不以 `--` 开头
+	//     → 被判成"主题块里有非变量声明"（假红，就是这次踩到的）。
+	// 所以先剥 CSS 块注释，再做任何逐声明判断。
+	tk := stripCssComments(stripComments(readFile(filepath.Join(root, "web/src/styles/tokens.css"))))
 
 	// 浅色是默认值（写在 :root 里），深色靠 data-theme 覆盖。
 	check(regexp.MustCompile(`(?m)^\s*--c-text\s*:`).MatchString(tk) &&
 		strings.Contains(tk, "--c-surface:") && strings.Contains(tk, "--c-bg:"),
 		"V1 浅色主题令牌定义在 :root（4.6 默认态）",
 		"")
-	check(strings.Contains(tk, ":root[data-theme='dark']"),
-		"V2 深色主题是一套变量覆盖，不是重复定义样式（4.6「主题一行」）",
-		"把深色写成另一套选择器会让主题切换只能改一半")
-	// 【M3 第 4 批】选择器从 `:root:not([data-theme='light'])` 反推改为
-	// **显式三态**：`:root[data-theme='system']` + `:root:not([data-theme])`
-	// （缺失时按浅色渲染的预期由后者在浅色系统下天然满足，深色系统下两者都命中
-	// 深色令牌）。行为与旧写法等价，但状态空间封闭。两种写法都接受 —— 本条判的
-	// 是"用 @media 而非 JS 判定"，选择器形态不改变这一实质。
-	check(strings.Contains(tk, "@media (prefers-color-scheme: dark)") &&
-		(strings.Contains(tk, ":root[data-theme='system']") ||
-			strings.Contains(tk, ":root:not([data-theme='light'])")),
-		"V3 跟随系统用 @media 而非 JS 判定（4.6：避免首屏闪白）",
-		"用 JS 判定时 CSS 生效前会先渲染浅色，深色用户看到白闪")
+	// 【第四十四轮 · 判据换锚】原判据钉 `:root[data-theme='dark']` —— 那是
+	// "浅 / 深两套主题"时代的写法。第二十轮起改为**六套具体主题**
+	// （paper / graphite / sand / graphite-dark / midnight / espresso），
+	// 根元素上只出现**已解析的具体 id**，"跟随系统"降级为用户设置。
+	//
+	// 判据守的实质没变：深色不是"另写一套样式"，而是同一批**变量**的覆盖。
+	// 故改为钉"每个非默认主题各一个属性块，且块里只出现自定义属性"——
+	// 一旦有人在主题块里写 `background: #fff` 之类，非变量属性不会随主题切换，
+	// 且没有任何报错（这正是"主题切换只能改一半"的症状）。
+	themeIDs := []string{"graphite", "sand", "graphite-dark", "midnight", "espresso"}
+	themeOK := true
+	for _, id := range themeIDs {
+		body := cssBlock(tk, ":root[data-theme='"+id+"']")
+		if strings.TrimSpace(body) == "" {
+			themeOK = false
+			break
+		}
+		for _, decl := range strings.Split(body, ";") {
+			d := strings.TrimSpace(decl)
+			if d == "" {
+				continue
+			}
+			name := strings.TrimSpace(strings.SplitN(d, ":", 2)[0])
+			// color-scheme 是**规范允许**的非自定义属性（原生控件配色），
+			// 其余一律必须是 `--*`。
+			if !strings.HasPrefix(name, "--") && name != "color-scheme" {
+				themeOK = false
+				break
+			}
+		}
+		if !themeOK {
+			break
+		}
+	}
+	check(themeOK,
+		"V2 主题是同一批变量的覆盖块（六套各一块，块内只有自定义属性）（4.6「主题一行」）",
+		"主题块里出现非变量声明：那一处不随主题切换，且没有任何报错")
+	// 【第四十四轮 · 判据反转】原判据要求 tokens.css 里必须有
+	// `@media (prefers-color-scheme: dark)`。第二十轮的主题契约把这条**明令禁止**
+	// 了（禁令原文写在 tokens.css 文件头与设计书 4.6）：同一份深色值会有两处定义，
+	// 改一处漏一处没有任何机制能兜住。跟随系统改为**用户设置**，由 theme.ts 在
+	// 运行时用 `matchMedia` 解析成具体主题 id 再写 `data-theme`。
+	//
+	// 所以判据反转：媒体查询必须**不存在**，`matchMedia` 必须存在。
+	// 首屏免闪白由 index.html 的内联脚本保证（check_p 的 P4 另有一条）。
+	th := stripComments(readFile(filepath.Join(root, "web/src/theme.ts")))
+	check(!strings.Contains(tk, "@media (prefers-color-scheme") &&
+		strings.Contains(th, "matchMedia"),
+		"V3 跟随系统由 theme.ts 运行时解析，令牌文件里不得再抄第二份深色（4.6 禁令）",
+		"媒体查询里抄一份深色值 = 两份真源；缺 matchMedia 则改系统外观时页面不跟随")
 	// 三态必须覆盖同一批令牌，否则某个态下会有变量回落。
 	check(strings.Count(tk, "--c-text:") >= 3 && strings.Count(tk, "--c-bg:") >= 3,
 		"V4 三个主题块覆盖同一批语义色（深 / 浅 / 跟随系统）",
@@ -1323,11 +1380,23 @@ func partW(root string) {
 	// 语义：正文右缘正好贴住信息面板左缘（面板展开时不遮正文）；放不下就靠最左。
 	// 预留必须是**常量**（不随面板开合变化），否则开合面板时正文会左右跳。
 	// 铺满态 / 分屏态必须显式归零 —— 那两档的前提"窄宽且未占满"已不成立。
-	check(strings.Contains(desk, "--panel-reserve: 348px") &&
+	// 【第四十四轮 · 判据去字面值】原判据钉 `--panel-reserve: 348px` 这个**字面值**，
+	// 而它后来改成常量表达式 `calc(320px + var(--tap-min))`（= 368，随触摸目标
+	// 48px 走）—— 值一改，判据就假红，而它守的那件事（预留必须是常量、不随面板
+	// 开合变化）一个字没变。这正是"逐字相等必假红"的典型。
+	//
+	// 改为钉**形态**：预留由 320（面板）+ 触摸目标组成，且**不引用**任何面板开合
+	// 状态（`--panel-open` / `panelVisible` / `infoOpen` 之类）。
+	reserve := ""
+	if m := regexp.MustCompile(`--panel-reserve:\s*([^;]+);`).FindStringSubmatch(desk); m != nil {
+		reserve = strings.TrimSpace(m[1])
+	}
+	check(strings.Contains(reserve, "320px") && strings.Contains(reserve, "--tap-min") &&
+		!strings.Contains(reserve, "panel-open") && !strings.Contains(reserve, "info-open") &&
 		strings.Contains(desk,
 			"calc(100% - var(--rail-shift, 0px) - var(--panel-reserve, 0px) - var(--content-max-width))") &&
 		strings.Contains(desk, "margin-left: 0"),
-		"W2b 窄宽模式左移 max(0, 可见宽 − 348 − 800)；铺满 / 分屏归零（4.14.4）",
+		"W2b 窄宽模式左移 max(0, 可见宽 − 面板预留 − 舒适宽)；预留为常量、铺满 / 分屏归零（4.14.4）",
 		"缺左移：面板展开必然遮住正文；按面板是否展开来算：开合面板时正文左右跳")
 	//
 	// 【第十二轮】W14：条内补偿**只走 transform**，不得用 padding / width。
@@ -1442,13 +1511,26 @@ func partW(root string) {
 			iconBlk = lv[i : i+e]
 		}
 	}
-	check(strings.Count(lv, `class="list-icon-btn`) == 3 &&
-		strings.Contains(iconBlk, "width: 28px") &&
+	// 【第四十四轮 · 判据去字面值 + 去精确计数】
+	//
+	// ① `strings.Count(...) == 3` 是"逐字相等"的变种：第四十一轮给容器上下文加了
+	//    第 4 枚（「从模板」），计数断言立刻过期、长期假红，而它守的实质（三枚**语义**
+	//    按钮同规格）一点没坏。
+	// ② `width: 28px` 也过期了 —— M3 第 4 批把触摸目标统一到 `--tap-min`（48px，
+	//    与 P137 同源）。钉字面值等于把"可点区域够大"这件事反向钉死。
+	//
+	// 改为钉**角色 + 规格**：新建 / 多选 / 菜单三枚必须都挂 `.list-icon-btn`，
+	// 且该规则必须是"无底无边框 + 触摸目标尺寸"。
+	check(iconBlk != "" &&
+		strings.Contains(lv, "list-icon-btn list-new") &&
+		strings.Contains(lv, "list-icon-btn list-select-toggle") &&
+		strings.Contains(lv, "list-icon-btn list-menu-btn") &&
+		strings.Contains(iconBlk, "width: var(--tap-min)") &&
 		strings.Contains(iconBlk, "background: transparent") &&
 		strings.Contains(iconBlk, "border: 0") &&
 		strings.Contains(lv, "ListChecks") && strings.Contains(lv, "SquareCheckBig") &&
 		strings.Contains(lv, "Ellipsis"),
-		"W6 新建/选择/菜单三枚按钮同规格无背景（28×28 / 透明底 / 无边框），选择态图标切换",
+		"W6 新建/选择/菜单三枚按钮同规格无背景（触摸目标尺寸 / 透明底 / 无边框），选择态图标切换",
 		"三枚按钮未统一到 .list-icon-btn，或选择态/菜单图标缺失（@lucide/vue 里 MoreHorizontal 已改名 Ellipsis）")
 
 	// ── W7：菜单一级项 hover 即展开二级（手风琴式）───────────────────
@@ -1492,18 +1574,26 @@ func partW(root string) {
 		"W12 折叠 / 沉浸切换后强制重测选区坐标（浮层跟随正文，不靠重新选一次）",
 		"缺 force 参数或 railShiftPx 监听：折叠后选区浮层停在旧坐标")
 
-	// ── 【第十一轮】W13：回到空态自动退出沉浸模式 ────────────────────
+	// ── 【第四十四轮反转】W13：沉浸模式与"有没有打开笔记"解绑 ──────────
 	//
-	// `zenMode` 只在 `editorOpen` 为真时生效，于是在空态下**完全不可见、
-	// 也无从退出**，却仍躺在 localStorage 里 —— 下次点「新建」，两栏瞬间
-	// 一起消失（用户报的"点新建就莫名折叠"）。
-	// 【第十三轮】只钉**行为**不钉排版：`watch(editorOpen, (open) => {` 被
-	// prettier 拆成多行后判据就假红，而它守的那件事（退出笔记时清 zenMode）
-	// 一行没变。判"监听 editorOpen" 与"清 zenMode"两件事各自存在即可。
-	check(strings.Contains(sh, "editorOpen,") &&
-		strings.Contains(sh, "if (!open && zenMode.value) zenMode.value = false"),
-		"W13 离开笔记时清除 zenMode（沉浸状态不会在空态下悄悄留存）",
-		"缺这条：上一次进过沉浸模式后，再点「新建」会看到两栏莫名消失")
+	// 原判据钉的是 `if (!open && zenMode.value) zenMode.value = false` ——
+	// "离开笔记就清 zenMode"。它存在的唯一理由是：`zenMode` 只在 `editorOpen`
+	// 为真时生效，空态下用户既看不见也无从退出，于是必须清掉，否则下次点「新建」
+	// 会看到两栏莫名消失。
+	//
+	// 第四十四轮把沉浸模式改成**所有场景可用**（用户要求：不能在打开一篇笔记时
+	// 才让用），那个"不可见状态"不存在了 —— 那条 watch 反而有害：在沉浸态从
+	// 笔记页切到「标签管理」会被无故踢出沉浸模式。
+	//
+	// 所以判据**反向**：绑定必须消失，且 `shell-zen` 类不得再被 `editorOpen` 门控。
+	// 漏改任一处，症状分别是"切个视图就退出沉浸"与"在标签管理里点沉浸什么都不发生"。
+	check(!strings.Contains(sh, "if (!open && zenMode.value) zenMode.value = false"),
+		"W13 沉浸模式不再随「离开笔记」自动退出（它已是全场景可用的布局状态）",
+		"仍保留 editorOpen→清 zenMode 的 watch：沉浸态切到管理视图会被无故踢出")
+	check(strings.Contains(sh, "'shell-zen': zenMode,") &&
+		!strings.Contains(sh, "'shell-zen': zenMode && editorOpen"),
+		"W13b shell-zen 类不再被 editorOpen 门控（全部场景生效）",
+		"仍写成 `zenMode && editorOpen`：在管理视图里进沉浸没有效果")
 
 	// ── W8：新建 → 编辑，打开已有 → 预览（两种入口语义分离）──────────
 	//

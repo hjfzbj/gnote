@@ -5,7 +5,7 @@
 //         草稿清不掉 → 每次进入都问"是否恢复草稿"，且此后任何笔记都提示未保存；
 //         换篇/关闭标签时 doSave 拿路由上的**新 uid** 当目标，把旧正文写到邻居身上。
 //   #3   标签条缺右键菜单（关闭右侧/左侧/其它/全部），批量关闭只能逐条点 ×。
-//   #4   今日笔记：空页进预览（看不到东西）、标题为空（列表里认不出是哪篇）。
+//   #4   每日笔记：空页进预览（看不到东西）、标题为空（列表里认不出是哪篇）。
 //
 // 判据全集：
 //   A. 模板式新建（有正文 + ?mode=edit）：打开即"已保存"、打开不发 PUT、
@@ -14,7 +14,7 @@
 //   B. 直接新建（空正文）：同 A 的关键几步（用户 #2 的原话路径）
 //   C. 草稿裁决只问一次：注入陈旧草稿 → 问一次 → 丢弃 → 再进不再问
 //   D. 标签右键菜单：6 项、关闭右侧/左侧/全部、单条时只留两项、固定切换
-//   E. 今日笔记：同日幂等、标题=日期、正文空→编辑态、有内容→预览态、
+//   E. 每日笔记：同日幂等、标题=日期、正文空→编辑态、有内容→预览态、
 //      打开的是"今天"那篇（不是昨天）
 //   F. 每日笔记「昨天 / 明天」：导航按钮只在每日笔记上出现、点到前一天那篇
 //
@@ -133,7 +133,7 @@ const resetTabs = async () => {
  *
  * 三种定位方式（按优先级）：
  *   byAriaPrefix —— aria-label 以此开头（日历日格、翻月按钮这类只有图标的）；
- *   byText       —— textContent 包含此串（侧边栏「今日笔记」）；
+ *   byText       —— textContent 包含此串（侧边栏「每日笔记」）；
  *   sel          —— 选择器本身。
  */
 async function mouseClick(sel, byText, byAriaPrefix) {
@@ -360,6 +360,14 @@ const openThree = async () => {
 }
 
 await openThree()
+// 【第四十五轮】标签条上**不许**再有常驻的「关闭其它」按钮。
+//
+// 它原来挂在标签条最右（`margin-left: auto`）。删掉的理由是三条实测：行业里
+// 没有这个形态（Chrome / VS Code / Obsidian 都在右键菜单）、它在
+// `overflow-x: auto` 的容器里标签越多越点不到、紧邻当前标签的 × 误触代价大。
+// 这条是**反向断言**（3 个标签时也不许出现），防止下轮"顺手加回来"。
+const othersBtn = await evalJs("document.querySelectorAll('.tb-others').length")
+step('标签条没有常驻「关闭其它」（3 个标签时也不出现）', othersBtn === 0, `count=${othersBtn}`)
 await rightClick('.tb-item', '[UI24] B')
 await sleep(500)
 const items6 = await menuItems()
@@ -426,7 +434,7 @@ step(
 )
 
 // ════════════════════════════════════════════════════════════════════════
-// E. 今日笔记（#4）
+// E. 每日笔记（#4）
 // ════════════════════════════════════════════════════════════════════════
 // 日期辅助：判据跑在与服务端同一时区（默认 Asia/Shanghai）的机器上，本地日期
 // 即用户时区的"今天"。UTC 运算避免跨月/夏令时边界把日期算歪。
@@ -440,7 +448,7 @@ const shiftDay = (s, n) => {
 const rT1 = await api('POST', '/api/daily-notes/today')
 const rT2 = await api('POST', '/api/daily-notes/today')
 const today = rT1.json?.data ?? null
-step('今日笔记同日幂等（连点不建第二篇，#4）', !!today?.uid && today.uid === (rT2.json?.data?.uid ?? null), `uid=${today?.uid}`)
+step('每日笔记同日幂等（连点不建第二篇，#4）', !!today?.uid && today.uid === (rT2.json?.data?.uid ?? null), `uid=${today?.uid}`)
 /*
  * "新建契约"（标题=日期 / 正文为空 / daily_notes.date 一致）必须落在一条
  * **真正新建**的笔记上。库里的"今天"可能早就存在（旧二进制或历轮判据留下的：
@@ -451,7 +459,7 @@ step('今日笔记同日幂等（连点不建第二篇，#4）', !!today?.uid &&
  */
 const fresh =
   rT1.status === 201 ? today : (await api('POST', '/api/daily-notes/' + shiftDay(dayStr(), 1))).json?.data ?? null
-console.log(`  今日笔记：uid=${today?.uid} 本次新建=${rT1.status === 201}；新建契约样本 uid=${fresh?.uid}`)
+console.log(`  每日笔记：uid=${today?.uid} 本次新建=${rT1.status === 201}；新建契约样本 uid=${fresh?.uid}`)
 step(
   '新建每日笔记的标题=日期（#4：列表里认得出是哪篇）',
   typeof fresh?.title === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(fresh.title),
@@ -481,18 +489,18 @@ const uidNext = rNext.json?.data?.uid ?? null
 step('前一天端点可建出另一篇（#4：跨天不是同一篇）', !!uidPrev && uidPrev !== today?.uid, `d=${prev} uid=${uidPrev}`)
 step('后一天端点可建出另一篇（#4：跨天不是同一篇）', !!uidNext && uidNext !== today?.uid, `d=${next} uid=${uidNext}`)
 
-// UI：点侧边栏「今日笔记」→ 落到今天那篇；空页进编辑态、有内容进预览态。
+// UI：点侧边栏「每日笔记」→ 落到今天那篇；空页进编辑态、有内容进预览态。
 await resetTabs()
 await go('/', 1800)
-const clickedToday = await mouseClick('.side-item', '今日笔记')
+const clickedToday = await mouseClick('.side-item', '每日笔记')
 await sleep(2000)
 const pToday = await pathOf()
 const qToday = await evalJs('location.search')
 const hasEditor = await evalJs(`!!document.querySelector('.cm-content')`)
 if (!clickedToday) {
-  skip('今日笔记 UI', '没找到侧边栏「今日笔记」入口')
+  skip('每日笔记 UI', '没找到侧边栏「每日笔记」入口')
 } else {
-  step('点今日笔记 → 落到今天那篇（#4：不是昨天/别的日子）', pToday === '/note/' + today.uid, pToday)
+  step('点每日笔记 → 落到今天那篇（#4：不是昨天/别的日子）', pToday === '/note/' + today.uid, pToday)
   if ((today.content ?? '').trim() === '') {
     step(
       '空正文的每日笔记直接进编辑态（#4：空页给光标）',
@@ -545,26 +553,26 @@ if (!clickedToday) {
 {
   const cur = (await api('GET', `/api/notes/${today.uid}`)).json?.data
   await api('PUT', `/api/notes/${today.uid}`, {
-    content: '第二十四轮回归：有内容的今日笔记',
+    content: '第二十四轮回归：有内容的每日笔记',
     version: cur?.version ?? 1,
   })
 }
 await go('/note/' + (fresh?.uid ?? ''), 2000)
-const clickedToday2 = await mouseClick('.side-item', '今日笔记')
+const clickedToday2 = await mouseClick('.side-item', '每日笔记')
 await sleep(2000)
 const pToday2 = await pathOf()
 const hasEditor2 = await evalJs(`!!document.querySelector('.cm-content')`)
 const q2 = await evalJs('location.search')
 if (!clickedToday2) {
-  skip('今日笔记 UI（有内容）', '没找到侧边栏「今日笔记」入口')
+  skip('每日笔记 UI（有内容）', '没找到侧边栏「每日笔记」入口')
 } else {
-  step('有内容后点今日笔记仍落到今天那篇（#4：同日幂等）', pToday2 === '/note/' + today.uid, pToday2)
+  step('有内容后点每日笔记仍落到今天那篇（#4：同日幂等）', pToday2 === '/note/' + today.uid, pToday2)
   step('有内容的每日笔记进预览态（#4：第一诉求是看）', hasEditor2 === false && q2.indexOf('mode=edit') < 0, `cm=${hasEditor2} q="${q2}"`)
 }
 
 /*
- * 【第二十五轮新增】**同篇重复打开**：已在预览态打开今日笔记、且正文为空时，
- * 再点侧栏「今日笔记」→ 应切到编辑态（uid 没变，只有 query 多出 mode=edit）。
+ * 【第二十五轮新增】**同篇重复打开**：已在预览态打开每日笔记、且正文为空时，
+ * 再点侧栏「每日笔记」→ 应切到编辑态（uid 没变，只有 query 多出 mode=edit）。
  *
  * 这是本轮修的真缺陷：编辑器被 KeepAlive 缓存后，`watch([uid, line])` 对
  * "同篇 + query 变化"整体早退，"空页给光标"的意图被吞 —— 模式不切、URL 还
@@ -575,13 +583,13 @@ if (!clickedToday2) {
   const cur = (await api('GET', `/api/notes/${today.uid}`)).json?.data
   await api('PUT', `/api/notes/${today.uid}`, { content: '', version: cur?.version ?? 1 })
   await go('/note/' + today.uid, 2200)
-  await mouseClick('.side-item', '今日笔记')
+  await mouseClick('.side-item', '每日笔记')
   await sleep(2200)
   const pRep = await pathOf()
   const cmRep = await evalJs(`!!document.querySelector('.cm-content')`)
   const qRep = await evalJs('location.search')
   step(
-    '同篇再点今日笔记（空正文）→ 切编辑态且 URL 不残留 mode=edit',
+    '同篇再点每日笔记（空正文）→ 切编辑态且 URL 不残留 mode=edit',
     pRep === '/note/' + today.uid && cmRep === true && qRep.indexOf('mode=edit') < 0,
     `${pRep} cm=${cmRep} q="${qRep}"`,
   )

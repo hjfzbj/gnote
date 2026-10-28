@@ -10,7 +10,7 @@
 //     当天的**写作量**走 `GET /api/stats/heatmap?from=&to=`（热力深浅，
 //     数据源固定为 `daily_stats`，5.8.4 明文禁止 `GROUP BY DATE(updated_at)`）；
 //  ④ 一律只读跳转（4.10 编辑态约束）：点格子进编辑器，不在日历内编辑。
-import { computed, onMounted, ref } from 'vue'
+import { computed, onActivated, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ChevronLeft, ChevronRight } from '@lucide/vue'
 import { api, ApiRequestError } from '../api/client'
@@ -87,6 +87,29 @@ onMounted(() => {
   void load()
 })
 
+/**
+ * 【第四十四轮】从缓存里被"重新显示"时**必须重拉**。
+ *
+ * 用户实测：点日历某天 → 新建了当天的日记 → 编辑完再回日历，**那个日期上什么
+ * 都没有**，必须按 F5 刷新才出现。
+ *
+ * 根因在外壳的 `<KeepAlive :max="2">`（4.4.1 要求"切换视图时编辑器保持挂载"）：
+ * 回到日历复用的是**旧实例**，`onMounted` 不会重跑，而 `dailyMap` 里还是上次
+ * 拉到的快照 —— 数据其实早就变了，界面在说旧话。
+ *
+ * 为什么不在 `onMounted` 之外再加一份逻辑、而是单独一个钩子：`onActivated` 在
+ * **首次挂载时也会触发**（紧随 onMounted），直接在里面 load 会请求两次。故用
+ * `activatedOnce` 跳过第一次，让"首次 = onMounted、之后 = onActivated"各管一段。
+ */
+let activatedOnce = false
+onActivated(() => {
+  if (!activatedOnce) {
+    activatedOnce = true
+    return
+  }
+  void load()
+})
+
 /** 月历格子：前置当月 1 号所在周的第一天（周一为首日），后置到整周。 */
 const cells = computed(() => {
   const [y, m] = ym.value.split('-').map(Number)
@@ -111,7 +134,7 @@ const todayStr = computed(() => {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 })
 
-/** 当月是否有每日笔记（空状态判据：当月无每日笔记 → 显示"创建今日笔记"）。 */
+/** 当月是否有每日笔记（空状态判据：当月无每日笔记 → 显示"打开今天的每日笔记"）。 */
 const monthHasDaily = computed(() => dailyMap.value.size > 0)
 
 /** 热力档位（0–4）：按当月最大 wordsAdded 归一。 */
@@ -127,18 +150,34 @@ function heatLevel(date: string): number {
   return 1
 }
 
-/** 点某天：打开（必要时创建）该天的每日笔记（5.15.4 / 5.8.4）。 */
+/**
+ * 点某天：打开（必要时创建）该天的每日笔记（5.15.4 / 5.8.4）。
+ *
+ * 【第四十四轮】打开之前**先把第二栏切到「每日笔记」上下文**。
+ *
+ * 用户实测："点日历上的日期 → 自动创建/打开那篇 → 然后第二栏变为全部笔记"。
+ * 一句"第二栏变为全部笔记"就是 bug：第三栏明明是一篇**每日笔记**，第二栏却停在
+ * 全部笔记、第一栏高亮也在全部笔记上 —— 三处说三件事。
+ *
+ * 顺序不可颠倒：POST 先完成（库里已有当天这篇），再让列表切上下文并重查，
+ * 这样它一出现就在列表里；反过来会先查到一个"还没有今天"的列表。
+ * 与侧栏「每日笔记」入口（AppShell 的 `case 'today'`）逐字同一条路径。
+ */
 async function openDay(date: string): Promise<void> {
   try {
     const r = await api.post<{ uid: string; content?: string }>(`/api/daily-notes/${date}`)
-    // 空页直接进编辑态（与侧边栏「今日笔记」同一口径，见 state/daily.ts）。
-    if (r?.uid) void router.push(dailyNoteTarget(r.uid, r.content))
+    if (r?.uid) {
+      // 日历视图是路由视图，拿不到列表实例 → 走既有的事件惯例（见 AppShell）。
+      window.dispatchEvent(new CustomEvent('gnote:daily-list'))
+      // 空页直接进编辑态（与侧边栏「每日笔记」同一口径，见 state/daily.ts）。
+      void router.push(dailyNoteTarget(r.uid, r.content))
+    }
   } catch (e) {
-    pushToast(e instanceof ApiRequestError ? e.message || '打开当日笔记失败' : '打开当日笔记失败', 'error')
+    pushToast(e instanceof ApiRequestError ? e.message || '打开每日笔记失败' : '打开每日笔记失败', 'error')
   }
 }
 
-/** 空状态的主操作：创建今日笔记（当月一篇都没有时）。 */
+/** 空状态的主操作：打开今天的每日笔记（当月一篇都没有时）。 */
 async function createToday(): Promise<void> {
   await openDay(todayStr.value)
 }
@@ -155,6 +194,17 @@ async function createToday(): Promise<void> {
         <ChevronRight :size="18" aria-hidden="true" />
       </button>
     </header>
+
+    <!--
+      【第四十四轮】一行副标题，回答"这个日历到底在展示什么"。
+
+      用户原话："第一栏的日历展示的是什么，是否符合行业标准。" —— 界面上原来
+      只有一个月份标题加一屏格子，格子里有的显示日期名、有的显示 +N 字，**没有
+      任何一处说明这两件事是什么**。副标题把口径写死：这是**每日笔记的月历**
+      （格子 = 一天，有日记就显示标题），底色深浅 = 当天写作量（数据源 5.8.4
+      固定为 daily_stats）。
+    -->
+    <p class="cal-sub">每日笔记月历 · 格子底色深浅 = 当天写作量</p>
 
     <p v-if="errorText" class="cal-error" role="alert">{{ errorText }}</p>
     <p v-if="loading" class="cal-loading">加载中…</p>
@@ -185,12 +235,14 @@ async function createToday(): Promise<void> {
         </button>
       </div>
 
-      <!-- 4.10 空状态：当月无每日笔记 → "创建今日笔记"按钮。 -->
+      <!-- 4.10 空状态：当月无每日笔记 → "打开今天的每日笔记"按钮。 -->
       <div v-if="!monthHasDaily" class="cal-empty">
         <p>当月还没有每日笔记</p>
-        <button type="button" class="cal-primary" @click="createToday()">创建今日笔记</button>
+        <button type="button" class="cal-primary" @click="createToday()">打开今天的每日笔记</button>
       </div>
-      <p v-else class="cal-hint">点击日期可打开（或新建）当天的每日笔记</p>
+      <p v-else class="cal-hint">
+        点击任意日期：打开或新建当天的每日笔记 · 显示标题 = 已有日记，显示 +N 字 = 当天写作量
+      </p>
     </template>
   </component>
 </template>
@@ -233,6 +285,11 @@ async function createToday(): Promise<void> {
 .cal-nav:hover {
   color: var(--c-accent);
   border-color: var(--c-accent);
+}
+.cal-sub {
+  margin: 2px 0 0;
+  font-size: var(--fs-12);
+  color: var(--c-muted);
 }
 
 .cal-error {

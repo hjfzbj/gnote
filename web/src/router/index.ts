@@ -77,6 +77,22 @@ const routes: RouteRecordRaw[] = [
       { path: 'transfer', name: 'transfer', component: () => import('../views/TransferView.vue') },
     ],
   },
+  //
+  // 【第四十九轮】`/print/:uid` —— 「导出 PDF」的落点。
+  //
+  // **刻意挂在 shell 之外**（不是 `/` 的 child）：这个页面的产物是一份文档，
+  // 不是应用界面的一个视图。若挂进去，三栏骨架、侧栏、中间列表都会跟着渲染，
+  // 打印时就得靠一层层 `@media print { display: none }` 把它们再藏掉 —— 而这
+  // 正是旧实现（对应用界面按 Ctrl+P）出问题的根源：漏藏一处就多打一屏。
+  //
+  // 它仍然**需要登录**：路由守卫在 `beforeEach` 里统一判定，与本条的位置无关
+  // （守卫读的是 `to.path`，不是路由层级）。未登录直接打开会被送去 /login，
+  // 登录后按 `redirect` 回到这里。
+  {
+    path: '/print/:uid',
+    name: 'print',
+    component: () => import('../views/PrintView.vue'),
+  },
   // 11.1 SPA 回退：后端已把未知路径回退到 index.html，但前端仍需一条兜底路由，
   // 否则直接访问 /note/<uid>（后续批次）会白屏且控制台无报错。
   { path: '/:pathMatch(.*)*', redirect: '/' },

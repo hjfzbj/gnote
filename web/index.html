@@ -39,7 +39,8 @@
     <script nonce="__CSP_NONCE__">
       ;(function () {
         try {
-          var IDS = ['paper', 'graphite', 'sand', 'graphite-dark', 'midnight', 'espresso']          var LIGHT = ['paper', 'graphite', 'sand']
+          var IDS = ['paper', 'graphite', 'sand', 'graphite-dark', 'midnight', 'espresso']
+          var LIGHT = ['paper', 'graphite', 'sand']
           var DARK = ['graphite-dark', 'midnight', 'espresso']
           var COLORS = {
             paper: '#f7f6f3',
@@ -173,6 +174,249 @@
   </head>
   <body>
     <div id="app"></div>
+
+    <!--
+      ═══════════════════════════════════════════════════════════════════════
+      【第五十轮】启动失败护栏（boot guard）。
+      ═══════════════════════════════════════════════════════════════════════
+
+      现场：用户用手机浏览器（局域网 http://192.168.x.x:PORT）打开，只有标签页
+      标题「Notes」，页面一片空白；服务端日志里 `GET /` 与 `/manifest.json` /
+      `/favicon.ico` 全是 200，**却没有一条 `/assets/*.js` 请求**。
+
+      这条日志是决定性的：服务端把页面送出去了，但浏览器**从头到尾没有执行过
+      页面脚本**（否则必然紧接着出现 `/api/auth/status`）。可能的原因有四类，
+      在设备上从外部完全看不出来：
+
+        ① 浏览器内核过旧，不认识 `<script type="module">`（直接静默跳过，连请求
+           都不发 —— 与日志完全吻合）；
+        ② 页面被浏览器/安全软件/扩展当成"只读快照"处理，脚本被剥掉（国产手机
+           浏览器的"极速 / 云加速 / 省流"模式会这么干）；
+        ③ 脚本被 CSP 或某种策略拦下；
+        ④ 打包产物或服务端静态资源不完整（chunk 取不到）。
+
+      这四种的表象**一模一样**：白屏。而白屏是最不可接受的失败态 —— 用户拿不到
+      任何可操作信息，开发者拿不到任何线索，只能靠猜。
+
+      行业做法（Create React App 的 `reportWebVitals` 兜底、Next.js 的
+      `global-error`、Sentry 的 boot guard）都是在**页面脚本之外**再放一段最原始
+      的守卫：它不依赖任何构建产物，只用 `document` 与 `window.onerror`，一旦
+      应用没起来就把失败**画在屏幕上**。
+
+      本段脚本的三条职责，一条都不能省：
+        · `window.onerror` / `unhandledrejection` → 抓住真实异常并显示（否则只剩
+          "白屏"两个字）；
+        · 8 秒看门狗 → 抓"脚本根本没执行"这一类（不报错、不发请求，唯一特征是
+          `#app` 一直空着）；
+        · `__gnoteBoot.ok()` 由 main.ts 在挂载后调用 → 正常启动时**一个像素都
+          不能出现**（误报比不报更糟）。
+    -->
+    <noscript>
+      <div
+        style="
+          position: fixed;
+          inset: 0;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          padding: 24px;
+          background: var(--c-bg);
+          color: var(--c-text);
+          font-family: -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+        "
+      >
+        <div style="max-width: 460px; line-height: 1.7">
+          <h1 style="margin: 0 0 8px; font-size: 18px">需要允许 JavaScript 才能打开</h1>
+          <p style="margin: 0 0 8px; color: var(--c-muted); font-size: 14px">
+            这个页面的全部界面都由脚本渲染。浏览器当前关闭了 JavaScript，或者把它拦截了。
+          </p>
+          <p style="margin: 0; color: var(--c-muted); font-size: 14px">
+            请在浏览器设置里允许此站点运行 JavaScript，然后重新加载。
+          </p>
+        </div>
+      </div>
+    </noscript>
+
+    <script nonce="__CSP_NONCE__">
+      ;(function () {
+        var shown = false
+
+        function box() {
+          var d = document.createElement('div')
+          d.setAttribute('role', 'alert')
+          /*
+           * `data-boot` 是这块卡片唯一的身份标记：`__gnoteBoot.ok()` 靠它把自己
+           * 擦掉（慢设备上 8s 看门狗可能先于挂载触发，随后应用才起来 —— 那时
+           * 失败卡片必须消失，否则用户看到"界面出来了，但上面盖着一张报错"）。
+           */
+          d.setAttribute('data-boot', '1')
+          d.setAttribute(
+            'style',
+            'position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;' +
+              'justify-content:center;padding:24px;background:var(--c-bg,#f7f6f3);' +
+              "color:var(--c-text,#37352f);font-family:-apple-system,'Segoe UI','PingFang SC'," +
+              "'Microsoft YaHei',sans-serif;-webkit-text-size-adjust:100%",
+          )
+          return d
+        }
+
+        /*
+         * 诊断信息要"能截图发给别人"就够用：浏览器标识、地址、构建时间、错误摘要。
+         * 不采集任何用户数据，也不发网络请求 —— 本地自托管应用的失败页面必须能在
+         * 完全离线时显示。
+         */
+        function fail(kind, detail) {
+          if (shown) return
+          var app = document.getElementById('app')
+          if (app && app.childElementCount > 0) return // 已经渲染出东西了，别添乱
+          shown = true
+          /*
+           * 「是不是安全上下文」必须写进诊断 —— 这是最容易看错、后果又最严重的一条。
+           *
+           * 真实案例（第五十轮）：手机用 `http://192.168.0.103:8080` 打开白屏，
+           * 报 `crypto.randomUUID is not a function`。设备是 Chrome/135，内核一点
+           * 都不旧；真因只是 **HTTP 明文局域网地址不是安全上下文**，该 API 根本
+           * 不存在。若诊断里不写这一行，所有人（包括我）都会先去怀疑版本、极速
+           * 模式、扩展 —— 排查方向从一开始就是错的。
+           */
+          var secure =
+            typeof window.isSecureContext === 'boolean'
+              ? window.isSecureContext
+                ? '是'
+                : '否（HTTP 明文地址不是安全上下文）'
+              : '未知'
+          var info = [
+            '原因：' + kind,
+            detail ? '错误：' + String(detail).slice(0, 400) : '',
+            '安全上下文：' + secure,
+            '地址：' + location.href,
+            '浏览器：' + navigator.userAgent,
+          ]
+            .filter(Boolean)
+            .join('\n')
+          /*
+           * 原因列表按**已知条件**排序，不是一张固定清单。
+           *
+           * 非安全上下文时那条必须置顶：它是一条确定性事实（不是猜测），并且
+           * 直接解释了绝大多数"库/语法明明支持却报 is not a function"的现场。
+           */
+          var reasons = [
+            '浏览器版本过旧，不支持现代脚本模块 —— 换 Chrome / Edge / Safari 最新版试试；',
+            '浏览器的「极速模式 / 云加速 / 省流」把页面当只读快照处理，脚本被剥掉；',
+            '安全软件或扩展拦截了本站脚本；',
+            '服务端构建产物不完整（重新构建并重启服务）。',
+          ]
+          if (typeof window.isSecureContext === 'boolean' && !window.isSecureContext) {
+            reasons.unshift(
+              '当前是 <b>HTTP 明文地址，不属于「安全上下文」</b> —— ' +
+                'crypto.randomUUID、navigator.clipboard、Service Worker 等 API 在此环境下' +
+                '<b>不存在</b>（表现为 xx is not a function / is undefined），页面脚本一调用就中断。' +
+                '这是本页最可能的原因；应改用 HTTPS 访问，或让部署端启用 TLS。',
+            )
+          }
+          var reasonHTML = ''
+          for (var i = 0; i < reasons.length; i += 1) {
+            reasonHTML += '<li>' + reasons[i] + '</li>'
+          }
+          var wrap = box()
+          wrap.innerHTML =
+            '<div style="max-width:520px;width:100%">' +
+            '<h1 style="margin:0 0 10px;font-size:19px;font-weight:600">页面没能启动</h1>' +
+            '<p style="margin:0 0 10px;font-size:14px;line-height:1.7;color:var(--c-muted,#65645e)">' +
+            '服务端已经把页面送到了（这不是网络问题），但浏览器没有执行页面的脚本，' +
+            '所以只剩一片空白。</p>' +
+            '<p style="margin:0 0 6px;font-size:14px;line-height:1.7">常见原因，按可能性排序：</p>' +
+            '<ol style="margin:0 0 14px;padding-left:20px;font-size:14px;line-height:1.8;' +
+            'color:var(--c-muted,#65645e)">' +
+            reasonHTML +
+            '</ol>' +
+            '<details style="margin:0 0 14px;font-size:12px">' +
+            '<summary style="cursor:pointer;color:var(--c-muted,#65645e)">诊断信息</summary>' +
+            '<pre style="margin:8px 0 0;padding:10px;border:1px solid var(--c-border,#e9e9e7);' +
+            'border-radius:6px;white-space:pre-wrap;word-break:break-all;font-size:12px">' +
+            esc(info) +
+            '</pre></details>' +
+            '<button type="button" style="height:36px;padding:0 16px;border:1px solid var(--c-border,#e9e9e7);' +
+            'border-radius:6px;background:var(--c-surface,#fff);color:inherit;font:inherit;cursor:pointer">' +
+            '重新加载</button></div>'
+          wrap.querySelector('button').addEventListener('click', function () {
+            location.reload()
+          })
+          document.body.appendChild(wrap)
+        }
+
+        function esc(s) {
+          return String(s).replace(/[&<>]/g, function (c) {
+            return { '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]
+          })
+        }
+
+        window.__gnoteBootFail = fail
+        /* main.ts 挂载成功后调用：把看门狗撤掉，并擦掉可能已经出现的失败卡片
+         * （慢设备上 8 秒看门狗可能先于挂载触发）。 */
+        window.__gnoteBoot = {
+          ok: function () {
+            window.__gnoteBooted = true
+            var el = document.querySelector('[data-boot]')
+            if (el && el.parentNode) el.parentNode.removeChild(el)
+            shown = false
+          },
+        }
+
+        window.addEventListener(
+          'error',
+          function (e) {
+            /*
+             * 资源加载失败的 error 事件没有 `message`，只有 `target` —— 只有目标
+             * 是 `<script>` 时才算"应用起不来"（入口 chunk 404 / 被拦）；图片、
+             * 字体的 404 一条都不该弹失败卡片，否则正常使用时会天天见到它。
+             */
+            var t = e && e.target
+            if (!(e && e.message)) {
+              if (t && t.tagName === 'SCRIPT') {
+                fail('chunk-load', '脚本加载失败：' + (t.src || '(内联)'))
+              }
+              return
+            }
+            fail('script-error', e.message + ' @ ' + (e.filename || '?') + ':' + (e.lineno || 0))
+          },
+          true,
+        )
+        window.addEventListener('unhandledrejection', function (e) {
+          var r = e && e.reason
+          fail('unhandled-rejection', r && (r.stack || r.message) ? r.stack || r.message : String(r))
+        })
+
+        /*
+         * 看门狗：8 秒后 `#app` 仍为空 ⇒ 应用没起来。
+         *
+         * 时长取 8s 而不是 3s：慢设备（低端安卓 + 冷缓存）上 main.ts 之前的
+         * 解析 + 首屏 chunk 下载真的可能超过 5 秒，误报会把"正常但慢"说成"坏了"。
+         * 宁可晚 5 秒，不可误报一次。
+         */
+        setTimeout(function () {
+          if (window.__gnoteBooted) return
+          var app = document.getElementById('app')
+          if (!app || app.childElementCount === 0) {
+            fail('no-boot', '8 秒内未能渲染任何界面（脚本未执行或执行失败）')
+          }
+        }, 8000)
+      })()
+    </script>
+
+    <!--
+      ① 内核过旧（不认识 ES Module）＝ 唯一能"确诊"的一类：`nomodule` 只在不支持
+      模块的浏览器里执行。⚠️ 必须排在上方护栏脚本**之后** —— `__gnoteBootFail`
+      由它定义，位置颠倒时这里读到的是 undefined，短路后什么都不显示（一个
+      "看着装了、其实没接线"的守卫比没有守卫更坏）。
+    -->
+    <script nomodule nonce="__CSP_NONCE__">
+      ;(function () {
+        window.__gnoteBootFail &&
+          window.__gnoteBootFail('nomodule', '浏览器内核不支持 ES Module（<script type="module">）')
+      })()
+    </script>
+
     <script type="module" src="/src/main.ts" nonce="__CSP_NONCE__"></script>
   </body>
 </html>

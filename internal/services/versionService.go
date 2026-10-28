@@ -102,12 +102,29 @@ func truncateUTF8(s string, n int) (string, bool) {
 // recordVersion 在改动**之前**记录旧内容。
 //
 // 必须在事务内调用，且传的是 conn（WithWriteTx 闭包内禁止用池，见该函数注释）。
-func recordVersion(ctx context.Context, conn *sql.Conn, noteID int64, title, content, now string) error {
+//
+// 【第四十九轮 · 修真实缺陷】新增 `force`：**破坏性操作必须无视去重窗口**。
+//
+// 去重窗口（默认 15 分钟）的语义是"连续敲字不刷屏"，它服务的是**可反复重做**的
+// 普通编辑 —— 少记一版最多是粒度粗一点。但有一条硬语义被它破坏了：
+//
+//	· 恢复历史版本（RestoreVersion）
+//	· 合并笔记（MergeNotes）
+//
+// 这两个操作的整条安全性都建立在"动手前那一版已经在历史里"—— 上面的注释写得很
+// 明白（"否则回滚本身成为不可撤销的操作"），可它调的就是同一个 recordVersion。
+// 于是：用户在 15 分钟内先编辑一次（记了一版）、再点"恢复此版本" ⇒ 去重命中 ⇒
+// **恢复前的正文没有被记录** ⇒ 这次恢复永久不可撤销，而那正是用户最需要撤销的
+// 一步（恢复往往是"我发现点错了"之后才发现的）。
+//
+// 行业内所有带版本历史的编辑器（Notion / Google Docs / Obsidian 的 file recovery）
+// 都把 restore 单独记为一次**必留**的快照，不参与节流。`force` 就是这条规则。
+func recordVersion(ctx context.Context, conn *sql.Conn, noteID int64, title, content, now string, force bool) error {
 	if !prefBool(ctx, conn, "history_enabled", true) {
 		return nil
 	}
 	dedupMin := prefInt(ctx, conn, "history_dedup_minutes", 15)
-	if dedupMin > 0 {
+	if !force && dedupMin > 0 {
 		var last string
 		err := conn.QueryRowContext(ctx,
 			`SELECT created_at FROM note_versions WHERE note_id = ? ORDER BY id DESC LIMIT 1`,
@@ -308,7 +325,9 @@ func RestoreVersion(ctx context.Context, d *sql.DB, noteID, vid int64, version i
 		if err != nil {
 			return err
 		}
-		if err := recordVersion(ctx, conn, noteID, curTitle, curContent, now); err != nil {
+		// 恢复**必须**无条件入历史（`force=true`）：这是"恢复本身可撤销"的唯一凭据，
+		// 不参与 15 分钟去重窗口（理由见 recordVersion 的注释）。
+		if err := recordVersion(ctx, conn, noteID, curTitle, curContent, now, true); err != nil {
 			return err
 		}
 		// 与 5.2 同一套写法：单条原子 CAS，RowsAffected==0 → 409

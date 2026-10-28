@@ -274,16 +274,26 @@ function onMenuSelect(key: string): void {
         <X :size="12" />
       </button>
     </div>
-    <!-- 4.8：关闭其它（固定项保留）。只在 2 条以上时才有意义。 -->
-    <button
-      v-if="tabs.length > 1 && currentUid"
-      type="button"
-      class="tb-others"
-      title="关闭其它标签（固定的保留）"
-      @click="closeOthers(currentUid)"
-    >
-      关闭其它
-    </button>
+    <!--
+      【第四十五轮】**删掉常驻的「关闭其它」按钮**，只保留右键菜单里的那一项。
+
+      原来的实现照 4.8 的字面意思，在标签条最右挂了一个文字按钮（`margin-left:
+      auto`）。用户实测后问"这个按钮有存在的必要吗" —— 逐条查下来是**没有必要，
+      而且有害**：
+
+        · **行业里没有这个形态**。Chrome / Edge / Firefox 的标签条只有 ×，
+          "关闭其他标签页"在右键菜单；VS Code 是右键 + 命令面板；Obsidian、
+          Joplin 同样只在右键菜单。常驻按钮一处都没有；
+        · **它在溢出容器里**。`overflow-x: auto` + `margin-left: auto` 意味着
+          标签多到需要横向滚动时，这个按钮正好被推到**滚出可视区的那一侧** ——
+          它存在的唯一理由是"标签太多"，而标签一多它就点不到了；
+        · **误触代价不对称**。它紧邻当前标签的 ×，点歪一次清掉一堆标签且无法撤销；
+        · **右键菜单已经更完整**：关闭 / 关闭其它 / 关闭右侧标签 / 关闭左侧标签 /
+          全部关闭 / 固定标签，且保留固定项的语义一致。两个入口做同一件事，
+          其中一个还更弱，就是冗余。
+
+      **不要加回来**。判据见 check_p 的 P191（反向断言）与 acc-uifix 的标签条组。
+    -->
     <!--
       右键菜单（4.4.3.1：桌面端必须有等价入口）。菜单本身 Teleport 到 body，
       故放在标签条内部也不会被标签条的 `overflow-x: auto` 裁掉。
@@ -411,18 +421,5 @@ function onMenuSelect(key: string): void {
 /* 已固定：强调色，与未固定态形成一眼可辨的差别。 */
 .tb-pin.is-pinned {
   color: var(--c-accent);
-}
-.tb-others {
-  flex: 0 0 auto;
-  margin-left: auto;
-  padding: 0 10px;
-  border: 0;
-  background: transparent;
-  color: var(--c-muted);
-  font-size: var(--fs-12);
-  cursor: pointer;
-}
-.tb-others:hover {
-  color: var(--c-text);
 }
 </style>

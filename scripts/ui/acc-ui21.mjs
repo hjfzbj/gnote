@@ -5,7 +5,7 @@
 //      `.shell-main` 恒为 display:none（判定只认 `/note/`），屏幕被列表占满。
 //      现口径：`mainOpen` = 编辑器 ∨ 九个视图路由。
 //   B. 第一栏：回收站高亮改为路由真源；在视图路由上点"全部/收藏/归档/收件箱"
-//      要退出视图（否则侧栏说 A、第三栏还是 B）；今日笔记作为"动作"不设持久高亮。
+//      要退出视图（否则侧栏说 A、第三栏还是 B）；每日笔记作为"动作"不设持久高亮。
 //
 // 运行（需 18080 在服且二进制内嵌本轮 dist）：
 //   node scripts/ui/acc-ui21.mjs [--url=...] [--pw=...]
@@ -351,32 +351,32 @@ step(
   `path=${await pathOf()} active=${await sideActive()}`,
 )
 
-// ═══ E. 今日笔记：幂等 + 有位置高亮 + 提示可发现 ═════════════════════════
-console.log('\n── E. 今日笔记 ──')
+// ═══ E. 每日笔记：幂等 + 有位置高亮 + 提示可发现 ═════════════════════════
+console.log('\n── E. 每日笔记 ──')
 await go('/', 2400)
 const todayTip = await evalJs(`(function(){
   var els = document.querySelectorAll('.side-item')
   for (var i = 0; i < els.length; i++) {
     var sp = els[i].querySelector('.side-text')
-    if (sp && sp.textContent.trim() === '今日笔记') return els[i].getAttribute('title') || ''
+    if (sp && sp.textContent.trim() === '每日笔记') return els[i].getAttribute('title') || ''
   }
   return ''
 })()`)
 step(
-  'E 今日笔记的 title 说明"首次点击自动创建"',
+  'E 每日笔记的 title 说明"首次点击自动创建"',
   typeof todayTip === 'string' && todayTip.indexOf('自动创建') >= 0,
   String(todayTip),
 )
 
-await clickSide('今日笔记')
+await clickSide('每日笔记')
 await sleep(2600)
 const p1 = await pathOf()
-step('E 点今日笔记 → 落到 /note/<uid>', /^\/note\/[A-Za-z0-9_-]+/.test(p1 ?? ''), String(p1))
+step('E 点每日笔记 → 落到 /note/<uid>', /^\/note\/[A-Za-z0-9_-]+/.test(p1 ?? ''), String(p1))
 const uid1 = (p1 ?? '').split('?')[0].split('/').pop()
 /*
  * 【第三十七轮 · 口径反转】原断言是"打开后侧栏无持久高亮（它是动作，不是位置）"。
  *
- * 反转理由：今日笔记**现在有列表上下文** —— 点它之后第二栏显示的是"每日笔记"
+ * 反转理由：每日笔记**现在有列表上下文** —— 点它之后第二栏显示的是"每日笔记"
  * 这一批（每天一条，当前那篇在列表里高亮），侧栏该项就是"我在哪"的答案。
  * 行业对照（Craft 的 Daily Notes 侧栏项）会亮；不亮则六个导航项没有一项能
  * 回答当前位置，正是用户报的"点了之后不知道自己在哪"。
@@ -384,8 +384,8 @@ const uid1 = (p1 ?? '').split('?')[0].split('/').pop()
  * 断言同时钉住"位置"的两半：侧栏亮 + 第二栏标题是「每日笔记」。
  */
 step(
-  'E 今日笔记打开后侧栏高亮「今日笔记」（它是位置，不再只是动作）',
-  (await sideActive()) === '今日笔记',
+  'E 每日笔记打开后侧栏高亮「每日笔记」（它是位置，不再只是动作）',
+  (await sideActive()) === '每日笔记',
   String(await sideActive()),
 )
 const listTitleAfterToday = await evalJs(`(function(){
@@ -399,21 +399,21 @@ step(
 )
 
 await go('/', 2400)
-await clickSide('今日笔记')
+await clickSide('每日笔记')
 await sleep(2600)
 const p2 = await pathOf()
 const uid2 = (p2 ?? '').split('?')[0].split('/').pop()
 step('E 再点一次 → 仍是同一篇（幂等，不重复创建）', uid1 === uid2 && !!uid2, `${uid1} vs ${uid2}`)
 
 const todayEditable = await count('.cm-content')
-step('E 今日笔记空页直接进编辑态（有编辑器）', todayEditable > 0, `cm=${todayEditable}`)
+step('E 每日笔记空页直接进编辑态（有编辑器）', todayEditable > 0, `cm=${todayEditable}`)
 
 /*
  * 【第三十八轮】每日笔记列表的两条新口径：
  *   ① 按**日期**倒序（身份即日期；补写旧日记不许跳到最前）；
  *   ② 「⋯」菜单里**没有排序方式**（只有一种正确顺序，给改不动的控件等于撒谎）。
  *
- * 造三篇不同日期的日记再点「今日笔记」：不造数据的话，库里可能只有今天一篇，
+ * 造三篇不同日期的日记再点「每日笔记」：不造数据的话，库里可能只有今天一篇，
  * "倒序"永远成立，断言就是空的。日期取**过去**的固定值，与"今天"共同构成
  * 一个可检验的序列（今天那篇由入口自动创建，排在最前）。
  */
@@ -424,7 +424,7 @@ for (const d of ['2026-05-04', '2026-05-09', '2026-05-14']) {
   }
 }
 await go('/', 2400)
-await clickSide('今日笔记')
+await clickSide('每日笔记')
 await sleep(2600)
 const dailyDates = await evalJs(`(function(){
   var cards = document.querySelectorAll('.list-body .card, .list-body .lv-row')
@@ -468,7 +468,7 @@ step(
   const junk = fresh.filter(
     (r) =>
       (typeof r.title === 'string' && r.title.startsWith('[')) ||
-      // 本轮点"今日笔记"时由服务端建的空日记（正文为空、标题是日期）
+      // 本轮点"每日笔记"时由服务端建的空日记（正文为空、标题是日期）
       ((r.content ?? '') === '' && /^\d{4}-\d{2}-\d{2}$/.test(r.title ?? '')),
   )
   console.log(`  清场：本轮新建 ${fresh.length} 篇，删除其中测试数据 ${junk.length} 篇`)

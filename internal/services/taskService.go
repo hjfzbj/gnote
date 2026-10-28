@@ -774,7 +774,7 @@ func SetTaskStatus(ctx context.Context, d *sql.DB, uid string, in TaskStatusInpu
 
 		// 走正常保存流程：版本历史 + 乐观锁（version 已在上面比对过，
 		// UPDATE 仍带 version 条件做 CAS，与 5.2 同一套写法）
-		if err := recordVersion(ctx, conn, id, title, content, now); err != nil {
+		if err := recordVersion(ctx, conn, id, title, content, now, false); err != nil {
 			return err
 		}
 		r, err := conn.ExecContext(ctx,

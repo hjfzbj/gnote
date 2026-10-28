@@ -3,6 +3,8 @@
 // 为什么不直接用 @shikijs/markdown-it：它依赖异步初始化的 highlighter，
 // 与 markdown-it 的同步 render() 及两阶段管线互斥（5.3.2 已明令禁止）。
 
+import { CHECK_ICON as CHECK_ICON_SVG, COPY_ICON as COPY_ICON_SVG } from '../ui/iconMarkup'
+
 /**
  * markdown-it 的最小结构（只声明本文件用到的部分）。
  *
@@ -41,21 +43,13 @@ export const SHIKI_ATTR = 'data-shiki-lang'
  * 做成符合行业标准的复制按钮图标"（GitHub / Notion / 语雀的代码块复制
  * 按钮都是纯图标 + hover 显形）。
  *
- * 为什么**内联手写 SVG** 而不是用 @lucide/vue 组件：fence 的产物是
- * markdown-it 的**同步 HTML 字符串**，经 v-html 注入文档，Vue 组件形态
- * 到不了那里。下面的路径与 node_modules/@lucide/vue@1.56.0 的
- * dist/esm/icons/{copy,check}.mjs 逐一对应，保证与工具栏图标同源
- * （图标语义随包升级漂移时，两边一起换）。
+ * 【第四十七轮 · 图标单一出口】不再在本文件内联 SVG 字符串，改从
+ * `ui/iconMarkup.ts` 取 —— 那里是全站**唯一**允许出现 `<svg` 字符串的地方，
+ * 原因（markdown-it 只能产出 HTML 字符串、Vue 组件到不了）与路径来源
+ * （`@lucide/vue@1.56.0` 的 copy / check）都记在那个文件里。
+ * 判据 check_p P195 会把守这条边界：`web/src` 除 iconMarkup.ts 外出现 `<svg`
+ * 即判红。
  */
-const COPY_ICON_SVG =
-  '<svg class="code-copy-ico" viewBox="0 0 24 24" width="16" height="16" fill="none" ' +
-  'stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" ' +
-  'aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/>' +
-  '<path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>'
-const CHECK_ICON_SVG =
-  '<svg class="code-copy-ico" viewBox="0 0 24 24" width="16" height="16" fill="none" ' +
-  'stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" ' +
-  'aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>'
 
 function escapeHtml(s: string): string {
   return s
@@ -117,45 +111,18 @@ export function fenceRenderer(mdInstance: unknown): void {
   }
 }
 
+import { copyText } from '../ui/clipboard'
+
 /**
- * 复制文本：优先 `navigator.clipboard.writeText`，失败降级 `execCommand('copy')`。
+ * 复制文本：实现在 `../ui/clipboard`（三处共用同一份降级链）。
  *
- * 【审查修正 M3.2-R8】本函数此前**完全缺失** —— fence 只输出了 `<button class="code-copy">`
- * 这段静态 HTML，没有任何 JS 绑定它，用户点"复制"毫无反应，且不报任何错。
- * 而原 B4 断言只检查源码里出现 `code-block` / `code-copy` 两个字符串，
- * 字符串在、功能不在，断言照样绿 —— 这是最典型的"虚假 pass"，必须补齐。
+ * 这里保留 re-export 是为了不动既有调用点与断言 —— `code-copy` 按钮的绑定代码
+ * 和判据都按 `./fence` 的 `copyText` 找。
  *
- * 两条降级路径（5.3.1 表格原文）：
- *   · `navigator.clipboard` 在非安全上下文（http 局域网访问）下不可用；
- *   · 老浏览器没有 clipboard API，需 `document.execCommand('copy')` 兜底。
+ * ⚠️ 必须是 `import` + `export` 两句：`export { x } from '...'` 只是**再导出**，
+ * 不在本模块作用域里绑定 `x`，下面的 `copyText(code)` 会报 TS2304。
  */
-export async function copyText(text: string): Promise<boolean> {
-  if (!text) return false
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text)
-      return true
-    }
-  } catch {
-    // 落到下面的 execCommand 兜底。
-  }
-  try {
-    const ta = document.createElement('textarea')
-    ta.value = text
-    // 必须可见且不可被滚动走，否则部分浏览器选不中。
-    ta.setAttribute('readonly', '')
-    ta.style.position = 'fixed'
-    ta.style.top = '-1000px'
-    ta.style.opacity = '0'
-    document.body.append(ta)
-    ta.select()
-    const ok = document.execCommand('copy')
-    ta.remove()
-    return ok
-  } catch {
-    return false
-  }
-}
+export { copyText }
 
 /**
  * 给容器内的复制按钮挂上点击处理（**事件委托**，与 lightbox 同构）。

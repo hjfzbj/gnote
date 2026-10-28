@@ -320,8 +320,8 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 				Title: curTitle, Content: curContent}
 			return apierr.New(apierr.VersionConflict, "笔记已在其他设备被修改")
 		}
-		// 5.9：每次改动**前**插入旧内容
-		if err := recordVersion(ctx, conn, id, curTitle, curContent, now); err != nil {
+		// 5.9：每次改动**前**插入旧内容（普通编辑，参与 15 分钟去重窗口）
+		if err := recordVersion(ctx, conn, id, curTitle, curContent, now, false); err != nil {
 			return err
 		}
 		meta := curMeta

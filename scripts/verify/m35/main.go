@@ -986,11 +986,19 @@ func partJ(root string) {
 	//     宽 28px（只占停靠条），面板 relative + translateX(100%) 滑出区外，
 	//     展开时 zone 宽 348px（= 28 停靠条 + 320 面板）。
 	// 两条都满足"不碰正文宽度"；320px 现由 zone-open 的 348px 在 841 断点给出。
+	// 【第四十四轮 · 判据去字面值】原判据钉 `width: 348px`（= 28px 停靠条 + 320px
+	// 面板）。M3 第 4 批把停靠条统一到触摸目标 `--tap-min`（48px）后，这里改写成
+	// `calc(320px + var(--tap-min))`（= 368），判据仍在找"348px"这个字符串 ——
+	// 长期假红，而它守的实质（面板覆盖、不挤正文）一点没变。
+	//
+	// 改为钉**构成**：展开宽必须等于"面板 320 + 停靠条（触摸目标）"，与 AppShell 的
+	// `--panel-reserve` 同源。两处若各写一个数，窄宽下正文左移量就和面板左缘对不上。
 	zoneBlk := cssBlock(evStyle, ".panel-zone")
 	panelBlk := cssBlock(evStyle, ".panel")
 	check(strings.Contains(zoneBlk, "position: absolute") &&
 		strings.Contains(panelBlk, "position: fixed") && strings.Contains(panelBlk, "bottom: 0") &&
-		strings.Contains(evStyle, "width: 348px"),
+		strings.Contains(evStyle, ".panel-zone.zone-open {") &&
+		strings.Contains(evStyle, "width: calc(320px + var(--tap-min))"),
 		"J13 面板默认覆盖式 / 底部抽屉，正文宽度不受影响（4.4.2.5 / 条目 34/35）",
 		"覆盖式或底部抽屉未落地：面板会盖住正文或挤窄正文")
 	// J14：桌面档（≥1081px）**固定画布 + 纯平移**（4.14.4 / 条目 59 / 72）。
@@ -1254,9 +1262,22 @@ func partK(root string) {
 	check(strings.Contains(ft, "copySelection") && strings.Contains(ft, "cutSelection"),
 		"K24 编辑器选区菜单含复制 / 剪贴（4.4.3.1）",
 		"右键菜单里没有复制，是桌面端最容易被立刻发现的缺失")
-	check(strings.Contains(ft, "clipboard.writeText") && strings.Contains(ft, "sliceDoc"),
-		"K25 复制走剪贴板 API、取的是选区文本（4.4.3.1）",
-		"取全文或复制失败会误伤正文")
+	// 【第五十轮】复制从「直接调 `navigator.clipboard`」改成「走共享的 `copyText`」。
+	//
+	// 原口径钉 `clipboard.writeText` 是**错的**：`navigator.clipboard` 在非安全上下文
+	// （`http://192.168.x.x` 这类局域网明文地址）下**整个对象不存在**，把它写成唯一
+	// 路径，手机上一点复制就抛 TypeError（真机白屏报的是同源的
+	// `crypto.randomUUID is not a function`）。现在浮动层与代码块按钮共用
+	// `web/src/ui/clipboard.ts` 的降级链：clipboard → `execCommand('copy')`。
+	//
+	// 判据因此改成钉「**走共享降级链** + 取的是选区文本」，而不是钉某个具体 API ——
+	// 钉 API 名字反而会把正确的降级写法判成违规。
+	cbt := stripComments(readFile(filepath.Join(root, "web/src/ui/clipboard.ts")))
+	check(strings.Contains(ft, "copyText") && strings.Contains(ft, "sliceDoc") &&
+		strings.Contains(ft, "../ui/clipboard") &&
+		strings.Contains(cbt, "navigator.clipboard") && strings.Contains(cbt, `execCommand('copy')`),
+		"K25 复制走共享降级链（clipboard → execCommand）、取的是选区文本（4.4.3.1）",
+		"取全文会误伤正文；只走 navigator.clipboard 在局域网 HTTP（非安全上下文）下直接失效")
 
 	// ── 【第二轮审查补录】4.4.3.1 桌面端多选 ──
 	nc := stripComments(readFile(filepath.Join(root, "web/src/components/NoteCard.vue")))
@@ -1385,7 +1406,7 @@ func partR(root string) {
 
 	// ── 6.3 / 4.10：每日笔记端点 —— 它**不在 /api/notes 组下** ──────────
 	check(strings.Contains(shell, "'/api/daily-notes/today'"),
-		"R1 今日笔记走 /api/daily-notes/today（6.3 / 4.10 明文）",
+		"R1 每日笔记走 /api/daily-notes/today（6.3 / 4.10 明文）",
 		"写成 /api/notes/daily-notes/today 会 404：daily 是与 notes 平级的路由组")
 	check(!strings.Contains(shell, "/api/notes/daily-notes"),
 		"R2 不再有 /api/notes/daily-notes/… 的错写路径",

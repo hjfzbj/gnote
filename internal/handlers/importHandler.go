@@ -71,6 +71,22 @@ func (h *ImportHandler) Create(c *gin.Context) {
 		WriteError(c, ae)
 		return
 	}
+	// 【第四十三轮】来源笔记软件 + frontmatter 处置方式。
+	//
+	// source 不改变解析规则，只做**资源链接归一化 + 报告回显**（Joplin 的
+	// `:/<id>.png`、Notion 的 `Untitled%20Page/…`）。frontmatter=keep 时正文里
+	// 的 YAML 一个字不动；缺省 strip：剥离正文但整段原文存进 metadata.frontmatterRaw。
+	src, ae := services.ParseImportSource(firstNonEmpty(c.Query("source"), c.PostForm("source")))
+	if ae != nil {
+		WriteError(c, ae)
+		return
+	}
+	keepFM, ae := services.ParseKeepFrontmatter(
+		firstNonEmpty(c.Query("frontmatter"), c.PostForm("frontmatter")))
+	if ae != nil {
+		WriteError(c, ae)
+		return
+	}
 
 	form, err := c.MultipartForm()
 	if err != nil {
@@ -118,13 +134,15 @@ func (h *ImportHandler) Create(c *gin.Context) {
 	}
 
 	jobID := services.StartImport(c.Request.Context(), h.db, services.ImportParams{
-		DataDir:        h.dataDir,
-		AssetPolicy:    policy,
-		Cleanup:        cleanup,
-		TempDir:        tmpDir,
-		Files:          moved,
-		TargetFolderID: targetFolder,
-		InlineTags:     inlineTags,
+		DataDir:         h.dataDir,
+		AssetPolicy:     policy,
+		Cleanup:         cleanup,
+		TempDir:         tmpDir,
+		Files:           moved,
+		TargetFolderID:  targetFolder,
+		InlineTags:      inlineTags,
+		Source:          src,
+		KeepFrontmatter: keepFM,
 	})
 	c.JSON(http.StatusAccepted, apierr.DataBody(gin.H{"jobId": jobID}))
 }

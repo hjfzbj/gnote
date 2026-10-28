@@ -18,7 +18,7 @@ import { Annotation, Compartment, EditorState } from '@codemirror/state'
 import { EditorView, keymap, type KeyBinding, type ViewUpdate } from '@codemirror/view'
 import { history, historyKeymap, defaultKeymap } from '@codemirror/commands'
 import { markdown } from '@codemirror/lang-markdown'
-import { api, ApiRequestError, classifyFetchError } from '../api/client'
+import { api, ApiRequestError, classifyFetchError, downloadFile } from '../api/client'
 import { ErrorCode } from '@shared/types'
 import * as save from '../sync/save'
 import * as outbox from '../sync/outbox'
@@ -122,11 +122,13 @@ import {
   SlidersHorizontal,
   Info,
   PanelLeft,
-  X,
   Copy,
   FileDown,
   ChevronLeft,
   ChevronRight,
+  // 【第五十三轮】底栏第二行图标条：表格增列 / 删行要互不相同的图示。
+  Columns3,
+  Rows3,
 } from '@lucide/vue'
 
 /**
@@ -1273,18 +1275,28 @@ const MOBILE_TOOLS: { name: CommandName; label: string; icon: unknown }[] = [
   { name: 'link', label: '链接', icon: LinkIcon },
 ]
 
-/** "更多"底部抽屉：其余格式命令 + 移动端被省略的状态栏信息。 */
-const MOBILE_MORE: { name: CommandName | 'copyAll' | 'tableAddColumn' | 'tableRemoveRow'; label: string }[] = [
-  { name: 'strike', label: '删除线' },
-  { name: 'quote', label: '引用' },
-  { name: 'inlineCode', label: '行内代码' },
-  { name: 'codeBlock', label: '代码块' },
-  { name: 'ordered', label: '有序列表' },
-  { name: 'heading1', label: '一级标题' },
-  { name: 'heading2', label: '二级标题' },
-  { name: 'heading3', label: '三级标题' },
-  { name: 'heading4', label: '四级标题' },
-  { name: 'table', label: '表格' },
+/**
+ * 底部第二行图标条：其余格式命令 + 移动端被省略的状态栏信息。
+ *
+ * 【第五十三轮】从"文字按钮"改成**图标** —— 它现在是一条 48px 高的横向滚动条，
+ * 一行里要塞下十几个动作，文字标签无论怎么排都会溢出；图标 + `aria-label`
+ * + `title` 是移动端工具条的标准做法（iA Writer / Obsidian Mobile / 语雀）。
+ */
+const MOBILE_MORE: {
+  name: CommandName | 'copyAll' | 'tableAddColumn' | 'tableRemoveRow'
+  label: string
+  icon: unknown
+}[] = [
+  { name: 'strike', label: '删除线', icon: Strikethrough },
+  { name: 'quote', label: '引用', icon: Quote },
+  { name: 'inlineCode', label: '行内代码', icon: Code },
+  { name: 'codeBlock', label: '代码块', icon: SquareCode },
+  { name: 'ordered', label: '有序列表', icon: ListOrdered },
+  { name: 'heading1', label: '一级标题', icon: Heading1 },
+  { name: 'heading2', label: '二级标题', icon: Heading2 },
+  { name: 'heading3', label: '三级标题', icon: Heading3 },
+  { name: 'heading4', label: '四级标题', icon: Heading4 },
+  { name: 'table', label: '表格', icon: TableIcon },
   /*
    * 5.13「表格内编辑增强」：命令面板提供「新增列 / 删除行」。
    *
@@ -1292,8 +1304,14 @@ const MOBILE_MORE: { name: CommandName | 'copyAll' | 'tableAddColumn' | 'tableRe
    * 抄一份就是两处真源，改一处漏一处（第六轮实机测试踩过同一类坑：三处各抄
    * 一份样式块，改聚焦反馈时只改了 LoginView，设置密码页就没有蓝框）。
    */
-  ...tableCommands.map((c) => ({ name: c.name, label: c.label })),
-  { name: 'copyAll', label: '复制全文' },
+  ...tableCommands.map((c) => ({
+    name: c.name,
+    label: c.label,
+    // 新增列 / 删除行：用"列/行"的图示而不是都塞一张表格图，否则第二行
+    // 出现两个一模一样的图标、只有 title 不同（读屏能区分，眼睛不能）。
+    icon: c.name === 'tableAddColumn' ? Columns3 : Rows3,
+  })),
+  { name: 'copyAll', label: '复制全文', icon: Copy },
 ]
 
 /*
@@ -1307,26 +1325,73 @@ const MOBILE_MORE: { name: CommandName | 'copyAll' | 'tableAddColumn' | 'tableRe
  * 面板占用（4.7 的连带后果），导出 PDF 的入口本就挂在"更多"菜单里，
  * 复用同一条路径才能保住"菜单等价入口"这一条（4.13）。
  */
-const MOBILE_PREVIEW: { key: 'edit' | 'copyAll' | 'pdf'; label: string; icon: unknown }[] = [
+const MOBILE_PREVIEW: {
+  key: 'edit' | 'immerse' | 'copyAll' | 'pdf' | 'info'
+  label: string
+  icon: unknown
+}[] = [
   { key: 'edit', label: '编辑', icon: Pencil },
+  /*
+   * 【第五十二轮】沉浸阅读入口。
+   *
+   * 放在第二位（编辑之后）而不是最末：它是**阅读**这件事的延伸（"看得更干净"），
+   * 与"复制全文 / 导出"这种"带走内容"的动作不同族，混在末尾会被当成又一个导出。
+   *
+   * 图标用 `Maximize2`（对角双箭头）—— 全屏语汇在移动端是行业共识
+   * （Safari / Chrome / 各家阅读器一致），比"眼睛"更能表达"把界面收起来"。
+   * 退出用右上角常驻的 `Minimize2` 悬浮钮（成对的图标，见 `.ed-exit`）。
+   */
+  { key: 'immerse', label: '沉浸阅读', icon: Maximize2 },
   { key: 'copyAll', label: '复制全文', icon: Copy },
   { key: 'pdf', label: '导出 PDF', icon: FileDown },
+  /*
+   * 【第五十三轮】信息面板入口从 `⋯` 挪到这里。
+   *
+   * 原先预览态的 `⋯` 打开的是底部抽屉（12 个文字按钮网格），而预览态其实
+   * 只有"大纲 / 出链 / 反链 / 导图"这一件事需要抽屉。`⋯` 改为"展开第二行"之后
+   * （只在编辑态有意义），预览态就必须给一个**直给的图标**，否则
+   * 4.13 的"菜单等价入口"在预览态断了（边缘滑动不是键盘/读屏可达的路径）。
+   */
+  { key: 'info', label: '大纲与链接', icon: ListTree },
 ]
 
-function onPreviewTool(key: 'edit' | 'copyAll' | 'pdf'): void {
+function onPreviewTool(key: 'edit' | 'immerse' | 'copyAll' | 'pdf' | 'info'): void {
   if (key === 'edit') {
     setMode('edit')
+    return
+  }
+  if (key === 'immerse') {
+    toggleImmersive()
     return
   }
   if (key === 'copyAll') {
     void onCopyBody()
     return
   }
+  if (key === 'info') {
+    togglePanelOf('info')
+    return
+  }
   onMoreSelect('pdf')
 }
 
-/** 底部抽屉当前打开的内容：null = 关。 */
-const sheet = ref<null | 'more' | 'info'>(null)
+/**
+ * 【第五十三轮】底栏第二行（"更多格式"图标条）是否展开。
+ *
+ * 它不是抽屉：展开只把正文往上推 48px，不盖住任何字。换笔记 / 切模式 / 打开
+ * 信息抽屉时都要收起来 —— 留着一个"半展开的工具栏"跨笔记存在，用户下次进来
+ * 会以为那是默认形态。
+ *
+ * 名字不能叫 `moreOpen`：标题栏右侧的 `⋯` 菜单已经占了那个名字（本文件 3704 行），
+ * 重名会被 babel 判 `Identifier has already been declared`，整份 SFC 编译失败。
+ */
+const moreStripOpen = ref(false)
+
+/** 第二行里的「专注写作」：先收起第二行再进沉浸，否则工具条跟着被收进 `display:none`。 */
+function onStripImmersive(): void {
+  moreStripOpen.value = false
+  toggleImmersive()
+}
 
 function onSheetTool(
   c: { name: CommandName | 'copyAll' | 'tableAddColumn' | 'tableRemoveRow' },
@@ -1407,60 +1472,113 @@ function onEditorCommand(e: Event): void {
       /*
        * 桌面档 → 右侧面板（4.4.3.2）；移动端 → 底部抽屉（4.3.5）。
        *
-       * 二者是同一份数据、不同容器，故按**断点**分流而不是二选一实现：
-       * 移动端引入"面板"会挤掉正文行宽（4.4.3.2 明文不引入）。
+       * 【第五十四轮】二者现在是**同一个状态（`panel`）、两个容器**，故不再在
+       * 这里分流 —— 容器由 CSS 断点决定（≤840 底部抽屉 / ≥841 右侧停靠），
+       * 调用方只需要说"我要看信息面板"。第五十三轮之前两处各写一份入口，
+       * 结果就是"从 ⋯ 菜单打开的那个没有关闭按钮"（用户报的第 4 条后半段）。
        */
-      if (isMobileLayout()) sheet.value = 'info'
-      else if (panel.value !== 'info') panel.value = 'info'
+      if (panel.value !== 'info') togglePanelOf('info')
       return
     }
   }
 }
 
-/** 4.2：移动端形态 = 视口 < 840px（与 CSS 的 `min-width: 840px` 同一数值）。 */
-function isMobileLayout(): boolean {
-  return !window.matchMedia?.('(min-width: 840px)').matches
-}
-
-/** 4.3.5：右边缘滑动 → 打开信息面板抽屉（由 AppShell 转发）。 */
+/**
+ * 4.3.5：右边缘滑动 → 打开信息面板（由 AppShell 转发）。
+ *
+ * 【第五十四轮】不再写 `sheet`：移动端抽屉与桌面停靠面板是**同一个 `panel`
+ * 状态**，容器由 CSS 断点选。命令语义是"打开"而不是"切换"（边缘滑动的用户
+ * 意图永远是"我要看"，不是"关掉它"），故已开就什么都不做。
+ */
 function onRightDrawer(): void {
-  sheet.value = 'info'
+  if (panel.value !== 'info') togglePanelOf('info')
 }
 
 /*
- * 4.3.4 沉浸模式：**阅读模式**（预览态）下自动隐藏底部工具栏，点击正文重新显示。
+ * 4.3.4 沉浸阅读 / 沉浸写作：**显式开关**，退出只走一个明确的按钮。
  *
- * 底部导航栏的同一行为在 `MobileTabBar` 里（闲置 3s 或向下滚动即隐藏）——
- * 两处是**各自独立**的：导航栏是 App 级浮层，工具栏属于编辑器页，
- * 强行合成一个状态会让"点正文"与"点别处"的语义互相污染。
+ * ── 【第五十二轮】删掉"闲置几秒自动隐藏"（那枚 3 秒计时器让底栏在用户想点的
+ *    时候恰好不在），改成一个显式开关。用户当场认可"不再自己藏"，但次日报出新问题。
  *
- * 3s 与导航栏取同一个数值：两套 UI 一前一后消失会被读成"界面在抽搐"。
+ * ── 【第五十三轮 · 用户实测后第二次返工】────────────────────────────
  *
- * 只在移动端生效：桌面端底部工具栏本就 `display: none`，桌面档的"隐藏 UI"
- * 是 5.13 的 `focusMode`（编辑器内的专注模式），二者不可混为一谈。
+ * 用户原话："手机端沉浸模式毫无意义，无论是预览笔记还是编辑笔记，都要手滑滚动，
+ * 手一滑动就退出，因此等于没有。看看行业标准如何做的，当前的逻辑肯定不行，比如
+ * 预览模式下沉浸模式可以手滑动，然后要退出可以按个退出按钮。"
+ *
+ * 第五十二轮把"点正文"当成退出方式，看着顺手，**实际是这一版最大的错误**：
+ *
+ *   ① 手机上的滚动就是"手指按下 → 移动 → 抬起"，`pointerdown` 在**手指落下的
+ *      第一帧**就触发 —— 用户不是"读完一段点了一下"，而是**每次想把页面往上推
+ *      都先退出了沉浸**。这条交互在触屏上根本不可能成立，只有鼠标才成立。
+ *   ② 而"点屏幕呼出 / 隐藏 chrome"（iBooks / Kindle / 微信读书）之所以可行，
+ *      是因为它**只在预览态**：阅读时点击没有别的含义。编辑态点击 = 放光标，
+ *      抢掉它会直接毁掉输入。
+ *
+ * 所以这一版把两件事分开，各按各的行业口径做：
+ *
+ *   · **预览沉浸 = 阅读器的"全屏阅读"**。正文可以自由滚动（滚动不再退出），
+ *     退出靠右上角一枚常驻的悬浮「退出」钮（`Minimize2`，与入口的 `Maximize2`
+ *     成对）。为什么不做"点屏幕才浮出控件"：那需要一个"几秒后自动隐藏"的计时器，
+ *     而自动隐藏正是第五十二轮被否掉的那件事。常驻一枚 36px 的钮在右上角，
+ *     代价是盖住两行字的右端，换来的是"随时知道怎么出去"。
+ *
+ *   · **编辑沉浸 = 专注写作（focus writing）**。手机上没有键盘附件栏，隐藏格式
+ *     工具条等于"能进不能干"（想加粗时没有任何入口）。故编辑沉浸只收
+ *     "标题栏 + 状态行"，**保留底部格式工具条**，正文多出 76px。行业口径一致：
+ *     iA Writer / Ulysses / Bear 的 focus mode 都是收导航与标题、留工具条；
+ *     没有一家给手机编辑器做"无工具条全屏"。
+ *
+ *   · 两种沉浸都保留 `Esc`（外接键盘）与"切模式 / 换笔记自动退出"（沉浸态没有
+ *     标题栏，留着状态会让用户卡在一个没有出口的界面里）。
+ *
+ * 桌面端不用它：桌面档的"隐藏 UI"是 5.13 的 `focusMode`（专注模式）。
  */
-const CHROME_IDLE_MS = 3000
-const chromeHidden = ref(false)
-let chromeTimer = 0
+const immersive = ref(false)
 
-function armChromeHide(): void {
-  if (chromeTimer !== 0) window.clearTimeout(chromeTimer)
-  chromeTimer = 0
-  chromeHidden.value = false
-  if (mode.value !== 'preview' || !isMobileLayout()) return
-  chromeTimer = window.setTimeout(() => {
-    chromeTimer = 0
-    chromeHidden.value = true
-  }, CHROME_IDLE_MS)
+function toggleImmersive(): void {
+  immersive.value = !immersive.value
+  if (immersive.value) {
+    // 编辑态进沉浸：先收键盘。否则"全屏"只剩下半屏，且键盘会把底栏顶出视口。
+    if (mode.value !== 'preview') (document.activeElement as HTMLElement | null)?.blur()
+    /*
+     * 【第五十三轮】**不再弹 toast**。
+     *
+     * 第五十二轮那句"点屏幕任意处退出"既是错的（正文点击已不再是出口），也会
+     * 盖住专注写作态底部的格式工具条 —— 实测截图里 toast 正压在工具条上，
+     * 用户"刚进全屏就被一块黑条挡住按钮"。
+     *
+     * 现在不需要它：右上角常驻一枚写着「退出」的钮，出口是**看得见**的，
+     * 不需要再用一句话解释。少一个动效，也少一次遮挡。
+     */
+  }
 }
 
-/** 点击正文（4.3.4 的"点击屏幕中央"）→ 恢复 UI 并重新起算闲置。 */
-function onWakeChrome(): void {
-  if (chromeHidden.value) armChromeHide()
-  else if (mode.value === 'preview' && isMobileLayout() && chromeTimer === 0) armChromeHide()
+/** `Esc` 退出沉浸（外接键盘 / 桌面浏览器缩放测试时唯一的键盘出口）。 */
+function onImmersiveKey(e: KeyboardEvent): void {
+  if (e.key !== 'Escape') return
+  if (immersive.value) {
+    immersive.value = false
+    e.stopPropagation()
+    return
+  }
+  /*
+   * 【第五十四轮】`Esc` 也是移动端抽屉的第三个出口（遮罩点击 / 下滑之外的
+   * 键盘路径）。顺序放在沉浸之后：沉浸态下屏幕上根本没有抽屉，两者不会同时成立，
+   * 但"先关最外层"这条视觉层级规则要写在代码里才不会被随手改反。
+   */
+  if (activePanel.value !== null) {
+    closePanel()
+    e.stopPropagation()
+  }
 }
 
-watch(mode, () => armChromeHide())
+watch([mode, () => route.params.uid], () => {
+  immersive.value = false
+  // 第二行工具栏同样是"当前这篇 / 这个模式"的临时展开态，换上下文必须收起。
+  moreStripOpen.value = false
+})
+
 
 function toggleTypewriter(): void {
   typewriterOn.value = !typewriterOn.value
@@ -3277,6 +3395,9 @@ onMounted(async () => {
   unsetBackup = setBackupProvider(() => ({ title: title.value, content: currentText(), uid: uid.value }))
 
   window.addEventListener('keydown', onKeydown)
+  // 沉浸阅读的键盘出口（`Esc`）。用**捕获阶段**：CM6 自己也吃 Esc（关闭补全、
+  // 结束多选），冒泡阶段会先被它处理掉，沉浸态反而退不出来。
+  window.addEventListener('keydown', onImmersiveKey, true)
   window.addEventListener('resize', onResize)
   syncDesktop()
   window.addEventListener('resize', syncDesktop)
@@ -3418,6 +3539,7 @@ onBeforeUnmount(() => {
   unsetBackup?.()
   unsetBackup = null
   window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('keydown', onImmersiveKey, true)
   window.removeEventListener('gnote:right-drawer', onRightDrawer)
   window.removeEventListener('resize', syncDesktop)
   window.removeEventListener('resize', onResize)
@@ -3534,9 +3656,48 @@ const imageSizes = computed(() => imageSizesOf(note.value?.metadata))
 const crumbs = ref<{ id: number; name: string }[]>([])
 /** > 1080px 视为桌面端（4.2 断点），与 4.4.4 的侧边栏形态判定同一口径。 */
 const isDesktop = ref(true)
+/**
+ * 【第五十轮】标题栏是否宽到能放下**全部五个**图标按钮（≥ 900px）。
+ *
+ * 量出来的事实：五个 `.flag` 各 36px + 4 个 8px 间隙 = **212px**，加上条内边距
+ * 24px 与汉堡 36px，标题栏里写死的内容就要吃掉 **272px**。而 768px 的平板竖屏
+ * 里第三栏只有 484px —— 图标占掉 272、留给标题的只剩 70 余字宽（实测 72px，
+ * 也就是"第五十…"）；手机 393px 更极端：整排图标**直接溢出到屏幕外**被
+ * `overflow: hidden` 裁掉，用户看到的按钮从 5 个变成 3 个，且没有任何提示。
+ *
+ * 处置沿用"窄容器下减少固定宽元素"这条既有原则（见 `.titlebar` 上方注释），
+ * 但**不能只靠 CSS 藏**：属性面板 / 信息面板的唯一入口就在这两个按钮上
+ * （4.4.4 验收 C），藏掉了就没有别的路可走。所以这里把可见性交给同一套断点，
+ * 并在 ⋯ 菜单里**补上同样两项**作为窄屏入口 —— 与 Notion / Bear 的"窄屏把
+ * 次要动作收进 ⋯"同一口径。
+ *
+ * 900px 是量出来的：第三栏宽度 ≈ 视口 − 284（列表列）时，900 − 284 = 616，
+ * 减去 272 图标与 36 汉堡仍给标题留下 300px 以上；再窄就该收动作了。
+ */
+const wideTitlebar = ref(true)
+
+/*
+ * 【第五十四轮】面板的**容器形态**断点 = 841px（与 CSS 里 `.panel` 那条
+ * `@media (min-width: 841px)` 同一数值，4.14）。
+ *
+ * 它供三处使用：遮罩与抓手只在移动档渲染、`panel` 是否读 localStorage、
+ * 以及"从桌面缩到手机时把常驻面板收起"（否则抽屉一进来就是开着的）。
+ *
+ * **初始化必须就地取值，不能等 `syncDesktop()`**：`panel` 的初值在 setup
+ * 期间就要读它（见下方 `const panel = ref(panelDesktop.value ? ...)`），
+ * 而 `syncDesktop()` 在 `onMounted` 才第一次跑 —— 用 `ref(false)` 起步会让
+ * 桌面端永远读不到上次记住的面板（这正是本文件另一处 TDZ/时序类事故的同族：
+ * 声明顺序即依赖顺序）。
+ */
+const panelDesktop = ref(window.matchMedia?.('(min-width: 841px)').matches === true)
 
 function syncDesktop(): void {
   isDesktop.value = window.matchMedia('(min-width: 1081px)').matches
+  wideTitlebar.value = window.matchMedia('(min-width: 900px)').matches
+  const wasDesktop = panelDesktop.value
+  panelDesktop.value = window.matchMedia('(min-width: 841px)').matches
+  // 桌面 → 移动：常驻面板要收起。移动档没有停靠条可以点，留着就是"关不掉的板"。
+  if (wasDesktop && !panelDesktop.value && panel.value !== null) closePanel()
 }
 
 async function loadCrumbs(): Promise<void> {
@@ -3581,13 +3742,30 @@ const moreY = ref(0)
 /** 【M3 第 5 批】版本历史对话框开合（4.11：笔记右键菜单 / 长按菜单 / 状态栏版本号）。 */
 const versionsOpen = ref(false)
 
+/**
+ * 恢复历史版本之后：**重新拉这一篇**。
+ *
+ * 【第四十九轮 · 修真实缺陷】恢复只发生在对话框内部，编辑器此前完全不知情 ——
+ * 正文与标题还是恢复前那一份，`baseVersion` 也没更新。用户关掉对话框继续打字时，
+ * 那次保存带的是过期 baseVersion ⇒ 服务端 409（"笔记已在其他设备被修改"），
+ * 而"另一台设备"其实就是他自己刚点的恢复。
+ *
+ * 走 `load()` 而不是手工拼字段：它会同时刷新标题 / 正文 / metadata / baseVersion /
+ * 标签与最近记录，并且用 `dispatchProgrammatic` 灌进编辑器（**不置脏**，不会立刻
+ * 触发一次把同样内容写回去的保存）。恢复后编辑器处于"干净"状态是正确的。
+ */
+async function onVersionsRestored(): Promise<void> {
+  await load()
+}
+
 const MORE_ITEMS = computed<{ key: string; text: string; hint?: string; danger?: boolean }[]>(() => {
   // 4.10：只读态（回收站）"不提供任何编辑入口"。写操作**整项移除**而不是置灰 ——
   // 置灰仍会让人去找"为什么不能点"，而回收站笔记根本不该出现这些动作。
   // 保留的三项都是**只读**：导出 PDF、下载 .md、版本历史。
   if (readOnly.value) {
     return [
-      { key: 'pdf', text: '导出 PDF' },
+      { key: 'pdf', text: '导出 PDF（打印）' },
+      { key: 'docx', text: '导出 Word (.docx)' },
       { key: 'md', text: '下载 .md' },
       { key: 'versions', text: '版本历史' },
     ]
@@ -3597,7 +3775,25 @@ const MORE_ITEMS = computed<{ key: string; text: string; hint?: string; danger?:
     { key: 'merge', text: '合并至…' },
     { key: 'move', text: '移动到…' },
     { key: 'archive', text: note.value?.isArchived ? '取消归档' : '归档' },
-    { key: 'pdf', text: '导出 PDF' },
+    // 【第五十轮】窄屏（< 900px）两个图标按钮被收起，这里的同名项就是它们的
+    // 唯一入口。宽屏不重复给 —— 4.4.4 验收 C 要求"属性按钮只有一处"。
+    ...(wideTitlebar.value
+      ? []
+      : [
+          { key: 'property', text: '属性面板…' },
+          { key: 'info', text: '信息面板（大纲 / 出链）' },
+        ]),
+    // 【第五十轮】窄屏时「前一天 / 后一天」也被收进这里（与上两项同一个 900 断点，
+    // 见下方 `.daily-nav` 的实测账）。只在"确实是每日笔记"时给 —— 普通笔记没有
+    // 日期轴，多两项只会让人猜。
+    ...(dailyDate.value && !wideTitlebar.value
+      ? [
+          { key: 'daily-prev', text: '前一天' },
+          { key: 'daily-next', text: '后一天' },
+        ]
+      : []),
+    { key: 'pdf', text: '导出 PDF（打印）' },
+    { key: 'docx', text: '导出 Word (.docx)' },
     { key: 'md', text: '下载 .md' },
     { key: 'versions', text: '版本历史' },
     { key: 'trash', text: '移入回收站', danger: true },
@@ -3780,20 +3976,64 @@ async function onMoreSelect(key: string): Promise<void> {
         pushToast(note.value?.isArchived ? '已取消归档' : '已归档', 'info')
         await load()
         return
+      // 【第五十轮】窄屏收起两个图标按钮后，⋯ 菜单接过它们的职责。
+      // 复用的仍是标题栏那几个按钮调用的同一个 `togglePanelOf`（互斥逻辑在那里面）。
+      case 'property':
+        togglePanelOf('property')
+        return
+      case 'info':
+        togglePanelOf('info')
+        return
+      // 【第五十轮】窄屏接管标题栏那两枚日期间导航（同一个 `gotoDaily`，
+      // 不另写一套翻页逻辑 —— 否则"菜单翻页会跳过草稿保存"这类分叉迟早出现）。
+      case 'daily-prev':
+        void gotoDaily(-1)
+        return
+      case 'daily-next':
+        void gotoDaily(1)
+        return
       case 'pdf':
-        // 4.11：导出 PDF 走 window.print()；Ctrl+P 已被命令面板占用，故必须有菜单入口。
-        //
-        // 【第八轮代码审查补录】print.css 只保留**预览区**，而编辑态下预览组件
-        // 根本没渲染 —— 直接 print 会得到一页空白。故导出前先确保处于预览态：
-        // 用户要的是"这篇笔记的 PDF"，切到预览正是它的呈现形态（且打印前后
-        // 界面一致，不会让用户以为点了没反应）。
-        if (mode.value !== 'preview') {
-          setMode('preview')
-          // 预览是防抖渲染的（与字数统计同一拍），立刻 print 会打到上一帧。
-          // 等一帧 + 一拍防抖再打印，代价远小于打出空白页。
-          await new Promise<void>((r) => window.setTimeout(r, 260))
+        /*
+         * 【第四十九轮】"导出 PDF"不再是"对应用界面按 Ctrl+P"。
+         *
+         * 旧实现：切到预览态 → 等 260ms → `window.print()`，靠 print.css 把外壳
+         * 藏起来。问题不在样式，在**打印的对象**：打印的是应用（带高度约束、
+         * 内部滚动的容器），任何一处 `overflow` 没掰开就只出第一页；而且拿不到
+         * 文档级结构（标题页、目录），用户看到什么取决于他此刻在哪个模式。
+         *
+         * 现在打开 `/print/:uid` —— 一份只含这篇笔记的独立文档（带标题、目录、
+         * A4 版心），打印引擎仍然用浏览器的（这是 Obsidian / Joplin 的同款路径），
+         * 但喂给它的是文档而不是界面。
+         *
+         * 新标签页而不是原地跳转：导出 PDF 是"顺便拿一份文件"，不该把用户从
+         * 正在编辑的笔记里搬走（回来还要重新定位光标）。`noopener` 是必须的，
+         * 否则新窗口能通过 `window.opener` 反向操作本页。
+         */
+        {
+          const url = router.resolve({
+            name: 'print',
+            params: { uid },
+            query: { auto: '1' },
+          }).href
+          const w = window.open(url, '_blank', 'noopener')
+          if (w === null) {
+            // 被拦截（弹窗拦截器 / 内嵌浏览器）：退回原地跳转，功能不丢。
+            await router.push({ name: 'print', params: { uid }, query: { auto: '1' } })
+          }
         }
-        window.print()
+        return
+      case 'docx':
+        /*
+         * Word 走**服务端生成的真 .docx**（不经过打印、不改扩展名）：
+         * 标题映射到 Word 的 Heading 1–6 样式 ⇒ 导航窗格/大纲视图里就是大纲；
+         * 另插一个 TOC 域作目录页（`?toc=0` 可关）。
+         *
+         * 下载必须 fetch → Blob → `<a download>`（`downloadFile` 就是这么做的）：
+         * 直接把地址塞进 `<a href>` 会让下载器的系统级拦截有机可乘，而且拿不到
+         * 服务端给的中文文件名。理由与第四十五轮导出的那套一致。
+         */
+        await downloadFile(`/api/notes/${uid}/export/docx`, `${note.value?.title || 'note'}.docx`)
+        pushToast('已开始下载 Word 文档', 'info')
         return
       case 'md':
         await onDownloadBody()
@@ -3906,14 +4146,77 @@ async function loadAttachmentMimes(): Promise<void> {
 // 故"上次打开的是属性面板"在重进后被记住（4.4.2.5：折叠状态存 localStorage）。
 // ─────────────────────────────────────────────────────────────────────────
 
-const panel = ref<PanelKind | null>(readPanelState())
+const panel = ref<PanelKind | null>(panelDesktop.value ? readPanelState() : null)
 
+/**
+ * 【第五十四轮】面板开关：**桌面写 storage，移动端不写**。
+ *
+ * 移动端不写的原因是"还原"这件事在那一档不成立：手机上没有停靠条（`.dock`
+ * 基础态 `display: none`），用户没法用"再点一次 dock"把它关掉 —— 持久化一个
+ * 移动端打不开也关不上的状态，只会让下次进页面先弹一块板。
+ *
+ * 顺带统一了两条入口的语义：预览底栏的「大纲与链接」、右缘滑动、`⋯` 菜单的
+ * 「属性面板 / 信息面板」现在都走这一个函数，所以"从 ⋯ 打开的那个没法关"
+ * （用户报的第 4 条后半段）从根上不会再有第二个实现。
+ */
 function togglePanelOf(kind: PanelKind): void {
   panel.value = togglePanel(panel.value, kind)
-  writePanelState(panel.value)
+  if (panelDesktop.value) writePanelState(panel.value)
   // 固定后清掉悬停预览态：固定态本身已经显示了面板，再留一个 peek 会让
   // "移出后是否收起"取决于两个状态的组合，用户无法预测。
-  if (panel.value !== null) peekPanel.value = null
+  if (panel.value !== null) {
+    peekPanel.value = null
+    // 移动端：抽屉一开就收起第二行工具栏 —— 两者都贴底，叠在一起会把抽屉
+    // 挤到只剩一半（48px 工具条 + 72dvh 抽屉 = 超出屏幕）。
+    moreStripOpen.value = false
+  }
+}
+
+/** 关闭面板（遮罩点击 / 下滑手势 / Esc 三个出口共用）。 */
+function closePanel(): void {
+  panel.value = null
+  peekPanel.value = null
+  if (panelDesktop.value) writePanelState(null)
+}
+
+/*
+ * ── 【第五十四轮】移动端底部抽屉：遮罩 + 下滑关闭 ──────────────────────
+ *
+ * 用户报的两条其实是同一个病：**移动端有两个"面板"容器**。预览底栏那个
+ * （`.ed-sheet`）有遮罩、有标题行、有 ✕；`⋯` 菜单那个（`.panel` 的抽屉形态）
+ * 既没有遮罩也没有关闭按钮 —— 用户只能再点一次 `⋯` 把它 toggle 回来。
+ *
+ * 处置是**合并成一个**（`.panel`），并补齐 sheet 该有的三个关闭方式：
+ *   ① 点遮罩（iOS sheet / Material bottom sheet 的默认行为）；
+ *   ② 下滑（抓手 + 位移，超过 80px 松手即关；这是触屏上最"顺手"的那个）；
+ *   ③ Esc（外接键盘）。
+ * 标题行与 ✕ **不再需要**：iOS 的 sheet 从不给自己的内容配 ✕，关闭动作属于容器
+ * 边缘（遮罩/抓手），不属于内容区。
+ */
+const PANEL_CLOSE_DY = 80
+/** 手势过程中的位移（px，只允许向下）。0 = 没有手势，面板走 CSS 的常态。 */
+const panelDragY = ref(0)
+let grabPointer: number | null = null
+let grabStartY = 0
+
+function onPanelGrabDown(e: PointerEvent): void {
+  if (panelDesktop.value) return
+  grabPointer = e.pointerId
+  grabStartY = e.clientY
+  panelDragY.value = 0
+  ;(e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId)
+}
+function onPanelGrabMove(e: PointerEvent): void {
+  if (grabPointer !== e.pointerId) return
+  // 只跟向下：向上拖是"再展开一点"，而抽屉已经是最大高度，跟上去只会露出背后的正文。
+  panelDragY.value = Math.max(0, e.clientY - grabStartY)
+}
+function onPanelGrabUp(e: PointerEvent): void {
+  if (grabPointer !== e.pointerId) return
+  grabPointer = null
+  const dy = panelDragY.value
+  panelDragY.value = 0
+  if (dy >= PANEL_CLOSE_DY) closePanel()
 }
 
 /*
@@ -4911,13 +5214,20 @@ watch(
 </script>
 
 <template>
-  <div class="editor" :class="{ 'editor-focus': focusMode }">
+  <div
+    class="editor"
+    :class="{
+      'editor-focus': focusMode,
+      'editor-immersive': immersive,
+      'editor-immersive-read': immersive && mode === 'preview',
+    }"
+  >
     <!-- 4.4.2.1 标题栏 -->
     <header class="titlebar">
       <!--
-        4.4.4：抽屉入口（汉堡）。**只在 ≤ 1080px 出现**（见下方媒体查询）。
-        与列表页那一枚是同一个入口的两个实例：≤ 1080px 时两栏同屏，各自都要
-        能唤出侧边栏；≥ 840px 时两栏都在，两枚按钮同时可见是**正确**的。
+        4.4.4：抽屉入口（汉堡）。**≥ 600px 才出现，≥ 1081px 再隐藏**（见下方媒体查询）。
+        手机档（< 600px）不给 —— 屏幕上已有返回首页箭头，那是回到列表、从列表
+        再开侧栏的路径（第五十四轮，与列表页 `.list-burger` 同一口径）。
       -->
       <button
         class="ed-burger"
@@ -5045,7 +5355,7 @@ watch(
         同时展开会各占 320px，把正文行宽挤到不可用。
       -->
       <button
-        class="flag"
+        class="flag flag-opt"
         type="button"
         :class="{ on: panel === 'property' }"
         :aria-pressed="panel === 'property'"
@@ -5056,7 +5366,7 @@ watch(
         <SlidersHorizontal :size="20" />
       </button>
       <button
-        class="flag"
+        class="flag flag-opt"
         type="button"
         :class="{ on: panel === 'info' }"
         :aria-pressed="panel === 'info'"
@@ -5065,6 +5375,36 @@ watch(
         @click="togglePanelOf('info')"
       >
         <Info :size="20" />
+      </button>
+      <!--
+        【第五十四轮】**预览 / 编辑切换**（只在 < 900px 出现，见 `.flag-mode`）。
+
+        用户原话："点击一篇笔记进入后，点击编辑，会进入编辑模式，但是没法回退到
+        预览模式，只能通过返回首页再点笔记进入，请问这样符合行业标准吗？"
+
+        不符合。移动端"进得去出不来"是纯粹的功能缺失 —— 第五十二轮把预览态的
+        「编辑」按钮做出来了，却没有给编辑态做对称的那个（编辑态底栏是格式命令，
+        位置被 14 个按钮占满）。
+
+        行业口径：模式切换是**标题栏右上角的一枚图标**，不是底栏的一格 ——
+        Apple Notes 的「Done」、Obsidian Mobile 的眼睛/铅笔、Craft 的「完成」
+        都在这个位置。理由是这个动作属于"文档级"而不是"光标级"，与收藏 / 置顶 /
+        ⋯ 同族，放底栏会和"对选中文字做点什么"混在一起。
+
+        图标成对且**显示的是"点了会变成什么"**：预览态给铅笔（去编辑），编辑态给
+        眼睛（去阅读）。这与沉浸态的 Maximize2/Minimize2 是同一条：图标描述去向，
+        不描述现状。
+      -->
+      <button
+        v-if="!readOnly"
+        class="flag flag-mode"
+        type="button"
+        :aria-label="mode === 'preview' ? '编辑' : '预览'"
+        :title="mode === 'preview' ? '进入编辑' : '返回预览'"
+        @click="setMode(mode === 'preview' ? 'edit' : 'preview')"
+      >
+        <Pencil v-if="mode === 'preview'" :size="20" />
+        <Eye v-else :size="20" />
       </button>
       <!--
         4.4.2.1：更多（⋯）—— 八项里那些"只在编辑器里才想得起来做"的操作。
@@ -5087,6 +5427,62 @@ watch(
       -->
       </div>
     </header>
+
+    <!--
+      ── 【第五十二轮 · 移动端状态行】────────────────────────────────────
+      用户实测："笔记在预览模式没有预览只读提示，且编辑模式下没有已保存、
+      未保存等提示"。
+
+      根因是两处**各自都对的**设计叠在一起：
+        · `.ro`（"预览中（只读）"）是标题栏里的居中 chip，桌面档 `absolute`；
+          < 900px 为了让出宽度被整体收起（第 50 轮定的内容级断点）；
+        · `.statusbar`（字符数 / 已保存 / 版本号）在 < 840px `display: none`
+          （4.3.3 的"移动端省略状态栏"）。
+      两条都不算错，但合起来的净效果是**手机上一个状态都看不到** —— 用户不知道
+      这篇是不是只读、刚写的东西有没有存上。
+
+      补法不是把桌面元素塞回手机（标题栏已经没有宽度了），而是一条**独立的
+      24px 状态行**，行业里就是"标题下方的副标题行"（Apple Notes 的日期行、
+      Bear 的字数行、Notion 移动端的 "Saved" 都在这条位置上）：
+        · 左：身份 —— `预览 · 只读` / `编辑中` / `回收站 · 只读`；
+        · 中：保存态 —— 直接复用桌面状态栏的 `statusText()`（同一个真源，
+          不另写一套映射，否则"已保存"两处措辞迟早会漂）；
+        · 右：字数（4.3.3 原本把它藏在"更多"抽屉里，但它是**持续变化的**
+          弱信息，放在常驻行里比让人翻抽屉更合理）。
+      只在 < 840px 出现：桌面有完整状态栏，再显示一遍是重复。
+    -->
+    <div class="ed-meta">
+      <!--
+        ⚠️ 类名**不能**写 `ro`：本文件另有一个 `.ro`（桌面标题栏那个居中的
+        "预览中（只读）"chip），它的基础态是 `display: none`（< 900 收起）。
+        类名撞上之后，scoped 样式里 `.ro { display: none }` 会一并命中这里 ——
+        实测该标签宽度 0、`display: none`，而这正是用户抱怨的"没有只读提示"。
+        故这里用 `edm-ro` 前缀命名，与状态行其它子项同一族。
+      -->
+      <span v-if="readOnly" class="edm-tag edm-ro">回收站 · 只读</span>
+      <span v-else-if="mode === 'preview'" class="edm-tag edm-ro">预览 · 只读</span>
+      <span v-else class="edm-tag">编辑中</span>
+      <!--
+        保存态单独挂 `role="status"`：整行挂着会把字数变化也一起播报
+        （200ms 防抖，打字时几乎每两拍一条），读屏根本听不出重点是保存状态。
+        状态类同样加 `is-` 前缀：`dirty` / `error` 这类词太通用，一旦别处出现
+        同名类就会互相染色。
+
+        【第五十四轮】补 `is-dim`：与桌面状态栏同一个 `stDim`。用户原话："已保存
+        一直显示，没有像桌面端那样，保存过后通过一个定时的时间将状态自动消失，
+        可以和桌面端一样。" 详见样式处那段反转记录。
+      -->
+      <span
+        v-if="!readOnly"
+        class="edm-save"
+        role="status"
+        aria-live="polite"
+        :class="[`is-${status.state}`, { 'is-dim': stDim }]"
+      >
+        {{ statusText() }}
+      </span>
+      <span class="edm-stat">{{ stats.chars }} 字</span>
+    </div>
 
     <!--
       4.10 / 5.2：只读态（回收站）顶部提示条。
@@ -5414,7 +5810,6 @@ watch(
           @toggle-task="onToggleTask"
           @rendered="onPreviewRendered"
           @contextmenu="onPreviewContextMenu"
-          @pointerdown="onWakeChrome"
         />
         <template v-else-if="mode === 'split'">
         <!--
@@ -5457,7 +5852,18 @@ watch(
           </div>
         </div>
       </template>
-        <div v-else ref="host" class="cm-host" :class="{ wide: !contentNarrow }" />
+        <!--
+          【第五十三轮】正文**不再绑 `@pointerdown`**。沉浸态点一下正文就退出，
+          是"一滑动就退出"的直接原因（手指落下即触发 pointerdown，根本没到滚动
+          判定）：用户原话"沉浸模式毫无意义，都要手滑滚动，手一滑动就退出"。
+          退出只保留一个入口 —— 右上角的悬浮「退出」钮（见模板末尾的 `.ed-exit`）。
+        -->
+        <div
+          v-else
+          ref="host"
+          class="cm-host"
+          :class="{ wide: !contentNarrow }"
+        />
       </div>
 
       <!--
@@ -5477,41 +5883,86 @@ watch(
         @mouseleave="peekPanel = null"
         @focusout="onZoneFocusOut"
       >
+        <!--
+          【第四十八轮 · 定稿】**右上角的无容器图标组**。
+
+          三轮演进，每一版都是被用户一句具体的话否掉的，值得记下来：
+            · M3 第 4 批：满高、`--c-surface` 底 + `border-left` 的竖条 ——
+              "像是信息面板的侧边，这个效果不好，很丑"（面板收起后它还在，
+              右缘永远挂着一条面板的边）；
+            · 第四十七轮：贴右缘的玻璃浮标（左半圆、右齐平），垂直居中 ——
+              "靠右居中不合理，应当右上，且圆角太大，很丑"；
+            · 本轮：**右上角 + 小圆角 + 无容器**。
+
+          三条依据：
+            ① **右上角**是面板入口的行业位置：Notion 的 ⋯ / 评论、Craft 的工具组、
+               Obsidian 与 VS Code 的右侧面板开关，全在标题行右侧。原因不神秘 ——
+               面板从右滑出、它的头部就在右上，入口与目标同处一个角落，视线不用
+               重新定位。而"右缘垂直居中"是**抽屉把手**的语汇，读作"这里能拉出
+               一块板"，与"开关一个面板"不是一件事。
+            ② **小圆角**：28px 的按钮配 18px 半径（= 半个宽度）就是正圆或胶囊，
+               在面板这种矩形语汇里显卡通。取 `--radius-xs`（6px），与工具栏 `.tb`
+               和菜单项同档。圆角在系统里有语义：越大越"漂浮/临时"，越小越
+               "嵌在界面里" —— 面板开关属于后者。
+            ③ **无容器**：上一版那枚玻璃浮标在最常见的状态（白底正文）下是一块
+               白面，只能靠影和圆角成形，这正是"丑"的来源。行业做法是**图标本身
+               就是控件**（Notion 右上角那组完全没有容器底），hover 单枚才出浅底。
+               ⇒ 静止时画面上只多两枚浅灰图标，不多任何一块面。
+        -->
         <div class="dock" role="toolbar" aria-label="右侧面板">
-          <button
-            class="dock-btn"
-            :class="{ 'dock-on': panel === 'info' }"
-            type="button"
-            aria-label="大纲与信息面板（悬停预览，点击固定）"
-            :aria-pressed="panel === 'info'"
-            title="大纲 / 信息面板 —— 悬停预览，点击固定"
-            @mouseenter="peekPanel = 'info'"
-            @focus="peekPanel = 'info'"
-            @click="togglePanelOf('info')"
-          >
-            <ListTree :size="16" />
-          </button>
-          <button
-            class="dock-btn"
-            :class="{ 'dock-on': panel === 'property' }"
-            type="button"
-            aria-label="属性面板（悬停预览，点击固定）"
-            :aria-pressed="panel === 'property'"
-            title="属性面板 —— 悬停预览，点击固定"
-            @mouseenter="peekPanel = 'property'"
-            @focus="peekPanel = 'property'"
-            @click="togglePanelOf('property')"
-          >
-            <SlidersHorizontal :size="16" />
-          </button>
+          <div class="dock-pill">
+            <button
+              class="dock-btn"
+              :class="{ 'dock-on': panel === 'info' }"
+              type="button"
+              aria-label="大纲与信息面板（悬停预览，点击固定）"
+              :aria-pressed="panel === 'info'"
+              title="大纲 / 信息面板 —— 悬停预览，点击固定"
+              @mouseenter="peekPanel = 'info'"
+              @focus="peekPanel = 'info'"
+              @click="togglePanelOf('info')"
+            >
+              <ListTree :size="16" />
+            </button>
+            <button
+              class="dock-btn"
+              :class="{ 'dock-on': panel === 'property' }"
+              type="button"
+              aria-label="属性面板（悬停预览，点击固定）"
+              :aria-pressed="panel === 'property'"
+              title="属性面板 —— 悬停预览，点击固定"
+              @mouseenter="peekPanel = 'property'"
+              @focus="peekPanel = 'property'"
+              @click="togglePanelOf('property')"
+            >
+              <SlidersHorizontal :size="16" />
+            </button>
+          </div>
         </div>
 
         <aside
           v-if="activePanel !== null"
           class="panel"
-          :class="{ 'panel-pinned': panel !== null }"
+          :class="{ 'panel-pinned': panel !== null, 'is-dragging': panelDragY > 0 }"
+          :style="panelDragY > 0 ? { transform: `translateY(${panelDragY}px)` } : undefined"
           :aria-label="activePanel === 'property' ? '属性面板' : '信息面板'"
         >
+          <!--
+            抓手（grabber）：移动端抽屉的**下滑关闭**手柄。
+            它不是按钮 —— 只承接触摸手势，读屏用户走 Esc 或点遮罩，故 role 置空。
+            桌面档不渲染：停靠面板没有"下拉收起"这回事。
+          -->
+          <div
+            v-if="!panelDesktop"
+            class="panel-grab"
+            role="presentation"
+            @pointerdown="onPanelGrabDown"
+            @pointermove="onPanelGrabMove"
+            @pointerup="onPanelGrabUp"
+            @pointercancel="onPanelGrabUp"
+          >
+            <span class="panel-grab-bar" aria-hidden="true" />
+          </div>
         <PropertyPanel
           v-if="activePanel === 'property'"
           :uid="uid"
@@ -5586,109 +6037,192 @@ watch(
     </footer>
 
     <!--
-      4.3.3 / 4.3.5：移动端底部工具栏 + 底部抽屉（M3.9 第 6 批）。
+      4.3.3 / 4.3.5：移动端底部工具栏 + 信息抽屉（M3.9 第 6 批）。
 
       ① **工具栏在底部**（4.3.3 表格）：避开拇指盲区，顶部那一行在手机上
-         手指够不到；按钮收为 6 个常用的，其余进"更多"底部抽屉。
-      ② **状态栏省略**（4.3.3）：字数改在"更多"抽屉里看，保存状态走 Toast /
-         全局连接状态条。上方那条 `.statusbar` 由 CSS 在 < 840px 隐藏。
-      ③ **底部抽屉**（4.3.5 右抽屉）：承载信息面板的四项（大纲 / 出链 / 反链 /
+         手指够不到；按钮收为 6 个常用的，其余进「更多」。
+      ② **状态栏省略**（4.3.3）：字数改在 `.ed-meta` 状态行里看（第五十二轮），
+         保存状态走 Toast / 全局连接状态条。上方那条 `.statusbar` 由 CSS 在
+         < 840px 隐藏。
+      ③ **信息抽屉**（4.3.5 右抽屉）：承载信息面板的四项（大纲 / 出链 / 反链 /
          导图）。移动端不引入"面板"概念（4.4.3.2 明文），但同一份数据仍要
          可触达 —— 故复用 `<InfoPanel>` 本体，只换容器。
+
+      ── 【第五十三轮 · "更多"从**弹窗**改成**第二行图标条**】──────────────
+
+      用户原话："编辑模式下，底下一排编辑按钮那个更多…体验不好，弹出的窗体占了
+      大部分屏幕，都把正文遮挡了，还怎么编辑，不能全弄成图标，然后在底下一栏
+      滑动么？这样不遮挡正文。或者弹出窗体高度矮一点也行，就弄个比如两行，
+      然后滑动。这个看看行业标准做法是什么。"
+
+      旧实现是 `max-height: 72dvh` 的底部抽屉：12 个**纯文字**按钮铺成网格，
+      盖住屏幕下方近四分之三 —— 而"格式命令"恰恰是**要对着正文用**的东西，
+      盖住正文等于把工具和使用对象隔开。这是把"信息面板"（整块内容，该用抽屉）
+      和"格式命令"（一排图标，不该用抽屉）装进了同一个容器。
+
+      行业口径（iA Writer / Obsidian Mobile / 语雀 / Craft / Notion 移动端的
+      格式条）：**横向可滚动的第二行图标条**，不遮正文，`⋯` 只负责展开/收起。
+      用户自己给的方案也正是这一条（"全弄成图标，然后在底下一栏滑动"）。
+
+      所以：`⋯` 不再是"打开抽屉"，而是"展开第二行"。第二行 48px 高、横向滚动、
+      图标全部复用 lucide（每个 48×48，4.5 的下限），正文只被推上去 48px ——
+      **它压的是滚动容器的高度，不是盖在文字上**。
 
       显隐全部由 CSS 的 `min-width: 840px` 控制（4.1：移动优先，禁止 max-width），
       不用 JS 判宽度，避免与 CSS 断点给出相反答案。
     -->
-    <div
-      class="ed-bottom"
-      :class="{ 'ed-hidden': chromeHidden }"
-      role="toolbar"
-      :aria-label="mode === 'preview' ? '预览操作栏' : '移动端格式工具栏'"
-    >
-      <!-- 4.3.3：预览态换为「编辑 / 复制全文 / 导出 PDF」三个按钮。 -->
-      <template v-if="mode === 'preview'">
+    <div class="ed-bottom-wrap">
+      <!--
+        第二行：其余格式命令 + 整屏动作。**在主动作行上方**（主动作永远贴着
+        屏幕最下缘，离拇指最近；展开的次要动作往上长，符合"主次由位置表达"）。
+        横向滚动而不是换行：换行会把底栏顶到 96~144px 高，正文被压掉的面积
+        比抽屉还大；滚动则永远只占一行。
+      -->
+      <div
+        v-if="mode !== 'preview' && moreStripOpen"
+        id="ed-more-strip"
+        class="ed-more-strip"
+        role="toolbar"
+        aria-label="更多格式"
+      >
         <button
-          v-for="p in MOBILE_PREVIEW"
-          :key="p.key"
-          type="button"
-          class="ed-bt"
-          :aria-label="p.label"
-          :title="p.label"
-          @click="onPreviewTool(p.key)"
-        >
-          <component :is="p.icon" :size="18" />
-        </button>
-      </template>
-      <template v-else>
-        <button
-          v-for="c in MOBILE_TOOLS"
+          v-for="c in MOBILE_MORE"
           :key="c.name"
           type="button"
           class="ed-bt"
           :aria-label="c.label"
           :title="c.label"
-          :disabled="toolbarDisabled"
-          @click="onTool(c.name)"
+          :disabled="toolbarDisabled && c.name !== 'copyAll'"
+          @click="onSheetTool(c)"
         >
           <component :is="c.icon" :size="18" />
         </button>
-      </template>
-      <!--
-        4.13：**"更多"按钮在两种形态下都保留**。
-        它是右抽屉（大纲 / 出链 / 反链 / 导图）唯一的**菜单等价入口** ——
-        边缘滑动呼出抽屉这条手势若没有等价入口，键盘与读屏用户将完全不可达。
-      -->
-      <button
-        type="button"
-        class="ed-bt"
-        aria-label="更多格式与信息面板"
-        title="更多"
-        @click="sheet = sheet === 'more' ? null : 'more'"
-      >
-        <Ellipsis :size="18" />
-      </button>
-    </div>
+        <span class="ed-strip-sep" aria-hidden="true" />
+        <button
+          type="button"
+          class="ed-bt"
+          aria-label="专注写作（隐藏标题栏）"
+          title="专注写作"
+          @click="onStripImmersive"
+        >
+          <Maximize2 :size="18" />
+        </button>
+        <button
+          type="button"
+          class="ed-bt"
+          aria-label="大纲 / 出链 / 反向链接 / 思维导图"
+          title="大纲与链接"
+          @click="togglePanelOf('info')"
+        >
+          <ListTree :size="18" />
+        </button>
+      </div>
 
-    <!-- 4.3.5：底部抽屉（"更多" / 信息面板两个内容，同时只开一个） -->
-    <div v-if="sheet" class="ed-sheet-mask" @click="sheet = null">
-      <div class="ed-sheet" :aria-label="sheet === 'more' ? '更多' : '信息面板'" @click.stop>
-        <div class="ed-sheet-head">
-          <span>{{ sheet === 'more' ? '更多' : '大纲与链接' }}</span>
-          <button type="button" class="ed-sheet-x" aria-label="关闭" @click="sheet = null">
-            <X :size="18" />
+      <div
+        class="ed-bottom"
+        role="toolbar"
+        :aria-label="mode === 'preview' ? '预览操作栏' : '移动端格式工具栏'"
+      >
+        <!-- 4.3.3：预览态换为「编辑 / 沉浸阅读 / 复制全文 / 导出 PDF / 大纲」。 -->
+        <template v-if="mode === 'preview'">
+          <button
+            v-for="p in MOBILE_PREVIEW"
+            :key="p.key"
+            type="button"
+            class="ed-bt"
+            :aria-label="p.label"
+            :title="p.label"
+            @click="onPreviewTool(p.key)"
+          >
+            <component :is="p.icon" :size="18" />
           </button>
-        </div>
-        <template v-if="sheet === 'more'">
-          <div class="ed-sheet-grid">
-            <button
-              v-for="c in MOBILE_MORE"
-              :key="c.name"
-              type="button"
-              class="ed-more"
-              :disabled="toolbarDisabled && c.name !== 'copyAll'"
-              @click="onSheetTool(c)"
-            >
-              {{ c.label }}
-            </button>
-          </div>
-          <!-- 4.3.3：字数在"更多"菜单内查看（移动端没有状态栏） -->
-          <p class="ed-sheet-stat">{{ stats.chars }} 字符 · {{ stats.words }} 词</p>
-          <button type="button" class="ed-more" @click="sheet = 'info'">大纲 / 出链 / 反链 / 导图</button>
         </template>
-        <!-- 4.3.5 右抽屉：与桌面端信息面板**同一个组件**，只换容器 -->
-        <InfoPanel
-          v-else
-          :uid="uid"
-          :content="panelContent"
-          :active-line="activeLine"
-          :active-tab="infoTab"
-          @goto-line="gotoLine"
-          @open-note="openNote"
-          @outline-visible="onOutlineVisible"
-          @error="onPanelError"
-        />
+        <template v-else>
+          <button
+            v-for="c in MOBILE_TOOLS"
+            :key="c.name"
+            type="button"
+            class="ed-bt"
+            :aria-label="c.label"
+            :title="c.label"
+            :disabled="toolbarDisabled"
+            @click="onTool(c.name)"
+          >
+            <component :is="c.icon" :size="18" />
+          </button>
+          <!--
+            `⋯` = 展开/收起第二行（不再是"打开抽屉"）。
+            `aria-expanded` + `aria-controls` 让读屏用户知道它展开的是什么 ——
+            这是"菜单等价入口"（4.13）在移动端的具体形态。
+          -->
+          <button
+            type="button"
+            class="ed-bt"
+            :class="{ 'ed-bt-on': moreStripOpen }"
+            :aria-expanded="moreStripOpen"
+            aria-controls="ed-more-strip"
+            aria-label="更多格式"
+            title="更多格式"
+            @click="moreStripOpen = !moreStripOpen"
+          >
+            <Ellipsis :size="18" />
+          </button>
+        </template>
       </div>
     </div>
+
+    <!--
+      ── 【第五十四轮】**移动端唯一的底部抽屉 = `.panel`** ──────────────────
+
+      这里原先还有一个 `.ed-sheet`（遮罩 + 标题行 "大纲与链接" + ✕ + InfoPanel），
+      而 `⋯` 菜单打开的属性 / 信息面板走的是另一个容器（`.panel` 的抽屉形态）。
+      两个容器装着同一份内容，差别只在"有没有关闭按钮" —— 用户就在那上面卡住：
+      "点击标题栏的 ⋯ 按钮，弹出的菜单中也可以点击属性面板、信息面板，而通过它
+      弹出来的窗体就没有关闭按钮，导致窗体无法关闭，必须再次点击 ⋯ 才能关闭"。
+
+      `.ed-sheet` 已随本轮整块删除，理由三条：
+        ① **一个对象只能有一个容器**。两份容器必然长出两套关闭逻辑，而只要有一套
+           漏了，"关不掉的板"就会出现在某个入口后面（这就是用户遇到的那条）；
+        ② 它那行标题是**冗余**的 —— 用户原话："最上面还有大纲与链接这个标签和
+           关闭按钮独占一行，这个文字没必要写吧，因为它下面有切换 tab 的，tab
+           切换后顶部的大纲与链接的字也不变化"。内容区自己带 tab 时，容器再写一遍
+           名字等于把同一个信息说两遍，而且说错（tab 切到"出链"时它仍写着大纲）；
+        ③ ✕ 也不是 sheet 的语汇：iOS / Material 的 sheet 一律靠**遮罩点击**或
+           **下滑**关闭，✕ 只出现在"必须明确确认"的对话框上。
+
+      容器侧的三个出口（遮罩 / 抓手下滑 / Esc）见 `.panel-mask` 与 `.panel-grab`。
+    -->
+    <!--
+      移动端抽屉的遮罩：点空白关闭（iOS sheet / Material bottom sheet 同款）。
+      桌面档不渲染 —— 那时面板是右侧停靠区，遮住正文会挡住"边看边改"的用法。
+    -->
+    <div v-if="activePanel !== null && !panelDesktop" class="panel-mask" @click="closePanel" />
+
+    <!--
+      【第五十三轮】沉浸态的**唯一出口**：右上角一枚常驻的悬浮钮。
+
+      为什么常驻而不是"点正文才浮出"：后者需要一枚"几秒后自动隐藏"的计时器，
+      而自动隐藏正是第五十二轮被用户否掉的那件事（"想点的时候它恰好不在"）。
+      常驻一枚 36px 的钮，代价是盖住右上角两行字的末端，换来的是"随时能出去"。
+
+      图标 `Minimize2` 与入口的 `Maximize2` 成对：全屏语汇里"进 = 展开对角箭头、
+      出 = 收拢对角箭头"，用户不需要读文字就知道哪个方向。
+
+      位置用 `absolute`（`.editor` 在沉浸态才有 `position: relative`，见样式），
+      不用 `fixed`：`.shell-main` 上有 `translateX(--rail-shift)`，那会成为 fixed
+      的包含块，桌面端沉浸态一旦折叠过侧栏就会偏。
+    -->
+    <button
+      v-if="immersive"
+      type="button"
+      class="ed-exit"
+      aria-label="退出全屏 / 专注模式"
+      title="退出（Esc）"
+      @click="immersive = false"
+    >
+      <Minimize2 :size="16" />
+      <span class="ed-exit-txt">退出</span>
+    </button>
 
     <!--
       5.13 / 4.12 草稿恢复提示（M4.6 增强）。
@@ -5719,7 +6253,12 @@ watch(
       笔记在场，对比与恢复的决策链更短。恢复成功后由对话框自己刷新列表，
       本页的状态栏版本号等下一次 load 更新（对话框不代改，避免两处状态漂移）。
     -->
-    <VersionHistoryDialog v-if="versionsOpen" :uid="route.params.uid as string" @close="versionsOpen = false" />
+    <VersionHistoryDialog
+      v-if="versionsOpen"
+      :uid="route.params.uid as string"
+      @close="versionsOpen = false"
+      @restored="onVersionsRestored"
+    />
 
     <!--
       5.13 快捷操作菜单 / 4.4.3.1 编辑器选区右键菜单。
@@ -5830,8 +6369,8 @@ watch(
  * 显隐是纯表现的事，交给 CSS 就不需要把视口宽度搬进 JS 并监听 resize。
  */
 .ed-burger {
-  /* 【移动优先】基础态可见：小屏抽屉入口是刚需，≥1080px 才隐藏（见下方断点）。 */
-  display: inline-flex;
+  /* 显隐统一由下方"手机档去掉汉堡"那一段给（基础态 none → ≥600 恢复 → ≥1081 再隐藏），
+   * 这里只放几何与配色，避免两处各写一次 display 形成两个真源。 */
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
@@ -5849,7 +6388,32 @@ watch(
   border-color: var(--c-border);
 }
 /*
- * 【M3 第 4 批 · 移动优先】汉堡按钮：**基础态可见**，≥ 1080px（侧边栏常驻）才隐藏。
+ * 【第五十四轮 · 手机档去掉汉堡】基础态 `display: none`，≥ 600px 才出现。
+ *
+ * 用户原话："进入某一篇笔记的时候，顶部最左边还是有侧边栏的折叠按钮，请取消。
+ * 如果要调出它，可以先点击顶部的返回首页。"
+ *
+ * 判据与列表页的 `.list-burger` 完全同一条（第五十三轮定下的口径）：**手机档
+ * 没有底栏，但也没有"第二栏在旁边"** —— 屏幕上已经有一枚返回首页箭头，汉堡
+ * 是它的第二个入口，且两枚并排时标题被挤掉（393px 实测量过）。
+ *
+ * 600–1080px 必须保留：那一档是"双栏，但左栏退化为抽屉"，抽屉没有别的入口，
+ * 汉堡就是唯一入口；这一档也没有底部 tab bar 可以接管。
+ * ≥ 1081px 隐藏（左栏常驻），见下方断点。
+ *
+ * 断点方向写 `min-width`（4.1 / P60：禁止 `max-width: 59x` 这种"从上面减回去"
+ * 的写法，同一屏宽两处写法方向相反时迟早打架）。
+ */
+.ed-burger {
+  display: none;
+}
+@media (min-width: 600px) {
+  .ed-burger {
+    display: inline-flex;
+  }
+}
+/*
+ * 【M3 第 4 批 · 移动优先】汉堡按钮：**≥ 1080px（侧边栏常驻）隐藏**。
  * 与 NoteListView 的 .list-burger 同一口径。
  */
 @media (min-width: 1081px) {
@@ -6019,6 +6583,101 @@ watch(
     0 0 3px var(--c-bg);
 }
 /*
+ * ── 【第五十轮 · 修真 bug】窄屏（<1081px）标签订正：`.ro` 不再绝对居中 ──────
+ *
+ * 现场（平板 768 / 手机 393 实拍）：
+ *   · **768**：标题右侧的「预览中（只读）」与 `☆` 图标压在一起，文字互相穿透；
+ *   · **393**：标题**整个消失** —— 只剩一个孤零零的 `⋮`。
+ *
+ * 根因是同一个：`.ro` 恒为 `position: absolute; left: 50%`。桌面档（≥1081px）
+ * 成立 —— 那里第三栏是比可见区更宽的固定画布，标题另有
+ * `.titlebar:has(.ro) .title-text { max-width: ... }` 把它限在中线左侧，两者
+ * 不会相撞。**窄屏没有那条限宽**（限了标题就只剩几个字），于是：
+ *   ① `.ro` 浮在中线上，标题与右侧图标组在流内正常排布 ⇒ 三者叠在一起；
+ *   ② 更糟的是标题可收缩：`flex: 0 1 auto` 一路缩到 0，标题就"不见了"。
+ *
+ * 修法按"谁承载信息"排优先级，而不是简单挪位置：
+ *   · 窄屏把 `.ro` 从"浮层"降级为**流内的尾随标签**（跟着标题走、可省略号），
+ *     这与移动端通行做法一致（GitHub 的 "Public" 徽标、Notion 的只读徽标都是
+ *     紧跟标题的 chip，而不是页头正中浮一个）；
+ *   · 标题改成 `flex: 1 1 0`：**让标题吃掉剩余空间**，它才是这一行的主语；
+ *     窄到极限时先牺牲标签，不牺牲标题。
+ *
+ * 居中语义只在 ≥1081px 保留 —— 那是它有意义的唯一一档（宽画布 + 限宽标题）。
+ *
+ * 【第五十轮 · 返工】断点方向反转成**移动优先**（4.1 第 1 条 / P60 / P138）。
+ * 上一版写成 `@media (max-width: 1080px)`，语义对但方向错：项目铁律是
+ * "基础态 = 最小屏，断点只做增强"，`max-width` 属桌面优先，直接判 FAIL。
+ * 现在两档从上往下读正好是小屏 → 大屏：
+ *   ① 基础态（<900px）：**放弃标签**（实测理由见下方，600 档标题只剩 4px）；
+ *   ② `min-width: 900px`：标签回到流内尾随；
+ *   ③ `min-width: 1081px`：恢复绝对居中（见下方那条断点块）。
+ */
+
+/* ① 基础态（<900px）：**放弃「预览中（只读）」这枚标签**。
+ *
+ * 为什么是 900 而不是 520：600–1080 这一段是**双栏**，列表列吃掉 280，
+ * 第三栏只剩「视口 − 280」—— 600 → 320、700 → 420、768 → 488。
+ * 这一行的固定开销（内边距 24 + 汉堡 48 + 返回 48 + 右侧图标组 160 + 间隙）
+ * 已接近 300，实测（本轮逐档量 `titlebar.scrollWidth` 与标题宽）：
+ *   600 档标题只剩 **4px**、700 档 76px —— 都不是"能用"的宽度；
+ *   900 档（栏 620）标题 152px、768 档（栏 488）144px。
+ * 状态标签是**注解**，标题是**主语**：注解不该把主语挤没。所以 520–899
+ * 这一段宁可不出标签 —— 是否在预览态，工具栏"编辑"按钮的高亮与正文有无光标
+ * 都在说同一件事（4.10 的"同一信息只出现一处"说的是不要重复，不是必须重复）。
+ *
+ * 900 同时也是「日期间导航」与「属性 / 信息按钮」的上线宽度，界面上
+ * "窄屏收次要内容"因此只有**一条**分界线。
+ */
+.ro {
+  display: none;
+}
+/* ② ≥900px：标签回到流内，跟在标题后面（可省略号，不再浮在中线上）。 */
+@media (min-width: 900px) {
+  .ro {
+    position: static;
+    transform: none;
+    display: flex;
+    align-self: center;
+    /*
+     * 【第五十轮 · 二次修正】`0 0 auto` → **`0 1 auto`**（可收缩）。
+     *
+     * 原写 `0 0 auto`（不参与收缩）在第三栏窄的档位会把整行顶出去：实测
+     * 600px 视口下列表列吃掉 280，第三栏只剩 320，而「汉堡 48 + 返回 48 +
+     * 固定宽 88 的标签 + 右侧图标组 160 + 内边距 24」就已经 368 —— 溢出 48，
+     * 最后一个图标被裁在栏外（`overflow: hidden` 不报错）。
+     * 让它可收缩后，空间不够时它自己先省略，行不会再顶出去。
+     */
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 42%;
+    margin-left: 4px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    /* 居中档那层"柔光描边"是为交叠兜底的；不交叠了就不该再有，否则文字发虚。 */
+    text-shadow: none;
+  }
+  /*
+   * 标题用 `flex: 1 1 0`（basis 0）而不是 `1 1 auto`。
+   *
+   * `<input>` 带 `:size` 属性 ⇒ 它的 intrinsic 宽度是"20 个字符"那么宽，
+   * 作为 flex-basis 会让这一行的**自由空间变成负数**，于是所有项一起收缩：
+   * 实测 393px 下标题缩到 64px、`.ro` 缩到 13px（只剩一个"预"）。
+   * basis 归零之后，"剩下多少全给标题"才真正成立 —— 这也是行业里给输入框
+   * 做弹性布局的标准写法。
+   *
+   * `min-width` 必须是 **0，不能是 `4em`**：`4em` 曾经写在上一版里（本意是
+   * "别让标题缩成一个字"），但它等于给这一行加了一个不可压缩的下限，在
+   * 600–760 这类"列表列占掉 280、第三栏只剩 320"的档位上直接把行顶出栏外
+   * （实测溢出 84px）。标题缩窄只是难看，把右侧图标挤出可视区是**不能用**。
+   */
+  .title-input,
+  .title-text {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+}
+/*
  * 预览态（有「预览中（只读）」时）给标题让出中线的位置。
  *
  * 桌面档第三栏是固定画布（比可见区宽出 `--rail-shift`）：可见区中心在盒内是
@@ -6026,6 +6685,38 @@ watch(
  * `104px` = 标签半宽（约 45px）+ 与标题的间隙 + 一点余量。
  */
 @media (min-width: 1081px) {
+  /* ③ 桌面档：`.ro` 恢复**绝对居中**（回到上方基础规则的那套几何）。 */
+  .ro {
+    position: absolute;
+    left: 50%;
+    top: 0;
+    bottom: 0;
+    transform: translateX(-50%);
+    align-self: auto;
+    max-width: none;
+    margin-left: 0;
+    overflow: visible;
+    text-overflow: clip;
+    text-shadow:
+      0 0 3px var(--c-bg),
+      0 0 3px var(--c-bg);
+  }
+  /*
+   * 标题回到"按内容宽排版"（= 两个基础规则里的 `flex: 0 1 auto`）。
+   *
+   * `min-width` 必须**各自还原成各自的原值**，不能统一写 0：
+   * `.title-input` 基础态没写 `min-width`（默认 `auto`，受 `:size` 抑制收缩），
+   * `.title-text` 基础态是 `0`。统一写成 0 会顺手放宽桌面档 `<input>` 的收缩
+   * 下限 —— 那是一个没人要求的行为变更，且只在极端窄输入框上才看得出。
+   */
+  .title-input {
+    flex: 0 1 auto;
+    min-width: auto;
+  }
+  .title-text {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
   .titlebar:has(.ro) .title-text {
     max-width: calc(50% - 0.5 * var(--rail-shift, 0px) - 104px);
   }
@@ -6051,11 +6742,32 @@ watch(
  * 各自圆角，避免视觉上像两个独立开关。
  */
 .daily-nav {
-  display: inline-flex;
+  /*
+   * 【第五十轮】基础态**隐藏**，≥ 900 起才出现（与 `.flag-opt` 同一档）。
+   *
+   * 为什么不是 520：这一行的固定开销是
+   *   内边距 24 + 汉堡 48 + 返回 48 + 标签 88 + 右侧图标组 160 + 间隙 24 = 392，
+   * 再加两个 `--tap-min` 的日期间导航 96 = **488**。而 600–1080 这一段是
+   * **双栏**：列表列吃掉 280，第三栏只剩「视口 − 280」——
+   *   600 → 320、700 → 420、768 → 484、900 → 620。
+   * 实测（强制显示后逐档量 `titlebar.scrollWidth`）：760 还溢出 24、788 才归零，
+   * 而 900 档标题仍有 152px 可用 —— 所以取 900，与另外两枚图标按钮同一档，
+   * 界面上"窄屏收动作"只有**一条**分界线。
+   *
+   * 隐藏不等于丢功能：`⋯` 菜单里补了同样的「前一天 / 后一天」（见
+   * `MORE_ITEMS`），手机上没有别的入口能维持"时间线前后翻"这个语义。
+   */
+  display: none;
   align-items: center;
   gap: 0;
   flex: 0 0 auto;
   margin-left: 4px;
+}
+/* ≥900px 才有空间（断点只用 min-width，见 4.1 / P60）。 */
+@media (min-width: 900px) {
+  .daily-nav {
+    display: inline-flex;
+  }
 }
 .daily-nav-btn {
   display: inline-flex;
@@ -6147,6 +6859,46 @@ watch(
 .flag:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+/*
+ * ── 【第五十轮】标题栏的"可收"图标（属性 / 信息）──────────────────────────
+ *
+ * 五个 `.flag` 各 36px + 4 个 8px 间隙 = 212px，加条内边距与汉堡共 **272px**。
+ * 768px 平板竖屏的第三栏只有 484px ⇒ 标题被挤到 72px（"第五十…"）；
+ * 393px 手机上整排图标**溢出到屏幕外**被裁掉，用户看到 5 个按钮里的 3 个，
+ * 而且没有任何提示。
+ *
+ * 只让其中两个（属性 / 信息）随宽度让位：置顶 / 收藏是高频开关，⋯ 是出口，
+ * 三个必须常驻；属性与信息是"偶尔看一眼"的面板，收进 ⋯ 正是行业做法
+ * （Notion / Bear / Craft 的窄屏一致）。
+ *
+ * 用 `display: none` 而不是 `visibility` / `opacity`：隐藏的按钮必须是
+ * **真正退出布局**，否则它占的 36px 仍然在，等于没省。
+ */
+.flag-opt {
+  display: none;
+}
+@media (min-width: 900px) {
+  .flag-opt {
+    display: inline-flex;
+  }
+}
+/*
+ * 【第五十四轮】预览 / 编辑切换：与 `.flag-opt` **正好相反** —— 基础态显示，
+ * ≥ 900px 隐藏。
+ *
+ * 桌面端不需要它：`.toolbar` 上有「预览 / 编辑 / 分屏」三个分段按钮（4.4.2.3），
+ * 那是"文档级视图切换"的正规位置；标题栏再放一枚就是同一动作两处入口。
+ * 而 900 以下 `...` 那一行工具栏是**格式命令**、没有模式切换，所以这一枚是
+ * 窄屏唯一的那条路（4.13 的"菜单等价入口"在模式切换上的对应项）。
+ */
+.flag-mode {
+  display: inline-flex;
+}
+@media (min-width: 900px) {
+  .flag-mode {
+    display: none;
+  }
 }
 /*
  * 4.12：上传进度条 —— 标题栏下方的细条（2px），多文件时右侧显示"3 / 8"。
@@ -6292,6 +7044,57 @@ watch(
 }
 
 /* ── 4.3.3 移动端底部工具栏 ──────────────────────────────────────────── */
+/*
+ * 【第五十三轮】底栏改为**两行一组**：主动作行（`.ed-bottom`，56px）+ 可展开的
+ * 第二行（`.ed-more-strip`，48px）。外层包一层是为了给"一起隐藏"一个单点
+ * （≥ 840px 时两行同时消失，只写一条规则）。
+ *
+ * 两行都是 `flex: 0 0 auto` 的流内元素 —— 它们**压缩正文的可用高度**，
+ * 而不是盖在正文上。这正是用户要的"不遮挡正文"：视觉上正文变矮 48px，
+ * 但每一个字仍然完整可见、可点、可滚。
+ */
+.ed-bottom-wrap {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  background: var(--c-surface);
+}
+
+/*
+ * 第二行：横向滚动的图标条。
+ *
+ * 为什么滚动而不是换行：14 个动作按 48px 排是 672px，换行会变成 3 行 144px，
+ * 正文被压掉的面积比旧抽屉还大；滚动则永远只占一行 48px。
+ * `-webkit-overflow-scrolling: touch` 已不需要（iOS 13 起默认动量滚动），
+ * 写上只是让老版本 Safari 也顺滑。
+ */
+.ed-more-strip {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 48px;
+  padding: 0 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  border-top: 1px solid var(--c-border);
+  background: var(--c-bg);
+  -webkit-overflow-scrolling: touch;
+}
+.ed-more-strip::-webkit-scrollbar {
+  height: 0;
+}
+/* 分隔：把"格式命令"与"整屏动作（专注写作 / 信息面板）"分开 —— 两者的
+ * 作用域不同（改一处字 vs 换整个界面），混成一串会让人以为它们是同类。 */
+.ed-strip-sep {
+  flex: 0 0 1px;
+  width: 1px;
+  height: 24px;
+  margin: 0 4px;
+  background: var(--c-border);
+}
+
 .ed-bottom {
   flex: 0 0 auto;
   display: flex;
@@ -6336,85 +7139,99 @@ watch(
 .ed-bt:disabled {
   opacity: 0.4;
 }
-/* 4.3.4：阅读模式的沉浸态 —— 工具栏隐藏，点正文即恢复（`onWakeChrome`）。 */
-.ed-bottom.ed-hidden {
-  display: none;
-}
+/*
+ * 4.3.4 的沉浸态**不用单独一个类**（原 `.ed-bottom.ed-hidden`）。
+ * 沉浸是编辑器级的整体状态（标题栏 / 状态行 / 工具栏一起收），由根节点的
+ * `.editor-immersive` 一处控制（见 `.editor-immersive ...` 那组规则）。
+ *
+ * 【第五十三轮】`⋯` 展开的第二行也交给同一个开关收起 —— 第二行属于"移动端底栏"，
+ * 桌面档（≥ 840px）本来就没有，故只隐藏外层容器一处即可。
+ */
 @media (min-width: 840px) {
-  .ed-bottom {
+  .ed-bottom-wrap {
     display: none;
   }
 }
+/* ⋯ 处于展开态时的按下提示（`aria-expanded` 的视觉对应）。 */
+.ed-bt.ed-bt-on {
+  background: var(--c-bg);
+  color: var(--c-accent);
+}
 
-/* ── 4.3.5 底部抽屉 ──────────────────────────────────────────────────── */
-.ed-sheet-mask {
+/* ── 4.3.5 底部抽屉：容器 = `.panel`（移动档形态） ────────────────────── */
+/*
+ * 【第五十四轮】`.ed-sheet` 整组删除（遮罩 / 本体 / 标题行 / ✕ 四条）。
+ *
+ * 它不是被替换，是**被合并**：属性面板与信息面板在移动端都进 `.panel` 的抽屉
+ * 形态（那条 `@media (min-width: 841px)` 之上的默认态）。所以这里的四条样式
+ * 一个都不该留下 —— 留下就是给"第三块板"预备了一套皮。
+ *
+ * 两个新件：遮罩（点空白关闭）与抓手（下滑关闭）。
+ */
+.panel-mask {
   position: fixed;
   inset: 0;
-  z-index: var(--z-modal, 1000);
-  display: flex;
-  align-items: flex-end;
-  background: rgba(0, 0, 0, 0.45);
+  /*
+   * 低于 `.panel-zone`（`--z-drawer`）一档：面板必须画在遮罩**之上**，
+   * 而同为 drawer 级会互相打架（同 z-index 只看 DOM 顺序，顺序一变就翻车）。
+   */
+  z-index: calc(var(--z-drawer, 100) - 1);
+  /*
+   * 纯色 alpha，不叠 `backdrop-filter`：全屏模糊要每帧重采样底图、另开
+   * backdrop root，成本与面积成正比（第五十三轮的性能评审结论）。
+   * 这里面积是全屏，收益为零。
+   */
+  background: rgb(0 0 0 / 35%);
+  /*
+   * 遮罩出现的常见掉帧源不是遮罩本身，而是"底下列表还在跟着手指滚"
+   * —— 关掉遮罩上的触摸手势，让这一层只做"点即关闭"。
+   */
+  touch-action: none;
 }
-.ed-sheet {
-  width: 100%;
-  /* 4.4.2.5 与 4.12 同口径：抽屉高度上限用 dvh（先写 vh 回退）。 */
-  max-height: 72vh;
-  max-height: 72dvh;
-  display: flex;
-  flex-direction: column;
-  background: var(--c-bg);
-  border-top: 1px solid var(--c-border);
-  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
-  padding-bottom: env(safe-area-inset-bottom, 0px);
-  overflow: hidden;
-}
-.ed-sheet-head {
+/*
+ * 抓手：iOS sheet 的标准件（36×5 的圆角条，桌面语汇里没有）。
+ *
+ * 高度给 28px 而不是 5px：**命中区**要够手指按（4.5 的 48px 是按钮下限，
+ * 抓手是拖拽手柄，行业惯例给 24–32px 的按压带），视觉上仍只有 5px。
+ */
+.panel > .panel-grab {
+  /* 特异性必须高于 `.panel > *`（那条给所有子项 `flex: 1 1 auto` 以便内容伸缩）——
+   * 抓手不参与伸缩，否则它会被拉成抽屉高度的 1/3 那么厚。 */
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--c-border);
-  font-size: var(--fs-14);
-  color: var(--c-text);
-}
-.ed-sheet-x {
-  /* 4.5：抽屉的关闭按钮此前只有 18px 图标本体可点（≈18×18，只有下限的 37%）。
-   * 图标仍是 18px，命中区域撑到令牌尺寸。 */
-  display: inline-flex;
-  align-items: center;
   justify-content: center;
-  width: var(--tap-min);
-  height: var(--tap-min);
-  border: 0;
-  background: transparent;
-  color: var(--c-muted);
-  cursor: pointer;
+  height: 28px;
+  padding-top: 8px;
+  cursor: grab;
+  touch-action: none;
 }
-.ed-sheet-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
-  gap: 8px;
-  padding: 12px 16px;
-  overflow-y: auto;
+.panel > .panel-grab:active {
+  cursor: grabbing;
 }
-.ed-more {
-  min-height: 48px;
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm);
-  background: var(--c-surface);
-  color: var(--c-text);
-  font-size: var(--fs-14);
-  cursor: pointer;
+.panel-grab-bar {
+  width: 36px;
+  height: 5px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--c-muted) 45%, transparent);
 }
-.ed-more:disabled {
-  opacity: 0.4;
+/*
+ * 拖拽中**必须关掉过渡**：`.panel` 的 `transition: transform 180ms` 会让手指
+ * 移动与面板位移之间差出半拍，看起来像"橡皮筋"。松手复位时再让过渡回来，
+ * 于是"关掉"是一个 180ms 的动画、"没到阈值"是一次弹回。
+ */
+.panel.is-dragging {
+  transition: none;
 }
-.ed-sheet-stat {
-  margin: 0 16px 12px;
-  font-size: var(--fs-12);
-  color: var(--c-muted);
-}
+/*
+ * 旧的"更多"抽屉网格（`.ed-sheet-grid` / `.ed-more` / `.ed-more-wide` /
+ * `.ed-sheet-stat`）**整组删除**：第五十三轮把"更多"改成第二行图标条之后，
+ * 这几个类在模板里已经没有任何使用者。
+ *
+ * 留着它们的代价很实在：`.ed-more { min-height: 48px; border: 1px solid ... }`
+ * 是一个**看起来随时可以复用**的样式，下一次有人要给信息抽屉加个按钮时就会
+ * 顺手用上，于是"抽屉里又长出一排文字按钮"，用户报过的问题原样复发。
+ */
 
 /*
  * 【M3 第 6 批 · 4.3.3】**移动端工具栏在底部**。
@@ -6684,42 +7501,125 @@ watch(
 }
 
 /*
- * 停靠条：默认态的唯一可见物 —— 一小竖条 + 两个图标（大纲 / 属性）。
+ * 停靠区容器（第四十八轮定稿）：**透明、满高、右上角定位、不吞点击**。
+ *
+ * 它现在只是"位置与热区"，不画任何东西。上一版在它里面塞了一枚玻璃浮标，
+ * 白底正文下就是一块贴边的白面 —— 那就是"丑"的来源。行业口径（Notion / Craft /
+ * Obsidian / VS Code）里，收起态的面板入口**没有一个是常驻的一块面**：要么是
+ * 标题行里的一枚图标，要么是 hover 到边缘才浮出来的按钮。
+ *
+ * 三个落点：
+ *   ① 位置 = **右上角**（`align-self: flex-start` + `padding-top`），不是右缘居中
+ *      —— 后者是抽屉把手的语汇；
+ *   ② `pointer-events: none`：收起态下右缘 36px 内的正文**重新可点可选**
+ *      —— 旧实现整条把点击吞掉，最后 36px 里的文字点不到，是个隐性缺陷；
+ *   ③ 一切视觉交给按钮自己（hover 单枚出浅底），容器不带底、不带影、不带圆角。
  */
 .dock {
-  /* 【二次审查】基础态（移动端）**隐藏**：移动端无 hover，停靠条失去"悬停预览"语义，
-   * 且会白占横向空间；打开抽屉走工具栏按钮。≥ 841px 才由断点显示。 */
+  /* 【二次审查】基础态（移动端）**隐藏**：移动端无 hover，停靠区失去"悬停预览"
+   * 语义，且会白占横向空间；打开抽屉走工具栏按钮。≥ 841px 才由断点显示。 */
   display: none;
-  /* 4.5：停靠条要容得下 `--tap-min` 的图标按钮，条宽与按钮同源，不再各写一个数。 */
-  flex: 0 0 var(--tap-min);
+  /*
+   * 【第四十八轮】**从 flex 流里脱出来，钉在停靠区右上。**
+   *
+   * 作为 `.panel-zone` 的 flex 子项时，面板一展开（zone 宽 36 → 356），按钮组就
+   * 被推到左边 320px —— 而展开恰恰是由"hover 按钮"触发的：鼠标停在按钮上的一瞬间
+   * 按钮自己跑了，鼠标落到面板上，想接着点第二枚按钮得重新找位置。右上角的入口
+   * 一旦会漂移，就不再是"角落里的固定控件"了。
+   *
+   * 绝对定位到 `right: 0; top: 0` 后，面板从它**下面**滑出，入口原地不动；
+   * `.panel` 由下面断点让出 `--tap-min` 宽的通道，两者不重叠。
+   */
+  position: absolute;
+  top: 0;
+  right: 0;
+  /* 4.5：宽度仍与触摸目标同源（`--panel-reserve` 的推导依赖它）。 */
+  width: var(--tap-min);
+  flex-direction: column;
+  /* 内容靠右贴到 `padding-right` 让出的边界上。 */
+  align-items: flex-end;
+  justify-content: flex-start;
+  /*
+   * 顶 16、右 8：`.panel-zone` 的定位原点已在工具栏之下，所以 16 就落在内容区
+   * 顶部 —— 图标组正好贴在**标题行右侧**，与面板滑出时的头部同一处。
+   * 右边留 8 让图标组离窗缘有一条缝：贴窗缘的元素读作"栏"，离窗缘的读作"控件"。
+   */
+  padding: 16px 8px 0 0;
+  background: transparent;
+  border-left: 0;
+  pointer-events: none;
+}
+/*
+ * 按钮组容器：**纯布局** —— 没有背景、没有影、没有圆角。
+ *
+ * 它只负责把两枚按钮竖着码起来（gap 2），让它们成为一个可预期的矩形；
+ * 一切视觉由按钮自己承担。这就是"无容器"：静止时屏幕上不多一块面。
+ *
+ * 尺寸推演：条宽 `--tap-min`（桌面 36），右边让出 8 ⇒ 内容区 28 ⇒ 按钮 28×28。
+ * 28 低于设计系统的 36 触摸档，这里是有意的：停靠区只在 ≥841px 出现，那是指针
+ * 设备档（WCAG 2.5.8 AA 要求 24×24，28 有 4px 余量）；触摸档（< 841px）停靠区
+ * 本就 `display: none`，入口走工具栏按钮。
+ */
+.dock-pill {
+  display: flex;
   flex-direction: column;
   align-items: center;
-  gap: var(--sp-2);
-  padding: var(--sp-2) 0;
-  background: var(--c-surface);
-  border-left: 1px solid var(--c-border);
+  gap: 2px;
+  padding: 0;
+  background: transparent;
+  /* 父级两层都是 none（为了让右缘正文可点），按钮自己把事件收回来。 */
+  pointer-events: none;
 }
+/*
+ * 这里**没有** `.dock-pill:hover` —— 容器没有形体，就谈不上"容器被悬停"。
+ *
+ * 上一版需要它，是因为胶囊自己有底：鼠标落在两枚按钮之间的 2px 间隙时，不点亮
+ * 胶囊就毫无反馈。现在视觉单元是**按钮**，反馈也由按钮给：落在按钮上就亮，
+ * 落在间隙里什么都不亮 —— 与 Notion 右上角那组图标的行为一致。
+ */
+/*
+ * 图标按钮：**它自己就是控件**（外层没有容器底），hover 才出浅底。
+ *
+ * 尺寸从 `--tap-min` 派生、不写死 28：桌面档 36 − 8 = 28，触摸档 48 − 8 = 40。
+ * 这 8px 与 `.dock` 的 `padding-right: 8px` 是同一个数 —— 让按钮组正好铺满停靠区
+ * 的内容宽，不会溢出压住面板左缘（P137「尺寸不散落成字面量」）。
+ *
+ * 圆角 `--radius-xs`（6px，与 `.tb` / 菜单项同档）：28px 的方块配 18px 半径就是
+ * 正圆，在矩形面板语汇里显卡通。圆角在系统里有语义 —— 越大越"漂浮/临时"，
+ * 越小越"嵌在界面里"，面板开关属于后者。
+ */
 .dock-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: var(--tap-min);
-  height: var(--tap-min);
+  width: calc(var(--tap-min) - 8px);
+  height: calc(var(--tap-min) - 8px);
   padding: 0;
   color: var(--c-muted);
   background: transparent;
   border: none;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-xs);
+  /* 父级两层是 pointer-events: none（右缘正文要可点），事件在这里收回。 */
+  pointer-events: auto;
+  cursor: pointer;
+  transition:
+    background var(--transition),
+    color var(--transition);
 }
 .dock-btn:hover {
   color: var(--c-text);
   background: var(--c-hover);
 }
-/* 固定态的图标要能看出来"这一个开着" —— 否则两个图标长得一样，
- * 用户不知道点哪个能关掉当前面板。 */
+/*
+ * 固定态：**柔和强调色**（16% 底 + 强调色图标），不用实心强调色块。
+ *
+ * 实心块在这里会变成一个"实心方块 + 白图标"，重量压过同组的另一枚按钮，且与
+ * 侧边栏 `aria-pressed` 的软底风格不一致（那里也是 `--c-selected-soft`）。
+ * 柔和底同样能一眼看出"这一个开着"，但不会把一组里的两枚拉出主次。
+ */
 .dock-btn.dock-on {
-  color: var(--c-on-accent);
-  background: var(--c-accent);
+  color: var(--c-accent);
+  background: color-mix(in srgb, var(--c-accent) 16%, transparent);
 }
 
 /*
@@ -6773,6 +7673,12 @@ watch(
   box-shadow: var(--shadow-2);
   overflow: hidden;
   contain: layout paint;
+  /*
+   * 【第五十四轮】底部让出手势条：抽屉现在是移动端**唯一**的底部容器（`.ed-sheet`
+   * 已并入），原先只有那块有这条内边距 —— 不收的话，iOS 上最后一排属性值会压在
+   * 手势横条底下，点不到。
+   */
+  padding-bottom: env(safe-area-inset-bottom, 0px);
   transform: translateY(100%);
   transition: transform 180ms ease;
 }
@@ -6868,6 +7774,14 @@ watch(
     right: auto;
     bottom: auto;
     flex: 1 1 auto;
+    /*
+     * 【第四十八轮】给右上角的图标组让出 `--tap-min` 宽的通道。
+     *
+     * `.dock` 现在绝对定位在停靠区右上（面板开合时原地不动，见上方注释），
+     * 若不在这里让位，面板会伸到它底下、盖住按钮。zone 展开宽 =
+     * `calc(320px + var(--tap-min))`，减去这段 margin，面板本体仍是 320。
+     */
+    margin-right: var(--tap-min);
     max-height: none;
     border-left: 1px solid var(--c-border);
     border-top: none;
@@ -7093,6 +8007,182 @@ watch(
 .err {
   color: var(--c-danger);
 }
+/* ── 【第五十二轮】移动端状态行（< 840px 才出现） ───────────────────────
+ *
+ * 24px：比正文行高（约 27px）矮，不与内容争视觉重量；比状态栏（28px）矮 4px，
+ * 因为它是"副标题"而不是"栏"。断点与 `.ed-bottom` / `.statusbar` 同一档
+ * （840），一条线上只换一次形态。
+ *
+ * 三个子项用 `gap` 分列并允许收缩：360px 视口下"预览 · 只读 + 已保存 + 1234 字"
+ * 约 180px，宽裕；标题栏里的 `.ro` 之所以要收，是因为它和标题抢同一行的
+ * flex 空间，而这一行是**独占的一整行**，不存在这个冲突。
+ */
+.ed-meta {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 24px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--c-border);
+  background: var(--c-surface);
+  font-size: var(--fs-12);
+  color: var(--c-muted);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.edm-tag {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--c-text) 6%, transparent);
+  font-weight: 500;
+}
+/*
+ * 只读 / 预览用 warning 色：它与 `.ro`（桌面标题栏那个居中 chip）同一语义、
+ * 同一配色 —— 同一个状态在两档界面上不该是两种颜色。
+ */
+.edm-tag.edm-ro {
+  color: var(--c-warning);
+  background: color-mix(in srgb, var(--c-warning) 12%, transparent);
+}
+/*
+ * 保存态的配色与桌面状态栏同一口径（saving / dirty / deferred / error）。
+ *
+ * ── 【第五十四轮 · 推翻第五十二轮的"不淡出"】────────────────────────────
+ *
+ * 第五十二轮这里写的是"已保存**不淡出**：移动端这一行是用户唯一的保存反馈，
+ * 淡出等于消失"。用户实测后否掉："已保存一直显示，没有像桌面端那样，保存过后
+ * 通过一个定时的时间将状态自动消失，这个请按照行业标准调整，可以和桌面端一样。"
+ *
+ * 上一轮那条判断错在**把"有反馈"与"常驻"混成一件事**：
+ *   · 保存反馈的价值在**变化的那几秒**（Apple Notes 的 "Saved"、Notion 的
+ *     "Saved"、Bear 的 "已保存" 都是浮现 1.5–2s 后淡出）；
+ *   · 常驻的"已保存"反而是**噪声**：一行永远不变的字，用户很快学会忽略它，
+ *     真正需要看见的"正在保存 / 未保存 / 无法保存"就被同一个位置的惯性吃掉。
+ *   · 而"唯一的反馈"这个前提本身已经不成立：失败态有 toast + 4.12 的连接状态条
+ *     + 状态栏的备份出口，`dirty` 也仍会立刻显示。
+ *
+ * 做法与桌面 `.st.dim` 完全同一份真源（`stDim` = synced 且 2s 淡出窗口已过），
+ * 只留 `opacity` 不留 `display` —— 文字仍在 DOM 里，`aria-live` 的播报不受影响，
+ * 且占位不变（`display: none` 会让右侧字数**横向跳一下**）。
+ */
+.edm-save {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: opacity 240ms var(--transition, ease);
+}
+.edm-save.is-dim {
+  opacity: 0;
+}
+/* 4.6：尊重"减少动效" —— 淡出走瞬时切换。 */
+@media (prefers-reduced-motion: reduce) {
+  .edm-save {
+    transition: none;
+  }
+}
+.edm-save.is-saving {
+  color: var(--c-text);
+}
+.edm-save.is-dirty,
+.edm-save.is-deferred {
+  color: var(--c-warning);
+  font-weight: 600;
+}
+.edm-save.is-error,
+.edm-save.is-conflict {
+  color: var(--c-danger);
+  font-weight: 600;
+}
+.edm-stat {
+  flex: 0 0 auto;
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+@media (min-width: 840px) {
+  .ed-meta {
+    display: none;
+  }
+}
+
+/*
+ * ── 沉浸态（`immersive`）──────────────────────────────────────────────
+ *
+ * 三件事一起做，缺一件就"藏了但没全屏"：
+ *   ① 藏掉标题栏 / 状态行（桌面状态栏在移动端本就隐藏）；
+ *   ② 正文容器占满剩余高度 —— `.editor` 是 `flex-direction: column`，上面几块
+ *      都是 `flex: 0 0 auto`，`display: none` 后正文自然吃掉全部高度；
+ *   ③ `App.vue` 那条 `padding-bottom` 已按需（笔记页不出底栏）归零，
+ *      所以屏幕底部不会留空白带。
+ *
+ * 【第五十三轮 · 两种沉浸的区别】：
+ *   · **预览沉浸（`.editor-immersive-read`）**= 阅读器的全屏阅读，
+ *     `.ed-bottom-wrap` 一起收（它上面的按钮此刻全无意义）；
+ *   · **编辑沉浸**= 专注写作，**保留 `.ed-bottom-wrap`** —— 手机上没有键盘
+ *     附件栏，收掉格式条就等于"能进不能干"（想加粗时没有任何入口）。
+ *     它只让正文多出 76px（标题栏 52 + 状态行 24）。
+ *
+ * 退出：右上角常驻的 `.ed-exit`、`Esc`、切模式或换笔记。**正文点击不再退出**
+ * —— 触屏上"滚动"的第一步就是 `pointerdown`，点一下就退出等于"一滑就退出"。
+ */
+.editor-immersive {
+  /* `.ed-exit` 的包含块（见模板注释：不能用 fixed，`.shell-main` 上有 transform）。 */
+  position: relative;
+}
+.editor-immersive .titlebar,
+.editor-immersive .ed-meta,
+.editor-immersive .statusbar,
+.editor-immersive .ro-bar,
+.editor-immersive .draft-bar,
+.editor-immersive .upbar {
+  display: none;
+}
+/* 阅读沉浸才收底栏；专注写作留着（见上面两条口径）。 */
+.editor-immersive-read .ed-bottom-wrap {
+  display: none;
+}
+
+/*
+ * 沉浸态的悬浮退出钮。
+ *
+ * 尺寸只到 32px 图标 + 文字：它是**状态出口**，不是工具栏按钮，做大反而会
+ * 侵占正文。`backdrop-filter` 在这里是划算的（36px 高、80px 宽的小面积），
+ * 它让按钮压在任何底色上都能读清 —— 这与"给全屏遮罩加模糊"是两件性质
+ * 完全不同的事（后者每帧重采样整屏，前者只重采样自己那一小块）。
+ */
+.ed-exit {
+  position: absolute;
+  top: calc(8px + env(safe-area-inset-top, 0px));
+  right: 8px;
+  z-index: var(--z-sticky, 10);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  padding: 0 10px 0 8px;
+  border: 1px solid var(--c-border);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--c-surface) 84%, transparent);
+  -webkit-backdrop-filter: blur(8px) saturate(1.4);
+  backdrop-filter: blur(8px) saturate(1.4);
+  color: var(--c-text);
+  font-size: var(--fs-12);
+  box-shadow: 0 1px 6px rgb(0 0 0 / 10%);
+  cursor: pointer;
+  /* 常态略透：不挡住正文太狠；hover/聚焦回到不透明（桌面用）。 */
+  opacity: 0.92;
+  transition: opacity var(--transition);
+}
+.ed-exit:hover,
+.ed-exit:focus-visible {
+  opacity: 1;
+}
+.ed-exit-txt {
+  line-height: 1;
+}
+
 .statusbar {
   height: 28px;
   /*

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -85,7 +86,14 @@ type ImportAssetStats struct {
 	FromDataUri  int                  `json:"fromDataUri"`
 	Deduped      int                  `json:"deduped"`
 	KeptOriginal int                  `json:"keptOriginal"`
-	Failed       []ImportAssetFailure `json:"failed"`
+	// SkippedExternal 是**因策略未下载的外链数**（不等于失败）。
+	//
+	// 第四十三轮加：`assetPolicy=local/keep` 时外链按用户的选择保持原样，
+	// 这既不是错误也不需要处理 —— 但它得能从报告里读出来，否则用户不知道
+	// "为什么图片还是 http 地址"。与 `failed` 分开是为了让失败清单保持可信：
+	// 一屏"策略性跳过"会让真正的失败淹没在里面。
+	SkippedExternal int                  `json:"skippedExternal"`
+	Failed          []ImportAssetFailure `json:"failed"`
 }
 
 // ImportOptionsEcho 回显本次导入**实际生效**的附加选项（第四十二轮）。
@@ -95,6 +103,7 @@ type ImportAssetStats struct {
 // 有没有从正文认标签"必须能从报告里读出来，否则报告里那些「保留原链接」
 // 「N 处非 GFM 语法」就无从解读（用户会以为是 bug）。
 type ImportOptionsEcho struct {
+	Source      string `json:"source"`
 	AssetPolicy string `json:"assetPolicy"`
 	Cleanup     bool   `json:"cleanup"`
 	InlineTags  bool   `json:"inlineTags"`
@@ -186,6 +195,57 @@ type ImportParams struct {
 	// （frontmatter tags / notebook / ENEX tags），从不从正文猜；Want 从正文提取
 	// 是 Bear / Obsidian 的编辑期语法，不是导入期的行为。
 	InlineTags bool
+	// Source 是**来源笔记软件**（第四十三轮）：plain / obsidian / joplin / notion。
+	//
+	// 它不改变"导入 = 搬正文"的语义，只改两件客观事实层面的东西：
+	//   1. **资源链接的写法**（各家导出格式不同，见 normalizeAssetURL）；
+	//   2. 报告里怎么称呼这次导入（`options.source`）。
+	//
+	// 不把它做成"另一套导入器"：解析 .md 的规则全库只有一套，来源只是
+	// 一层**链接归一化 + 缺省选项预设**。多一套解析器就多一条会漂移的真相。
+	Source string
+	// KeepFrontmatter 为 true 时**正文里的 YAML 整段原样保留**（`frontmatter=keep`）。
+	//
+	// 缺省 false = 剥离正文、但把整段原文存进 `metadata.frontmatterRaw`，
+	// 同时 title / tags / aliases / icon 进结构化字段。两条路径**都不丢信息**：
+	//  - 剥离的理由是 1.2「正文纯净性」——每篇开头挂一段 `---…---` 会让渲染
+	//    多出一条分隔线 + 一片键值文本，而它不是正文；
+	//  - keep 留给"要跟 Obsidian / Jekyll 往返"的用户，勾了正文就一个字不动。
+	KeepFrontmatter bool
+}
+
+// ParseKeepFrontmatter 解析 frontmatter（第四十三轮）。空串按 strip 处理。
+//
+// `strip`（缺省）：从正文剥离，原文整段存进 metadata.frontmatterRaw；
+// `keep`：正文里一个字都不动（YAML 留在正文）。
+func ParseKeepFrontmatter(raw string) (bool, *apierr.Error) {
+	switch strings.TrimSpace(raw) {
+	case "", "strip":
+		return false, nil
+	case "keep":
+		return true, nil
+	}
+	return false, apierr.New(apierr.InvalidArgument, "frontmatter 只能是 strip / keep")
+}
+
+// ParseImportSource 解析 source（第四十三轮）。空串按 plain 处理。
+//
+// 白名单是**封闭**的：UI 上列出的每一款来源都对应一段真实的归一化逻辑
+// （见 normalizeAssetURL）。不接受"任意字符串"—— 否则前端加个选项、后端
+// 不认识，用户选完发现行为与普通导入一样，却以为"专门适配"生效了。
+func ParseImportSource(raw string) (string, *apierr.Error) {
+	switch strings.TrimSpace(raw) {
+	case "", "plain":
+		return "plain", nil
+	case "obsidian":
+		return "obsidian", nil
+	case "joplin":
+		return "joplin", nil
+	case "notion":
+		return "notion", nil
+	}
+	return "", apierr.New(apierr.InvalidArgument,
+		"source 只能是 plain / obsidian / joplin / notion")
 }
 
 // ParseAssetPolicy 解析 assetPolicy（5.11.3）。
@@ -335,10 +395,14 @@ func GetImportJob(id string) (*ImportJob, *apierr.Error) {
 		return nil, apierr.New(apierr.JobNotFound, "导入任务不存在（可能服务已重启）")
 	}
 	cp := *j
-	cp.Warnings = append([]string(nil), j.Warnings...)
+	// **必须用空切片而不是 `append([]T(nil), …)`**：后者在源为空时返回 nil，
+	// JSON 编码成 `null`，前端 `assets.failed.length` 直接抛 TypeError ——
+	// 表现是"导入成功后整页变白、连报告都看不见"（实测过）。
+	// 空切片编码成 `[]`，前端可以无条件 `.length`。
+	cp.Warnings = append([]string{}, j.Warnings...)
 	if j.Assets != nil {
 		a := *j.Assets
-		a.Failed = append([]ImportAssetFailure(nil), j.Assets.Failed...)
+		a.Failed = append([]ImportAssetFailure{}, j.Assets.Failed...)
 		cp.Assets = &a
 	}
 	if j.Notes != nil {
@@ -450,6 +514,7 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 	// 必须持写锁写 Options：GetImportJob 在另一 goroutine 里读它（`-race` 会报）。
 	importMu.Lock()
 	j.Options = &ImportOptionsEcho{
+		Source: p.Source,
 		AssetPolicy: p.AssetPolicy, Cleanup: p.Cleanup, InlineTags: p.InlineTags,
 		FolderID: p.TargetFolderID}
 	importMu.Unlock()
@@ -641,7 +706,7 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 
 	// ── 第二趟：正文资源（5.11.3）─────────────────────────────────────
 	j.setStatus(ImportAssets)
-	res := collectResources(imported, src)
+	res := collectResources(imported, src, p.Source)
 	assetStats.Total = len(res)
 	if len(res) > MaxImportAssets {
 		// 先导入笔记正文（已完成），资源保留原链接并提示分批（5.11.3.4）
@@ -937,7 +1002,7 @@ func loadImportSource(p ImportParams) (*importSource, error) {
 		}
 		sort.Strings(names)
 		for _, name := range names {
-			pn, err := buildPendingFromZip(zr, name, metaByUID)
+			pn, err := buildPendingFromZip(zr, name, metaByUID, p.KeepFrontmatter)
 			if err != nil {
 				continue
 			}
@@ -965,7 +1030,7 @@ func loadImportSource(p ImportParams) (*importSource, error) {
 		if err != nil {
 			continue
 		}
-		pn := buildPendingLoose(f.Name, string(raw), f.ModTime)
+		pn := buildPendingLoose(f.Name, string(raw), f.ModTime, p.KeepFrontmatter)
 		src.notes = append(src.notes, pn)
 	}
 	for _, f := range loose {
@@ -1001,7 +1066,8 @@ func loadImportSource(p ImportParams) (*importSource, error) {
 	return src, nil
 }
 
-func buildPendingFromZip(zr *zip.Reader, name string, metaByUID map[string]ExportNoteMeta) (*pendingNote, error) {
+func buildPendingFromZip(zr *zip.Reader, name string, metaByUID map[string]ExportNoteMeta,
+	keepFM bool) (*pendingNote, error) {
 	var e *zip.File
 	for _, f := range zr.File {
 		if f.Name == name {
@@ -1036,7 +1102,16 @@ func buildPendingFromZip(zr *zip.Reader, name string, metaByUID map[string]Expor
 		if len(fm.Custom) > 0 {
 			n.meta["custom"] = fm.Custom
 		}
-		body = rest
+		// 【第四十三轮】YAML 原文整段留档：`custom` 只是"便利副本"（同名多值
+		// 列表会被覆盖成最后一个），**所有键的完整形态只在 RawBlock 里**。
+		// 剥离正文不等于丢信息 —— 这条保证"以后想还原成 Obsidian 的 frontmatter
+		// 也拿得回来"。
+		if fm.RawBlock != "" {
+			n.meta["frontmatterRaw"] = fm.RawBlock
+		}
+		if !keepFM {
+			body = rest
+		}
 	}
 	n.body = body
 	if m, ok := metaByUID[base]; ok {
@@ -1081,7 +1156,7 @@ func buildPendingFromZip(zr *zip.Reader, name string, metaByUID map[string]Expor
 	return n, nil
 }
 
-func buildPendingLoose(name, body string, mtime time.Time) *pendingNote {
+func buildPendingLoose(name, body string, mtime time.Time, keepFM bool) *pendingNote {
 	n := &pendingNote{path: name, uidMap: map[string]string{}, meta: map[string]interface{}{}}
 	body = stripBOM(body)
 	fm, rest := splitFrontmatter(body)
@@ -1095,7 +1170,12 @@ func buildPendingLoose(name, body string, mtime time.Time) *pendingNote {
 		if len(fm.Custom) > 0 {
 			n.meta["custom"] = fm.Custom
 		}
-		body = rest
+		if fm.RawBlock != "" {
+			n.meta["frontmatterRaw"] = fm.RawBlock
+		}
+		if !keepFM {
+			body = rest
+		}
 	}
 	n.body = body
 	n.aliases = dedupStrings(n.aliases)
@@ -1379,8 +1459,10 @@ const (
 // resource 是正文里扫到的一个资源引用。
 type resource struct {
 	note     *pendingNote
-	url      string
+	url      string // 正文里的原始写法（报告与失败清单用）
+	openPath string // 归一化后的包内路径（来源差异在这里收口，仅 resRelative 有意义）
 	kind     resKind
+	embedded bool // 是否嵌入语法 `![]()`（决定"普通超链接算不算资源"）
 	urlStart int
 	urlEnd   int
 }
@@ -1389,11 +1471,20 @@ type resource struct {
 type mdURL struct {
 	start, end int
 	url        string
+	embedded   bool
 }
 
 // scanMarkdownURLs 扫描正文里的 Markdown 链接 URL 段（**先剔除代码**）。
 //
 // 只返回 URL 段的偏移：改写只替换 URL，语法形态（![]()、title）一律不动（5.11.3）。
+//
+// 【第四十三轮】同时判定 **`![]()` 嵌入** 与 **`[]()` 普通链接**。
+//
+// 原来不区分，导致 `[参考文档](https://example.com)` 这种**网页超链接**在
+// `assetPolicy=import` 下被下载成附件、正文 URL 被改写成 /api/attachments/…：
+// 链接从"可以点的网页"变成"一个网页文件"，既改正文又改变语义。行业口径
+// （Obsidian / Joplin / Notion 的导入器）只把**附件引用**搬进来，普通超链接
+// 一律原样保留 —— 那是内容的一部分。
 func scanMarkdownURLs(content string) []mdURL {
 	scan := stripCode(content)
 	var out []mdURL
@@ -1401,6 +1492,7 @@ func scanMarkdownURLs(content string) []mdURL {
 		if scan[i] != ']' || scan[i+1] != '(' {
 			continue
 		}
+		embedded := isEmbedPrefix(scan, i)
 		j := i + 2
 		for j < len(scan) && (scan[j] == ' ' || scan[j] == '\t') {
 			j++
@@ -1412,7 +1504,7 @@ func scanMarkdownURLs(content string) []mdURL {
 			for j < len(scan) && scan[j] != '>' {
 				j++
 			}
-			out = append(out, mdURL{start, j, scan[start:j]})
+			out = append(out, mdURL{start, j, scan[start:j], embedded})
 			i = j
 			continue
 		}
@@ -1423,10 +1515,49 @@ func scanMarkdownURLs(content string) []mdURL {
 		if j == start {
 			continue
 		}
-		out = append(out, mdURL{start, j, scan[start:j]})
+		out = append(out, mdURL{start, j, scan[start:j], embedded})
 		i = j
 	}
 	return out
+}
+
+// isEmbedPrefix 判断 `]` 前的链接是否带 `!`（即 `![alt](url)` 嵌入语法）。
+//
+// 往前找最近的 `[`：若它前面紧邻 `!` 就是嵌入。找不到对应 `[` 时按普通链接处理
+// （保守方向：宁可少搬一个资源，也不要把正文里的超链接改成附件）。
+func isEmbedPrefix(scan string, close int) bool {
+	for k := close - 1; k >= 0; k-- {
+		switch scan[k] {
+		case '[':
+			return k > 0 && scan[k-1] == '!'
+		case ']', '(', ')', '\n':
+			return false
+		}
+	}
+	return false
+}
+
+// assetExts 是「普通链接也要当资源搬」的扩展名白名单。
+//
+// 只在**非嵌入**语法上用它：`[说明书](files/a.pdf)` 是资源引用（不落盘就 404），
+// 而 `[另一篇笔记](./b.md)` 是笔记间链接，不是资源。md 故意不在表里。
+var assetExts = map[string]bool{
+	"png": true, "jpg": true, "jpeg": true, "gif": true, "webp": true,
+	"avif": true, "bmp": true, "ico": true, "tiff": true,
+	"pdf": true, "txt": true, "csv": true,
+	"mp3": true, "wav": true, "ogg": true, "m4a": true, "flac": true,
+	"mp4": true, "webm": true, "mov": true,
+	"doc": true, "docx": true, "xls": true, "xlsx": true, "ppt": true, "pptx": true,
+	"zip": true, "7z": true, "rar": true, "epub": true, "json": true,
+}
+
+// hasAssetExt 看 URL 的扩展名是否属于资源白名单（忽略 query / fragment）。
+func hasAssetExt(u string) bool {
+	if i := strings.IndexAny(u, "?#"); i >= 0 {
+		u = u[:i]
+	}
+	ext := strings.ToLower(strings.TrimPrefix(path.Ext(u), "."))
+	return assetExts[ext]
 }
 
 var winAbsRe = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
@@ -1457,8 +1588,38 @@ func classifyURL(u string) resKind {
 	return resRelative
 }
 
+// normalizeAssetPath 把**来源软件的链接写法**归一化成包内路径。
+//
+// 各家的导出格式差异是客观事实，不是口味问题（第四十三轮）：
+//   · Joplin 的 Markdown 导出把附件放在 `resources/`，正文里写成 `:/<32位id>.png`
+//     —— 直接拿去 Open 必然"包内未找到"；
+//   · Notion 导出的图片是 `Untitled%20Page/image.png`（URL 编码 + 带空格的目录）；
+//   · Obsidian / Typora 多用相对路径，但 `%20` 同样会出现。
+//
+// 只做**路径层面的解码与前缀映射**，不改内容、不猜语义。
+func normalizeAssetPath(u, source string) string {
+	// 查询串 / 锚点不属于文件名（`a.png?v=2` 直接 Open 会找不到）。
+	if i := strings.IndexAny(u, "?#"); i >= 0 {
+		u = u[:i]
+	}
+	if source == "joplin" && strings.HasPrefix(u, ":/") {
+		u = "resources/" + strings.TrimPrefix(u, ":/")
+	}
+	if dec, err := url.PathUnescape(u); err == nil {
+		u = dec
+	}
+	// Notion 有时写 `./a/b.png`，与包内 `a/b.png` 是同一条。
+	u = strings.TrimPrefix(u, "./")
+	return u
+}
+
 // collectResources 扫描全部导入笔记的正文，收集待处理资源。
-func collectResources(notes []*pendingNote, src *importSource) []resource {
+//
+// 【第四十三轮】两条新规则（都是为了"少改正文、别改错东西"）：
+//  1. **非嵌入语法只搬本地资源文件**：`[参考文档](https://…)` 是超链接，不是资源，
+//     原样保留；`[说明书](files/a.pdf)` 扩展名在资源白名单内才搬。
+//  2. 路径按来源归一化（见 normalizeAssetPath）。
+func collectResources(notes []*pendingNote, src *importSource, source string) []resource {
 	var out []resource
 	for _, n := range notes {
 		for _, u := range scanMarkdownURLs(n.body) {
@@ -1466,8 +1627,19 @@ func collectResources(notes []*pendingNote, src *importSource) []resource {
 			if k == resOther || k == resInternal {
 				continue
 			}
-			out = append(out, resource{note: n, url: u.url, kind: k,
-				urlStart: u.start, urlEnd: u.end})
+			openPath := ""
+			if k == resRelative {
+				openPath = normalizeAssetPath(u.url, source)
+			}
+			if !u.embedded {
+				// 普通链接（无 `!`）：只有"指向包内资源文件"的才算附件。
+				// 外链、绝对路径、笔记间链接一律**不碰**——它们本来就是正文。
+				if k != resRelative || !hasAssetExt(openPath) {
+					continue
+				}
+			}
+			out = append(out, resource{note: n, url: u.url, openPath: openPath, kind: k,
+				embedded: u.embedded, urlStart: u.start, urlEnd: u.end})
 		}
 	}
 	return out
@@ -1519,13 +1691,13 @@ func rewriteNoteAssets(ctx context.Context, d *sql.DB, p ImportParams, n *pendin
 			st.KeptOriginal++
 			failed[r.url] = "本地绝对路径，无法导入"
 			continue
-		case resRelative:
-			if p.AssetPolicy == "keep" {
-				st.KeptOriginal++
-				continue
-			}
-			base := path.Dir(n.path)
-			rel, err := resolveRelative(base, r.url)
+	case resRelative:
+		if p.AssetPolicy == "keep" {
+			st.KeptOriginal++
+			continue
+		}
+		base := path.Dir(n.path)
+		rel, err := resolveRelative(base, r.openPath)
 			if err != nil {
 				st.KeptOriginal++
 				failed[r.url] = err.Error()
@@ -1552,8 +1724,14 @@ func rewriteNoteAssets(ctx context.Context, d *sql.DB, p ImportParams, n *pendin
 			continue
 		case resHTTP:
 			if p.AssetPolicy != "import" {
+				// 【第四十三轮】**策略性跳过不是失败**。
+				//
+				// 原来这里往 failed 里塞「assetPolicy=local，外链保持不动」，
+				// 于是用户在"只收录本地资源"档下会看到一屏"失败清单"，
+				// 而实际上一切按他选的做了。失败清单只应装**真出问题**的条目，
+				// 否则它就不值得读。
 				st.KeptOriginal++
-				failed[r.url] = "assetPolicy=" + p.AssetPolicy + "，外链保持不动"
+				st.SkippedExternal++
 				continue
 			}
 			res := got[r.url]

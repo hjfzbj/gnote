@@ -192,6 +192,16 @@ func New(d Deps) *gin.Engine {
 			notes.GET("/:uid/versions/:vid", verH.Get)
 			notes.GET("/:uid/versions/:vid/diff", verH.Diff)
 			notes.POST("/:uid/restore/:vid", verH.Restore)
+
+			// ── 5.11 单篇文档导出（第四十九轮）──────────────────────────
+			//
+			// Word 走服务端生成（真 .docx 文件，不是改扩展名）；PDF 走前端的
+			// 专用打印视图（/print/:uid），不经过这里 —— 浏览器打印引擎就是
+			// 我们能拿到的最好排版器，服务端再嵌一个无头 Chromium 得不偿失。
+			//
+			// 路径第一段是 `notes` 而非 `export`，因此不会命中迅雷那条
+			// 「GET + 首段 = export」的拦截规则（见本节末尾 /api/exports 的注释）。
+			notes.GET("/:uid/export/docx", exportH.NoteDOCX)
 		}
 
 		// ── 5.7 任务与看板（6.5）──────────────────────────────────
@@ -265,6 +275,33 @@ func New(d Deps) *gin.Engine {
 		// `/api/import/:jobId` 与 `/api/export` 是两个不同前缀，不存在冲突。
 		// 注意 GET /api/export 是**同步流式**：不落临时文件、无 jobId。
 		api.GET("/export", exportH.Export)
+		/*
+		 * 【第四十五轮】导出下载的**第二个入口**，前端只走这一条。
+		 *
+		 * 为什么必须有它（用户实测报的"下载不下来"）：
+		 * 迅雷的"高级集成"会在系统网络层**按精确路径拦 GET `/api/export`**，
+		 * 直接回一个 `204` 空响应，`statusText` 写成
+		 * `Intercepted by the Xunlei Advanced Integration`；
+		 * 它自己再去下那个包，于是用户看到"另存为里是 export.txt、提示无法
+		 * 从网站上提取文件、同时弹出迅雷"，而服务端日志里那次请求明明是 200 +
+		 * 10 KB 的正常 ZIP。
+		 *
+		 * 实测定位（同一台机器、同一个浏览器）：
+		 *   GET  /api/export               → 204 被拦截
+		 *   GET  /api/export/download      → 204 被拦截（说明是**第一段**匹配）
+		 *   POST /api/export               → 404 未被拦（规则只认 GET）
+		 *   GET  /api/exportX              → 404 未被拦
+		 *   GET  /api/exports              → 404 未被拦（复数就不匹配）
+		 *   GET  /api/pack/export          → 404 未被拦（export 不在第一段就不拦）
+		 *   GET  /api/notes?limit=1        → 200 正常
+		 * 结论：规则是「**GET + 第一段路径等于 `export`**」。
+		 * 故浏览器侧走 `exports`（复数）这一条，业务语义不变、参数不变。
+		 *
+		 * **保留 `/api/export`**：它是 6.5 写在方案书里的契约，脚本与第三方
+		 * 集成在用；被下载器拦是客户端环境问题，不该由 API 形状来背。
+		 * 两条路由指向**同一个 handler**，不存在第二套实现。
+		 */
+		api.GET("/exports/download", exportH.Export)
 		api.POST("/import", importH.Create)
 		api.GET("/import/:jobId", importH.Status)
 		api.DELETE("/import/:jobId", importH.Cancel)
@@ -278,6 +315,20 @@ func New(d Deps) *gin.Engine {
 			c.JSON(http.StatusNotFound, apierr.ErrBody(apierr.NotFound, "接口不存在"))
 			return
 		}
+		/*
+		 * 【第四十四轮】必须先显式把状态码改成 200。
+		 *
+		 * Gin 的 `serveError(c, http.StatusNotFound, default404Body)` 在调用
+		 * NoRoute 处理器**之前**就把 `writermem.status` 设成了 404，处理器随后
+		 * 写进去的 body 并不会改回状态码 —— 于是每一个直接访问 / 深链刷新拿到的
+		 * 都是 **404 + 一整个 index.html**。浏览器照样渲染（它不看状态码决定要不要
+		 * 解析 body），所以界面上完全看不出来；代价是：
+		 *   · 控制台一条 "Failed to load resource: 404"，把真正该看的报错淹掉；
+		 *   · 部署方的反代 / 监控 / 预渲染把整个站点记成 404；
+		 *   · 深链的缓存语义被当成"资源不存在"。
+		 * 回退到 index.html 的语义是"这个路径由前端路由解释"，它是**成功**的响应。
+		 */
+		c.Status(http.StatusOK)
 		serveSPA(c, d.Dist)
 	})
 

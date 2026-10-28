@@ -22,6 +22,18 @@ import { loadKeybindings } from './composables/useKeybindings'
 // 先闪一下首页再跳转"。
 createApp(App).use(router).mount('#app')
 
+/*
+ * 第五十轮：向 index.html 的启动护栏报到。
+ *
+ * 那段内联脚本的看门狗在 8 秒后检查 `#app` 是否为空，为空就当场把"页面没能启动"
+ * 画在屏幕上（白屏是最不可接受的失败态：用户拿不到可操作信息，开发者拿不到线索）。
+ * 挂载成功必须回报，否则正常启动也会被判成失败 —— 误报比不报更糟。
+ *
+ * 用可选调用而不是 if：护栏脚本理论上可能被 CSP / 浏览器挡掉，那时它不存在，
+ * 而"护栏不在"绝不能反过来把应用搞崩。
+ */
+;(window as unknown as { __gnoteBoot?: { ok: () => void } }).__gnoteBoot?.ok()
+
 // 主题：首屏已由内联脚本定好，这里异步与服务端对齐（不阻塞渲染）。
 void syncThemeFromServer()
 

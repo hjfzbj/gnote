@@ -13,10 +13,13 @@
 //  ⑤ 任务状态**只存服务端内存**（5.11.2）：进程重启后轮询得到 404，
 //     此时明确提示"任务已丢失（服务可能重启过），请重新导入"。
 import { computed, onBeforeUnmount, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { ChevronDown } from '@lucide/vue'
-import { api, ApiRequestError } from '../api/client'
+import { api, ApiRequestError, downloadFile, exportZipFallbackName } from '../api/client'
 import type { ImportJob } from '@shared/types'
 import { pushToast } from '../ui/toast'
+
+const router = useRouter()
 
 // ── 导入 ────────────────────────────────────────────────────────────────
 
@@ -51,6 +54,8 @@ const assetPolicy = ref<AssetPolicy>('local')
 const cleanup = ref(false)
 /** 正文 `#标签` 识别：缺省**关**，且打开后也**不改动正文**（第四十二轮）。 */
 const inlineTags = ref(false)
+/** frontmatter 处置：缺省 `strip`（剥离正文、原文存进 metadata.frontmatterRaw）。 */
+const keepFrontmatter = ref(false)
 /** 导入落点：`''` = 收件箱（顶层无归属），否则文件夹 id。 */
 const targetFolder = ref('')
 const jobId = ref<string | null>(null)
@@ -58,6 +63,16 @@ const job = ref<ImportJob | null>(null)
 const submitting = ref(false)
 /** 轮询定时器（页面卸载必须清掉，否则离开后还在打接口）。 */
 let pollTimer = 0
+
+/**
+ * 失败清单的**安全视图**。
+ *
+ * 服务端在 `assets.failed` 为空时曾经给出 JSON `null`（`append([]T(nil), 0 项…)`
+ * 返回 nil），模板里的 `job.assets.failed.length` 直接抛 TypeError —— Vue 渲染
+ * 中断，整页变白，用户看到的是"导入完成后什么都没了"（实际导入是成功的）。
+ * 服务端已改成输出 `[]`，这里再兜一层：**空值不该能让页面崩**。
+ */
+const assetFailures = computed(() => job.value?.assets?.failed ?? [])
 
 /** 单次上限（与后端 MaxImportFiles 对齐，超出直接说清楚）。 */
 const MAX_FILES = 2000
@@ -186,6 +201,75 @@ interface AssetPolicyOption {
 }
 
 /**
+ * 来源笔记软件（第四十三轮）。
+ *
+ * 为什么要这一排：用户手里的笔记不会凭空出现，绝大多数是从别处搬来的。
+ * 各家导出的 .md **在正文层面都是 Markdown**，差别只在两处客观事实：
+ *   ① 附件链接怎么写（Obsidian 用 `![[img.png]]`、Joplin 用 `:/<id>.png`、
+ *      Notion 用 `Untitled%20Page/img.png`）；
+ *   ② 缺省该开哪些选项（Obsidian 的 wiki 语法不转换就点不动）。
+ *
+ * 所以这里**不是"另一套导入器"**：解析规则全库只有一套，来源只做
+ * 「链接归一化（服务端）+ 选项预设（这里）」。行业口径亦然 —— Obsidian
+ * Importer 也是"选来源 → 预设一遍选项 → 用户可改 → 预览"。
+ *
+ * 没有这一排时的实际后果：Joplin 用户导入后所有附件都"包内未找到"，
+ * 而报告只会说"资源未找到"，看不出是格式没适配。
+ */
+type ImportSourceKey = 'plain' | 'obsidian' | 'joplin' | 'notion'
+interface SourceOption {
+  value: ImportSourceKey
+  label: string
+  how: string
+  preset: { cleanup: boolean; assetPolicy: AssetPolicy }
+}
+
+const SOURCES: SourceOption[] = [
+  {
+    value: 'plain',
+    label: '普通导入',
+    how: '本系统导出的 ZIP / 备份包，或任意通用 Markdown（Typora、VS Code、手写 .md）',
+    preset: { cleanup: false, assetPolicy: 'local' },
+  },
+  {
+    value: 'obsidian',
+    label: 'Obsidian',
+    how: '把库目录（或单篇 .md）选进来；附件在相对路径下，双链是 [[笔记名]] 写法',
+    preset: { cleanup: true, assetPolicy: 'local' },
+  },
+  {
+    value: 'joplin',
+    label: 'Joplin',
+    how: '「文件 → 导出 → Markdown」得到的目录；附件在 resources/，正文写成 :/<id>.png',
+    preset: { cleanup: false, assetPolicy: 'local' },
+  },
+  {
+    value: 'notion',
+    label: 'Notion',
+    how: '「导出 → Markdown & CSV」解压后的目录；图片路径带 %20 编码，会自动解码',
+    preset: { cleanup: false, assetPolicy: 'local' },
+  },
+]
+
+const source = ref<ImportSourceKey>('plain')
+const sourceMeta = computed(() => SOURCES.find((s) => s.value === source.value) ?? SOURCES[0])
+
+/**
+ * 选来源 = 套用一份**可改的预设**。
+ *
+ * 只碰那两个选项，不碰落点、不碰文件选择 —— 预设是建议，不是锁。
+ * 用户改完再选回同一个来源会重新套用，这一点与 Obsidian Importer 的
+ * "选项页默认值随来源变化"一致。
+ */
+function applySource(k: ImportSourceKey): void {
+  source.value = k
+  const p = sourceMeta.value.preset
+  cleanup.value = p.cleanup
+  assetPolicy.value = p.assetPolicy
+}
+
+
+/**
  * 三档资源策略的逐项说明（第四十二轮：从下拉改成单选项）。
  *
  * 为什么是"干预强度"这个顺序：`local` 是缺省，因为它只做**不联网的必要动作**
@@ -232,9 +316,11 @@ async function submitImport(): Promise<void> {
     for (const p of picked.value) fd.append('files', p.file)
     // 字段名不限（后端逐个遍历 form.File），这里统一用 files。
     const qs = new URLSearchParams({
+      source: source.value,
       assetPolicy: assetPolicy.value,
       cleanup: cleanup.value ? 'on' : 'off',
       inlineTags: inlineTags.value ? 'on' : 'off',
+      frontmatter: keepFrontmatter.value ? 'keep' : 'strip',
     })
     if (targetFolder.value !== '') qs.set('folderId', targetFolder.value)
     const r = await api.post<{ jobId: string }>(`/api/import?${qs.toString()}`, fd, {
@@ -255,11 +341,32 @@ async function pollJob(): Promise<void> {
   const id = jobId.value
   if (!id) return
   try {
+    const prev = job.value?.status
     job.value = await api.get<ImportJob>(`/api/import/${id}`)
     const st = job.value.status
     if (st === 'done' || st === 'failed' || st === 'cancelled') {
       window.clearInterval(pollTimer)
       pollTimer = 0
+      // 【第四十三轮】终态必须**主动说一声**。
+      //
+      // 原来只把结果写进页面下方的报告区：导入是异步的，用户提交后往往已经
+      // 滚到别处或切了页签，回来只看到"页面变了"却不知道成不成 —— 用户实测
+      // 的原话是"导入完成后没有提示"。toast 是这条链路上唯一不看位置就可见的反馈。
+      if (prev !== st) {
+        if (st === 'done') {
+          const n = job.value.notes
+          pushToast(
+            n ? `导入完成：新建 ${n.created} 篇（共 ${n.total} 篇）` : '导入完成',
+            'info',
+            null,
+            { label: '去看笔记', run: () => void router.push('/') },
+          )
+        } else if (st === 'failed') {
+          pushToast(`导入失败：${job.value.error || '未知错误'}`, 'error')
+        } else {
+          pushToast('导入已取消', 'info')
+        }
+      }
     }
   } catch (e) {
     window.clearInterval(pollTimer)
@@ -311,7 +418,7 @@ const progressText = computed(() => {
 
 /** 5.11.3.6：失败清单 → CSV 下载（前端生成，无后端端点）。 */
 function exportFailuresCsv(): void {
-  const failed = job.value?.assets?.failed ?? []
+  const failed = assetFailures.value
   if (failed.length === 0) return
   const esc = (s: string) => `"${s.replace(/"/g, '""')}"`
   const lines = ['note,url,reason', ...failed.map((f) => [esc(f.note), esc(f.url), esc(f.reason)].join(','))]
@@ -324,10 +431,65 @@ function exportFailuresCsv(): void {
 }
 
 // ── 导出 ────────────────────────────────────────────────────────────────
+//
+// 【第四十三轮】范围从 3 档扩到 7 档，理由是"导出粒度必须与列表页能看到的
+// 范围同构"：收件箱 / 已归档 / 收藏这三档在列表页是一秒就能筛出来的视图，
+// 此前却只能"全部导出再自己挑"。多选（`ids`）则对应列表页的"选择 → 导出所选"。
+//
+// 行业口径：Apple Notes 的导出跟着侧栏当前视图走，Joplin 跟当前笔记本走 ——
+// **范围就是用户此刻看到的那个东西**，不是重新组织一次筛选条件。
 
-const exportScope = ref<'all' | 'folder' | 'tag'>('all')
+type ExportScope =
+  | 'all'
+  | 'inbox'
+  | 'archived'
+  | 'favorite'
+  | 'daily'
+  | 'folder'
+  | 'folders'
+  | 'tag'
+  | 'ids'
+
+const exportScope = ref<ExportScope>('all')
 const exportMode = ref<'archive' | 'portable'>('archive')
+/**
+ * 【第四十五轮】正在打包。
+ *
+ * 改走 `fetch` 之后"点一下立刻返回"不再成立：整个 ZIP 要等服务端写完、
+ * 浏览器收完才算完成。没有这个态，用户点完会以为没反应，再点两次。
+ */
+const exporting = ref(false)
 const scopeId = ref('')
+/** 手选笔记（scope=ids）时的候选项与已选集合。 */
+const noteChoices = ref<{ id: number; title: string }[]>([])
+const pickedNotes = ref<number[]>([])
+/** 多文件夹批量（scope=folders）时选中的文件夹 id。 */
+const pickedFolders = ref<number[]>([])
+const noteQuery = ref('')
+
+function togglePickFolder(id: number): void {
+  const i = pickedFolders.value.indexOf(id)
+  if (i >= 0) pickedFolders.value.splice(i, 1)
+  else pickedFolders.value.push(id)
+}
+
+/** 手选列表的过滤视图（标题里搜；超过 200 篇时靠它收敛）。 */
+const filteredChoices = computed(() => {
+  const q = noteQuery.value.trim().toLowerCase()
+  if (q === '') return noteChoices.value
+  return noteChoices.value.filter((n) => n.title.toLowerCase().includes(q))
+})
+
+function togglePickNote(id: number): void {
+  const i = pickedNotes.value.indexOf(id)
+  if (i >= 0) pickedNotes.value.splice(i, 1)
+  else pickedNotes.value.push(id)
+}
+
+/** 范围变化时清掉上一次的目标，避免"选了文件夹 A、切到标签却仍带着 A 的 id"。 */
+function onScopeChange(): void {
+  scopeId.value = ''
+}
 
 async function loadScopeOptions(): Promise<void> {
   try {
@@ -351,41 +513,78 @@ async function loadScopeOptions(): Promise<void> {
   }
 }
 
+/** 手选清单：只在真的要看时才拉（一屏 200 篇，按最近修改排）。 */
+async function loadNoteChoices(): Promise<void> {
+  if (noteChoices.value.length > 0) return
+  try {
+    const rows = await api.get<{ id: number; title: string }[]>(
+      '/api/notes?limit=200&sort=updated&order=desc',
+    )
+    noteChoices.value = (rows ?? []).map((n) => ({ id: n.id, title: n.title || '（无标题）' }))
+  } catch {
+    pushToast('笔记列表拉取失败，暂时只能按范围导出', 'error')
+  }
+}
+
+function onExportScopeChange(): void {
+  onScopeChange()
+  if (exportScope.value === 'ids') void loadNoteChoices()
+}
+
 void loadScopeOptions()
 
 async function doExport(): Promise<void> {
   const params = new URLSearchParams({ scope: exportScope.value, mode: exportMode.value })
-  if (exportScope.value !== 'all') {
+  if (exportScope.value === 'folder' || exportScope.value === 'tag') {
     const id = scopeId.value.trim()
     if (!id) {
-      pushToast('请选择或输入目标 id', 'error')
+      pushToast('请先选择要导出的文件夹 / 标签', 'error')
       return
     }
     params.set('id', id)
+  } else if (exportScope.value === 'ids') {
+    if (pickedNotes.value.length === 0) {
+      pushToast('请先勾选要导出的笔记', 'error')
+      return
+    }
+    params.set('ids', pickedNotes.value.join(','))
+  } else if (exportScope.value === 'folders') {
+    if (pickedFolders.value.length === 0) {
+      pushToast('请先勾选要导出的文件夹', 'error')
+      return
+    }
+    params.set('folderIds', pickedFolders.value.join(','))
   }
   /*
-   * 触发下载用**隐藏的 `<a download>`**，不用 `window.location.href`。
+   * 【第四十五轮】改成 `fetch → Blob → <a download="blob:…">`（`downloadFile`）。
    *
-   * 两者的区别只在失败路径上，而失败路径恰恰是原来最糟的地方：
-   *  - `location.href = ...` 是**导航**。服务端返回 400/500 的 JSON 错误体时
-   *    浏览器会**离开 SPA** 停在那个 JSON 页上（用户刚填的筛选全丢，还得按后退），
-   *    而我们已经先弹了一条"已开始导出"，说的是假话；
-   *  - `<a download>` 让浏览器把响应当**文件**取走：同源、Cookie 鉴权照常生效，
-   *    成功时按服务端的 `Content-Disposition` 落盘，失败时下载项标红，**页面不动**。
+   * 原来是隐藏的 `<a href="/api/export?…" download>` —— 当时以为这只是"不导航"，
+   * 实际是**把一个 http 链接交给了整个系统**：用户机器上装着迅雷，它按链接嗅探
+   * 并抢走这条下载，于是同时出现两个下载项：
+   *   · 迅雷那条：不带 Cookie（鉴权全在 Cookie 上）⇒「无法从网站上提取文件」；
+   *   · 浏览器那条：URL 是 `/api/export`（无扩展名）且它读不到被抢走的响应头
+   *     ⇒ 文件名退化成 `export.txt`，随即失败。
+   * 三个症状（另存为里的 `export.txt` / 提示下载不下来 / 莫名弹出迅雷）都出自
+   * 这里，与导出内容、范围参数无关。
    *
-   * 为什么不走 `fetch → Blob → download`：导出上限 10,000 篇，整个 ZIP 会先在
-   * 内存里攒完再落盘（还绕过浏览器自带的进度与断点能力）。`<a download>` 是流式
-   * 的，内存占用与服务端大小无关 —— 这是"大文件导出"的通行做法。
+   * `blob:` 不在下载器的嗅探范围（它们只处理 http/https），文件名由
+   * `a.download` 明确给出，服务端的 `{"error":{…}}` 也能读出来展示。
+   * 代价是整个 ZIP 先在浏览器里落一份 Blob —— 具体论证见 `api/client.ts`
+   * 的 `downloadFile` 注释。
    */
-  const url = `/api/export?${params.toString()}`
-  const a = document.createElement('a')
-  a.href = url
-  a.download = ''
-  a.rel = 'noopener'
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  pushToast('已开始导出，浏览器将下载 ZIP 文件', 'info')
+  exporting.value = true
+  try {
+    // 路径是 `/api/exports/download` 而不是 `/api/export`：迅雷的"高级集成"
+    // 按「GET + 第一段路径 = export」拦截（回 204 空响应），复数即可绕开，
+    // 详见 `internal/routes/router.go` 该路由处的实测记录。
+    await downloadFile(`/api/exports/download?${params.toString()}`, exportZipFallbackName())
+    pushToast('导出完成，已开始下载 ZIP 文件', 'info')
+  } catch (e) {
+    // 服务端的业务错误原文（如"所选范围内没有可导出的笔记"）在这里，别吞掉。
+    pushToast(`导出失败：${e instanceof Error ? e.message : '未知错误'}`, 'error')
+  } finally {
+    exporting.value = false
+  }
 }
 </script>
 
@@ -406,6 +605,42 @@ async function doExport(): Promise<void> {
         支持本系统导出的 ZIP 包，或散装的 <code>.md</code> 文件（可同时选中正文引用的图片等资源，一并导入）。
         单次上限 {{ MAX_FILES }} 个文件。
       </p>
+
+      <!--
+        【第四十三轮】「从哪儿导入」—— 一排来源卡。
+
+        为什么必须有这一排：用户手里的笔记几乎都是从别处搬来的，而各家的
+        **附件链接写法**不同（Obsidian `![[img.png]]`、Joplin `:/<id>.png`、
+        Notion `Untitled%20Page/img.png`）。没有它，Joplin 用户导入后所有附件
+        都会"包内未找到"，报告也不会说是因为格式没适配。
+
+        作用范围被刻意限死：**只做选项预设**（服务端另做链接归一化），
+        不是四套解析器 —— 解析规则全库只有一套，多一套就多一条会漂移的真相。
+        选中后仍可改下面任何一项，预设有说明、不是锁。
+      -->
+      <fieldset class="tr-opts">
+        <legend class="tr-legend">从哪儿导入</legend>
+        <div class="tr-sources" role="radiogroup" aria-label="导入来源">
+          <label v-for="s in SOURCES" :key="s.value" class="tr-source" :class="{ 'is-on': source === s.value }">
+            <input
+              type="radio"
+              name="tr-source"
+              class="tr-radio"
+              :value="s.value"
+              :checked="source === s.value"
+              @change="applySource(s.value)"
+            />
+            <span class="tr-source-body">
+              <span class="tr-source-title">{{ s.label }}</span>
+              <span class="tr-source-desc">{{ s.how }}</span>
+            </span>
+          </label>
+        </div>
+        <p class="tr-hint tr-hint-block">
+          {{ sourceMeta.label }}：已按这套格式预置下方选项（可以改）。正文处理规则不变 ——
+          来源只影响附件链接怎么找、以及哪些选项默认打开。
+        </p>
+      </fieldset>
       <!--
         【第二十五轮】文件选择改为**有样式的按钮 + 隐藏的 input**。
 
@@ -517,7 +752,7 @@ async function doExport(): Promise<void> {
       </fieldset>
 
       <fieldset class="tr-opts">
-        <legend class="tr-legend">附加处理（默认全都不做）</legend>
+        <legend class="tr-legend">附加处理（默认保持最简）</legend>
         <label class="tr-opt">
           <input v-model="inlineTags" type="checkbox" class="tr-radio" />
           <span class="tr-opt-body">
@@ -536,6 +771,17 @@ async function doExport(): Promise<void> {
               <code>[[双链]]</code> → 站内链接、<code>![[图片]]</code> → 附件；没找到对应笔记的
               链接会被降级成纯文本（丢掉 <code>[[ ]]</code>）。不勾选则原文照留，报告里会说明
               正文有多少处这类语法。
+            </span>
+          </span>
+        </label>
+        <label class="tr-opt">
+          <input v-model="keepFrontmatter" type="checkbox" class="tr-radio" />
+          <span class="tr-opt-body">
+            <span class="tr-opt-title">把 YAML frontmatter 原样留在正文里</span>
+            <span class="tr-opt-desc">
+              不勾（默认）：正文开头的 <code>---…---</code> 会从正文移走，标题 / 标签 / 别名进结构化
+              字段，<strong>整段原文另存进 metadata.frontmatterRaw（一个字都不丢）</strong>。
+              勾上则正文完全不动，那几行会作为普通文本显示在正文里。
             </span>
           </span>
         </label>
@@ -577,27 +823,30 @@ async function doExport(): Promise<void> {
               —— 用户会当成 bug。数据源是 job.options（服务端快照），不是本地的 ref。
             -->
             <p v-if="job.options" class="tr-hint">
-              本次选项：资源「{{ assetPolicyLabel(job.options.assetPolicy) }}」
+              本次选项：来源「{{ job.options.source === 'plain' ? '普通导入' : job.options.source }}」
+              · 资源「{{ assetPolicyLabel(job.options.assetPolicy) }}」
               · 正文 <code>#标签</code> {{ job.options.inlineTags ? '已识别（正文未改动）' : '未识别' }}
               · 第三方语法 {{ job.options.cleanup ? '已转换' : '原样保留' }}
             </p>
             <div v-if="job.assets" class="tr-report">
               <p>
                 资源：共 {{ job.assets.total }} 个，下载 {{ job.assets.downloaded }}，包内 {{ job.assets.fromPackage }}，
-                data URI {{ job.assets.fromDataUri }}，去重 {{ job.assets.deduped }}，保留外链 {{ job.assets.keptOriginal }}。
+                data URI {{ job.assets.fromDataUri }}，去重 {{ job.assets.deduped }}，保留原链接 {{ job.assets.keptOriginal }}<template
+                  v-if="job.assets.skippedExternal > 0"
+                >（其中 {{ job.assets.skippedExternal }} 个外链按所选策略未下载，不算失败）</template>。
               </p>
-              <table v-if="job.assets.failed.length > 0" class="tr-table">
-                <caption>失败清单（{{ job.assets.failed.length }}）</caption>
+              <table v-if="assetFailures.length > 0" class="tr-table">
+                <caption>失败清单（{{ assetFailures.length }}）</caption>
                 <thead>
                   <tr><th>笔记</th><th>URL</th><th>原因</th></tr>
                 </thead>
                 <tbody>
-                  <tr v-for="(f, i) in job.assets.failed" :key="i">
+                  <tr v-for="(f, i) in assetFailures" :key="i">
                     <td>{{ f.note }}</td><td class="tr-url">{{ f.url }}</td><td>{{ f.reason }}</td>
                   </tr>
                 </tbody>
               </table>
-              <button v-if="job.assets.failed.length > 0" type="button" class="tr-btn" @click="exportFailuresCsv">
+              <button v-if="assetFailures.length > 0" type="button" class="tr-btn" @click="exportFailuresCsv">
                 导出失败清单 CSV
               </button>
             </div>
@@ -616,20 +865,28 @@ async function doExport(): Promise<void> {
       </div>
       <p class="tr-desc">
         导出为 ZIP 包（含 <code>notes/</code> + <code>attachments/</code> + <code>metadata.json</code>）。
-        <code>folder</code> 范围<strong>递归包含全部子孙文件夹</strong>；一律排除回收站笔记，默认包含归档笔记。
+        <code>folder</code> 范围<strong>递归包含全部子孙文件夹</strong>；一律排除回收站笔记。
+        <strong>范围跟着你在列表页能看到的视图走</strong>：收件箱 / 已归档 / 收藏都能整份导出。
         超过 10,000 篇时建议按文件夹分批。
       </p>
       <div class="tr-grid">
         <label class="tr-field">
           <span class="tr-label">范围</span>
           <span class="tr-select-wrap">
-            <select v-model="exportScope" class="tr-select">
+            <select v-model="exportScope" class="tr-select" @change="onExportScopeChange">
               <option value="all">全部笔记</option>
+              <option value="inbox">收件箱（未归入文件夹的）</option>
+              <option value="archived">已归档</option>
+              <option value="favorite">收藏</option>
+              <option value="daily">每日笔记</option>
               <option value="folder">某个文件夹</option>
+              <option value="folders">多个文件夹（多选）</option>
               <option value="tag">某个标签</option>
+              <option value="ids">手选笔记（多选）</option>
             </select>
             <ChevronDown class="tr-chevron" :size="16" aria-hidden="true" />
           </span>
+          <span class="tr-hint">范围 = 列表页此刻能看到的那些，不必重新拼一遍筛选条件</span>
         </label>
         <label v-if="exportScope === 'folder'" class="tr-field">
           <span class="tr-label">文件夹</span>
@@ -663,10 +920,80 @@ async function doExport(): Promise<void> {
           <span class="tr-hint">portable 把图片改为相对路径，可被 Typora / Obsidian 直接打开</span>
         </label>
       </div>
-      <div class="tr-actions">
-        <button type="button" class="tr-btn primary" @click="doExport">导出 ZIP</button>
+
+      <!--
+        【第四十三轮】多文件夹批量（"可以是多个文件夹，也就是可以批量选择导出"）。
+
+        每个被勾的文件夹各自**递归含子孙**，服务端合并去重 —— 勾了父又勾子
+        不会导出两遍。可选范围排除系统文件夹（收件箱另有 `inbox` 档，
+        语义是"等于它 或 未归入"，不是普通文件夹的严格相等）。
+      -->
+      <div v-if="exportScope === 'folders'" class="tr-picknotes">
+        <div class="tr-pickhead">
+          <span class="tr-label">已选 {{ pickedFolders.length }} 个文件夹</span>
+          <button v-if="pickedFolders.length > 0" type="button" class="tr-btn" @click="pickedFolders = []">
+            清空
+          </button>
+        </div>
+        <ul class="tr-notechosen">
+          <li v-for="f in notebookOptions" :key="f.id">
+            <label class="tr-noteitem">
+              <input
+                type="checkbox"
+                class="tr-radio"
+                :checked="pickedFolders.includes(f.id)"
+                @change="togglePickFolder(f.id)"
+              />
+              <span class="tr-notetitle">{{ f.name }}</span>
+            </label>
+          </li>
+        </ul>
+        <p v-if="notebookOptions.length === 0" class="tr-hint">还没有可导出的文件夹</p>
       </div>
-      <p class="tr-note">单篇 <code>.md</code> 下载在编辑器标题栏「更多」菜单里（纯前端，不含附件）。</p>
+
+      <!--
+        【第四十三轮】手选笔记（"导出粒度要细"的直接落地）。
+
+        不复用列表页多选：用户要导出的常常是**跨文件夹**的一批笔记，而列表页
+        一次只显示一个视图。清单按最近修改倒序、最多 200 篇 —— 更多就该用上面的
+        范围选项，而不是手点两百次。
+      -->
+      <div v-if="exportScope === 'ids'" class="tr-picknotes">
+        <div class="tr-pickhead">
+          <span class="tr-label">已选 {{ pickedNotes.length }} 篇</span>
+          <input v-model="noteQuery" type="search" class="tr-search" placeholder="按标题筛选…" />
+          <button v-if="pickedNotes.length > 0" type="button" class="tr-btn" @click="pickedNotes = []">
+            清空
+          </button>
+        </div>
+        <ul class="tr-notechosen">
+          <li v-for="n in filteredChoices" :key="n.id">
+            <label class="tr-noteitem">
+              <input
+                type="checkbox"
+                class="tr-radio"
+                :checked="pickedNotes.includes(n.id)"
+                @change="togglePickNote(n.id)"
+              />
+              <span class="tr-notetitle">{{ n.title }}</span>
+            </label>
+          </li>
+        </ul>
+        <p v-if="noteChoices.length === 0" class="tr-hint">正在读取笔记列表…</p>
+        <p v-else-if="filteredChoices.length === 0" class="tr-hint">没有匹配的笔记</p>
+        <p v-else-if="noteChoices.length >= 200" class="tr-hint">
+          只列出最近修改的 200 篇；要导出更多请用上面的范围选项。
+        </p>
+      </div>
+      <div class="tr-actions">
+        <button type="button" class="tr-btn primary" :disabled="exporting" @click="doExport">
+          {{ exporting ? '正在打包…' : '导出 ZIP' }}
+        </button>
+      </div>
+      <p class="tr-note">
+        单篇 <code>.md</code> 下载在编辑器标题栏「更多」菜单里（纯前端，不含附件）。
+        导出大范围时浏览器会先把整份 ZIP 收完再落盘，请等进度结束。
+      </p>
     </section>
   </main>
 </template>
@@ -695,8 +1022,8 @@ async function doExport(): Promise<void> {
  * （Markdown 预览用 `max-width` + `margin-inline: auto` 是对的），表单/表格
  * 类页面不居中 —— 否则用户在"列表 → 视图"之间切换时视线要重找一次起点。
  *
- * 故改为 `stretch`：子项从容器左内边距开始排，宽度取 `min(100%, 920px)`。
- * 920 的上限保留（超宽屏下表单行不至于拉成一条横线），但不再居中。
+ * 故改为 `stretch`：子项从容器左内边距开始排。宽度上限已在第五十四轮撤掉
+ * （见下一条注释），此处只保留"居左"这一半。
  */
 .tr {
   display: flex;
@@ -709,9 +1036,30 @@ async function doExport(): Promise<void> {
   padding: var(--sp-4);
   background: var(--c-bg);
 }
+/*
+ * 【第五十四轮 · 去掉 920 的宽度上限】
+ *
+ * 用户原话："第一栏点击导入导出后，对应的第三栏的导入导出界面不是铺满宽度的，
+ * 而视图这一分类下的其它按钮点击后……是占满宽度的，请评估是否要一致。"
+ *
+ * 结论是**要一致**，而且上一轮那条"920 上限保留"是错的：
+ *
+ *   · 第三栏的九个视图里，只有这一个自己加了 `max-width`（任务 / 回收站 /
+ *     日历 / 标签管理 / 模板管理 / 附件管理 / 写作统计全部铺满）。同一个位置
+ *     上八处铺满、一处留白 300px，用户读到的是"这个页面没做完"，不是"这个
+ *     页面更讲究"。**一处例外就是不一致**，无论它单看多合理。
+ *   · 第 37 轮把"居中"改成"居左"时保留上限，是把两件事混成了一件：**居中**
+ *     才是那次要修的病（内容在屏幕正中、视线要重新定位），宽度上限只是它的
+ *     伴生参数。居左之后上限已经不再承担"防乱"的职责。
+ *   · 表单行不会被拉成一条横线：面板内部本来就是**网格**在管列数 ——
+ *     `.tr-sources` 是 `auto-fit + minmax(220px, 1fr)`（容器变宽就多排一列，
+ *     不是把卡片拉长），`.tr-grid` 是 1 → 2 列的两档。上限撤掉后它们同样是
+ *     "宽度变多、列数变多"，与其它视图的表格/卡片同一条逻辑。
+ *   · 行业口径同样不是"缩窄表单"，而是"表单栅格随宽度增列"（Notion 设置页、
+ *     GitHub 设置页、VS Code 设置页都是满宽 + 多列）。
+ */
 .tr > * {
   width: 100%;
-  max-width: 920px;
 }
 @media (min-width: 721px) {
   .tr {
@@ -854,6 +1202,106 @@ async function doExport(): Promise<void> {
 }
 .tr-opt:hover {
   background: var(--c-surface-2);
+}
+
+/*
+ * 【第四十三轮】来源卡：与「资源处理」的单选卡同一套视觉语言（`tr-opt` 的
+ * 边框 + 圆角 + hover），但用 `auto-fit` 网格 —— 四张卡摊成一列会把导入面板
+ * 拉长一屏，而它们是一组互斥的同类选择（来源），并排才看得出"选一个"。
+ *
+ * 用 `auto-fit + minmax(220px, 1fr)` 而**不是** `@media (max-width: …)`：
+ * 4.2 禁用 max-width 布局断点（断点看的是**视口**，而这里真正决定换行的是
+ * 内容列的宽度 —— 同一屏在"有第二栏/没有第二栏"两种形态下宽度差一倍）。
+ * auto-fit 让它自己换，面板在窄容器里自然退回单列。
+ */
+.tr-sources {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: var(--sp-2);
+}
+.tr-source {
+  display: flex;
+  gap: var(--sp-2);
+  align-items: flex-start;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  min-width: 0;
+}
+.tr-source:hover {
+  background: var(--c-surface-2);
+}
+/* 选中态用边框色而不是背景色：四张卡同时出现，底色变化在浅色主题下太弱。 */
+.tr-source.is-on {
+  border-color: var(--c-accent);
+}
+.tr-source-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.tr-source-title {
+  font-size: var(--fs-14);
+  line-height: 1.5;
+  color: var(--c-text);
+}
+.tr-source-desc {
+  font-size: var(--fs-12);
+  line-height: 1.5;
+  color: var(--c-muted);
+}
+
+/* 手选笔记清单：定高滚动，避免 200 条把整页顶长。 */
+.tr-picknotes {
+  margin-top: var(--sp-3);
+  min-width: 0;
+}
+.tr-pickhead {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-2);
+  flex-wrap: wrap;
+}
+.tr-search {
+  flex: 1 1 160px;
+  min-width: 0;
+  padding: var(--sp-1) var(--sp-2);
+  font-size: var(--fs-14);
+  color: var(--c-text);
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-xs);
+}
+.tr-notechosen {
+  list-style: none;
+  margin: 0;
+  padding: var(--sp-1) 0;
+  max-height: 240px;
+  overflow-y: auto;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+}
+.tr-noteitem {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-1) var(--sp-3);
+  cursor: pointer;
+  min-width: 0;
+}
+.tr-noteitem:hover {
+  background: var(--c-surface-2);
+}
+.tr-notetitle {
+  font-size: var(--fs-14);
+  line-height: 1.5;
+  color: var(--c-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .tr-radio {
   margin: 3px 0 0;

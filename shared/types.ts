@@ -443,6 +443,8 @@ export interface ImportAssetStats {
   fromDataUri: number
   deduped: number
   keptOriginal: number
+  /** 因策略未下载的外链数（不算失败）。 */
+  skippedExternal: number
   failed: { note: string; url: string; reason: string }[]
 }
 
@@ -474,6 +476,8 @@ export interface ImportJob {
 
 /** POST /api/import 的选项在报告里的回显。 */
 export interface ImportOptionsEcho {
+  /** 来源笔记软件（plain / obsidian / joplin / notion）。 */
+  source: 'plain' | 'obsidian' | 'joplin' | 'notion'
   assetPolicy: 'import' | 'local' | 'keep'
   cleanup: boolean
   inlineTags: boolean

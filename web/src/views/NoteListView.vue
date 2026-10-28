@@ -8,8 +8,18 @@
 
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ChevronRight, Ellipsis, LayoutTemplate, ListChecks, PanelLeft, Plus, SquareCheckBig, X } from '@lucide/vue'
-import { api, ApiRequestError } from '../api/client'
+import {
+  Check,
+  ChevronRight,
+  Ellipsis,
+  LayoutTemplate,
+  ListChecks,
+  PanelLeft,
+  Plus,
+  SquareCheckBig,
+  X,
+} from '@lucide/vue'
+import { api, ApiRequestError, downloadFile, exportZipFallbackName } from '../api/client'
 import { noteTitlePatch } from '../state/noteTitle'
 import { inboxFolderId } from '../state/inbox'
 import { ListFilter, ListViewMode, type NoteListItem } from '@shared/types'
@@ -629,6 +639,36 @@ function reload(): void {
   void loadMore(true)
 }
 
+/**
+ * 【第五十四轮】底栏「列表」键的**第二次点击** = 回到列表顶部。
+ *
+ * 用户原话："首页底部的最左边一个列表似乎点了没用，也不能点，一直处于激活
+ * 状态，看看这个功能是无用呢？还是占位的？"
+ *
+ * 它不是占位：`列表` 是 tab bar 的"一级页面"位置，手机上进笔记详情页之后
+ * 底栏不渲染，回列表就靠它。**但它当时确实是个无效点击**：
+ * `goList()` 里的守卫是 `if (route.path !== '/') push('/')` —— 已经在首页时
+ * 什么都不做，而底栏在首页上又恰好高亮着它。用户看到的是"一个高亮、能按、
+ * 按了没反应"的按钮。
+ *
+ * 行业口径（iOS HIG 的 tab bar、Material 3 的 navigation bar、Apple Notes /
+ * Twitter / Instagram 移动端）：**再次点击当前 tab = 回到该 tab 的根/顶部**。
+ * 这条是有意义的 —— 列表可以滚到第 300 条，而底部那个键是用户手边最容易够到的
+ * "回到起点"。
+ *
+ * 滚动容器在本组件（`listEl`），底栏在 App 层，故用一次自定义事件转达
+ * （与 `gnote:open-folder` 同一条既有做法，不为一个滚动动作引入共享状态）。
+ */
+function scrollListToTop(): void {
+  const el = listEl.value
+  if (!el) return
+  // 已经在顶部时不做任何事：平滑滚动到一个相同位置会白跑一帧动画，还会把
+  // "点了没反应"这个观感重新带回来。
+  if (el.scrollTop <= 0) return
+  const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true
+  el.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' })
+}
+
 /*
  * 【第三十六轮】两个筛选源**合并成一个 watch**。
  *
@@ -660,7 +700,24 @@ function setFilter(f: ListFilter): void {
  * 所有变更写在同一个 tick 里：合并后的 watch 只发**一次** `/api/notes?daily=1`。
  */
 function setDaily(on: boolean): void {
-  if (dailyMode.value === on) return
+  if (dailyMode.value === on) {
+    /*
+     * 【第四十四轮】**已经在这个上下文里时再点一次 = 刷新**。
+     *
+     * 旧实现直接 return，于是"在日历里建了今天的日记 → 回来点「每日笔记」"
+     * 什么都不会发生（`dailyMode` 没变、没有 reload），用户必须点别的入口绕一圈
+     * 才能看到刚建的那篇 —— 这正是用户实测报的"必须点第一栏的每日笔记，
+     * 第二栏才刷新出刚才创建的笔记"。
+     *
+     * 同一个入口点两次的语义在导航里是通用的：第二次是"再取一次"（Apple Notes
+     * 点当前文件夹、浏览器点当前标签的地址栏都是刷新），不是"取消"。
+     */
+    if (on) {
+      reload()
+      void loadOnThisDay()
+    }
+    return
+  }
   exitSelectMode()
   if (on) {
     // 每日笔记与文件夹 / 标签收窄互斥（见 dailyMode 的说明）。
@@ -745,7 +802,7 @@ function toggleMonth(key: string): void {
 
 type DailyListRow =
   | { kind: 'month'; key: string; monthKey: string; label: string; count: number; collapsed: boolean }
-  | { kind: 'note'; key: string; note: NoteListItem }
+  | { kind: 'note'; key: string; note: NoteListItem; hidden: boolean }
 
 const MONTH_RE = /^(\d{4})-(\d{2})$/
 
@@ -757,10 +814,28 @@ const MONTH_RE = /^(\d{4})-(\d{2})$/
  * （`contain: layout paint`）、`.list-body-list { gap: 0 }` 这些布局规则**全部
  * 依赖直接子节点**。包一层 wrapper 会让卡片不再命中这些选择器，表现为
  * "列表态的分隔线消失、卡片被压缩"。打平则完全不动这套规则。
+ *
+ * 【第四十四轮 · 折叠不再删行】折叠某个月**保留该月卡片的行**，只打 `hidden`
+ * 标记（模板上落一个 `display: none` 的类），不再把它们从数组里剔掉。
+ *
+ * 为什么要改（用户问"这个折叠会不会引起大量重排重绘，有没有性能更好的实现"）：
+ *   · 旧实现是 `if (collapsed) continue` —— 折叠 = **销毁该月全部卡片的 DOM**，
+ *     展开 = **重新创建**。三年的日记（1000+ 篇）折叠/展开一次就要 element
+ *     create + mount + 布局全走一遍，是这一屏唯一的重活；连续点几个月份标题
+ *     会明显卡顿。
+ *   · 现在数组是**稳定**的（长度与顺序都不随折叠变化），Vue 只对该月卡片做一次
+ *     `class` patch；DOM 节点不增不减，卡片组件不重建、不重新挂载、图片不重新
+ *     解码。代价只有一次样式重算 + 一次布局（高度确实变了，这一步不可避免 ——
+ *     任何"收起"都必须让下面的内容上移）。
+ *   · 为什么不保留 DOM 反而更差：`display: none` 的子树不参与布局，只占一点
+ *     内存；而已展开态本来就要渲染这些卡片，折叠时省下的那点内存换不来一次
+ *     全量重建的开销。
+ *   · 顺带修掉一个体验问题：旧实现折叠后卡片被销毁，**滚动位置与多选状态**
+ *     会跟着漂；现在卡片还在，被选中项的状态不受折叠影响。
  */
 const listRows = computed<DailyListRow[]>(() => {
   if (!dailyMode.value) {
-    return items.value.map((n) => ({ kind: 'note' as const, key: n.uid, note: n }))
+    return items.value.map((n) => ({ kind: 'note' as const, key: n.uid, note: n, hidden: false }))
   }
   // 分组：`items` 已按日期倒序，故"和上一条同月"就归到当前组，不必先排序。
   const groups: { key: string; label: string; notes: NoteListItem[] }[] = []
@@ -789,8 +864,9 @@ const listRows = computed<DailyListRow[]>(() => {
       count: g.notes.length,
       collapsed,
     })
-    if (collapsed) continue
-    for (const n of g.notes) out.push({ kind: 'note', key: n.uid, note: n })
+    for (const n of g.notes) {
+      out.push({ kind: 'note', key: n.uid, note: n, hidden: collapsed })
+    }
   }
   return out
 })
@@ -846,6 +922,57 @@ const menuPos = ref({ top: 0, right: 0 })
 const SUBMENU_MIN_PX = 200
 const submenuFlip = computed(() => menuPos.value.right < SUBMENU_MIN_PX)
 
+/*
+ * 【第五十四轮】一级菜单项：**一次点击就要展开二级**。
+ *
+ * 用户原话："点击顶部的 ... 按钮，会弹出一级菜单如 排序方式，展示方式，这个
+ * 一级菜单必须要点击两下才能弹出对应的二级菜单，这个体验不好，请修正。"
+ *
+ * 根因比"两个处理器打架"更绕一层 —— 一条点击链上有**三个**写 `barSub` 的地方：
+ *
+ *   ① 组上的 `@mouseenter`（悬停展开）；
+ *   ② 按钮上的 `@focus`（键盘展开）；
+ *   ③ 按钮上的 `@click`（切换）。
+ *
+ * 触屏点一次的顺序是 `pointerdown → focus → mouseenter(合成) → click`。
+ * 于是 ② 或 ① 先把 `barSub` 置成 'sort'，紧接着 ③ 发现"已经展开了"就切回
+ * null —— 净效果为零，用户必须点第二下（第二下不再有 focus/enter）。
+ * 桌面端看不出来：鼠标一直悬停着，①已经展开，用户根本不会去点。
+ *
+ * 修法两条，缺一不可：
+ *   · `focus` 加守卫：pointerdown 先于 focus，标记立起时 focus 不展开
+ *     （否则只删 `@focus` 会毁掉键盘可达性 —— Tab 进父项就该展开子菜单）；
+ *   · `click` 认识"本次交互已经由 hover 展开过"：那就**保持展开**而不是切换
+ *     （否则每一次点按都先把悬停展开的东西关掉，正是那个"点两下"）。
+ *
+ * 保留切换语义：指针没有制造过展开时，再点一次仍然收起（触屏需要一个不依赖
+ * 遮罩的撤回方式）。
+ */
+let submenuByPointer = false
+let submenuHoverOpened = false
+function onSubmenuParentDown(): void {
+  submenuByPointer = true
+}
+function onSubmenuParentFocus(kind: 'sort' | 'view'): void {
+  if (submenuByPointer) return
+  barSub.value = kind
+}
+function onSubmenuGroupEnter(kind: 'sort' | 'view'): void {
+  if (barSub.value === kind) return
+  barSub.value = kind
+  // 记录"这次展开是悬停/合成 enter 带来的"，随后的 click 据此保持展开。
+  submenuHoverOpened = true
+}
+function onSubmenuParentClick(kind: 'sort' | 'view'): void {
+  submenuByPointer = false
+  if (submenuHoverOpened) {
+    submenuHoverOpened = false
+    barSub.value = kind
+    return
+  }
+  barSub.value = barSub.value === kind ? null : kind
+}
+
 function toggleBarMenu(): void {
   if (!barMenuOpen.value) {
     /*
@@ -869,7 +996,12 @@ function toggleBarMenu(): void {
   }
   barMenuOpen.value = !barMenuOpen.value
   // 关闭时一并收起二级面板，否则下次打开会直接停在上一组子菜单里。
-  if (!barMenuOpen.value) barSub.value = null
+  // 两个交互标记同时复位：留着上一次的 true 会让下一次点击"保持展开"而不是切换。
+  if (!barMenuOpen.value) {
+    barSub.value = null
+    submenuByPointer = false
+    submenuHoverOpened = false
+  }
 }
 
 /**
@@ -951,7 +1083,9 @@ async function onImportHere(ev: Event): Promise<void> {
     const qs = new URLSearchParams({ assetPolicy: 'local', cleanup: 'off', inlineTags: 'off',
       folderId: String(folderId) })
     const r = await api.post<{ jobId: string }>(`/api/import?${qs.toString()}`, fd, { headers: {} })
-    notify('已开始导入，稍后告知结果')
+    // 说清"这个入口用的是最简设置" —— 它没有选项面板，用户有权知道刚才
+    // 到底做了什么（哪些附加处理没做），否则会以为"导入把格式弄丢了"。
+    notify('已按最简设置开始导入（不转语法、不改正文，只收随包资源）')
     // 轮询到终态：最多约 2 分钟（2000 个小文件足够），超时就不再等。
     for (let i = 0; i < 140; i++) {
       await new Promise((res) => window.setTimeout(res, 800))
@@ -977,6 +1111,75 @@ async function onImportHere(ev: Event): Promise<void> {
     notify(`导入失败：${e instanceof Error ? e.message : '未知错误'}`)
   } finally {
     importingHere.value = false
+  }
+}
+
+// ── 【第四十三轮】「导出此视图」：在容器里直接导出 ──────────────────────
+//
+// 与「导入到此」成对：导入的目标要先有，导出的范围也该是**你正看着的那个东西**。
+// 行业口径：Apple Notes 导出跟着侧栏当前文件夹走，Joplin 导出当前笔记本 ——
+// 用户不需要在导出页里重新拼一遍"我刚才筛的是什么"。
+//
+// 逐档对应（与后端 ResolveExportNotes 的 scope 一一对应）：
+//   收件箱 → inbox    （= 系统文件夹 + 未归入，排除每日笔记，与列表口径同源）
+//   文件夹 → folder   （递归含子孙）
+//   标签   → tag
+//   收藏   → favorite
+//   归档   → archived
+//   每日   → daily
+//   其余   → all
+//
+// 多选态下优先导"所选"（`ids`）：此时用户的注意力在那几个勾上，导出整个视图
+// 会明显不是他要的东西。
+// 收件箱 = 系统文件夹，它的列表口径是「等于它 或 未归入」并排除每日笔记，
+// 与普通文件夹（严格相等 + 递归子孙）**不是一回事**。导出必须用 `scope=inbox`
+// 才对得上用户此刻看到的那些笔记 —— 用 `scope=folder&id=收件箱id` 会漏掉
+// `folder_id IS NULL` 那批，而它们正是收件箱里最多的东西。
+const isInboxScope = computed(
+  () => scope.value.folderId !== null && scopeFolderName.value === '收件箱',
+)
+
+// 与导入页同一个理由：不能把 http 链接交给系统下载器。
+//
+// 【第四十五轮】这里原来也是 `<a href="/api/export?…" download>` —— 用户实测
+// 被迅雷抢走、文件名退化成 `export.txt`、浏览器那条报"下载不下来"。改走
+// `downloadFile`（fetch → Blob → `a.download="notes-export-YYYYMMDD.zip"`），
+// 完整论证见 `api/client.ts` 的 `downloadFile` 注释。
+async function exportViewNow(): Promise<void> {
+  barMenuOpen.value = false
+  const qs = new URLSearchParams({ mode: 'archive' })
+  if (selectMode.value && selectedCount.value > 0) {
+    const ids = items.value.filter((n) => selected.value.has(n.uid)).map((n) => n.id)
+    if (ids.length === 0) {
+      notify('请先勾选笔记')
+      return
+    }
+    qs.set('scope', 'ids')
+    qs.set('ids', ids.join(','))
+  } else if (isInboxScope.value) {
+    qs.set('scope', 'inbox')
+  } else if (scope.value.folderId !== null) {
+    qs.set('scope', 'folder')
+    qs.set('id', String(scope.value.folderId))
+  } else if (scope.value.tagId !== null) {
+    qs.set('scope', 'tag')
+    qs.set('id', String(scope.value.tagId))
+  } else if (dailyMode.value) {
+    qs.set('scope', 'daily')
+  } else if (filter.value === ListFilter.FAVORITE) {
+    qs.set('scope', 'favorite')
+  } else if (filter.value === ListFilter.ARCHIVED) {
+    qs.set('scope', 'archived')
+  } else {
+    qs.set('scope', 'all')
+  }
+  try {
+    // `/api/exports/download` 而非 `/api/export`：后者会被迅雷按「第一段路径 =
+    // export」拦成 204，见 `internal/routes/router.go` 的实测记录。
+    await downloadFile(`/api/exports/download?${qs.toString()}`, exportZipFallbackName())
+    notify('导出完成，已开始下载 ZIP 文件')
+  } catch (e) {
+    notify(`导出失败：${e instanceof Error ? e.message : '未知错误'}`)
   }
 }
 
@@ -1239,7 +1442,7 @@ const isScoped = computed(
  */
 const emptyHint = computed(() => {
   if (loading.value || !loadedOnce.value || items.value.length > 0) return ''
-  if (dailyMode.value) return '点左侧「今日笔记」，或到日历视图点任意一天'
+  if (dailyMode.value) return '点左侧「每日笔记」，或到日历视图点任意一天'
   if (filter.value === ListFilter.FAVORITE) return '在笔记卡片或编辑器里点星标，即可加入收藏'
   if (filter.value === ListFilter.ARCHIVED) return '在右键菜单选择「归档」，即可移入归档'
   return ''
@@ -1537,6 +1740,13 @@ onMounted(async () => {
   document.addEventListener('pointerdown', onDocPointerDown)
   window.addEventListener('keydown', onDocKeydown)
 
+  /*
+   * 【第五十四轮】底栏「列表」键的第二次点击 —— 回到列表顶部。
+   * 见 `scrollListToTop` 上方那段（底栏在 App 里，够不到本组件的滚动容器，
+   * 故走一次自定义事件转达；与 `gnote:open-folder` 同一条既有做法）。
+   */
+  window.addEventListener('gnote:list-top', scrollListToTop)
+
   await loadMore()
 })
 
@@ -1561,6 +1771,9 @@ function onDocPointerDown(e: Event): void {
   if (t?.closest('.list-menu-wrap') || t?.closest('.list-menu')) return
   barMenuOpen.value = false
   barSub.value = null
+  // 【第五十四轮】点外部关闭时同样复位交互标记（见 `onSubmenuParentClick`）。
+  submenuByPointer = false
+  submenuHoverOpened = false
 }
 
 /* ── 4.3.2 / 4.3.6：移动端卡片手势（M3.9 第 6 批） ──────────────────────
@@ -1816,6 +2029,7 @@ onBeforeUnmount(() => {
   unbindGestures = []
   document.removeEventListener('pointerdown', onDocPointerDown)
   window.removeEventListener('keydown', onDocKeydown)
+  window.removeEventListener('gnote:list-top', scrollListToTop)
 })
 
 // ── 4.4.3.1 桌面端右键菜单（笔记列表项） ────────────────────────────────
@@ -2223,14 +2437,23 @@ const dateRangeLabel = computed(() => dateRange.value?.from.slice(0, 10) ?? '')
  * 每日 / 某天）**。全部笔记是"所有容器内容的并集"，在这里新建等于让系统
  * 替用户选一个容器 —— 那个容器就是收件箱，却没有任何控件说明这件事。
  *
- * 与之配套的三条通路都还在，不会出现"新用户无处下笔"：
- *   · 空库时欢迎引导里的「创建第一篇」；
+ * 与之配套的通路都在，不会出现"新用户无处下笔"：
  *   · `Alt+N`（5.13.1 全局键位）落到收件箱；
- *   · 侧栏「收件箱」（一步可达）与任意文件夹里的常驻「新建」。
+ *   · 侧栏「收件箱」（一步可达，那才是容器）与任意文件夹里的常驻「新建」。
  *
  * 判定只认"是否有容器上下文"，与列表内容无关：
  *   收窄到文件夹 / 标签 → 有容器 → 给创建；
  *   全部 + 无收窄（含热图某天的时间收窄）→ 聚合视图 → 不给。
+ *
+ * 【第四十四轮 · 不要为空库开例外】空库首屏确实是"全部 + 无收窄"，按本判据
+ * 这里没有 `+`。曾经想过给空库开一条例外（库为空就放行），但那会**重新制造**
+ * 入口"随数据状态出现与消失"的老问题：建完第一篇，`items.length` 变成 1，
+ * 例外失效，`+` 当场消失 —— 用户刚点完的按钮跑了，比一开始就没有更让人困惑
+ * （这正是第二十七轮把三处入口收成一处的起因）。
+ *
+ * 正确的修法是把**引导文案**改成指向真实存在的路径，而不是让本判据妥协。
+ * 见 WelcomeGuide.vue 的说明：空库首屏那句话原来写着"点击列表顶部的「+」"，
+ * 而本视图此刻恰恰没有那一枚 `+` —— 一句指向空气的指路。
  */
 const noCreateEntry = computed(
   () =>
@@ -2391,7 +2614,12 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
     4.11 / 5.9：右键 / 长按菜单的「版本历史」。模态框形态，列表不被卸载。
     `v-if` 而不是 `:uid` 常驻空串：组件挂载即拉版本列表，空 uid 会打一发 404。
   -->
-  <VersionHistoryDialog v-if="versionsUid" :uid="versionsUid" @close="versionsUid = ''" />
+  <VersionHistoryDialog
+    v-if="versionsUid"
+    :uid="versionsUid"
+    @close="versionsUid = ''"
+    @restored="reload()"
+  />
   <!--
     4.13【语义】中间栏是**导航列**，用 `<section aria-label="笔记列表">` 而不是
     `<main>`：HTML 规范要求一份文档只有**一个可见的 `main`**，而右侧视图容器
@@ -2568,12 +2796,15 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
             原生菜单、VS Code、Notion、Bear 全部如此）：子菜单浮在**父项右侧**，
             父菜单的高度与布局一动不动，鼠标横向平移即可进入子项。
 
-            配套三条：
+            配套四条（**第四十四轮**补齐后两条）：
               · 悬停 / 键盘聚焦即展开（`@mouseenter` + `@focus`），点击同样可用
                 （触屏与键盘没有 hover）；
               · 右侧空间不足时翻到左侧（`submenuFlip`）；
               · 整块菜单的 `@mouseleave` 复位，从父项移进子菜单不会触发
-                （子菜单是菜单的子节点，仍在区内）。
+                （子菜单是菜单的子节点，仍在区内）；
+              · **移到同级项就收起**（`@mouseenter="barSub = null"`）。少了这一条，
+                子菜单会一直浮在「导入到此…」的右上方，与那一项**垂直重叠**，
+                视觉上就像"这两个是展示方式的子项" —— 用户报的正是这个观感。
           -->
           <!--
             【第三十八轮】每日笔记上下文**不显示「排序方式」**。
@@ -2584,7 +2815,7 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
             没有可选值时隐藏整组，比留一个只显示 ✓ 的组更诚实（同 4.3.2 的
             "智能列表不提供创建入口"：给一个改不动的结果，不如不给控件）。
           -->
-          <div v-if="!dailyMode" class="list-menu-group" @mouseenter="barSub = 'sort'">
+          <div v-if="!dailyMode" class="list-menu-group" @mouseenter="onSubmenuGroupEnter('sort')">
             <button
               class="list-menu-item list-menu-parent"
               :class="{ 'list-menu-parent-open': barSub === 'sort' }"
@@ -2592,8 +2823,9 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
               role="menuitem"
               aria-haspopup="true"
               :aria-expanded="barSub === 'sort'"
-              @focus="barSub = 'sort'"
-              @click="barSub = barSub === 'sort' ? null : 'sort'"
+              @pointerdown="onSubmenuParentDown"
+              @focus="onSubmenuParentFocus('sort')"
+              @click="onSubmenuParentClick('sort')"
             >
               <span class="mi-text">排序方式</span>
               <ChevronRight :size="16" />
@@ -2614,15 +2846,17 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
                 :aria-checked="sortActive(o)"
                 @click="pickSort(o)"
               >
-                <span class="mi-tick" aria-hidden="true">{{
-                  sortActive(o) ? '✓' : ''
-                }}</span>
+                <!-- 【第四十七轮 · 图标统一】勾选标记由 `✓` 字符改为 lucide `Check`：
+                 字符随字体渲染，与全站线性图标的线宽 / 圆角不一致，且不同平台字形宽度不同。 -->
+                <span class="mi-tick" aria-hidden="true">
+                  <Check v-if="sortActive(o)" :size="14" />
+                </span>
                 <span class="mi-text">{{ o.text }}</span>
               </button>
             </div>
           </div>
 
-          <div class="list-menu-group" @mouseenter="barSub = 'view'">
+          <div class="list-menu-group" @mouseenter="onSubmenuGroupEnter('view')">
             <button
               class="list-menu-item list-menu-parent"
               :class="{ 'list-menu-parent-open': barSub === 'view' }"
@@ -2630,8 +2864,9 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
               role="menuitem"
               aria-haspopup="true"
               :aria-expanded="barSub === 'view'"
-              @focus="barSub = 'view'"
-              @click="barSub = barSub === 'view' ? null : 'view'"
+              @pointerdown="onSubmenuParentDown"
+              @focus="onSubmenuParentFocus('view')"
+              @click="onSubmenuParentClick('view')"
             >
               <span class="mi-text">展示方式</span>
               <ChevronRight :size="16" />
@@ -2652,9 +2887,9 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
                 :aria-checked="normalizeMode(viewMode) === v.key"
                 @click="pickView(v.key)"
               >
-                <span class="mi-tick" aria-hidden="true">{{
-                  normalizeMode(viewMode) === v.key ? '✓' : ''
-                }}</span>
+                <span class="mi-tick" aria-hidden="true">
+                  <Check v-if="normalizeMode(viewMode) === v.key" :size="14" />
+                </span>
                 <span class="mi-text">{{ v.text }}</span>
               </button>
             </div>
@@ -2675,6 +2910,7 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
             type="button"
             role="menuitem"
             :disabled="importingHere"
+            @mouseenter="barSub = null"
             @click="openImportHere"
           >
             <span class="mi-text">{{ importingHere ? '正在导入…' : '导入到此…' }}</span>
@@ -2683,10 +2919,28 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
             ref="importHereInput"
             type="file"
             multiple
-            accept=".zip,.md,.png,.jpg,.jpeg,.gif,.webp,.svg,.avif,.bmp,.pdf,.mp3,.mp4,.webm,.wav,.txt,.json,.csv"
+            accept=".zip,.md,.markdown,.mdown,.mkd,.png,.jpg,.jpeg,.gif,.webp,.svg,.avif,.bmp,.pdf,.mp3,.mp4,.webm,.wav,.txt,.json,.csv"
             class="import-here-input"
             @change="onImportHere"
           />
+          <!--
+            【第四十三轮】「导出此视图」—— 与「导入到此」成对。
+
+            位置与它相邻：两者都是**容器级批量动作**（对整个视图生效），
+            不是对某一篇。多选态下文案变成"导出所选（N 篇）"，因为此时用户
+            的注意力在那几个勾上。
+          -->
+          <button
+            class="list-menu-item"
+            type="button"
+            role="menuitem"
+            @mouseenter="barSub = null"
+            @click="exportViewNow"
+          >
+            <span class="mi-text">{{
+              selectMode && selectedCount > 0 ? `导出所选（${selectedCount} 篇）` : '导出此视图…'
+            }}</span>
+          </button>
           </div>
           </Teleport>
         </div>
@@ -2879,6 +3133,7 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
           v-else
           :note="row.note"
           :mode="effectiveMode"
+          :class="{ 'list-card-hidden': row.hidden }"
           :selectable="selectMode"
           :selected="selected.has(row.note.uid)"
           :current="row.note.uid === currentUid"
@@ -3013,9 +3268,26 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
  * resize 回调里读 `offsetWidth` 会强制同步布局，拖动窗口时每帧都触发一次。
  */
 .list-burger {
-  /* 【移动优先】基础态**可见**：小屏没有常驻侧边栏，抽屉入口是刚需。
-   * 下方的 ≥1080px 断点才把它隐藏（那时侧边栏常驻，不需要入口）。 */
-  display: inline-flex;
+  /*
+   * 【第五十三轮】手机档（< 600px）**不再显示**。
+   *
+   * 用户原话："顶部标题栏最左边有个侧边栏折叠按钮，我看了这和底下的一排按钮中
+   * 的菜单按钮功能是一样的，能否取消这个折叠按钮，这样也可以节省顶部标题栏空间，
+   * 所有涉及到这个折叠按钮的取消，有底部菜单驱动即可。"
+   *
+   * 判据成立：手机档是单列全屏 + 底部 tab bar，底栏的「菜单」键与它**同向同效**
+   * （都只是 `drawerOpen = true`）。同一个动作在屏幕的两个角上各摆一次，除了
+   * 占掉标题栏 48px 之外没有别的作用 —— 而手机标题栏正是最挤的一行
+   * （视图名 + 新建 + 多选 + ⋯ 已经占了 4 个 48px 位）。
+   *
+   * 为什么不是全档删除：≥ 600px 没有底栏（4.2：Tablet Portrait 起是双栏 +
+   * 侧栏抽屉），那时这枚按钮是**唯一**入口，删了就再也打不开侧边栏。
+   *
+   * 为什么不是 `v-if` + JS 断点：显隐是纯表现的事，交给 CSS 就不需要监听
+   * resize；而 JS 判宽度必须与 CSS 断点取同一数值（4.14），两处各写一遍迟早
+   * 出现"按钮没了但底栏也没出来"的死区间。
+   */
+  display: none;
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
@@ -3027,6 +3299,12 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
   border-radius: var(--radius-sm);
   cursor: pointer;
   padding: 0;
+}
+/* ≥ 600px（Tablet Portrait 起）恢复：那时没有底栏，它是唯一入口。 */
+@media (min-width: 600px) {
+  .list-burger {
+    display: inline-flex;
+  }
 }
 .list-burger:hover {
   color: var(--c-text);
@@ -3239,6 +3517,29 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
   box-shadow: var(--shadow-2);
   display: flex;
   flex-direction: column;
+  /*
+   * 【第四十四轮】从父项里侧"滑出" 4px —— 纯 transform 的一次性入场，用来表达
+   * "这一层是从那个父项派生出来的"。没有它时子菜单是凭空出现的，加上父项
+   * 又被浅底高亮，很容易被读成"整块面板变高了"（就是"下拉式"的观感）。
+   *
+   * 只在**插入那一刻**跑（元素是 v-if 新建的），不影响 hover 的稳定性。
+   */
+  animation: list-submenu-in 120ms ease-out;
+}
+@keyframes list-submenu-in {
+  from {
+    opacity: 0;
+    transform: translateX(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .list-submenu {
+    animation: none;
+  }
 }
 /* 右侧空间不足 → 翻到父项左侧（判据见 script 里的 submenuFlip）。 */
 .list-submenu-left {
@@ -3251,23 +3552,36 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
  */
 .mi-tick {
   flex: 0 0 16px;
+  /* 【第四十七轮】勾选标记改成 lucide 图标后要显式居中：字符时代靠
+   * `text-align: center` 与字形本身的位置，SVG 是替换元素，需 flex 居中。 */
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   font-size: var(--fs-12);
   color: var(--c-accent);
-  text-align: center;
 }
 .mi-text {
   min-width: 0;
 }
 
 /*
- * 手风琴展开时，组名右侧的「›」转 90°（纯 transform，不重排）。
- * 组名本身也保持一层浅底，表示"这一组正在展开"。
+ * 父项"子菜单已展开"的态：**只加强调色与浅底，不转箭头**。
+ *
+ * 【第四十四轮 · 用户实测】原来这里还有一条 `transform: rotate(90deg)`，把「›」
+ * 转成「⌄」。它和真实行为**互相矛盾** —— 子菜单明明浮在右侧，箭头却指向下方，
+ * 用户因此把下面那两个同级项（「导入到此…」「导出此视图…」）读成了「展示方式」
+ * 的子项（原话："它是下拉式的，导致导入到此 / 导出此视图成了展示方式的子菜单"）。
+ *
+ * 行业口径（macOS / Windows 原生菜单、VS Code、Notion）：级联子菜单的父项箭头
+ * **恒指向子菜单所在方向**，展开与否只由高亮表示；手风琴式的"箭头朝下"是另一种
+ * 控件（accordion / disclosure），两者不能混用。
  */
 .list-menu-parent-open {
   background: var(--c-hover);
+  color: var(--c-accent);
 }
-.list-menu-parent-open svg {
-  transform: rotate(90deg);
+.list-menu-parent-open .mi-text {
+  font-weight: 500;
 }
 .list-menu-parent svg {
   margin-left: var(--sp-1);
@@ -3706,6 +4020,20 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
   flex: 0 0 auto;
   font-weight: 400;
   color: var(--c-muted);
+}
+
+/*
+ * 被折叠月份的卡片：**保留 DOM，只隐藏**（第四十四轮）。
+ *
+ * 用 `display: none` 而不是 `visibility` / `max-height: 0`：
+ *   · `visibility: hidden` 仍然占位，折叠等于没折；
+ *   · `max-height` 过渡要逐帧布局 1000+ 张卡片，比直接重排更慢，且封顶值一旦
+ *     小于真实高度会**裁掉内容**。
+ * `display: none` 的子树不参与布局与绘制，命中测试也一并失效 —— 这正是"收起"
+ * 该有的语义，而 DOM 还在，展开时不需要重建任何组件（见 listRows 的注释）。
+ */
+.list-card-hidden {
+  display: none;
 }
 
 /* 6.2 / 4.13：减少动效偏好下取消箭头过渡（几何跳变可接受，动画不可）。 */
