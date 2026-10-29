@@ -92,6 +92,28 @@ const CATEGORIES: { id: string; label: string }[] = [
   { id: 'data', label: '数据' },
 ]
 const activeCategory = ref('appearance')
+const navEl = ref<HTMLElement | null>(null)
+
+/*
+ * 【第五十五轮】横滑档（窄屏）下把当前分类滚进可见区。
+ *
+ * 九个分类在 375px 屏上只能露出四个左右。外部指定落点（侧边栏「写作统计」
+ * → 写作栏）时，若当前项在可视区外，用户看到的是"内容变了但没有任何一个
+ * chip 高亮" —— 比没有导航更让人困惑。
+ *
+ * `block: 'nearest'` + `inline: 'nearest'`：窄屏只处理横向，不纵向滚窗体；
+ * 竖排档（≥561px）下 `inline` 无横向可滚，效果为零 —— 一条代码两个形态都对。
+ *
+ * 由「切换分类」的 watch 与「打开窗体」两处调用（后者走 `onOpen` 的 rAF：
+ * 那一刻 `v-if` 刚渲染出导航，直接查 DOM 还查不到）。
+ */
+function scrollNavIntoView(): void {
+  const el = navEl.value?.querySelector<HTMLElement>('.st-nav-item.is-active')
+  if (el && typeof el.scrollIntoView === 'function') {
+    el.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }
+}
+watch(activeCategory, scrollNavIntoView)
 
 const dialogEl = ref<HTMLElement | null>(null)
 const switchEl = ref<HTMLElement | null>(null)
@@ -334,7 +356,11 @@ function onOpen(): void {
   void loadPrefs()
   void loadHeat()
   void loadOrphans()
-  window.requestAnimationFrame(() => switchEl.value?.focus())
+  window.requestAnimationFrame(() => {
+    switchEl.value?.focus()
+    // 窄屏横滑导航：让当前分类（可能是外部指定的落点）落在可视区内。
+    scrollNavIntoView()
+  })
 }
 
 function onClose(): void {
@@ -477,8 +503,8 @@ function goto(path: string): void {
         </header>
 
         <div class="st-body">
-          <!-- ① 左：分类导航 -->
-          <nav class="st-nav" aria-label="设置分类">
+          <!-- ① 左：分类导航（窄屏是内容上方的横滑 chip 条，见样式区说明） -->
+          <nav ref="navEl" class="st-nav" aria-label="设置分类">
             <button
               v-for="c in CATEGORIES"
               :key="c.id"
@@ -1005,22 +1031,52 @@ function goto(path: string): void {
   color: var(--c-text);
 }
 
+/*
+ * 【第五十五轮】**手机端设置曾经只剩"外观"一栏**。
+ *
+ * 用户原话："手机端点击设置，结果弹出的设置窗体，只有主题设置选项，请问这对吗？
+ * 没有桌面端的全。"
+ *
+ * 不对，是缺陷。根因只有一行：`.st-nav` 的基础态是 `display: none`，只有
+ * `@media (min-width: 561px)` 才恢复 —— 而窄屏**没有任何替代入口**，于是
+ * `activeCategory` 恒为初始值 `'appearance'`，九个分类里八个在手机上不可达。
+ * 这不是"移动端精简"，是"导航被藏了但状态还在"：内容全在，入口没了。
+ *
+ * 旧注释把它写成"4.2 移动优先：窄屏收起左导航"，方向就错了 —— 移动优先是
+ * "小屏先给可用的形态，大屏再增强"，**不是"小屏先删掉"**。设置项在手机上
+ * 同样需要（改字号、看备份、改密码），少给一栏就是少一个功能。
+ *
+ * 现在的口径（行业一致）：
+ *   · **窄屏**：分类变成内容区上方的**横向滚动 chip 条**（Material 3 的
+ *     `primary tabs` / iOS 设置的分组列表 / VS Code Mobile 的横滑分类）。
+ *     九项一屏放不下，故横向滚动而不换行 —— 换行会把内容区压成一屏两行都不到。
+ *   · **≥561px**：恢复左侧竖排导航（桌面 / 平板口径不变）。
+ * 两种形态是**同一份 `CATEGORIES`**，只换排列方向，不新增第二套导航数据。
+ */
 .st-body {
   display: flex;
+  /* 窄屏纵向：chip 条在上、内容在下。 */
+  flex-direction: column;
   min-height: 0;
   flex: 1 1 auto;
 }
 .st-nav {
-  flex: 0 0 148px;
-  /* 4.2【移动优先】：窄屏（≤560px）收起左导航 —— 基础态即隐藏，宽屏恢复。
-     原来写的是基础态 `display: flex` + `@media (max-width: 560px)` 反推隐藏。 */
-  display: none;
-  flex-direction: column;
-  gap: 2px;
-  padding: 14px 10px;
-  border-right: 1px solid var(--c-border);
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--c-border);
   background: var(--c-surface-2);
-  overflow-y: auto;
+  /* 只滚不换行：九项 × 约 88px ≈ 790px，换行会吃掉内容区高度。 */
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+.st-nav::-webkit-scrollbar {
+  display: none;
 }
 .st-nav-item {
   display: flex;
@@ -1034,6 +1090,10 @@ function goto(path: string): void {
   font-size: var(--fs-14);
   text-align: left;
   cursor: pointer;
+  /* 横滑档：不压缩、不折行，且命中区域达标（4.5）。 */
+  flex: 0 0 auto;
+  white-space: nowrap;
+  min-height: var(--tap-min);
 }
 .st-nav-item:hover {
   background: var(--c-hover);
@@ -1363,10 +1423,32 @@ function goto(path: string): void {
   gap: 8px;
 }
 
-/* 4.2【移动优先】：宽度够了才放出左分类导航（窄屏收起，见 .st-nav 基础态）。 */
+/*
+ * ≥561px：分类回到左侧竖排（桌面 / 平板形态）。
+ *
+ * 这里必须把横滑档的三个属性全部反向撤销（`flex-direction` / `overflow` /
+ * `border`），否则竖排导航会留着一条"底部边框 + 横向滚动容器"的遗产样式。
+ * 只写 `flex-direction: column` 不够：`overflow-x: auto` 留着时，长分类名会
+ * 让竖排导航横向滚动而不是换行。
+ */
 @media (min-width: 561px) {
+  .st-body {
+    flex-direction: row;
+  }
   .st-nav {
-    display: flex;
+    flex: 0 0 148px;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+    padding: 14px 10px;
+    border-right: 1px solid var(--c-border);
+    border-bottom: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+  .st-nav-item {
+    flex: 0 1 auto;
+    min-height: 0;
   }
   .st-cards {
     grid-template-columns: repeat(3, 1fr);

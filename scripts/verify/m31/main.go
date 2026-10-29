@@ -30,6 +30,7 @@ import (
 	"strings"
 
 	"notes/internal/config"
+	"notes/internal/middleware"
 	"notes/internal/routes"
 )
 
@@ -582,6 +583,18 @@ func partE(root string) {
 	if err == nil {
 		check(back, "E4 未知路径回退 index.html（11.1）", detail)
 	}
+
+	// 10 章 CSP：回退页里的 <script nonce> 必须等于**本次响应**的 CSP nonce。
+	//
+	// 第五十六轮补：此前只有 "/" 那条路径做了占位符替换，回退分支直接
+	// http.ServeFileFS 透传原文 —— 于是 /note/<uid> 深链拿到的页面里 nonce
+	// 仍是 `__CSP_NONCE__`，三个内联脚本（主题引导 / 启动护栏 / nomodule 守卫）
+	// 全被浏览器拦掉，而首页看起来一切正常。
+	nonceOK, nonceDetail, err := spaNonceReplaced(dist)
+	check(err == nil, "E5 起真实路由验证深链 nonce 替换", fmt.Sprintf("err=%v", err))
+	if err == nil {
+		check(nonceOK, "E6 / 与 /note/<uid> 回退页的内联 nonce 等于响应头 CSP nonce（10 章）", nonceDetail)
+	}
 }
 
 // entryClosureGzip 读 .vite/manifest.json，算入口的静态 import 闭包 gzip 体积。
@@ -685,6 +698,66 @@ func spaFallback(dist string) (bool, string, error) {
 		detail += " body=" + body
 	}
 	return ok, detail, nil
+}
+
+// spaNonceReplaced 用真实路由比对"CSP 响应头 nonce"与"页面内联脚本的 nonce 属性"。
+//
+// 为什么必须走真实路由：占位符替换发生在 serveSPA 的**两条不同分支**里
+// （/ 直接命中 index.html，深链走回退），复刻一份判断逻辑等于用副本验自己。
+//
+// 两个路径都测，是因为它们曾经走岔过：回退分支忘了替换，而首页是好的 ——
+// 只测 "/" 的断言会全程绿灯。
+func spaNonceReplaced(dist string) (bool, string, error) {
+	eng := routes.New(routes.Deps{
+		DB:     nil,
+		Secret: "m31-verify-secret",
+		Cfg:    &config.Config{DataDir: dist, Port: "0"},
+		Dist:   os.DirFS(dist),
+	})
+	srv := httptest.NewServer(eng)
+	defer srv.Close()
+
+	// 32 个 hex 字符 —— NewNonce 的输出形态。
+	nonceRe := regexp.MustCompile(`'nonce-([0-9a-f]{32})'`)
+	for _, p := range []string{"/", "/note/some-uid-22chars-abc"} {
+		/*
+		 * **必须显式带 Accept: text/html**。CSP 中间件只给 HTML 导航下发响应头
+		 * （静态资源带 CSP 无意义），判定依据就是 Accept 里有没有 text/html。
+		 * `http.Get` 不带 Accept，服务端于是不下发 CSP 头，这条断言会以
+		 * "响应头里没有 CSP nonce" 假红 —— 浏览器必然带 Accept，测试也得带。
+		 */
+		req, err := http.NewRequest(http.MethodGet, srv.URL+p, nil)
+		if err != nil {
+			return false, "", err
+		}
+		req.Header.Set("Accept", "text/html,application/xhtml+xml")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return false, "", err
+		}
+		b, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			return false, "", err
+		}
+		m := nonceRe.FindStringSubmatch(resp.Header.Get("Content-Security-Policy"))
+		if m == nil {
+			return false, p + "：响应头里没有 CSP nonce", nil
+		}
+		body := string(b)
+		if strings.Contains(body, middleware.NoncePlaceholder) {
+			return false, p + "：页面里仍残留 " + middleware.NoncePlaceholder + " 占位符", nil
+		}
+		if !strings.Contains(body, `nonce="`+m[1]+`"`) {
+			return false, p + "：页面 nonce 属性与响应头 nonce 不一致", nil
+		}
+		// index.html 里带 nonce 的内联脚本恒为 3 个（主题引导 / 启动护栏 / nomodule 守卫）。
+		// 少一个说明模板被改坏了，这里一并钉住"数量"，避免"只剩一个也算过"。
+		if n := strings.Count(body, `nonce="`+m[1]+`"`); n < 3 {
+			return false, fmt.Sprintf("%s：带 nonce 的内联脚本只有 %d 个（应为 3）", p, n), nil
+		}
+	}
+	return true, "/ 与 /note/<uid> 两条路径的 nonce 均与响应头一致", nil
 }
 
 // stripComments 去掉 // 与 HTML 注释。
@@ -1533,7 +1606,7 @@ func partW(root string) {
 		"W6 新建/选择/菜单三枚按钮同规格无背景（触摸目标尺寸 / 透明底 / 无边框），选择态图标切换",
 		"三枚按钮未统一到 .list-icon-btn，或选择态/菜单图标缺失（@lucide/vue 里 MoreHorizontal 已改名 Ellipsis）")
 
-	// ── W7：菜单一级项 hover 即展开二级（手风琴式）───────────────────
+	// ── W7：一级项展开二级（向右级联）────────────────────────────────
 	//
 	// 原实现必须点一下才展开。而组名旁带「›」箭头本身就是"可展开"的暗示，
 	// 行业口径（原生菜单 / Notion / Bear）都是悬停即展开。
@@ -1545,15 +1618,32 @@ func partW(root string) {
 	// 一起移动，这就是"抖动"。级联是菜单控件的行业最佳实践（macOS / Windows 原生
 	// 菜单、VS Code、Notion、Bear）：子菜单浮在父项右侧，父菜单高度一动不动。
 	// 另钉翻转分支：右侧空间不足时必须翻到左边，否则子菜单被视口裁掉一半。
-	check(strings.Contains(lv, `@mouseenter="barSub = 'sort'"`) &&
-		strings.Contains(lv, `@mouseenter="barSub = 'view'"`) &&
+	//
+	// 【第五十六轮 · 判据反转】第四轮起这里钉的是 `@mouseenter="barSub = 'sort'"`
+	// 这种**裸写状态**的形态。第五十四轮把交互改成三态协作（pointerdown 立标记 /
+	// focus 只在非指针交互时展开 / click 认出"本次已由 hover 展开"就保持展开），
+	// 三条写状态的处理器换成具名函数 `onSubmenuGroupEnter` / `onSubmenuParentFocus`
+	// / `onSubmenuParentClick` —— 旧断言因此恒红。
+	//
+	// 反转后的判据钉**契约**而不是钉写法：三条输入路径都在（hover / focus / click），
+	// 且**反向禁止**裸写 `@focus="barSub = …"` 与 `@mouseenter="barSub = 'sort'"`
+	// 复活 —— 它们正是"必须点两下"的成因（pointerdown → focus → enter → click 里，
+	// 前两者先置位、click 再当成切换关掉，净效果为零）。
+	check(strings.Contains(lv, `@mouseenter="onSubmenuGroupEnter('sort')"`) &&
+		strings.Contains(lv, `@mouseenter="onSubmenuGroupEnter('view')"`) &&
 		strings.Contains(lv, `@mouseleave="barSub = null"`) &&
+		strings.Contains(lv, `@pointerdown="onSubmenuParentDown"`) &&
+		strings.Contains(lv, `@focus="onSubmenuParentFocus('sort')"`) &&
+		strings.Contains(lv, `@click="onSubmenuParentClick('sort')"`) &&
+		strings.Contains(lv, `@click="onSubmenuParentClick('view')"`) &&
 		strings.Contains(lv, `'list-menu-parent-open': barSub === 'sort'`) &&
 		strings.Contains(lv, `class="list-submenu"`) &&
 		strings.Contains(lv, "left: 100%") &&
-		strings.Contains(lv, "submenuFlip"),
-		"W7 菜单一级项悬停即展开二级：向**右级联**（非手风琴），移出复位、空间不足翻左",
-		"手风琴（向下展开）会改菜单自身高度 → 鼠标跳变抖动；缺 mouseleave 复位则移出后子菜单不关")
+		strings.Contains(lv, "submenuFlip") &&
+		!strings.Contains(lv, `@focus="barSub = `) &&
+		!strings.Contains(lv, `@mouseenter="barSub = 'sort'"`),
+		"W7 一级菜单项：悬停 / 键盘 / 一次点按都能展开二级，向右级联、空间不足翻左、移出复位",
+		"裸 @focus / @mouseenter 写 barSub 会让触屏点一下的净效果为零（要两下）；缺 mouseleave 则移出后子菜单不关")
 	// W7b：菜单项名称**不得再拼接当前值**（旧实现是"排序方式  修改时间↓"）。
 	// 一行里出现两个名词，用户读不出点它会发生什么；当前值已由子菜单的 ✓ 承担，
 	// 再写一遍就是同一信息的第二处真源。

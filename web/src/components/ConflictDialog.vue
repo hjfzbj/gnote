@@ -6,6 +6,7 @@
 // 不在版本历史里，一旦丢弃就是无任何痕迹的永久丢失。先保证两边都还在，再谈取舍。
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { api } from '../api/client'
+import { pushToast } from '../ui/toast'
 import type { ConflictPayload } from '../sync/save'
 
 const props = defineProps<{ payload: ConflictPayload | null }>()
@@ -20,15 +21,37 @@ function keepMine(): void {
   emit('resolve', 'mine')
 }
 
+const saving = ref(false)
+
+/**
+ * 【第六十轮】副本**必须先真的建出来**，才能算"这一步走完了"。
+ *
+ * 原实现 async await 后无条件 `emit('resolve','copy')`：POST 一旦失败（离线、
+ * 500、磁盘满），异常直接抛进点击处理器变成一个未捕获的 Promise rejection，
+ * 界面表现为"按钮按了没反应"。真正的伤害在下游 —— 调用方收到 copy 才会
+ * `settleConflict`（清队列快照 + 删草稿），所以只要这里改成失败也 emit，
+ * 用户的修改就会在**没有副本、也没有队列、也没有草稿**的三无状态下消失。
+ * 故失败时：显式提示 + 保持弹窗打开（内容与 SPD 一条不少），由用户重选。
+ */
 async function saveAsCopy(): Promise<void> {
   const p = props.payload
-  if (!p) return
-  // 零后端改动：复用已有的 POST /api/notes。
-  await api.post('/api/notes', {
-    title: `${p.localTitle || p.title}（冲突副本）`,
-    content: p.localContent,
-  })
-  emit('resolve', 'copy')
+  if (!p || saving.value) return
+  saving.value = true
+  try {
+    // 零后端改动：复用已有的 POST /api/notes。
+    await api.post('/api/notes', {
+      title: `${p.localTitle || p.title}（冲突副本）`,
+      content: p.localContent,
+    })
+    emit('resolve', 'copy')
+  } catch (e) {
+    pushToast(
+      `副本创建失败：${e instanceof Error ? e.message : String(e)}；你的内容仍在左侧，请重试或改选「保留我的修改」`,
+      'error',
+    )
+  } finally {
+    saving.value = false
+  }
 }
 
 function dropMine(): void {
@@ -120,8 +143,12 @@ onBeforeUnmount(() => {
 
       <div v-if="!confirmingDrop" class="acts">
         <button class="btn primary" type="button" @click="keepMine">保留我的修改</button>
-        <button class="btn" type="button" @click="saveAsCopy">另存为副本</button>
-        <button class="btn danger" type="button" @click="confirmingDrop = true">放弃我的修改</button>
+        <button class="btn" type="button" :disabled="saving" @click="saveAsCopy">
+          {{ saving ? '创建中…' : '另存为副本' }}
+        </button>
+        <button class="btn danger" type="button" :disabled="saving" @click="confirmingDrop = true">
+          放弃我的修改
+        </button>
       </div>
 
       <div v-else class="confirm">
@@ -131,8 +158,12 @@ onBeforeUnmount(() => {
           <button ref="cancelBtn" class="btn" type="button" @click="confirmingDrop = false">
             取消
           </button>
-          <button class="btn" type="button" @click="saveAsCopy">另存为副本</button>
-          <button class="btn danger" type="button" @click="dropMine">仍要放弃</button>
+          <button class="btn" type="button" :disabled="saving" @click="saveAsCopy">
+            {{ saving ? '创建中…' : '另存为副本' }}
+          </button>
+          <button class="btn danger" type="button" :disabled="saving" @click="dropMine">
+            仍要放弃
+          </button>
         </div>
       </div>
     </div>

@@ -62,6 +62,20 @@ interface RequestOptions {
   noRetry?: boolean
   signal?: AbortSignal
   /**
+   * 自设超时（毫秒），默认 `REQUEST_TIMEOUT_MS`。
+   *
+   * 【第五十九轮】此前这个能力只是一组**从未被调用**的常量与类型：`request()`
+   * 只透传 `opts.signal`，而全仓没有任何调用点传 signal（AbortController 只出现
+   * 在预览与 stub 页）。后果是**请求可以无限挂起**：保存状态永远停在 `saving`、
+   * 编辑器里的 `savingInFlight` 永远占着、后续每次自动保存都在排队等它，
+   * 而防抖期间与在途期间都还没写草稿（草稿只在入队时写）—— 那个坏窗口没有上限。
+   *
+   * 超时属 5.17.1 的**歧义失败**（请求可能已到达服务端），因此不能当失败直接
+   * 丢弃：保存链路会把它归为离线并走探活 + GET 三方比较，重复提交由版本号
+   * 兜住，不会写出重复内容。
+   */
+  timeoutMs?: number
+  /**
    * 是否返回**完整**响应体 `{ data, cursor }` 而不剥 data（列表类请求必需）。
    * 详见 request 的说明。
    */
@@ -130,55 +144,93 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
   const isForm = typeof FormData !== 'undefined' && opts.body instanceof FormData
 
   for (let i = 0; i < attempts; i++) {
-    const res = await fetch(path, {
-      method,
-      headers,
-      credentials: 'same-origin', // Cookie 鉴权（5.1.1）
-      body: opts.body === undefined ? undefined : isForm ? (opts.body as FormData) : JSON.stringify(opts.body),
-      signal: opts.signal,
-    })
-
-    if (res.ok) {
-      const text = await res.text()
-      if (!text) return undefined as T
-      const json = JSON.parse(text) as ApiResponse<T> | ApiError
-      if ('error' in json && json.error) {
-        // 2xx 却带 error 字段：后端契约异常，按错误处理而不是静默返回 data。
-        throw new ApiRequestError(json.error.code, json.error.message, res.status)
-      }
-      if (opts.full) return json as T
-      return (json as ApiResponse<T>).data as T
+    /*
+     * 每次尝试各自一个控制器 + 计时器（5.17.1 的自设超时，第五十九轮起真正生效）。
+     *
+     * 用 `AbortController` 而不是 `AbortSignal.timeout`：后者要 Chrome 103+，
+     * 而本项目构建目标是 es2021、仍要照顾 Chrome 91 一类旧内核（第 56 轮 CSP 的
+     * wasm 降级就是按这条线定的）。手工计时器在所有目标内核上行为一致。
+     *
+     * 计时器要覆盖**整个尝试**（含读 body）：只包住 fetch 的话，"响应头已到、
+     * body 永远读不完"的代理会照样把保存卡死在 saving。
+     */
+    const ctl = new AbortController()
+    const timeoutMs = opts.timeoutMs ?? REQUEST_TIMEOUT_MS
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      ctl.abort()
+    }, timeoutMs)
+    const relay = (): void => ctl.abort()
+    if (opts.signal) {
+      if (opts.signal.aborted) ctl.abort()
+      else opts.signal.addEventListener('abort', relay, { once: true })
     }
-
-    let payload: ApiError['error'] | null = null
-    let server: unknown
     try {
-      const body = (await res.json()) as ApiError & { server?: unknown }
-      payload = body.error ?? null
-      server = body.server
-    } catch {
-      // 非 JSON 响应（如代理返回 HTML 错误页）：保留 payload 为 null。
-    }
+      const res = await fetch(path, {
+        method,
+        headers,
+        credentials: 'same-origin', // Cookie 鉴权（5.1.1）
+        body:
+          opts.body === undefined ? undefined : isForm ? (opts.body as FormData) : JSON.stringify(opts.body),
+        signal: ctl.signal,
+      })
 
-    const code = payload?.code ?? ErrorCode.INTERNAL
-    const message = payload?.message ?? `请求失败（HTTP ${res.status}）`
-    const retryAfter = parseRetryAfter(res.headers.get('Retry-After'))
-    lastErr = new ApiRequestError(code, message, res.status, server, retryAfter)
+      if (res.ok) {
+        const text = await res.text()
+        if (!text) return undefined as T
+        const json = JSON.parse(text) as ApiResponse<T> | ApiError
+        if ('error' in json && json.error) {
+          // 2xx 却带 error 字段：后端契约异常，按错误处理而不是静默返回 data。
+          throw new ApiRequestError(json.error.code, json.error.message, res.status)
+        }
+        if (opts.full) return json as T
+        return (json as ApiResponse<T>).data as T
+      }
 
-    if (res.status === 401) {
-      // 401 不重试：要么是没登录，要么是 token_version 已失效（改密后所有设备
-      // 下线），重试只会再拿一次 401。
-      onUnauthorized?.()
+      let payload: ApiError['error'] | null = null
+      let server: unknown
+      try {
+        const body = (await res.json()) as ApiError & { server?: unknown }
+        payload = body.error ?? null
+        server = body.server
+      } catch {
+        // 非 JSON 响应（如代理返回 HTML 错误页）：保留 payload 为 null。
+      }
+
+      const code = payload?.code ?? ErrorCode.INTERNAL
+      const message = payload?.message ?? `请求失败（HTTP ${res.status}）`
+      const retryAfter = parseRetryAfter(res.headers.get('Retry-After'))
+      lastErr = new ApiRequestError(code, message, res.status, server, retryAfter)
+
+      if (res.status === 401) {
+        // 401 不重试：要么是没登录，要么是 token_version 已失效（改密后所有设备
+        // 下线），重试只会再拿一次 401。
+        onUnauthorized?.()
+        throw lastErr
+      }
+
+      // 503 DB_BUSY 是唯一自动重试的码（8.1）。DATABASE_CORRUPT 同为 503 但
+      // **绝不能重试**——5.12.3 要求"绝不在损坏库上重试写入"。
+      if (lastErr.retriable && i < attempts - 1) {
+        // 本次尝试已结束，计时器先停掉，别让它在退避睡眠里空转。
+        clearTimeout(timer)
+        await sleep(RETRY_DELAYS_MS[i])
+        continue
+      }
       throw lastErr
+    } catch (e) {
+      /*
+       * 自己超时导致的 AbortError 归一成 NetworkError（5.17.1 表格第 2 行），
+       * 让所有调用方只需处理一种形状。**调用方主动取消**的 AbortError 原样
+       * 抛出：那是调用者的决定，不该被改写成"网络超时"。
+       */
+      if (timedOut) throw new NetworkError('timeout', `请求超时（${timeoutMs} ms）`)
+      throw e
+    } finally {
+      clearTimeout(timer)
+      opts.signal?.removeEventListener('abort', relay)
     }
-
-    // 503 DB_BUSY 是唯一自动重试的码（8.1）。DATABASE_CORRUPT 同为 503 但
-    // **绝不能重试**——5.12.3 要求"绝不在损坏库上重试写入"。
-    if (lastErr.retriable && i < attempts - 1) {
-      await sleep(RETRY_DELAYS_MS[i])
-      continue
-    }
-    throw lastErr
   }
 
   throw lastErr ?? new ApiRequestError(ErrorCode.INTERNAL, '请求失败', 0)

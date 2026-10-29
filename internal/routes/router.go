@@ -369,8 +369,27 @@ func serveSPA(c *gin.Context, dist fs.FS) {
 		http.ServeFileFS(c.Writer, c.Request, dist, cleaned)
 		return
 	}
+	/*
+	 * 【第五十六轮】**回退分支也必须走 serveIndexWithNonce**。
+	 *
+	 * 这里曾经是 `http.ServeFileFS(c.Writer, c.Request, dist, "index.html")` ——
+	 * 直接透传，没有 nonce 替换的机会。于是出现一个极难察觉的错位：
+	 * 响应头 CSP 里是**本次请求**的真 nonce，而页面里三个 <script> 的
+	 * nonce 属性仍是 `__CSP_NONCE__` 占位符 ⇒ 浏览器判定"内联脚本没有合法
+	 * nonce"直接拦掉。受影响的是 index.html 里的主题引导脚本（首帧闪白回来了）
+	 * 与启动护栏脚本（`__gnoteBootFail` / `__gnoteBoot` 都不存在，白屏时
+	 * 那张诊断卡也不会出现）。
+	 *
+	 * 更糟的是它的**触发面恰好是主路径**：用户打开 `/` 时走的是上面
+	 * `cleaned == "index.html"` 的分支（替换正常），而打开 `/note/<uid>`、
+	 * 刷新笔记页、直接分享深链时走的是这里 —— 也就是说"首页正常、笔记页
+	 * 主题闪一下、崩溃时没有任何提示"，很难被归到同一个原因上。
+	 *
+	 * 判据：m31 的 E5/E6 用真实路由请求 `/` 与 `/note/<uid>`，比对响应头
+	 * nonce 与页面内 nonce 属性，并要求页面里不残留占位符。
+	 */
 	c.Header("Cache-Control", "no-cache")
-	http.ServeFileFS(c.Writer, c.Request, dist, "index.html")
+	serveIndexWithNonce(c, dist)
 }
 
 // setCacheControl 见 serveSPA 注释（11.1）。

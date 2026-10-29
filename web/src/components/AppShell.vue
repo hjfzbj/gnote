@@ -496,6 +496,19 @@ function onCommand(e: Event): void {
     case 'settings':
       openSettings()
       return
+    /*
+     * 【第五十五轮】命令面板的「快速访问」类命令（每日笔记 / 收件箱 / 收藏 /
+     * 归档 / 全部笔记 / 写作统计）统一走这条转发。
+     *
+     * 不在命令面板里各自实现的原因见 `CommandPalette.run`：这六项里有一半
+     * 要做"解析收件箱文件夹 id""幂等创建今天那篇"这种事，逻辑只应存在于
+     * `onNavigate` 一处。
+     */
+    case 'navigate': {
+      const key = (d as { key?: NavKey }).key
+      if (key) void onNavigate(key)
+      return
+    }
     case 'toggleSidebar':
       toggleCollapsed()
       return

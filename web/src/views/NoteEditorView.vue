@@ -495,6 +495,9 @@ function setContentText(text: string): void {
 async function load(): Promise<void> {
   loading.value = true
   loadErr.value = ''
+  // 换篇：先回到"服务端有这篇"的默认假设。命中本地孤儿草稿时由
+  // checkOrphanDraft 重新置真（不重置会一路用 POST 提交，服务端拒重复 uid）。
+  notYetCreated.value = false
   dailyDate.value = ''
   try {
     const n = await api.get<NoteDTO>(`/api/notes/${uid.value}`)
@@ -805,12 +808,21 @@ async function doSave(manual: boolean, targetUid?: string): Promise<void> {
 }
 
 async function doSaveOnce(manual: boolean, target: string): Promise<void> {
-  lastSubmitted = { content: currentText(), title: title.value }
+  /*
+   * 把"这一发要提交的内容"**快照**下来（第五十九轮）。
+   *
+   * 原实现直接在 await 之后再读 `currentText()` / `title.value`，于是请求在途
+   * 期间用户敲的字会被算进"已保存"的比较里 —— 这是 R2 那类"界面说已保存、
+   * 内容其实没发出去"的根源。快照之后，下面的判定才有意义：
+   * **只有当前内容仍等于快照，才能宣告已保存**。
+   */
+  const sent = { content: currentText(), title: title.value }
+  lastSubmitted = sent
   await save.save(
     {
       uid: target,
-      title: title.value,
-      content: currentText(),
+      title: sent.title,
+      content: sent.content,
       // 4.4.2.5：图标 / 封面 / 别名 / 自定义属性都在 metadata 里，走**同一条**
       // PUT + 乐观锁（触发版本历史与 FTS 重建）。标签与文件夹另走各自的端点，
       // 不在这里（它们不带 version）。
@@ -818,7 +830,9 @@ async function doSaveOnce(manual: boolean, target: string): Promise<void> {
       baseVersion: baseVersion.value,
       baseContent: baseContent.value,
       baseTitle: baseTitle.value,
-      isNew: false,
+      // 【第六十轮】离线新建（服务端还没有这篇）必须诚实标记：它为假时 PUT 会
+      // 撞 404，而 404 属于终态失败，内容会被误判成"笔记已被删除"。
+      isNew: notYetCreated.value,
     },
     { manual },
   )
@@ -835,10 +849,34 @@ async function doSaveOnce(manual: boolean, target: string): Promise<void> {
     // 那一篇，而 `adoptBaseline` 读的是 `uid.value`（已是新一篇）—— 拿旧篇的
     // 确认版本去写新篇的基准，下一次保存必然撞乐观锁。换篇后的基准由
     // `load()` 用 GET 的结果整体重设，这里什么都不做才是对的。
-    if (target === uid.value) adoptBaseline()
-    dirty.value = false
-    // 队列里可能还有**别的**笔记待落库，此时不能宣告"已保存"。
-    if (outbox.size() === 0) setState('synced')
+    if (target === uid.value) {
+      adoptBaseline()
+      /*
+       * 【第五十九轮 · 真丢内容的一处】只有**当前内容仍等于这次提交的内容**
+       * 才允许清脏标记。
+       *
+       * 原实现无条件 `dirty.value = false`，时序是：
+       *   敲 A → PUT 在途 → 用户继续敲 B（dirty=true，1.5 s 后再触发一次
+       *   doSave）→ A 的 200 返回、把 dirty 置 false → 排队的那次 doSave
+       *   见 `!dirty` 直接早退 → **B 从未入队、也从未落草稿**（草稿里还是 A，
+       *   且随即被出队删掉）。
+       * 用户停手后关标签：outbox 为空 ⇒ beforeunload 不注册 ⇒ B 静默消失，
+       * 而界面全程显示"已保存"。
+       *
+       * 不清脏标记、并立刻补发一次，B 才有机会真正落库。
+       */
+      if (currentText() === sent.content && title.value === sent.title) {
+        dirty.value = false
+        // 队列里可能还有**别的**笔记待落库，此时不能宣告"已保存"。
+        if (outbox.size() === 0) setState('synced')
+      } else {
+        dirty.value = true
+        markDirty()
+        if (!autoPaused) armTimer()
+      }
+    }
+    // target !== uid.value（换篇那一拍）：脏标记属于**新一篇**的编辑状态，
+    // 不能因为旧篇保存成功就动它。
   }
 }
 
@@ -907,6 +945,8 @@ async function createFromDraft(): Promise<void> {
   try {
     const n = await api.post<NoteDTO>('/api/notes', body)
     note.value = n
+    // 服务端已确认它存在：此后走普通 PUT + 乐观锁（再发 POST 会被拒 uid 重复）。
+    notYetCreated.value = false
     title.value = n.title
     baseVersion.value = n.version
     baseContent.value = n.content
@@ -921,6 +961,7 @@ async function createFromDraft(): Promise<void> {
       try {
         const n2 = await api.post<NoteDTO>('/api/notes', { ...body, uid: nu })
         outbox.purgeDraft(uid.value)
+        notYetCreated.value = false
         note.value = n2
         baseVersion.value = n2.version
         dirty.value = false
@@ -936,12 +977,25 @@ async function createFromDraft(): Promise<void> {
 }
 
 /**
+ * 这篇**在服务端还不存在**（5.13 / 5.17.3 离线新建：GET 404 + 本地有草稿）。
+ *
+ * 置 true 后所有保存改走 POST 创建（见 doSaveOnce 的 isNew 传参）。
+ *
+ * 【第六十轮】此前没有这个标记，编辑器对新 uid 一律发 PUT：服务端如实回 404，
+ * 而 404 属"终态 4xx"，于是被判成「笔记已在别处删除 / 内容存不回原处」。笔记
+ * **从未被创建过**，界面却写着"已被删除"，用户的第一段输入随即被踢进 orphan
+ * 态排队等救援 —— 而这台机器上根本没人删过它。
+ */
+const notYetCreated = ref(false)
+
+/**
  * GET 404 且本地有草稿 —— 离线新建的恢复入口（5.13 / 5.17.3）。
  * 先把草稿内容装进编辑器，让用户看到自己的东西，再问要不要创建。
  */
 function checkOrphanDraft(): void {
   const d = outbox.scanDrafts().find((x) => x.uid === uid.value)
   if (!d) return
+  notYetCreated.value = true
   note.value = {
     uid: uid.value,
     title: d.title,
@@ -1296,6 +1350,18 @@ const MOBILE_MORE: {
   { name: 'heading2', label: '二级标题', icon: Heading2 },
   { name: 'heading3', label: '三级标题', icon: Heading3 },
   { name: 'heading4', label: '四级标题', icon: Heading4 },
+  /*
+   * 【第六十轮】补回「图片」。
+   *
+   * 桌面端这一项在下拉形的 MORE_BUTTONS 里，而移动/平板的第二行图标条
+   * （MOBILE_MORE）是从桌面那 14 项里挑的，**漏了它** —— 于是导出资源单选
+   * 之类的抽屉全都还在，唯独"插入图片"在触屏上彻底没按钮。这是"编辑能力按
+   * 终端设备缺失"，不是"少个快捷方式"：手机拍的图插不进笔记。
+   *
+   * 位置：排在模板类之前、正文字这一类之后 —— 图片要唤起文件选择器，属于
+   * "打断式"动作，不宜夹在纯文本命令中间（放在最后一组之前即可）。
+   */
+  { name: 'image', label: '插入图片', icon: ImageIcon },
   { name: 'table', label: '表格', icon: TableIcon },
   /*
    * 5.13「表格内编辑增强」：命令面板提供「新增列 / 删除行」。
@@ -1315,7 +1381,8 @@ const MOBILE_MORE: {
 ]
 
 /*
- * 4.3.3：预览模式的底部工具栏**换成三个按钮** —— 编辑 / 复制全文 / 导出 PDF。
+ * 4.3.3：预览模式的底部工具栏**换成四个按钮** —— 沉浸阅读 / 复制全文 / 导出 PDF /
+ * 大纲与链接。
  *
  * 为什么不能沿用编辑态那 6 个格式按钮：预览态下编辑器实例是销毁的
  * （`view === null`），`runCommand` 无处可施，`toolbarDisabled` 恒真 ——
@@ -1324,18 +1391,25 @@ const MOBILE_MORE: {
  * 出口用 `onMoreSelect('pdf')` 而不是自己再实现一份导出：`Ctrl+P` 已被命令
  * 面板占用（4.7 的连带后果），导出 PDF 的入口本就挂在"更多"菜单里，
  * 复用同一条路径才能保住"菜单等价入口"这一条（4.13）。
+ *
+ * 【第五十九轮】删掉了最左的「编辑」（原第一位，`Pencil` 图标）—— 用户原话：
+ * "顶部有个编辑预览切换，底下的一栏最左边的编辑模式图标可以删除，看看是不是
+ * 多余了"。核实**确实多余**：标题栏的 `.flag-mode` 在 <840 一直可见（本文件
+ * 5398 起），同一个动作在同一屏上摆两遍，且底栏那个还占着"最左"这个最显眼的
+ * 位置。删掉后底栏从 5 个按钮变 4 个，每个按钮更宽（56px 高的一行里 4×48 比
+ * 5×48 松快），也没有第二个入口与标题栏抢注意力。
  */
 const MOBILE_PREVIEW: {
-  key: 'edit' | 'immerse' | 'copyAll' | 'pdf' | 'info'
+  key: 'immerse' | 'copyAll' | 'pdf' | 'info'
   label: string
   icon: unknown
 }[] = [
-  { key: 'edit', label: '编辑', icon: Pencil },
   /*
-   * 【第五十二轮】沉浸阅读入口。
+   * 【第五十二轮】沉浸阅读入口（删除「编辑」后移到最左）。
    *
-   * 放在第二位（编辑之后）而不是最末：它是**阅读**这件事的延伸（"看得更干净"），
-   * 与"复制全文 / 导出"这种"带走内容"的动作不同族，混在末尾会被当成又一个导出。
+   * 位置调整过一次（原第二位）：它现在是"阅读这件事的延伸"（看得更干净），
+   * 与"复制全文 / 导出"这种"带走内容"的动作不同族，放在最左与「正文优先」
+   * 的阅读心智一致。
    *
    * 图标用 `Maximize2`（对角双箭头）—— 全屏语汇在移动端是行业共识
    * （Safari / Chrome / 各家阅读器一致），比"眼睛"更能表达"把界面收起来"。
@@ -1355,11 +1429,7 @@ const MOBILE_PREVIEW: {
   { key: 'info', label: '大纲与链接', icon: ListTree },
 ]
 
-function onPreviewTool(key: 'edit' | 'immerse' | 'copyAll' | 'pdf' | 'info'): void {
-  if (key === 'edit') {
-    setMode('edit')
-    return
-  }
+function onPreviewTool(key: 'immerse' | 'copyAll' | 'pdf' | 'info'): void {
   if (key === 'immerse') {
     toggleImmersive()
     return
@@ -3361,32 +3431,33 @@ onMounted(async () => {
     },
     orphan: (orphanUid, t) => {
       /*
-       * 【第二十三轮】孤儿（笔记已被删除）的完整处置。
+       * 【第五十九轮】**不再关编辑区、不再清脏标记、不再删草稿。**
        *
-       * 原先只写了一句 `loadErr` —— 而 `loadErr` 是**加载**态的提示位，此刻
-       * 编辑器早已加载完成，用户根本看不到那行字。后果是"笔记没了、编辑器
-       * 还在、还能继续打字"，每敲一个字再入一次队，服务端控制台被一轮轮
-       * PUT 刷屏，状态栏反复提示恢复草稿 —— 用户报的"系统错乱"正是这一串。
+       * 原来的四步处置里，第 ③④ 步（关标签 + 让出编辑区 + dirty=false）与
+       * "绝不静默丢弃"是反着的：
+       *   · 关掉编辑区 = 用户连手动复制正文都来不及；
+       *   · dirty=false = 卸载/隐藏时不会再落草稿；
+       *   · 而 save.ts 那一侧还 dequeue 了（连 localStorage 草稿一起删）——
+       *     注释写着"内容由草稿兜底"，代码却在删草稿。
        *
-       * 正确动作四步，一步都不能少：
-       *   ① 明确告知（Toast，不是行内提示 —— 用户此刻的注意力在正文上）；
-       *   ② 停掉自动保存（否则下一次输入还会入队）；
-       *   ③ 关掉它的标签并**让出编辑区**（切到下一篇打开的笔记，没有则空态）；
-       *   ④ 不弹确认、不回滚 —— 笔记已删除是既成事实，问用户也没用。
-       *
-       * 内容本身没有丢：出队前的快照由 outbox 的草稿兜底（5.17），
-       * 用户可在回收站里恢复那篇笔记后再取回改动。
+       * 现在只有一件事要做：**明确告知 + 停自动保存 + 把内容留住**。后续每次
+       * 击键仍会走 `scheduleSave` 的 autoPaused 分支写进草稿（`updateContent`），
+       * 所以继续打字也不会丢。去向由顶部红色状态条上的三个出口交给用户决定：
+       * 另存为新笔记 / 复制正文 / 下载 .md。
        */
-      pushToast(`《${t || '未命名笔记'}》已无法保存（已删除或在回收站中），编辑区已关闭`, 'error')
+      pushToast(
+        `《${t || '未命名笔记'}》已在别处删除或移入回收站，这段改动存不回原处。` +
+          '内容已完整保留，可在顶部红色状态条里「另存为新笔记」或复制走。',
+        'error',
+      )
       autoPaused = true
       if (timer !== null) {
         clearTimeout(timer)
         timer = null
       }
-      dirty.value = false
+      // 若此刻编辑区装的正是这篇，把它的最新正文再落一次草稿（双保险）。
       if (orphanUid === uid.value) {
-        const next = closeTabAndNext(orphanUid)
-        void router.push(next ? { path: `/note/${next}` } : { path: '/' })
+        outbox.updateContent(orphanUid, title.value, currentText())
       }
     },
   })
@@ -5396,12 +5467,12 @@ watch(
         不描述现状。
       -->
       <button
-        v-if="!readOnly"
+        v-if="!readOnly || mode === 'edit'"
         class="flag flag-mode"
         type="button"
-        :aria-label="mode === 'preview' ? '编辑' : '预览'"
-        :title="mode === 'preview' ? '进入编辑' : '返回预览'"
-        @click="setMode(mode === 'preview' ? 'edit' : 'preview')"
+        :aria-label="readOnly ? '预览' : mode === 'preview' ? '编辑' : '预览'"
+        :title="readOnly ? '以只读预览查看' : mode === 'preview' ? '进入编辑' : '返回预览'"
+        @click="setMode(readOnly ? 'preview' : mode === 'preview' ? 'edit' : 'preview')"
       >
         <Pencil v-if="mode === 'preview'" :size="20" />
         <Eye v-else :size="20" />
@@ -6895,7 +6966,17 @@ watch(
 .flag-mode {
   display: inline-flex;
 }
-@media (min-width: 900px) {
+/*
+ * 【第五十九轮】隐藏断点从 900 收到 **840**，与顶部工具栏的出现线对齐。
+ *
+ * 原来两档不同步：`.ed-bottom-wrap`（底栏）在 ≥840 就已经收掉（编辑/预览的底栏
+ * 入口随之消失），而 `.flag-mode` 要到 ≥900 才隐藏 —— 于是 840–899 这 60px 的
+ * 窗口里，同一个动作同时有三个入口：标题栏那枚图标 + 工具栏的「编辑」「预览」
+ * 两枚按钮。用户报的"最左边那个编辑图标是不是多余"正是这一族重复的显影。
+ *
+ * 对齐后的口径：**<840 用标题栏图标，≥840 用工具栏**，任何一档都只有一个入口。
+ */
+@media (min-width: 840px) {
   .flag-mode {
     display: none;
   }

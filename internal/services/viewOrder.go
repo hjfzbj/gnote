@@ -71,10 +71,11 @@ func DeriveViewKey(p ListParams) string {
 // ReorderNoteInput 是 PUT /api/notes/:uid/reorder 的请求体。
 //
 // prev / next 是**当前列表视图里**目标位置的前后邻居（uid，可空）：
-//   · 两个都给：插到这两篇之间；
-//   · 只给 prev：插到 prev 之后（当前视图的末尾）；
-//   · 只给 next：插到 next 之前（当前视图的开头）；
-//   · 都不给：视图里只有这一篇，空操作（200，不改任何东西）。
+//
+//	· 两个都给：插到这两篇之间；
+//	· 只给 prev：插到 prev 之后（当前视图的末尾）；
+//	· 只给 next：插到 next 之前（当前视图的开头）；
+//	· 都不给：视图里只有这一篇，空操作（200，不改任何东西）。
 //
 // 用 uid 而不是"目标序号"：序号在分页 + 过滤视图下没有稳定含义（第几篇会随
 // 筛选变化），而"排到 A 和 B 之间"是用户在当时屏幕上看到的真实关系。
@@ -86,13 +87,14 @@ type ReorderNoteInput struct {
 // ReorderNoteInView 把 uid 那篇移到当前视图内 prev 与 next 之间。
 //
 // 失败模式全部显式报错，不静默：
-//   · 笔记不存在 → 404；
-//   · prev / next 不存在，或**不属于当前视图** → 404 / 400（邻居失效就重算，不许猜；
-//     跨视图的邻居会让顺序插到一个用户看不见的位置上，比报错更糟）；
-//   · prev / next 就是自己 → 400（前端防呆之外的后端兜底）；
-//   · prev 排在 next 之后 → 400（传反了）；
-//   · 间隔耗尽（next.pos - prev.pos < 2，没有整数中点可落）→ 该视图内重排一次
-//     （renumberView），再取中点。
+//
+//	· 笔记不存在 → 404；
+//	· prev / next 不存在，或**不属于当前视图** → 404 / 400（邻居失效就重算，不许猜；
+//	  跨视图的邻居会让顺序插到一个用户看不见的位置上，比报错更糟）；
+//	· prev / next 就是自己 → 400（前端防呆之外的后端兜底）；
+//	· prev 排在 next 之后 → 400（传反了）；
+//	· 间隔耗尽（next.pos - prev.pos < 2，没有整数中点可落）→ 该视图内重排一次
+//	  （renumberView），再取中点。
 func ReorderNoteInView(ctx context.Context, d *sql.DB, viewKey string, p ListParams,
 	uid string, in ReorderNoteInput) (*Note, error) {
 	if viewKey == "" {

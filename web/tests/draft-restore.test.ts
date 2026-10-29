@@ -137,6 +137,25 @@ beforeEach(() => {
         server.set(uid, next)
         return json({ data: { version: next.version } })
       }
+      // 5.17.3 离线新建：`POST /api/notes`（携带客户端预生成的 uid）。
+      if (method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          uid?: string
+          title?: string
+          content?: string
+        }
+        const newUid = body.uid ?? 'server-generated-uid'
+        if (server.has(newUid)) {
+          return json({ error: { code: 'UID_EXISTS', message: 'uid 已存在' } }, 400)
+        }
+        server.set(newUid, {
+          uid: newUid,
+          title: body.title ?? '',
+          content: body.content ?? '',
+          version: 1,
+        })
+        return json({ data: { uid: newUid, version: 1 } }, 201)
+      }
       return json({ error: { code: 'INTERNAL', message: 'unsupported' } }, 500)
     },
   )
@@ -489,5 +508,272 @@ describe('3.1 冲突裁决后必须收口（队列 / 草稿 / 悬空载荷）', 
     expect(server.get(uid)!.version).toBe(p.serverVersion + 1)
     expect(outbox.size()).toBe(0)
     expect(outbox.scanDrafts().find((x) => x.uid === uid)).toBeUndefined()
+  })
+})
+
+/*
+ * ── 第五十八轮：终态失败不许"假装已保存" ─────────────────────────────
+ *
+ * 这一组钉的是四条**会真丢内容**的路径。它们共同的特征是"界面看起来正常"：
+ * 状态栏写"已保存"、编辑区被关掉、报告全绿 —— 而用户写的东西已经不在任何
+ * 地方留底了。四条的根因都在 save/outbox 这条链上，用浏览器点不出来
+ * （需要"先把笔记删掉再保存"这种现场），所以放在这里用假服务端重放。
+ */
+describe('第五十八轮 数据安全：终态失败与队列保真', () => {
+  it('笔记在服务端已被删除（终态 404）：内容与草稿必须留着，状态是 error/orphan', async () => {
+    const uid = 'note-gone'
+    // 服务端没有这篇 ⇒ PUT 直接 404。终态 4xx 与"离线"是**相反**的两类失败：
+    // 离线会自愈，4xx 永远不会，所以绝不能按"稍后重试"处置。
+    let orphaned = ''
+    save.setSaveHandlers({
+      conflict: async () => {},
+      orphan: (u) => {
+        orphaned = u
+      },
+    })
+
+    await save.save({
+      uid,
+      title: 'T',
+      content: '绝不能丢的一句话',
+      baseVersion: 1,
+      baseContent: '',
+      baseTitle: 'T',
+      isNew: false,
+    })
+
+    // 修复前：出队 + 删草稿 + 返回 true ⇒ 界面显示"已保存"，内容只剩服务端那一份
+    // （而它已经被删了）。现在必须原地贴 blocked 标签，一个字节都不许丢。
+    expect(outbox.size()).toBe(1)
+    expect(outbox.flushable().length).toBe(0)
+    expect(outbox.scanDrafts().find((x) => x.uid === uid)?.content).toBe('绝不能丢的一句话')
+    expect(orphaned).toBe(uid)
+    expect(connection.status().state).toBe('error')
+    expect(connection.status().reason).toBe('orphan')
+
+    // flush 也不许把这件"报成已恢复"（否则黄条会消失，用户失去唯一出口）。
+    const ok = await save.flush()
+    expect(ok).toBe(false)
+    expect(outbox.size()).toBe(1)
+  })
+
+  it('dequeueIfUnchanged：在途期间又写了新内容，成功响应不得把新快照删掉', () => {
+    const uid = 'note-inflight'
+    outbox.enqueue({
+      uid,
+      title: 'T',
+      content: 'A-发出去的那一版',
+      baseVersion: 1,
+      baseContent: '',
+      baseTitle: 'T',
+      isNew: false,
+      fromDraft: false,
+    })
+    // 请求在路上时用户又打了字：队列里的内容已经推进到 B。
+    outbox.updateContent(uid, 'T', 'B-后来的内容')
+
+    // 老响应回来时只有 A 的凭据 ⇒ 不能动队列里的 B（修复前按 uid 无脑出队）。
+    expect(outbox.dequeueIfUnchanged(uid, 'A-发出去的那一版', 'T')).toBe(false)
+    expect(outbox.get(uid)?.content).toBe('B-后来的内容')
+
+    // 内容一致才允许出队，并连草稿一起清掉。
+    expect(outbox.dequeueIfUnchanged(uid, 'B-后来的内容', 'T')).toBe(true)
+    expect(outbox.get(uid)).toBeUndefined()
+    expect(outbox.scanDrafts().find((x) => x.uid === uid)).toBeUndefined()
+  })
+
+  it('草稿写不进去（配额满）也要照常发请求：内容先进服务端再说', async () => {
+    const uid = 'note-quota'
+    server.set(uid, { uid, title: 'T', content: 'v1', version: 2 })
+
+    // localStorage 写满：writeDraft 返回 false。修复前这里直接中止保存，
+    // 于是"配额满"= "内容永远上不去"，而用户只看到状态转红。
+    const spy = vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
+      throw new Error('QuotaExceededError')
+    })
+    try {
+      await save.save({
+        uid,
+        title: 'T',
+        content: '配额满了也要保存',
+        baseVersion: 2,
+        baseContent: 'v1',
+        baseTitle: 'T',
+        isNew: false,
+      })
+    } finally {
+      spy.mockRestore()
+    }
+
+    expect(server.get(uid)!.content).toBe('配额满了也要保存')
+    expect(server.get(uid)!.version).toBe(3)
+  })
+
+  it('blocked 项可另存为新笔记（用户的显式出口）', async () => {
+    const uid = 'note-rescue'
+    save.setSaveHandlers({ conflict: async () => {}, orphan: () => {} })
+    await save.save({
+      uid,
+      title: 'T',
+      content: '要救回来的内容',
+      baseVersion: 1,
+      baseContent: '',
+      baseTitle: 'T',
+      isNew: false,
+    })
+    expect(outbox.flushable().length).toBe(0)
+
+    // 服务端 POST /api/notes 建新篇：假服务端只实现了 GET/PUT，这里补一条最小分支。
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (String(url).endsWith('/api/notes') && (init?.method ?? '').toUpperCase() === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { content: string }
+        const newUid = 'rescued-uid'
+        server.set(newUid, { uid: newUid, title: 'T', content: body.content, version: 1 })
+        return json({ data: { uid: newUid, version: 1 } }, 201)
+      }
+      return realFetch(url, init)
+    })
+    const ok = await save.saveBlockedAsNew(uid)
+    vi.stubGlobal('fetch', realFetch)
+
+    expect(ok).toBe(true)
+    expect(server.get('rescued-uid')!.content).toBe('要救回来的内容')
+    // 救出来之后队列与草稿才允许清掉。
+    expect(outbox.get(uid)).toBeUndefined()
+  })
+})
+/*
+ * ── 第六十轮：离线新建不得被误判成"笔记已被删除" ──────────────────────
+ *
+ * 这一组来自一次通读保存/冲突链路时发现的定向缺陷：编辑器对新 uid 一律发 PUT，
+ * 而离线新建的笔记在服务端**根本不存在**，PUT 必然 404。404 又落在"终态 4xx"
+ * 里，与"笔记已被删除 / 移入回收站"共用同一条处置路径 —— 于是这台机器上从未
+ * 有人删过的笔记，界面却写着「笔记已在别处删除或移入回收站」，第一段输入随即
+ * 被踢进 orphan 态排队等救援。
+ *
+ * 判据的方向是**双向**的：放宽之后也不能把真正的删除放过去（那一条才是不许
+ * 静默丢弃的底线）。故下面两条例句成对出现。
+ */
+describe('第六十轮 离线新建 vs 真删除：两类 404 必须分开处置', () => {
+  it('离线新建（isNew=true）撞 404：改发 POST 把它建出来，不得判成 orphan', async () => {
+    const uid = 'note-offline-new'
+    // 服务端没有这篇 ⇒ PUT 必然 404；这是"还没创建"，不是"被删了"。
+    let orphaned = ''
+    save.setSaveHandlers({
+      conflict: async () => {},
+      orphan: (u) => {
+        orphaned = u
+      },
+    })
+
+    const ok = await save.save({
+      uid,
+      title: 'T',
+      content: '离线时打下的第一句话',
+      baseVersion: 0,
+      baseContent: '',
+      baseTitle: '',
+      isNew: true,
+    })
+
+    expect(ok).toBe(true)
+    // 修复前：orphaned === uid，状态转 error/orphan，界面写"笔记已被删除"。
+    expect(orphaned).toBe('')
+    expect(connection.status().state).not.toBe('error')
+    // 内容必须真的到了服务端，而且是 POST 建的（不是重试 PUT）。
+    expect(server.get(uid)!.content).toBe('离线时打下的第一句话')
+    expect(calls.filter((c) => c.startsWith('POST'))).toHaveLength(1)
+    // 已确认落库：队列与草稿都要清干净。
+    expect(outbox.size()).toBe(0)
+    expect(outbox.scanDrafts().find((x) => x.uid === uid)).toBeUndefined()
+  })
+
+  it('flush 队列里的离线新建项：GET 404 同样改为 POST 建出来', async () => {
+    const uid = 'note-offline-new-flush'
+    await save.save(
+      {
+        uid,
+        title: 'T',
+        content: '快速捕获时离线的内容',
+        baseVersion: 0,
+        baseContent: '',
+        baseTitle: '',
+        isNew: true,
+      },
+      { enqueueOnly: true },
+    )
+    expect(outbox.get(uid)).toBeTruthy()
+
+    const ok = await save.flush()
+
+    expect(ok).toBe(true)
+    expect(server.get(uid)!.content).toBe('快速捕获时离线的内容')
+    expect(outbox.size()).toBe(0)
+  })
+
+  it('**真的**被删除的旧笔记（isNew=false）仍然必须进 orphan：上一条的放宽不得外溢', async () => {
+    const uid = 'note-really-deleted'
+    let orphaned = ''
+    save.setSaveHandlers({
+      conflict: async () => {},
+      orphan: (u) => {
+        orphaned = u
+      },
+    })
+
+    // 这篇**存在过**（version 已从 1 起步），之后被彻底删掉。客户端据此知道它
+    // 不是"还没建"，因此不得偷偷再 POST 一篇同 uid 的回来。
+    const ok = await save.save({
+      uid,
+      title: 'T',
+      content: '对一个已删除 uid 的改动',
+      baseVersion: 7,
+      baseContent: '旧内容',
+      baseTitle: 'T',
+      isNew: false,
+    })
+
+    expect(ok).toBe(false)
+    expect(orphaned).toBe(uid)
+    expect(connection.status().state).toBe('error')
+    expect(connection.status().reason).toBe('orphan')
+    // 内容与草稿必须留着（同一个 uid 被"重新创建"会伪造出"恢复成功"的假象）。
+    expect(outbox.get(uid)?.content).toBe('对一个已删除 uid 的改动')
+    expect(outbox.scanDrafts().find((x) => x.uid === uid)?.content).toBe(
+      '对一个已删除 uid 的改动',
+    )
+    // 服务端不能有这篇 —— 悄悄建回来会让用户误以为原笔记被找回来了。
+    expect(server.has(uid)).toBe(false)
+  })
+
+  it('另存为新笔记走的是 POST 且保留原标题正文（用户的显式出口）', async () => {
+    const uid = 'note-rescue-title'
+    save.setSaveHandlers({ conflict: async () => {}, orphan: () => {} })
+    await save.save({
+      uid,
+      title: '被删掉的那篇的标题',
+      content: '要救回来的正文',
+      baseVersion: 3,
+      baseContent: '',
+      baseTitle: '',
+      isNew: false,
+    })
+    expect(outbox.flushable()).toHaveLength(0)
+
+    const ok = await save.saveBlockedAsNew(uid)
+
+    expect(ok).toBe(true)
+    /*
+     * 必须落成**另一篇**（服务端重新分配 uid），而不是把同 uid 那篇"复活"：
+     * 原笔记的标签 / 文件夹 / 版本历史都属于那一个 uid，复用它会造出"看起来
+     * 就是原来那篇"的错觉，而它其实是从回收站之外凭空冒出来的。
+     */
+    expect(server.has(uid)).toBe(false)
+    const created = [...server.values()].find((n) => n.content === '要救回来的正文')
+    expect(created).toBeTruthy()
+    expect(created!.title).toBe('被删掉的那篇的标题')
+    expect(created!.uid).not.toBe(uid)
+    expect(outbox.get(uid)).toBeUndefined()
   })
 })

@@ -17,6 +17,7 @@ import { attachCodeCopy } from '../markdown/fence'
 import { attachLightbox, closeLightbox } from '../markdown/lightbox'
 import { attachInternalAnchor } from '../markdown/anchor'
 import { applyAttachmentPreview } from '../markdown/attachment'
+import { attachScrollHint, refreshScrollX } from '../markdown/scrollHint'
 
 /** 5.14：图片尺寸档位。键是附件 uid，值是档位名（具体尺寸由 CSS 决定）。 */
 type ImageSize = 'small' | 'medium' | 'full'
@@ -55,6 +56,7 @@ const el = ref<HTMLElement | null>(null)
 let detachCopy: (() => void) | null = null
 let detachLightbox: (() => void) | null = null
 let detachAnchor: (() => void) | null = null
+let detachScroll: (() => void) | null = null
 let controller: AbortController | null = null
 
 /** 5.3.1：data-line 是 1-based（与后端 taskService 的 LineNo 同一口径）。 */
@@ -130,6 +132,10 @@ watch(html, async () => {
   applyTaskState(root)
   detachAnchor?.()
   detachAnchor = attachInternalAnchor(root)
+  // 横滑提示：先挂监听（初始状态在里面算一次），增强跑完后再补算一次 ——
+  // Shiki / KaTeX 是在这之后才把占位换成真实结构的，届时宽度才定下来。
+  detachScroll?.()
+  detachScroll = attachScrollHint(root)
   if (props.attachmentMimes && Object.keys(props.attachmentMimes).length > 0) {
     applyAttachmentPreview(root, props.attachmentMimes)
   }
@@ -138,6 +144,7 @@ watch(html, async () => {
   } catch {
     // 增强失败不阻断：正文已渲染出来，降级为无高亮纯文本好过整页空白。
   }
+  refreshScrollX(root)
   emit('rendered')
 })
 
@@ -191,6 +198,8 @@ onBeforeUnmount(() => {
   detachCopy?.()
   detachLightbox?.()
   detachAnchor?.()
+  detachScroll?.()
+  detachScroll = null
   // 遮罩是**追加到 body** 上的（不在本组件的 DOM 里），卸载组件不会带走它。
   // 必须显式关闭：否则切走视图 / 切到编辑态 / 路由跳走后，一个
   // `position: fixed` + z-index 1000 的黑色遮罩会一直盖在新页面上。

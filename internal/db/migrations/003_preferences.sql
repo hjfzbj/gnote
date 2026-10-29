@@ -19,7 +19,10 @@
 -- （7.4 表中明确写着"首次启动写入"），因此不在默认值清单内。
 
 INSERT OR IGNORE INTO preferences(key, value) VALUES
-  ('backup_enabled',            'true'),
+  -- 【第五十九轮】自动备份默认 **关闭**（用户明确要求"程序改为默认不备份"）。
+  -- 存量库里已写入的 'true' 由 008_backup_default_off.sql 定向翻过来。
+  -- 手动备份（POST /api/backup）不受此开关约束，随时可用。
+  ('backup_enabled',            'false'),
   ('backup_interval_hours',     '24'),
   ('backup_retain_count',       '7'),
   ('backup_dir',                '{DATA_DIR}/backups'),

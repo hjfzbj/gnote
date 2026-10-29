@@ -60,12 +60,16 @@ import {
   Pin,
   Plus,
   Settings,
+  Search,
+  Command,
   SquareCheck,
   Star,
   Tags,
   Trash,
 } from '@lucide/vue'
 import { api, ApiRequestError } from '../api/client'
+import { bindingFor, prettyCombo } from '../composables/useKeybindings'
+import { onLongPress } from '../composables/useGestures'
 import ConfirmDialog from './ConfirmDialog.vue'
 import ContextMenu from './ContextMenu.vue'
 import PickerDialog from './PickerDialog.vue'
@@ -716,6 +720,57 @@ function onTagContextMenu(e: MouseEvent, t: TagDTO): void {
   openMenu(e, 'tag')
 }
 
+/**
+ * 4.3.6 **长按 = 右键菜单的触屏等价入口**（第六十轮补）。
+ *
+ * 缺了这一环，触屏设备上"右键"这条与 `@contextmenu` 绑死的链路**完全不可达**：
+ * 移动端浏览器不会为一次普通点击派发 contextmenu，手指按住 500 ms 只会弹出
+ * 系统自己的菜单（或什么都不发生）。于是文件夹与标签的全部高级动作 —— 重命名、
+ * 新建子级、移动、上/下移、删除、标签改色 —— 在手机和平板上**一项都点不到**。
+ * 这不是"少个快捷方式"，是整组功能缺失，直接违反 4.3.6「手势必须有等价菜单
+ * 入口」的反向要求：**菜单也必须有等价的手势入口**。
+ *
+ * 判定逻辑复用既有的 `onLongPress`（阈值 500 ms、位移 > 10 px 取消、
+ * 忽略鼠标），不另写第二套常量 —— 两处的时长一旦分叉，用户学的是一个手感、
+ * 得到的是两个结果。
+ */
+type RowRef = Element | { $el: unknown } | null
+
+function rowElement(el: RowRef): HTMLElement | null {
+  if (el instanceof Element) return el as HTMLElement
+  if (el && typeof el === 'object' && '$el' in el) {
+    const inner = (el as { $el: unknown }).$el
+    return inner instanceof Element ? (inner as HTMLElement) : null
+  }
+  return null
+}
+
+/** key → 解绑函数。按 key 记录是为了让行被复用 / 卸载时能精确解绑。 */
+const longPressUnbinds = new Map<string, () => void>()
+
+function bindLongPress(el: RowRef, key: string, cb: (e: PointerEvent) => void): void {
+  const prev = longPressUnbinds.get(key)
+  if (prev) {
+    prev()
+    longPressUnbinds.delete(key)
+  }
+  const node = rowElement(el)
+  if (!node) return
+  longPressUnbinds.set(
+    key,
+    onLongPress(node, (e) => {
+      // PointerEvent 自带 clientX / clientY 与 preventDefault，
+      // 正是 ContextMenu 定位与"拦掉系统菜单"两件事要的。
+      cb(e)
+    }),
+  )
+}
+
+onBeforeUnmount(() => {
+  for (const u of longPressUnbinds.values()) u()
+  longPressUnbinds.clear()
+})
+
 function errText(e: unknown, fallback: string): string {
   return e instanceof ApiRequestError ? e.message || fallback : fallback
 }
@@ -899,6 +954,37 @@ async function onPick(key: string): Promise<void> {
 // ── 交互 ────────────────────────────────────────────────────────────
 
 const showLabels = computed(() => !props.collapsed)
+
+/*
+ * 【第五十五轮】桌面端的**可见搜索入口**。
+ *
+ * 用户原话："桌面端，没有搜索按钮，没有像手机端底部的搜索按钮，搜索功能是靠
+ * 命令面板吗？"
+ *
+ * 核实结果：桌面端搜索**只有** `Ctrl+K` 一个入口（4.10 把"桌面入口"写死成
+ * 快捷键模态框，"不占栏"）。功能在，但**不可发现** —— 手机有底栏「搜索」，
+ * 桌面什么都没有。行业里没有一家是这个做法：快捷键是加速器，不能是唯一入口。
+ *   · Notion：侧边栏顶部一行「搜索」+ `Ctrl+K`
+ *   · Obsidian：左 ribbon 顶部放大镜 + `Ctrl+Shift+F`
+ *   · Linear：侧边栏顶部 Search 行
+ *   · Evernote / Bear：列表顶部搜索框
+ *
+ * 位置取**侧边栏顶部第一行**（不是中间栏标题栏）：中间栏标题行 320px 里已经
+ * 排了标题 + 新建 + 模板 + 多选 + ⋯ 四枚图标，再塞第五枚会把标题挤到只剩
+ * 两个字；而侧边栏是"导航 + 全局入口"的容器，搜索正是全局入口。
+ *
+ * 只在 ≥600px 出现（CSS 控制）：手机底栏已经有「搜索」，两处都摆就是第五十三
+ * 轮刚删掉的那类重复入口。
+ */
+const searchCombo = computed(() => prettyCombo(bindingFor('search')))
+const paletteCombo = computed(() => prettyCombo(bindingFor('commandPalette')))
+function openSearch(): void {
+  window.dispatchEvent(new CustomEvent('gnote:command', { detail: { id: 'search' } }))
+}
+/** 4.13：命令面板的可点入口（触屏上没有 `Ctrl+P`，见模板处注释）。 */
+function openPalette(): void {
+  window.dispatchEvent(new CustomEvent('gnote:command', { detail: { id: 'palette' } }))
+}
 
 function toggleExpand(id: number): void {
   const s = new Set(expanded.value)
@@ -1116,6 +1202,46 @@ watch(tree, (t) => {
       </button>
     </div>
     <div class="side-scroll">
+      <!--
+        第五十五轮：桌面端搜索入口（窄屏由底部导航承担，故本行 ≥600px 才出现）。
+        它排在最前 —— 全站唯一"对任意笔记生效"的入口，位置应当恒定且最高。
+      -->
+      <button
+        class="side-item side-search"
+        :class="{ 'side-item-icon': !showLabels }"
+        type="button"
+        :title="`搜索笔记（${searchCombo}）`"
+        :aria-label="`搜索笔记，快捷键 ${searchCombo}`"
+        @click="openSearch"
+      >
+        <Search :size="18" class="side-ico" />
+        <span v-if="showLabels" class="side-text">搜索</span>
+        <kbd v-if="showLabels" class="side-kbd">{{ searchCombo }}</kbd>
+      </button>
+
+      <!--
+        【第六十轮】命令面板的**可点入口**。
+
+        `Ctrl+P` 在触屏上不存在，而命令面板是全站唯一能到达"大纲 / 出链 /
+        反链 / 导图、快速访问六项、保真导出"这一整类动作的门 —— 按不到就等于
+        这套能力在手机与平板上**整组缺失**。4.13「菜单等价入口」是双向的：
+        既要求每个手势有菜单入口，也要求只给了键位的菜单额外配可点入口。
+
+        放在搜索的正下方：二者同属"全局找东西"，且都对任意笔记生效。
+      -->
+      <button
+        class="side-item side-search"
+        :class="{ 'side-item-icon': !showLabels }"
+        type="button"
+        :title="`命令面板（${paletteCombo}）`"
+        :aria-label="`打开命令面板，快捷键 ${paletteCombo}`"
+        @click="openPalette"
+      >
+        <Command :size="18" class="side-ico" />
+        <span v-if="showLabels" class="side-text">命令面板</span>
+        <kbd v-if="showLabels" class="side-kbd">{{ paletteCombo }}</kbd>
+      </button>
+
       <!-- 4.4.1 ① 快速访问：六项，顺序固定，不随使用频率变化。 -->
       <p v-if="showLabels" class="side-title">快速访问</p>
       <ul class="side-list">
@@ -1238,6 +1364,7 @@ watch(tree, (t) => {
               :style="{ paddingLeft: 10 + row.depth * 14 + 'px' }"
               role="button"
               tabindex="0"
+              :ref="(el) => bindLongPress(el as RowRef, 'f' + row.node.id, (ev) => onFolderContextMenu(ev, row.node))"
               @click="pickFolder(row.node)"
               @keydown.enter="pickFolder(row.node)"
               @contextmenu="onFolderContextMenu($event, row.node)"
@@ -1287,6 +1414,7 @@ watch(tree, (t) => {
               role="button"
               tabindex="0"
               :title="n.children.length > 0 ? `${n.fullName}（含子标签共 ${n.total} 篇）` : n.fullName"
+              :ref="(el) => (n.id !== null ? bindLongPress(el as RowRef, 't' + n.id, (ev) => onTagContextMenu(ev, { id: n.id!, name: n.fullName, color: n.color, noteCount: n.ownCount })) : undefined)"
               @click="pickTagNode(n)"
               @keydown.enter="pickTagNode(n)"
               @contextmenu="n.id !== null ? onTagContextMenu($event, { id: n.id, name: n.fullName, color: n.color, noteCount: n.ownCount }) : null"
@@ -1521,6 +1649,39 @@ watch(tree, (t) => {
   font-size: var(--fs-12);
   color: var(--c-muted);
   letter-spacing: 0.04em;
+}
+
+/*
+ * 【第五十五轮】桌面端搜索入口。
+ *
+ * 基础态 `display: none`（手机：底栏已有「搜索」，见 MobileTabBar），
+ * `@media (min-width: 600px)` 恢复 —— 与 `.list-burger` / `.ed-burger`
+ * 同一套"移动优先、只写 min-width"的写法（4.1）。**不得**改写成
+ * `max-width` 反推（那会在 600px 边界上与其它三处断点漂移）。
+ *
+ * 快捷键提示做成 `<kbd>`（右侧、次要色、发丝边框）：Notion / Linear / Raycast
+ * 的侧栏搜索行都是"文字 + 键位"两段式。它同时回答"有没有更快的路径"，
+ * 让用户第一次点之前就知道 `Ctrl+K` 存在。
+ */
+.side-item.side-search {
+  /* 两个类：`.side-item` 的 `display: flex` 在本文件里排在后面且特异性相同，
+   * 单写 `.side-search` 会被它覆盖（基础态失效、手机上又冒出搜索行）。 */
+  display: none;
+}
+.side-kbd {
+  flex: 0 0 auto;
+  margin-left: auto;
+  padding: 1px 6px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-xs);
+  font-size: var(--fs-12);
+  font-family: inherit;
+  color: var(--c-muted);
+}
+@media (min-width: 600px) {
+  .side-item.side-search {
+    display: flex;
+  }
 }
 
 /*

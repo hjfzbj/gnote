@@ -165,12 +165,22 @@ function onShortcut(e: KeyboardEvent): void {
  * 这里只处理**本组件持有开合状态**的两项与"提示"这一类；其余
  * （新建 / 捕获 / 设置 / 侧边栏 / 编辑器命令）由各自的持有者监听同一事件。
  */
-function onCommand(e: Event): void {
+async function onCommand(e: Event): Promise<void> {
   const d = (e as CustomEvent<{ id?: string; text?: string }>).detail
   if (!d?.id) return
   switch (d.id) {
     case 'search':
       searchOpen.value = true
+      return
+    /*
+     * 【第六十轮】命令面板此前**只能靠 `Ctrl+P` 打开**。
+     *
+     * 触屏设备上不存在这个键位，而命令面板是"大纲 / 出链 / 反链 / 导图、
+     * 快速访问六项、保真导出"这一整类动作的唯一入口 —— 按不到就等于这套能力
+     * 在手机与平板上整组缺失。侧栏新加的可点入口走这条分支。
+     */
+    case 'palette':
+      commandOpen.value = true
       return
     case 'shortcuts':
       shortcutsOpen.value = true
@@ -178,6 +188,24 @@ function onCommand(e: Event): void {
     case 'toast':
       if (d.text) pushToast(d.text, 'info')
       return
+    /*
+     * 【第五十五轮】命令面板里的两个"保真导出"动作（5.17.4）。
+     *
+     * 它们此前只挂在两处**故障态** UI 上（编辑器状态栏 error、连接条 quota），
+     * 正常状态下无处可点。实现放在这里而不是命令面板里：`copyContent` /
+     * `downloadMarkdown` 取的是"编辑器登记的当前正文"（`sync/backup.ts` 的
+     * 提供方注册），面板不该知道这件事。
+     */
+    case 'note.copy': {
+      const ok = await copyContent()
+      showToast(ok ? '正文已复制到剪贴板' : '复制失败，请手动选中正文复制', ok ? 'info' : 'error')
+      return
+    }
+    case 'note.download': {
+      const ok = downloadMarkdown()
+      showToast(ok ? '已下载 .md 文件' : '下载失败，请手动复制正文', ok ? 'info' : 'error')
+      return
+    }
   }
 }
 
@@ -270,7 +298,17 @@ async function onConflictResolve(action: 'mine' | 'copy' | 'theirs'): Promise<vo
   if (!p) return
   if (action === 'mine') {
     save.restorePendingConflict(p)
-    showToast('改动仍保存在本地，打开该笔记时会再次提示', 'info')
+    /*
+     * 【第六十轮】只留一句"打开该笔记时会再提示"，用户实际很难兜完这一段。
+     *
+     * 根级这条链路上没有任何东西还能把弹窗重新唤起来：连接状态条对 `conflict`
+     * 态不可见（`visible` 只认 deferred / error），"版本冲突 · 点击解决"这条可
+     * 点提示只存在于编辑器页的状态栏。于是除非用户恰好记得是哪一篇，这条提示
+     * 就是死胡同 —— 队列里的快照会一直卡着，每次 flush 都重试一次同样的 409。
+     * 补一次显式跳转：进到笔记页，编辑器自然会再弹一次给出完整的三选。
+     */
+    showToast('改动仍保存在本地，正在打开该笔记解决冲突', 'info')
+    void router.push({ path: `/note/${p.uid}` })
     return
   }
   // 另存为副本：ConflictDialog 内部已用 POST /api/notes 落了一篇新笔记，

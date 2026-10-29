@@ -166,6 +166,20 @@ func (h *NoteHandler) Update(c *gin.Context) {
 		WriteError(c, apierr.New(apierr.InvalidArgument, "请求体格式错误"))
 		return
 	}
+	/*
+	 * 【第五十七轮】1.0 实现红线：改 title / content / metadata 的写接口**必须带
+	 * version**。此前只靠"缺省 0 ≠ 库里的 ≥1"间接挡住（结果是 409 版本冲突），
+	 * 语义上是反的：客户端漏传字段收到的是"笔记已在其他设备被修改"，会引导用户
+	 * 去点冲突弹窗，而不是去修请求。
+	 *
+	 * 与 `PUT /api/notes/:uid/task-status` 同一口径（那里早已校验 version ≥ 1）。
+	 * notes.version 建表默认 1（001_init.sql），故任何真实笔记的 version 都 ≥ 1，
+	 * 这条校验不会误伤"版本号恰好是 0"的正常场景 —— 那种版本根本不存在。
+	 */
+	if req.Version < 1 {
+		WriteError(c, apierr.New(apierr.InvalidArgument, "version 必须大于等于 1（1.0 乐观锁红线）"))
+		return
+	}
 	n, conflict, err := services.UpdateNote(c.Request.Context(), h.db, uid,
 		services.UpdateNoteInput{Title: req.Title, Content: req.Content,
 			Metadata: req.Metadata, Version: req.Version}, services.NowISO())

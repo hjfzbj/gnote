@@ -169,8 +169,13 @@
   width: max-content;
   max-width: 100%;
   overflow-x: auto;
-  /* 滚动条常驻：移动端没有常驻滚动条，不给提示用户就不知道能横滑。 */
+  /* 阻止横滑越过边界把整页带走（iOS 上尤其明显）。 */
   overscroll-behavior-x: contain;
+  /*
+   * 【第 58 轮】此处原先写着"滚动条常驻"，但并没有任何一条规则真的画了滚动条；
+   * 真正的实现在本文件「可横滑块的看得出能滑」一节（桌面常驻细滚动条 +
+   * 触屏右缘渐隐），由 `markdown/scrollHint.ts` 配合 `data-scroll-x` 驱动。
+   */
 }
 .markdown-body th,
 .markdown-body td {
@@ -346,12 +351,92 @@
   border-radius: 2px;
 }
 
+/* ── GitHub 警示块（1.2 例外语法清单第 6 项）──────────────────────────
+ *
+ * 【第五十七轮】原实现只有一条 `.markdown-alert` 规则：左边框恒为
+ * `--c-accent`、标题完全没有样式 —— 于是五种警示块除了图标与那个英文单词，
+ * 长得**一模一样**，`[!CAUTION]` 和 `[!NOTE]` 视觉上无法区分。而 1.2 把这
+ * 一整套立为"例外语法"，列它的理由就是"要让警告类信息在正文里一眼看出来"，
+ * 五种一个颜色等于只做了三分之一。
+ *
+ * 另一处是插件留下的空段落：`> [!NOTE]` 那一行会被转成一个内容为空的
+ * `<p data-line="1">`，带着段落的上下外边距，视觉上在标题与正文之间多出
+ * 一整行空隙。行为在插件里，样式在这里补 —— `:empty` 直接折掉。
+ *
+ * 配色映射只用令牌（4.6.1 的六色系统，**不新增第 7 种颜色**）：
+ *   NOTE→accent（蓝）、TIP→success（绿）、IMPORTANT→accent、
+ *   WARNING→warning（琥珀）、CAUTION→danger（红）。
+ * IMPORTANT 在 GitHub 上是紫色，本项目的令牌里没有紫 —— 按 4.6.1
+ * "色彩系统固定"的口径不为此加一个色，共用 accent，靠图标（report）与
+ * 标题文字区分。
+ */
 .markdown-body .markdown-alert {
   margin: var(--sp-3) 0;
   padding: var(--sp-2) var(--sp-3);
   border-left: 3px solid var(--c-accent);
   background: var(--c-surface);
   border-radius: var(--radius-sm);
+}
+
+.markdown-body .markdown-alert-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-weight: 600;
+  font-size: var(--fs-14);
+  /* 标题颜色跟随本块自己的左边框色（currentColor 由下面各类型设） */
+  color: var(--c-accent);
+}
+
+/* 插件把 octicon 直接写进标题段落，尺寸交给它自己的 width/height；
+   这里只保证不参与文字基线抖动。 */
+.markdown-body .markdown-alert-title svg {
+  flex: 0 0 auto;
+  display: block;
+}
+
+/* 空段落折叠：`> [!NOTE]` 标记行留下的 `<p>` 不带内容，留着就是一行空隙。 */
+.markdown-body .markdown-alert > p:empty {
+  display: none;
+}
+
+/* 块首尾的段落不再额外撑开外边距（padding 已经给足了） */
+.markdown-body .markdown-alert > :last-child {
+  margin-bottom: 0;
+}
+
+.markdown-body .markdown-alert-note {
+  border-left-color: var(--c-accent);
+}
+.markdown-body .markdown-alert-tip {
+  border-left-color: var(--c-success);
+}
+.markdown-body .markdown-alert-important {
+  border-left-color: var(--c-accent);
+}
+.markdown-body .markdown-alert-warning {
+  border-left-color: var(--c-warning);
+}
+.markdown-body .markdown-alert-caution {
+  border-left-color: var(--c-danger);
+}
+
+/* 标题色跟着边框走：五个类各写一条，别指望 border-color 自动继承到 color。 */
+.markdown-body .markdown-alert-note > .markdown-alert-title {
+  color: var(--c-accent);
+}
+.markdown-body .markdown-alert-tip > .markdown-alert-title {
+  color: var(--c-success);
+}
+.markdown-body .markdown-alert-important > .markdown-alert-title {
+  color: var(--c-accent);
+}
+.markdown-body .markdown-alert-warning > .markdown-alert-title {
+  color: var(--c-warning);
+}
+.markdown-body .markdown-alert-caution > .markdown-alert-title {
+  color: var(--c-danger);
 }
 
 /* mermaid：渲染前先占位，避免空白跳动 */
@@ -507,6 +592,130 @@
 .katex-error {
   color: var(--c-danger);
   font-family: var(--font-mono, monospace);
+}
+
+/*
+ * 块级公式的横向溢出（第五十五轮）。
+ *
+ * 屏幕宽 375px、正文列 343px 时，一个带求和号 + 分式 + 连乘的公式宽度可以到
+ * 900px 以上。KaTeX 自己的 CSS 只给 `.katex-display` `display: block` 与居中，
+ * **不管溢出** —— 超出的部分会顶破正文列，把整个预览区撑出横向滚动条
+ * （`.np-body` 的 `overflow-y: auto` 会让 `overflow-x` 一并变成 `auto`），
+ * 表现为"整篇文章可以左右拖"，比"公式需要单独横滑"严重得多。
+ *
+ * 故让公式**自己**成为横向滚动容器（与表格 / 代码块同一口径：能滑就不裁）。
+ * `padding: 4px 0` 是给横滑条留位，否则滑到底时下沿被裁掉一条。
+ * 不做 `font-size` 缩放：公式的字号是数学排版的一部分，缩小会连带改变
+ * 上限/下限的相对位置。
+ */
+.markdown-body .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  padding: 4px 0;
+}
+
+/* ── 可横滑块的「看得出能滑」（第 58 轮）────────────────────────────────
+ *
+ * 四处可横滑容器（表格 / 代码块 `<pre>` / Mermaid / 块级公式）原先只有
+ * `overflow-x: auto`，于是：**滚动条不占位的平台上没有任何线索**，用户看到的是
+ * "右边被切掉了"，而不是"右边还有内容可以滑"。375px 实测一个 8 列表格，屏上
+ * 就是最后一列缺半截；1440px 桌面上的超宽代码块同样看不见任何可滑线索。
+ *
+ * 按"滚动条占不占位"分工，两套提示互不干扰：
+ *   · `classic`（占位）：**常驻细滚动条**，不再额外加提示。GitHub / VS Code 的
+ *     做法 —— 鼠标用户对滚动条的位置最敏感，它一直可见、不遮挡任何内容；
+ *     此时再叠一层渐隐只会把滚动条自己的右端也吃掉。
+ *   · `overlay`（不占位）：**边缘渐隐**。iOS Safari 不支持自定义滚动条样式、
+ *     macOS 与 Windows 11 的滚动条是浮层，mask 是这几档唯一可靠的提示；
+ *     Notion / Linear 的表格也是这个做法。
+ *
+ * 分工依据由 `markdown/scrollHint.ts` 实测后写进 `data-scrollbar` —— **不按
+ * `hover` / `pointer` 媒体查询猜平台**。原因是那张"触屏没滚动条、桌面有"的表
+ * 与事实不符：macOS 桌面与 Win11「自动隐藏滚动条」都是 overlay + 精确指针，
+ * 按媒体查询分就会漏掉它们（正是最需要提示的场合）；而且 CDP 模拟不了
+ * `hover: none`，那样写的规则无法验证。
+ *
+ * 渐隐的开关由同一个模块写进 `data-scroll-x`：
+ *   start = 还能往右 / middle = 两边都有 / end = 已到右头 / none = 本来就不可滑。
+ * 只有 start 与 middle 淡出右缘 —— 到头了还淡出会让用户以为内容被裁掉了。
+ *
+ * 注：mask 里的 `#000` 表达的是**不透明度**（遮罩只取 alpha），不是界面色值，
+ * 与 4.6.1 的六色令牌不构成"写死颜色"。
+ */
+.markdown-body table,
+.markdown-body .code-block > pre,
+.markdown-body pre.mermaid,
+.markdown-body .katex-display {
+  /* Firefox 64+：不写这条它在 FF 上是一根又粗又丑的原生滚动条。 */
+  scrollbar-width: thin;
+  scrollbar-color: var(--c-border) transparent;
+}
+
+/*
+ * Chromium / Safari 桌面。一旦定义了 `::-webkit-scrollbar`，浏览器就切到自定义
+ * 滚动条模式（这也是它与上面 `scrollbar-width` 共存时的实际生效者）。
+ * 高度取 8px：6px 在高分屏上细到看不见，12px 又会把表格挤走一行。
+ * 实测占位厚度比声明值多 2px（win11 / Chromium 实测 10px），不影响观感，
+ * 判据按 ≥6 容忍即可。
+ *
+ * 这两组规则与上面的 mask 是**互斥**的：被它们画出来的滚动条是占位的，
+ * 于是 `data-scrollbar` 量出来就是 `classic`，mask 那一支不会命中。
+ */
+.markdown-body table::-webkit-scrollbar,
+.markdown-body .code-block > pre::-webkit-scrollbar,
+.markdown-body pre.mermaid::-webkit-scrollbar,
+.markdown-body .katex-display::-webkit-scrollbar {
+  height: 8px;
+}
+.markdown-body table::-webkit-scrollbar-track,
+.markdown-body .code-block > pre::-webkit-scrollbar-track,
+.markdown-body pre.mermaid::-webkit-scrollbar-track,
+.markdown-body .katex-display::-webkit-scrollbar-track {
+  background: transparent;
+}
+.markdown-body table::-webkit-scrollbar-thumb,
+.markdown-body .code-block > pre::-webkit-scrollbar-thumb,
+.markdown-body pre.mermaid::-webkit-scrollbar-thumb,
+.markdown-body .katex-display::-webkit-scrollbar-thumb {
+  background: var(--c-border);
+  border-radius: 4px;
+}
+.markdown-body table::-webkit-scrollbar-thumb:hover,
+.markdown-body .code-block > pre::-webkit-scrollbar-thumb:hover,
+.markdown-body pre.mermaid::-webkit-scrollbar-thumb:hover,
+.markdown-body .katex-display::-webkit-scrollbar-thumb:hover {
+  background: var(--c-muted);
+}
+
+/*
+ * 右缘淡出宽度 28px：约等于 1.5 个汉字宽，够看出"还有内容"，又不会吃掉
+ * 一整列。左缘的淡出只在 middle / end 出现 —— 刚打开时左边没有藏起来的内容，
+ * 一开始就淡出左侧会让人误以为表格从半截开始。
+ */
+.markdown-body [data-scrollbar='overlay'][data-scroll-x='start'] {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+}
+.markdown-body [data-scrollbar='overlay'][data-scroll-x='middle'] {
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent,
+    #000 20px,
+    #000 calc(100% - 28px),
+    transparent
+  );
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    #000 20px,
+    #000 calc(100% - 28px),
+    transparent
+  );
+}
+.markdown-body [data-scrollbar='overlay'][data-scroll-x='end'] {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 20px);
+  mask-image: linear-gradient(to right, transparent, #000 20px);
 }
 
 /* ──【M3 第 4 批 · 性能】Shiki 双主题：切主题是纯 CSS 变量切换 ────────────

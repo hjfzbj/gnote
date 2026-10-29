@@ -164,6 +164,27 @@ export function isNetworkFailure(e: unknown): boolean {
 }
 
 /**
+ * 5.17.3：对**尚未在服务端创建**的那篇发 POST，而不是 PUT。
+ *
+ * `PUT /api/notes/:uid` 对不存在的 uid 恒回 404，而 404 属于"终态 4xx"——
+ * 若被 `isTerminalClientError` 归类，就会走到「笔记已被删除 / 内容存不回原处」。
+ * 对离线新建而言这是**双重伤害**：不仅没建出来，还把内容踢成 orphan 态，用户的
+ * 第一段输入随即陷入"等待救援"。故 `isNew` 的快照遇到 404 必须换成 POST。
+ */
+async function createViaPost(it: outbox.OutboxItem): Promise<boolean> {
+  const n = await api.post<{ uid?: string; version?: number }>(`/api/notes`, {
+    uid: it.uid,
+    title: it.title,
+    content: it.content,
+    ...(it.metadata ? { metadata: it.metadata } : {}),
+  })
+  outbox.advanceBase(it.uid, n?.version ?? 1, it.content, it.title)
+  // 同样按内容判定（在途期间可能又有新输入）。
+  outbox.dequeueIfUnchanged(it.uid, it.content, it.title)
+  return true
+}
+
+/**
  * 一次保存尝试。
  *
  * 返回 true 表示服务端已确认落库。抛 ConflictError 表示需要用户裁决。
@@ -180,10 +201,24 @@ async function putOnce(it: outbox.OutboxItem): Promise<boolean> {
       metadata: it.metadata,
     })
     // 5.17.3 出队顺序：**仅在 200 之后**移除快照，并**随后**删草稿。
+    //
+    // 【第五十九轮】改用 `dequeueIfUnchanged`：请求在途期间用户可能又敲了新内容
+    // 把同一个 uid 的快照覆盖掉了，此时按 uid 无条件出队删掉的是**新内容**，
+    // 而服务端确认的是旧内容 —— 那段输入既没发出去、也不在草稿里了。
     outbox.advanceBase(it.uid, n.version, it.content, it.title)
-    outbox.dequeue(it.uid)
+    outbox.dequeueIfUnchanged(it.uid, it.content, it.title)
     return true
   } catch (e) {
+    /*
+     * 【第六十轮】`isNew` 的快照遇 404：**这不是"笔记被删了"，是"还没建出来"**。
+     *
+     * 本篇尚未在服务端存在过（离线新建 / 快速捕获离线落草稿），PUT 必然 404。
+     * 若按 `isTerminalClientError` 处理，它会带着用户的第一段输入进 orphan 态
+     * ——界面写「笔记已在别处删除」，而真相是它从未被创建过。正确动作是改发 POST。
+     */
+    if (it.isNew && e instanceof ApiRequestError && e.status === 404) {
+      return createViaPost(it)
+    }
     if (isTerminalClientError(e)) {
       // 笔记删了 / 在回收站里：立即抛 NoteGoneError，交给上层出队 + 上报孤儿。
       // **绝不能**让它掉到 reasonOf 被归成 offline（见 NoteGoneError 的说明）。
@@ -224,17 +259,7 @@ async function resolveAndPut(it: outbox.OutboxItem): Promise<boolean> {
   } catch (e) {
     if (e instanceof ApiRequestError && e.status === 404 && it.isNew) {
       // 离线新建：GET 404 说明从未创建成功，走 POST 携带原 uid。
-      try {
-        await api.post(`/api/notes`, { uid: it.uid, title: it.title, content: it.content })
-        outbox.dequeue(it.uid)
-        return true
-      } catch (e2) {
-        if (e2 instanceof ApiRequestError && e2.code === ErrorCode.UID_EXISTS) {
-          // 16 字节随机空间下碰撞概率可忽略；重新生成后重试一次即足够。
-          throw e2
-        }
-        throw e2
-      }
+      return createViaPost(it)
     }
     /*
      * 【第二十三轮】其余终态 4xx 一律"这篇存不进去了"。
@@ -242,11 +267,14 @@ async function resolveAndPut(it: outbox.OutboxItem): Promise<boolean> {
      * 原实现只判 404，而软删除后的 GET 同样可能回 400（"笔记在回收站中"）
      * —— 那种情况会掉进下面的 `throw e`，被归成 offline 后无限重试。
      * 判据统一走 `isTerminalClientError`（见该处逐类排除的说明）。
+     *
+     * 【第五十九轮】**不再在这里出队 + 静默上报**：出队会把草稿一起删掉。
+     * 改为抛 NoteGoneError，由统一的处置路径给快照贴 `blocked` 标签并保留内容，
+     * 等用户显式选择"另存为新笔记 / 复制正文 / 下载 .md"。
      */
     if (isTerminalClientError(e)) {
-      outbox.dequeue(it.uid)
-      onOrphan?.(it.uid, it.title)
-      return true
+      const msg = e instanceof ApiRequestError ? e.message : ''
+      throw new NoteGoneError(it.uid, it.title, msg)
     }
     throw e
   }
@@ -271,7 +299,7 @@ async function resolveAndPut(it: outbox.OutboxItem): Promise<boolean> {
   if (sameLocal) {
     // 歧义成功：请求其实已落库，只是响应丢了。**不弹冲突弹窗**。
     outbox.advanceBase(it.uid, sv.version, it.content, it.title)
-    outbox.dequeue(it.uid)
+    outbox.dequeueIfUnchanged(it.uid, it.content, it.title)
     return true
   }
   if (sameBase) {
@@ -321,10 +349,22 @@ export function flush(): Promise<boolean> {
 
 async function doFlush(): Promise<boolean> {
   if (savingNow) await savingNow.catch(() => false)
-  const list = outbox.items()
-  if (list.length === 0) return true
+  // 跳过贴了 blocked 标签的：它们发一次失败一次，重试只会刷服务端日志。
+  const list = outbox.flushable()
+  if (list.length === 0) {
+    /*
+     * 队列里只剩贴了标签的：那不是"没有待保存"，而是"有、但存不进原处"。
+     * 返回 true 会让探活层宣告"已恢复，N 项改动已保存"——正是最坏的那句谎话。
+     */
+    if (outbox.size() > 0) {
+      setState('error', 'orphan')
+      return false
+    }
+    return true
+  }
   resuming = true
   let allOk = true
+  let blockedAny = false
   for (const it of list) {
     try {
       // 队列里**每一项**都可能是"歧义失败"（请求已落库、响应丢失），因此
@@ -335,11 +375,17 @@ async function doFlush(): Promise<boolean> {
       if (!ok) allOk = false
     } catch (e) {
       if (e instanceof NoteGoneError) {
-        // 这篇存不进去了：出队 + 上报孤儿，**继续处理队列里的下一篇**。
-        // 既不 defer（会启动无意义的探活重试）也不 break（会卡住其它笔记）。
-        outbox.dequeue(e.uid)
+        /*
+         * 这篇存不进去了（已在别处删除 / 移入回收站）。
+         *
+         * 【第五十九轮】**贴标签、保留内容**，不再 dequeue —— 出队会连草稿一起
+         * 删掉，而那份草稿是用户这段输入的唯一副本。继续处理队列里的下一篇
+         * （既不 defer 启动无意义的探活重试，也不 break 卡住其它笔记）。
+         */
+        outbox.block(e.uid, 'note_gone')
         onOrphan?.(e.uid, e.title)
         allOk = false
+        blockedAny = true
         continue
       }
       if (e instanceof ConflictError) {
@@ -359,6 +405,8 @@ async function doFlush(): Promise<boolean> {
     }
   }
   resuming = false
+  // 有笔记被贴标签：状态必须是 error（可见、且会暂停自动保存），不能是 synced。
+  if (blockedAny) setState('error', 'orphan')
   return allOk
 }
 
@@ -420,21 +468,21 @@ async function saveItem(
   enqueueOnly: boolean,
 ): Promise<boolean> {
   // ① 先落草稿，再发请求。顺序颠倒等于在请求在途期间裸奔。
-  const ok = outbox.enqueue(it)
-  if (!ok) {
-    // 5.17.4：草稿写不进去是**本地配额**问题，不是服务器磁盘满。
-    // 归错类会把"请立即复制正文"变成"服务器磁盘已满"，用户去找一个根本
-    // 不存在的磁盘故障，而真正该做的动作（备份正文）被埋掉。
-    setState('error', 'quota')
-    return false
-  }
+  //
+  // 【第五十九轮】草稿写不进去（本地配额 / 单篇超 512 K 字符）**不再中止保存**。
+  // 原实现 return false 直接放弃发请求 —— 服务端其实接受任意长度的正文，于是
+  // "本地存不下"被升级成"完全不保存"，长文只剩内存一份，关页面就没。
+  // 现在照常发；只有**连请求也失败**时才把配额问题升格为可见的 error（见下方
+  // 各失败分支），此时内容确实只剩内存，必须让用户看见。
+  const draftOk = outbox.enqueue(it)
   if (enqueueOnly) {
-    // 内容已进 outbox 且已落草稿，到此为止：等 flush 做 GET + 三方比较再决定
+    // 内容已进 outbox 且（尽量）落草稿，到此为止：等 flush 做 GET + 三方比较再决定
     // 提交还是弹窗（5.17.3）。
     //
     // 用 markDirty 而不是 setState('dirty')：后者会把 deferred / conflict 打回
     // dirty，黄条随之消失（4.12 的可见判据是 deferred / error）。
     markDirty()
+    if (!draftOk) setState('error', 'quota')
     return true
   }
   setState('saving')
@@ -450,16 +498,23 @@ async function saveItem(
   } catch (e) {
     if (e instanceof NoteGoneError) {
       /*
-       * 【第二十三轮】笔记存不进去了：**出队 + 上报孤儿 + 停手**。
+       * 【第五十九轮】笔记存不进去了（已在别处删除 / 移入回收站）。
        *
-       * 返回 true 不是"保存成功"，而是"这件事已经处理完了，不要再重试"
-       * —— 调用方（编辑器）据此不会置 deferred，也就不会启动探活循环。
-       * 内容的去向由 `onOrphan` 回调负责（提示用户 + 让出编辑区），
-       * 符合 5.17.0「绝不静默丢弃」。
+       * 原实现是 `dequeue` + `onOrphan` + `return true`，三件事都要改：
+       *   · `dequeue` 会**连 localStorage 草稿一起删**，而那是用户这段输入的
+       *     唯一副本 —— 注释当时写着"内容由草稿兜底"，代码却在删草稿；
+       *   · `return true` 让调用方以为"处理完了"，于是 `dirty=false`、
+       *     `setState('synced')`：状态栏显示"已保存"，内容却已经没了；
+       *   · 编辑器随后关掉标签、让出编辑区，用户连手动复制都来不及。
+       *
+       * 现在：贴 `blocked` 标签（队列项与草稿都留着）、置 `error/orphan`
+       * （可见，且会暂停自动保存）、返回 false（不宣告成功）。内容去向交给
+       * 用户显式选择（ConnectionBar 的「另存为新笔记 / 复制正文 / 下载 .md」）。
        */
-      outbox.dequeue(e.uid)
+      outbox.block(e.uid, 'note_gone')
       onOrphan?.(e.uid, e.title)
-      return true
+      setState('error', 'orphan')
+      return false
     }
     if (e instanceof ConflictError) {
       await handleConflict(e.payload, manual)
@@ -472,11 +527,12 @@ async function saveItem(
         return await putOnce(outbox.get(it.uid)!)
       } catch (e2) {
         // 重试这一发也可能撞上终态 4xx（网络恢复后服务端如实作答）。
-        // 与上面同一条处置：出队 + 上报 + 不再归类成离线。
+        // 与上面同一条处置：贴标签 + 保留内容 + 不宣告成功。
         if (e2 instanceof NoteGoneError) {
-          outbox.dequeue(e2.uid)
+          outbox.block(e2.uid, 'note_gone')
           onOrphan?.(e2.uid, e2.title)
-          return true
+          setState('error', 'orphan')
+          return false
         }
         if (e2 instanceof ConflictError) {
           await handleConflict(e2.payload, manual)
@@ -489,6 +545,11 @@ async function saveItem(
           setState('error', 'disk_full')
           return false
         }
+        if (!draftOk) {
+          // 草稿没落盘 + 请求也没成功 ⇒ 内容只剩内存，必须让用户立刻看见。
+          setState('error', 'quota')
+          return false
+        }
         defer(r2)
         return false
       }
@@ -498,9 +559,36 @@ async function saveItem(
       setState('error', 'disk_full')
       return false
     }
+    if (!draftOk) {
+      setState('error', 'quota')
+      return false
+    }
     defer(r)
     return false
   }
+}
+
+/**
+ * 把被 `blocked` 标签卡住的快照**另存为一篇新笔记**（第五十九轮）。
+ *
+ * 这是"笔记已在别处删除/移入回收站"这条死路上的唯一安全出口：原笔记存不进去，
+ * 但内容一个字节都不能丢 —— 用普通 `POST /api/notes` 建一篇新的，标题与正文
+ * 原样带过去（不做任何格式化，符合 1.2「正文纯净性」）。
+ *
+ * 新版是**新笔记**，不继承原篇的标签/文件夹/版本历史：那些是原篇的属性，
+ * 硬搬过来会产生"看起来同一篇"的错觉。宁可让用户看到两个不同的 uid。
+ *
+ * 成功后才 `purgeDraft`（内容已确认落到服务端新篇里），失败则保持原状、
+ * 由调用方提示，内容仍在草稿里。
+ */
+export async function saveBlockedAsNew(uid: string): Promise<boolean> {
+  const it = outbox.get(uid)
+  if (!it) return false
+  await api.post('/api/notes', { title: it.title || '未命名笔记', content: it.content })
+  outbox.purgeDraft(uid)
+  // 还有别的卡住的就维持 error（不能让状态条提前变绿）。
+  if (outbox.size() === 0) setState('synced')
+  return true
 }
 
 /**
@@ -516,22 +604,30 @@ export function flushOnHide(): void {
   const deferred = status().state === 'deferred'
   for (const it of list) {
     outbox.writeDraft(it)
+    // 贴了 blocked 标签的不发：它注定 400/404，而 keepalive 配额（64 KiB）有限，
+    // 浪费它会挤掉真正能成功的那一次。
+    if (it.blocked) continue
     if (deferred) continue
     if (outbox.exceedsKeepalive(JSON.stringify({ title: it.title, content: it.content }))) continue
-    const body = JSON.stringify({
-      title: it.title,
-      content: it.content,
-      version: it.baseVersion,
-      metadata: it.metadata,
-    })
+    const keepaliveBody = it.isNew
+      ? JSON.stringify({ uid: it.uid, title: it.title, content: it.content })
+      : JSON.stringify({
+          title: it.title,
+          content: it.content,
+          version: it.baseVersion,
+          metadata: it.metadata,
+        })
     // keepalive 让浏览器在页面终止后代为把请求发完。不能用 sendBeacon：
     // 它无法携带自定义头（5.1 要求 X-Notes-Client），也无法读取响应判定成败。
-    void fetch(`/api/notes/${it.uid}`, {
-      method: 'PUT',
+    //
+    // 【第六十轮】离线新建（isNew）这一发必须走 POST：PUT 一个尚不存在的 uid
+    // 恒回 404，等于白占一份 64 KiB 的 keepalive 配额去换一个必然的失败。
+    void fetch(it.isNew ? '/api/notes' : `/api/notes/${it.uid}`, {
+      method: it.isNew ? 'POST' : 'PUT',
       headers: { 'Content-Type': 'application/json', 'X-Notes-Client': '1' },
       credentials: 'same-origin',
       keepalive: true,
-      body,
+      body: keepaliveBody,
     }).catch(() => {
       /* 页面正在销毁，失败由下次打开时的草稿恢复兜底 */
     })

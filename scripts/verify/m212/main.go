@@ -1,4 +1,4 @@
-﻿// Command m212 是第 7 批（M2.12 导入导出）的黑盒验证程序。
+// Command m212 是第 7 批（M2.12 导入导出）的黑盒验证程序。
 //
 // 用法：go run ./scripts/verify/m212
 //
@@ -1644,7 +1644,7 @@ func partC(f *fixture) {
 	// ② 只认**开头**的一级标题：全文找第一个 H1 会被正文中部的小标题抢走。
 	files12 := map[string]string{
 		"bom.md": "\ufeff# BOM 标题\n\n正文\n",
-		"中部.md": "第一行不是标题\n\n" + strings.Repeat("填充行\n", 40) + "\n# 中部小标题\n",
+		"中部.md":  "第一行不是标题\n\n" + strings.Repeat("填充行\n", 40) + "\n# 中部小标题\n",
 	}
 	j12, ok12 := importLoose(f, files12, "")
 	if !ok12 {
@@ -1884,7 +1884,7 @@ func partD(f *fixture) {
 	// 登记成资源、正文根本没进库，用户看到的是"导入成功但笔记没多"。
 	files7d := map[string]string{
 		"扩展名.markdown": "# 扩展名标题\n\n正文\n",
-		"老写法.mdown":   "老写法\n\n正文\n",
+		"老写法.mdown":    "老写法\n\n正文\n",
 	}
 	j7d, ok7d := importLoose(f, files7d, "")
 	if !ok7d {
@@ -2389,9 +2389,10 @@ func partG(f *fixture) {
 // 外部：反代 / 监控 / 预渲染把它记成 404，控制台里那条假报错又会淹掉真报错。
 //
 // 这里钉三条**互斥**的语义，缺一条都会让另一条失守：
-//   · 前端路由路径 → 200（回退是"由前端解释"，不是"资源不存在"）；
-//   · 真实静态文件 → 200 + immutable（Vite 产物带内容哈希）；
-//   · `/api` 前缀 → 404 + JSON（绝不能回退成 HTML，否则前端拿 HTML 去解析 JSON）。
+//
+//	· 前端路由路径 → 200（回退是"由前端解释"，不是"资源不存在"）；
+//	· 真实静态文件 → 200 + immutable（Vite 产物带内容哈希）；
+//	· `/api` 前缀 → 404 + JSON（绝不能回退成 HTML，否则前端拿 HTML 去解析 JSON）。
 func partH(f *fixture) {
 	type probe struct {
 		path   string
@@ -2414,7 +2415,7 @@ func partH(f *fixture) {
 	// 入口页必须 no-cache（它是唯一没有内容哈希的入口）。
 	if r, err := do(f.c, http.MethodGet, f.base+"/", "", f.tok); err == nil && r != nil {
 		check(r.Header.Get("Cache-Control") == "no-cache",
-			"H4 入口页 Cache-Control = no-cache", "实测 " + r.Header.Get("Cache-Control"))
+			"H4 入口页 Cache-Control = no-cache", "实测 "+r.Header.Get("Cache-Control"))
 	} else {
 		check(false, "H4 入口页 Cache-Control = no-cache", "请求失败")
 	}

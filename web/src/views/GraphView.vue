@@ -10,8 +10,16 @@
 //  ④ **点击节点 → 打开笔记**（4.10：图谱只读跳转，不在图谱内编辑）；
 //  ⑤ **cytoscape 懒加载**（5.5.4 原文 + 2.3 的懒加载分组）：动态 import，
 //     不进首屏主包；图数据本身 O(子图规模)，服务端已做 BFS 截断。
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+//
+// 【第 58 轮】补两个范围（4.10 的"已实现但无处可点"）：
+//   · 「全图」= `?mode=all&limit=500`；
+//   · 「当前笔记」= `?center=<uid>&depth=2&limit=500`，中心由 `/graph?focus=<uid>` 带入。
+//
+// 默认进全图，而不是"以最近更新的那篇为中心" —— 后者是上一版的隐式行为，用户
+// 打开图谱页看到的是一张**不知道以什么为中心**的子图，库里有链接却常常是空态。
+// 行业口径（Obsidian / Logseq / Roam）也是"打开图谱 = 全局图谱，局部图谱从笔记里进"。
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { api, ApiRequestError } from '../api/client'
 import type { GraphResult } from '@shared/types'
 import { loadCytoscape } from '../markdown/lazy'
@@ -41,6 +49,19 @@ interface CyElement {
 }
 
 const router = useRouter()
+const route = useRoute()
+
+/**
+ * 中心笔记（从笔记页的「在关系图谱中查看」带进来）。
+ *
+ * 只在进入时读一次 URL，之后由本地状态持有：图谱页是个临时视图，**模式切换不该
+ * 变成 URL 往返** —— 若切到全图就把 query 删掉，用户再切回"当前笔记"时中心就丢了，
+ * 只能靠浏览器后退，体验上等于单程票。
+ */
+const centerUid = typeof route.query.focus === 'string' ? route.query.focus : ''
+
+/** 图谱范围：全图 / 以某篇笔记为中心。 */
+const mode = ref<'all' | 'focus'>(centerUid ? 'focus' : 'all')
 
 const loading = ref(true)
 const errorText = ref('')
@@ -117,15 +138,45 @@ function graphStyle(): unknown[] {
   ]
 }
 
+/** 当前范围对应的请求 URL。两种模式都受 `limit=500` 的硬上限约束（5.5.4）。 */
+function graphUrl(): string {
+  if (mode.value === 'focus' && centerUid) {
+    return `/api/graph?center=${encodeURIComponent(centerUid)}&depth=2&limit=500`
+  }
+  return '/api/graph?mode=all&limit=500'
+}
+
 async function load(): Promise<void> {
   loading.value = true
   errorText.value = ''
   try {
-    result.value = await api.get<GraphResult>('/api/graph?depth=2&limit=500')
+    result.value = await api.get<GraphResult>(graphUrl())
   } catch (e) {
     errorText.value = e instanceof ApiRequestError ? e.message : '加载失败'
   } finally {
     loading.value = false
+  }
+}
+
+/**
+ * 切换范围并重绘。
+ *
+ * 必须重新 `render()` 而不是只换数据：`result` 变了但 cytoscape 实例里装的还是旧
+ * 元素集 —— 它是命令式画在 canvas 上的，不跟随响应式。`render()` 内部会
+ * `cy?.destroy()` 后重建，所以这里不用担心残留。
+ */
+async function setMode(m: 'all' | 'focus'): Promise<void> {
+  if (m === mode.value) return
+  if (m === 'focus' && !centerUid) return
+  mode.value = m
+  await load()
+  await nextTick()
+  // 空态时 host 处于 `v-show` 隐藏（零宽），cytoscape 在零宽容器上会算出错误布局，
+  // 所以只在"确实有图可画"时才重建实例。
+  if ((result.value?.nodes.length ?? 0) >= 2) {
+    requestAnimationFrame(() => {
+      void render()
+    })
   }
 }
 
@@ -239,14 +290,45 @@ onBeforeUnmount(() => {
 
 <template>
   <main class="graph" ref="root" aria-label="关系图谱">
+    <!--
+      范围切换（第 58 轮）。用分段控件而不是两个独立按钮：两个选项互斥、
+      且"当前选中哪个"必须一眼可见 —— 这正是 `aria-pressed` 的语义。
+      「当前笔记」在无中心时禁用（而不是隐藏）：隐藏会让用户以为功能不存在，
+      禁用 + title 说明"怎么才能用"才是可发现的做法。
+    -->
+    <div class="gv-bar" role="group" aria-label="图谱范围">
+      <button
+        type="button"
+        class="gv-seg"
+        :class="{ 'is-on': mode === 'all' }"
+        :aria-pressed="mode === 'all'"
+        @click="setMode('all')"
+      >
+        全图
+      </button>
+      <button
+        type="button"
+        class="gv-seg"
+        :class="{ 'is-on': mode === 'focus' }"
+        :aria-pressed="mode === 'focus'"
+        :disabled="!centerUid"
+        :title="centerUid ? '只看这篇笔记及其两跳以内的关联' : '从一篇笔记里打开关系图谱时可用'"
+        @click="setMode('focus')"
+      >
+        当前笔记
+      </button>
+    </div>
     <p v-if="result?.truncated" class="gv-banner" role="status">
-      图谱过大，已截断
+      图谱过大，已截断<template v-if="mode === 'all'"
+        >。打开一篇笔记后可用「当前笔记」查看它的局部关系</template
+      >
     </p>
     <p v-if="errorText" class="gv-error" role="alert">{{ errorText }}</p>
     <p v-if="loading" class="gv-loading">加载中…</p>
-    <!-- 4.10 空状态：笔记数 < 2（服务端返回空节点集）→ 引导建立链接。 -->
+    <!-- 4.10 空状态：按范围给不同的引导话术 —— "建立链接"与"这篇还没有链接"是两回事。 -->
     <div v-else-if="result && result.nodes.length < 2" class="gv-empty">
-      <p>建立笔记间的链接后即可查看图谱</p>
+      <p v-if="mode === 'focus'">这篇笔记还没有与其它笔记建立链接</p>
+      <p v-else>建立笔记间的链接后即可查看图谱</p>
     </div>
     <div v-show="!loading && !errorText && result && result.nodes.length >= 2" ref="host" class="gv-host" />
   </main>
@@ -260,6 +342,46 @@ onBeforeUnmount(() => {
   min-height: 0;
   height: 100%;
   overflow: hidden;
+}
+.gv-bar {
+  display: flex;
+  flex: 0 0 auto;
+  align-self: flex-start;
+  gap: 2px;
+  margin: 12px 16px 0;
+  padding: 2px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-bg);
+}
+.gv-seg {
+  padding: 3px 12px;
+  border: 0;
+  border-radius: calc(var(--radius-sm) - 1px);
+  background: transparent;
+  color: var(--c-muted);
+  font: inherit;
+  font-size: var(--fs-14);
+  cursor: pointer;
+  /* 44px 热区交给外层留白补足（4.5 的最小点按口径对分段控件可适度放宽），
+     但保持不出现文字换行 —— 两个标签都是 2 字与 4 字，窄容器下必须同高。 */
+  white-space: nowrap;
+}
+.gv-seg:hover:not(:disabled) {
+  color: var(--c-text);
+  background: var(--c-hover);
+}
+.gv-seg.is-on {
+  background: var(--c-accent);
+  color: var(--c-on-accent);
+}
+.gv-seg.is-on:hover {
+  background: var(--c-accent);
+  color: var(--c-on-accent);
+}
+.gv-seg:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 .gv-banner {
   margin: 8px 16px 0;

@@ -28,6 +28,13 @@ export type DeferReason =
   | 'auth_expired'
   | 'disk_full'
   | 'quota'
+  /**
+   * 【第五十九轮】有改动**注定存不进原处**：那篇笔记已在别处删除 / 移进回收站
+   * （PUT 恒回 400/404）。属于 `error` 而不属于 `deferred`：网络再好也不会自愈，
+   * 重试只会刷服务端日志。内容是留在队列与草稿里的，用户在状态条上选择
+   * "另存为新笔记 / 复制正文 / 下载 .md"。
+   */
+  | 'orphan'
 
 export interface SyncStatus {
   state: SyncState
@@ -196,6 +203,13 @@ async function tick(): Promise<boolean> {
         onReconnected?.(n)
         return true
       }
+      /*
+       * 【第五十九轮】flush 把状态置成 `error`（orphan / disk_full / quota）时
+       * **不得**继续往下覆盖成 deferred：那会把"内容存不进原处"退化成"网络暂时
+       * 不通"，于是退避重试到天荒地老，而用户看不到唯一有效的动作
+       * （另存为新笔记 / 复制正文 / 下载 .md）。
+       */
+      if (cur.state === 'error') return false
     } else {
       setState('synced')
       return true

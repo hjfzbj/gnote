@@ -1,4 +1,4 @@
-﻿package services
+package services
 
 import (
 	"archive/zip"
@@ -80,12 +80,12 @@ type ImportAssetFailure struct {
 
 // ImportAssetStats 是资源维度的统计（5.11.3.6）。
 type ImportAssetStats struct {
-	Total        int                  `json:"total"`
-	Downloaded   int                  `json:"downloaded"`
-	FromPackage  int                  `json:"fromPackage"`
-	FromDataUri  int                  `json:"fromDataUri"`
-	Deduped      int                  `json:"deduped"`
-	KeptOriginal int                  `json:"keptOriginal"`
+	Total        int `json:"total"`
+	Downloaded   int `json:"downloaded"`
+	FromPackage  int `json:"fromPackage"`
+	FromDataUri  int `json:"fromDataUri"`
+	Deduped      int `json:"deduped"`
+	KeptOriginal int `json:"keptOriginal"`
 	// SkippedExternal 是**因策略未下载的外链数**（不等于失败）。
 	//
 	// 第四十三轮加：`assetPolicy=local/keep` 时外链按用户的选择保持原样，
@@ -514,7 +514,7 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 	// 必须持写锁写 Options：GetImportJob 在另一 goroutine 里读它（`-race` 会报）。
 	importMu.Lock()
 	j.Options = &ImportOptionsEcho{
-		Source: p.Source,
+		Source:      p.Source,
 		AssetPolicy: p.AssetPolicy, Cleanup: p.Cleanup, InlineTags: p.InlineTags,
 		FolderID: p.TargetFolderID}
 	importMu.Unlock()
@@ -545,6 +545,25 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 				"有 %d 个文件不是 Markdown（%s），未作为笔记导入：本系统笔记正文以 Markdown 存储，不自动转换格式。需要的话请先在源工具里导出为 .md",
 				len(noteLike), strings.Join(noteLike, "、")))
 		}
+	}
+
+	/*
+	 * 【第五十九轮】解析阶段就读不出来的条目，必须单独汇总。
+	 *
+	 * notes 里只有**解析成功**的条目，`Notes.Total = len(notes)` 因此天然
+	 * 把它们排除在外：用户放了 12 篇、其中 2 篇的 ZIP 条目 CRC 坏掉，
+	 * 报告会显示"总数 10、成功 10"—— 100% 成功，而内容少了 16%。
+	 * 这一条告警是这些文件唯一的可见落点，必须带名字。
+	 */
+	if len(src.unreadable) > 0 {
+		j.warn(fmt.Sprintf(
+			"有 %d 个文件无法读取，未计入本次导入（%s）：可能已损坏或读取中断，请检查源文件后单独重试",
+			len(src.unreadable), strings.Join(src.unreadable, "、")))
+	}
+	// metadata.json 坏掉丢的是**结构**不是正文，所以更要明说丢了什么，
+	// 否则用户看到"全部导入成功"却发现自己精心整理的目录树变成了平铺。
+	if src.metaBroken {
+		j.warn("metadata.json 无法解析：笔记正文已全部导入，但目录结构、时间戳、置顶/收藏/归档状态与 uid 复用均已丢失（笔记会平铺到收件箱）")
 	}
 
 	if len(src.notes) > MaxImportFiles {
@@ -624,8 +643,17 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 		n.body = body
 	}
 	if !p.Cleanup && wikiUsed > 0 {
+		/*
+		 * 【第五十九轮】告警必须点出**代价最重的一件**：图片不显示。
+		 *
+		 * 原文只说"部分功能可能不生效"，用户不会把它和"我的图全变成一行
+		 * 源码"联系起来。而 `![[img.png]]` 在 cleanup=off 下既不转成
+		 * `![]()`，资源收集那一步也就看不到它 —— 附件**根本没被本地化**。
+		 * 这不是"样式没对上"，是导入后打开发现图没了。所以单独讲清楚，
+		 * 并给出可操作的下一步。
+		 */
 		j.warn(fmt.Sprintf(
-			"cleanup=off：保留了 %d 处非 GFM 语法，部分功能（链接跳转、标签筛选、提及识别）可能不生效",
+			"cleanup=off：保留了 %d 处非 GFM 语法。其中 ![[图片/附件]] 不会本地化（打开后显示为源码、图片不显示）；[[笔记名]] 也不会变成可点链接。若来源是 Obsidian，请勾选「第三方语法转换」后重试",
 			wikiUsed))
 	}
 
@@ -653,6 +681,17 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 		Skipped: len(src.notes) - created}
 
 	if j.cancelled() {
+		/*
+		 * 【第五十九轮】第一阶段（逐篇建行）被取消时也要说清楚留下了什么。
+		 *
+		 * 取消的语义是「停止继续做」，不是「回滚已做的」—— 已建好的笔记留在库里。
+		 * 不说明的话，用户看到"已取消"会以为一篇都没进来，于是再导一次，
+		 * 结果是重复。明确给出篇数与"不会回滚"，才能让他知道要不要重试。
+		 */
+		if created > 0 {
+			j.warn(fmt.Sprintf(
+				"已取消：%d 篇笔记已写入且不会回滚（其余未处理；资源与链接重建未执行）", created))
+		}
 		finish(ImportCancelled, "")
 		return
 	}
@@ -757,6 +796,22 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 		}
 	}
 	j.Assets = assetStats
+	/*
+	 * 【第五十九轮】取消语义必须诚实。
+	 *
+	 * 这里原来无条件 `finish(ImportDone, "")`：用户在「资源本地化」或
+	 * 「链接重建」阶段点取消，界面照样报「导入完成」—— 没人知道后半程被截断，
+	 * 一部分图片仍指向原始地址、一部分 `[[链接]]` 还没改成 `/note/<uid>`。
+	 * 「报成功但少做了一半」比「报失败」更难自查，所以按真实状态收尾。
+	 * 同时明确告知**已导入的正文不会回滚**（这是用户点取消时最关心的事）。
+	 */
+	if j.cancelled() {
+		j.warn(fmt.Sprintf(
+			"已取消：%d 篇笔记正文已导入且不会回滚；资源本地化与链接重建在中途停止，部分图片与内部链接仍指向原始地址",
+			created))
+		finish(ImportCancelled, "")
+		return
+	}
 	finish(ImportDone, "")
 }
 
@@ -814,9 +869,21 @@ type importSource struct {
 	// `images/img.png`、甚至 `./img.png`。ZIP 分支靠包内完整路径精确匹配，
 	// 散装分支没有包内目录这回事，只能靠文件名索引。
 	//
-	// 见 loadImportSource 的散装分支：每个附带文件按**完整名**与**基名**各登记
+	// 见 appendLooseFiles 的散装分支：每个附带文件按**完整名**与**基名**各登记
 	// 一次（后者仅在无冲突时），resolveLoose 再按"完整名 → 基名"两级回落。
 	loose map[string]string
+
+	// unreadable 是**解析阶段就读不出来**的条目名（ZIP 条目 CRC 错、散装文件
+	// 读取失败）。它们不进 notes，因此 `Notes.Total = len(notes)` 天然看不见
+	// 它们 —— 报告会显示 100% 成功，而用户少了几篇。run() 必须把它们单独
+	// 汇总成一条告警，让"少掉的篇数"有一个可见的落点。
+	unreadable []string
+
+	// metaBroken 表示 metadata.json **存在但不可用**（读中断或 JSON 解析失败）。
+	//
+	// 它丢失的是结构而不是正文：目录树、时间戳、置顶/收藏/归档、uid 复用
+	// 全部拿不到，笔记会平铺进收件箱。不报的话用户以为"结构也都导进来了"。
+	metaBroken bool
 }
 
 // safeZipName 校验导入包内条目名的合法性（5.11.3.3 + 第 10 章「路径穿越」）。
@@ -934,6 +1001,25 @@ func isMarkdownName(name string) bool {
 	return false
 }
 
+// trimMarkdownExt 去掉 Markdown 家族的扩展名。
+//
+// 【第五十九轮】`strings.TrimSuffix(name, ".md")` 对 `.markdown` / `.mdown` /
+// `.mkd` **不生效**：`日记.markdown` 导入后标题就是「日记.markdown」。这不是
+// 观感问题 —— 标题同时是 `[[标题]]` 的解析键与内部链接的显示文本，文件名混进
+// 标题会让「正文里链到刚导入的这篇」全部落空。isMarkdownName 已经认这一族，
+// 剥扩展名就必须用同一份口径，否则两者迟早再次错位。
+func trimMarkdownExt(name string) string {
+	lower := strings.ToLower(name)
+	// 长的在前：虽然 `.markdown` 并不以 `.md` 结尾，但排序一旦被改错，
+	// `.md` 先匹配会切出 `.markd` 这种残尾，代价是静默的。
+	for _, ext := range []string{".markdown", ".mdown", ".mkd", ".md"} {
+		if strings.HasSuffix(lower, ext) {
+			return name[:len(name)-len(ext)]
+		}
+	}
+	return name
+}
+
 func loadImportSource(p ImportParams) (*importSource, error) {
 	src := &importSource{}
 	// ZIP 判定：恰好一个 .zip 结尾的文件。
@@ -970,11 +1056,17 @@ func loadImportSource(p ImportParams) (*importSource, error) {
 		if mrc, _, err := src.Open("metadata.json"); err == nil {
 			raw, rerr := io.ReadAll(mrc)
 			_ = mrc.Close()
-			if rerr == nil {
+			if rerr != nil {
+				// 【第五十九轮】读得开但读不完：目录结构、时间戳、置顶/收藏/归档、
+				// uid 复用全部拿不到。**必须报出来**，否则报告全绿而结果是"结构全丢"。
+				src.metaBroken = true
+			} else {
 				var m ExportMeta
 				if json.Unmarshal(raw, &m) == nil {
 					meta = &m
 					src.attachments = m.Attachments
+				} else {
+					src.metaBroken = true
 				}
 			}
 		}
@@ -1004,23 +1096,52 @@ func loadImportSource(p ImportParams) (*importSource, error) {
 		for _, name := range names {
 			pn, err := buildPendingFromZip(zr, name, metaByUID, p.KeepFrontmatter)
 			if err != nil {
+				/*
+				 * 【第五十九轮】不再 `continue` 了事。
+				 *
+				 * ZIP 条目 CRC 错误、读取中断都会走到这里，而 `Notes.Total` 只统计
+				 * `len(src.notes)` —— 跳过的条目**根本不在报告里**，于是
+				 * `total == created`，用户看到 100% 成功，实际少了几篇。
+				 * 记入 unreadable，由 run 汇总成一条明确的告警。
+				 */
+				src.unreadable = append(src.unreadable, name)
 				continue
 			}
 			src.notes = append(src.notes, pn)
 		}
+		/*
+		 * 【第五十九轮 · P0】**ZIP 模式下同时上传的散装文件不再被静默丢弃。**
+		 *
+		 * 原实现只要发现一个 `.zip` 就 `return src, nil`，第 941 行收集的 `loose`
+		 * 再未被使用。用户拖入"备份.zip + 几篇 .md"（很自然的操作）时，后者
+		 * 既没成为笔记、也没有任何提示 —— 报告全绿，内容消失。
+		 * 现在两条路都登记进同一个 src。
+		 */
+		appendLooseFiles(src, loose, p.KeepFrontmatter)
+		if len(src.notes) == 0 {
+			return nil, apierr.New(apierr.InvalidArgument, "没有找到可导入的 .md 文件")
+		}
 		return src, nil
 	}
 
-	// 散装 .md（可同时附带图片等资源）
-	//
-	// 【第四十轮】原先非 .md 的上传物被**静默忽略**：用户把 `note.md` 和几张
-	// 图片一起选中上传，正文里的 `![x](img.png)` 全部退化为"包内未找到"，
-	// 报告里只写一句失败原因，用户不知道是自己少传了什么还是功能不支持。
-	// 现在把附带文件登记成可引用资源（src.loose），与 ZIP 内资源走同一套
-	// 落盘 / 去重 / 改写逻辑（rewriteNoteAssets 的 resRelative 分支只认 src.Open）。
-	//
-	// 只登记**非 .md** 文件：.md 是笔记本身，重复登记会让两篇笔记抢同一个条目。
-	// 顺序固定（按文件名排序）：同名文件以先登记者为准，行为可复现。
+	appendLooseFiles(src, loose, p.KeepFrontmatter)
+	if len(src.notes) == 0 {
+		return nil, apierr.New(apierr.InvalidArgument, "没有找到可导入的 .md 文件")
+	}
+	return src, nil
+}
+
+/*
+ * appendLooseFiles 把"散装上传物"登记进 src：`.md` 成为笔记，其余成为可引用资源。
+ *
+ * 【第四十轮】原先非 .md 的上传物被**静默忽略**：用户把 `note.md` 和几张图片
+ * 一起选中上传，正文里的 `![x](img.png)` 全部退化为"包内未找到"，报告里只写一句
+ * 失败原因，用户不知道是自己少传了什么还是功能不支持。
+ *
+ * 只登记**非 .md** 文件到资源索引：.md 是笔记本身，重复登记会让两篇笔记抢同一个
+ * 条目。顺序固定（按文件名排序）：同名文件以先登记者为准，行为可复现。
+ */
+func appendLooseFiles(src *importSource, loose []ImportFileRef, keepFM bool) {
 	sort.Slice(loose, func(a, b int) bool { return loose[a].Name < loose[b].Name })
 	for _, f := range loose {
 		if !isMarkdownName(f.Name) {
@@ -1028,9 +1149,11 @@ func loadImportSource(p ImportParams) (*importSource, error) {
 		}
 		raw, err := os.ReadFile(f.Path)
 		if err != nil {
+			// 读不出来也是"静默少一篇"，同样要报。
+			src.unreadable = append(src.unreadable, f.Name)
 			continue
 		}
-		pn := buildPendingLoose(f.Name, string(raw), f.ModTime, p.KeepFrontmatter)
+		pn := buildPendingLoose(f.Name, string(raw), f.ModTime, keepFM)
 		src.notes = append(src.notes, pn)
 	}
 	for _, f := range loose {
@@ -1060,10 +1183,6 @@ func loadImportSource(p ImportParams) (*importSource, error) {
 			}
 		}
 	}
-	if len(src.notes) == 0 {
-		return nil, apierr.New(apierr.InvalidArgument, "没有找到可导入的 .md 文件")
-	}
-	return src, nil
 }
 
 func buildPendingFromZip(zr *zip.Reader, name string, metaByUID map[string]ExportNoteMeta,
@@ -1088,7 +1207,7 @@ func buildPendingFromZip(zr *zip.Reader, name string, metaByUID map[string]Expor
 		return nil, err
 	}
 	// 包内 uid = notes/<uid>.md 的文件名主干
-	base := strings.TrimSuffix(path.Base(name), ".md")
+	base := trimMarkdownExt(path.Base(name))
 	n := &pendingNote{path: name, uidMap: map[string]string{}, meta: map[string]interface{}{}}
 	body := stripBOM(string(raw))
 	fm, rest := splitFrontmatter(body)
@@ -1145,7 +1264,7 @@ func buildPendingFromZip(zr *zip.Reader, name string, metaByUID map[string]Expor
 		n.title = titleFromBody(n.body)
 	}
 	if n.title == "" {
-		n.title = strings.TrimSuffix(path.Base(name), ".md")
+		n.title = trimMarkdownExt(path.Base(name))
 	}
 	if n.created == "" {
 		n.created = e.Modified.UTC().Format("2006-01-02T15:04:05Z")
@@ -1562,6 +1681,13 @@ func hasAssetExt(u string) bool {
 
 var winAbsRe = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
 
+// schemeRe 匹配 URI scheme（`mailto:`、`tel:` 等单冒号形式）。
+//
+// 【第六十轮】用于 classifyURL 把"协议前缀"与"相对资源路径"分开。限定首字符
+// 必须是字母，避免把 `a:b.png` 之外的普通相对路径误判（相对路径里出现冒号
+// 本就是歧义写法，保守归为"非资源"）。
+var schemeRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*:`)
+
 // classifyURL 判定资源来源形态（5.11.3 分类表）。
 func classifyURL(u string) resKind {
 	if u == "" || strings.HasPrefix(u, "#") {
@@ -1583,7 +1709,16 @@ func classifyURL(u string) resKind {
 		return resAbsolute
 	}
 	if strings.Contains(u, "://") {
-		return resOther // ftp:// mailto: 等，不处理
+		return resOther // ftp:// 等，不处理
+	}
+	// 【第六十轮】单冒号 scheme（`mailto:`、`tel:`、`git:`）同样不是资源路径。
+	//
+	// 原判断只认 `://`，`mailto:a@b.c` 会落到 resRelative —— 注释里写
+	// "mailto 等不处理"却没真拦住。它在 `[]()` 普通链接里因无资源扩展名而被
+	// 跳过，尚不致命；但分类本身错了，且 `![x](mailto:…)` 这类畸形嵌入会去
+	// 按相对路径找文件。`C:/x` 已由前面的 winAbsRe 拦下，不会误入这里。
+	if schemeRe.MatchString(u) {
+		return resOther
 	}
 	return resRelative
 }
@@ -1591,10 +1726,11 @@ func classifyURL(u string) resKind {
 // normalizeAssetPath 把**来源软件的链接写法**归一化成包内路径。
 //
 // 各家的导出格式差异是客观事实，不是口味问题（第四十三轮）：
-//   · Joplin 的 Markdown 导出把附件放在 `resources/`，正文里写成 `:/<32位id>.png`
-//     —— 直接拿去 Open 必然"包内未找到"；
-//   · Notion 导出的图片是 `Untitled%20Page/image.png`（URL 编码 + 带空格的目录）；
-//   · Obsidian / Typora 多用相对路径，但 `%20` 同样会出现。
+//
+//	· Joplin 的 Markdown 导出把附件放在 `resources/`，正文里写成 `:/<32位id>.png`
+//	  —— 直接拿去 Open 必然"包内未找到"；
+//	· Notion 导出的图片是 `Untitled%20Page/image.png`（URL 编码 + 带空格的目录）；
+//	· Obsidian / Typora 多用相对路径，但 `%20` 同样会出现。
 //
 // 只做**路径层面的解码与前缀映射**，不改内容、不猜语义。
 func normalizeAssetPath(u, source string) string {
@@ -1691,13 +1827,13 @@ func rewriteNoteAssets(ctx context.Context, d *sql.DB, p ImportParams, n *pendin
 			st.KeptOriginal++
 			failed[r.url] = "本地绝对路径，无法导入"
 			continue
-	case resRelative:
-		if p.AssetPolicy == "keep" {
-			st.KeptOriginal++
-			continue
-		}
-		base := path.Dir(n.path)
-		rel, err := resolveRelative(base, r.openPath)
+		case resRelative:
+			if p.AssetPolicy == "keep" {
+				st.KeptOriginal++
+				continue
+			}
+			base := path.Dir(n.path)
+			rel, err := resolveRelative(base, r.openPath)
 			if err != nil {
 				st.KeptOriginal++
 				failed[r.url] = err.Error()

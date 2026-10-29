@@ -46,7 +46,13 @@ import (
 // 反过来也成立：服务只在白天运行时永远等不到 03:00，靠启动补备份兜底，
 // 这是方案书明确接受的行为（备份频率实际等于开机频率）。
 func autoBackup(ctx context.Context, d *sql.DB, cfg *config.Config) error {
-	if !services.PrefBool(ctx, d, "backup_enabled", true) {
+	// 【第五十九轮】兜底默认值从 true 改为 **false**（用户要求"程序默认不备份"）。
+	//
+	// 这一行和 003 / 008 两条迁移是**两处不同的来源**，必须一起改：迁移管"库里的
+	// 默认行"，这里管"读不到该键时怎么办"（键被删、老库未应用迁移、读失败）。
+	// 只改迁移不改这里，"默认不备份"在最该生效的异常路径上不成立 ——
+	// 而 jobs.Start 的首次 force tick 会忽略 03:00 窗口，代价是"一启动就备份一份"。
+	if !services.PrefBool(ctx, d, "backup_enabled", false) {
 		return nil
 	}
 	dir := services.ResolveBackupDir(ctx, d, cfg.DataDir)

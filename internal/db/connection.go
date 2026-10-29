@@ -9,12 +9,23 @@ import (
 	"fmt"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	"github.com/ncruces/go-sqlite3"
 	"github.com/ncruces/go-sqlite3/driver"
 
 	"notes/internal/db/bigram"
 )
+
+// txSeq 是**已提交写事务**的累计序号（第 58 轮）。
+//
+// 只服务于 wal.go 的 WAL 维护循环：它拿本值与"上次 checkpoint 时的值"作差，
+// 判断这段时间攒了多少笔写入。**刻意用包级变量而不是 Store 字段** ——
+// WithWriteTx 是包级函数（8.1 的公开契约，签名不能为了一个计数器而改），
+// 拿不到 Store。本项目是单用户单库单进程（`users` 表 `CHECK (id = 1)`），
+// 全进程只有一份 WAL；即便测试里同时开着多个 Store，最坏后果也只是让某个
+// pump 提前做一次 checkpoint —— 而 checkpoint 是幂等的。
+var txSeq atomic.Uint64
 
 // pragmaStatements 是在 initConn 中显式执行的 PRAGMA 清单（8.1.1）。
 //
@@ -261,5 +272,9 @@ func WithWriteTx(ctx context.Context, d *sql.DB, fn func(*sql.Conn) error) error
 		}
 		return cerr
 	}
+	// 【第 58 轮】提交成功才计数：WAL 维护循环用它与"上次 checkpoint 时的序号"
+	// 作差，判断"这段时间有没有新写入、攒够没攒够"。失败的事务产生不了 WAL 帧，
+	// 计进去只会让 checkpoint 提前空跑一次（幂等，但没必要）。
+	txSeq.Add(1)
 	return nil
 }

@@ -9,6 +9,7 @@ import { computed, ref } from 'vue'
 import { type SyncStatus, probeNow } from '../sync/connection'
 import * as outbox from '../sync/outbox'
 import { copyContent, downloadMarkdown } from '../sync/backup'
+import { saveBlockedAsNew } from '../sync/save'
 import { pushToast } from '../ui/toast'
 
 const props = defineProps<{ status: SyncStatus }>()
@@ -23,6 +24,7 @@ const REASON_TEXT: Record<string, string> = {
   auth_expired: '登录已失效，草稿已保存，请重新登录',
   disk_full: '服务器磁盘已满，内容无法保存',
   quota: '本地草稿空间已满，改动只存在于内存中',
+  orphan: '有改动存不回原处（笔记已在别处删除或移入回收站），内容已保留',
 }
 
 const text = computed(() => {
@@ -42,6 +44,37 @@ const danger = computed(
 
 /** 认证失效时只能重新登录，给"重试"是误导。 */
 const retryable = computed(() => props.status.reason !== 'auth_expired')
+
+/**
+ * 被"存不回原处"卡住的篇（第五十九轮）。它们的内容还在队列与草稿里，需要用户
+ * 显式处置：另存为新笔记 / 复制正文 / 下载 .md。
+ *
+ * 依赖 `props.status.pending` 建立响应式（outbox 自身没有订阅机制）。
+ */
+const blockedItems = computed(() => {
+  void props.status.pending
+  return outbox.items().filter((it) => it.blocked === 'note_gone')
+})
+
+/** 正在另存的 uid（防连点重复建篇）。 */
+const rescuing = ref<string | null>(null)
+
+async function onRescue(uid: string): Promise<void> {
+  if (rescuing.value) return
+  rescuing.value = uid
+  try {
+    await saveBlockedAsNew(uid)
+    /*
+     * **不提示"已保存"**：新笔记是一个新 uid，原篇仍然是"没了"。
+     * 说清楚发生了什么，用户才知道去哪里找（全部笔记 / 收件箱）。
+     */
+    pushToast('已把这段内容另存为一篇新笔记（在收件箱里），原笔记的改动未并入', 'info')
+  } catch (e) {
+    pushToast(`另存失败：${e instanceof Error ? e.message : '未知错误'}；内容仍在本地草稿里`, 'error')
+  } finally {
+    rescuing.value = null
+  }
+}
 
 /**
  * 4.4.2.4：点击 deferred 展开"待保存 N 篇"列表（每篇一行 + 立即重试）。
@@ -101,6 +134,25 @@ function onDownload(): void {
         <button class="conn-btn" type="button" @click="onDownload">下载 .md</button>
       </template>
     </div>
+
+    <!--
+      【第五十九轮】"存不回原处"的专属出口：内容还在草稿里，把它落到一篇新笔记
+      去。逐篇列出而不是一个批量按钮 —— 每篇的处置（另存/放弃）都是用户的决定，
+      且标题必须可见（否则用户不知道该救哪一篇）。
+    -->
+    <ul v-if="blockedItems.length > 0" class="conn-list">
+      <li v-for="it in blockedItems" :key="it.uid" class="conn-item">
+        <span class="conn-item-title">{{ it.title || '（无标题）' }}</span>
+        <button
+          class="conn-btn"
+          type="button"
+          :disabled="rescuing !== null"
+          @click="onRescue(it.uid)"
+        >
+          {{ rescuing === it.uid ? '另存中…' : '另存为新笔记' }}
+        </button>
+      </li>
+    </ul>
 
     <ul v-if="expanded && pendingList.length > 0" class="conn-list">
       <li v-for="it in pendingList" :key="it.uid" class="conn-item">

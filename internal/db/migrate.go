@@ -124,9 +124,17 @@ func OpenWithMigrations(ctx context.Context, dataDir string) (*Store, error) {
 		_ = st.Close()
 		return nil, err
 	}
-	// 8.2：空闲 30 min 的 wal_checkpoint(TRUNCATE)。放在自检之后 ——
-	// 自检失败即启动失败，此时不该留下任何常驻 goroutine。
-	st.startIdleCheckpoint()
+	// 8.2 / 1.1（第 58 轮）：先接管 checkpoint 调度，再启动维护循环。
+	// 顺序不可换 —— 若先起循环再改 PRAGMA，中间那一小段时间里 autocheckpoint
+	// 仍会在提交路径上触发，等于把要消除的尖峰留了个窗口。
+	if err := st.takeOverCheckpointing(); err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	// 8.2：① 1 s 的 PASSIVE（接替 autocheckpoint，控延迟）；② 空闲 30 min 的
+	// TRUNCATE（控 `-wal` 文件大小）。放在自检之后 —— 自检失败即启动失败，
+	// 此时不该留下任何常驻 goroutine。
+	st.startMaintenance()
 	return st, nil
 }
 

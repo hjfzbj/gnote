@@ -51,7 +51,8 @@ var wantIndexes = []string{
 
 // wantPreferences 是 7.4 的默认值表（不含 inbox_folder_id：它由收件箱文件夹创建后写入）。
 var wantPreferences = map[string]string{
-	"backup_enabled":          "true",
+	// 【第五十九轮】自动备份默认关闭（用户要求"程序默认不备份"）。
+	"backup_enabled":          "false",
 	"backup_interval_hours":   "24",
 	"backup_retain_count":     "7",
 	"backup_dir":              "{DATA_DIR}/backups",
@@ -84,8 +85,8 @@ func TestOpenWithMigrationsOnEmptyDir(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	if got := mustVersion(t, ctx, st.DB); got != 6 {
-		t.Errorf("user_version = %d, want 6", got)
+	if got, want := mustVersion(t, ctx, st.DB), latestMigrationVersion(t); got != want {
+		t.Errorf("user_version = %d, want %d", got, want)
 	}
 
 	for _, name := range wantTables {
@@ -154,8 +155,12 @@ func TestMigrateUpgradeKeepsDataAndBacksUp(t *testing.T) {
 		t.Fatalf("升级失败: %v", err)
 	}
 
-	if got := mustVersion(t, ctx, d2); got != 6 {
-		t.Errorf("升级后 user_version = %d, want 6", got)
+	// 期望值取"迁移目录里最大的版本号"，不写死数字。
+	// 【第 58 轮】原来这里写死 6，加 007 之后没同步，两个用例一直假红 ——
+	// 而假红会掩盖真问题（比如迁移真的少跑了一个）。版本号是迁移目录的
+	// **派生量**，判据就该从目录推，而不是抄一份。
+	if got, want := mustVersion(t, ctx, d2), maxMigrationVersion(migrations); got != want {
+		t.Errorf("升级后 user_version = %d, want %d", got, want)
 	}
 	var title string
 	if err := d2.QueryRowContext(ctx, "SELECT title FROM notes WHERE uid='uid-old-0001'").Scan(&title); err != nil {
@@ -356,6 +361,27 @@ func mustVersion(t *testing.T, ctx context.Context, d *sql.DB) int {
 	return v
 }
 
+// maxMigrationVersion 返回迁移集合里的最大版本号。
+func maxMigrationVersion(ms []Migration) int {
+	max := 0
+	for _, m := range ms {
+		if m.Version > max {
+			max = m.Version
+		}
+	}
+	return max
+}
+
+// latestMigrationVersion 从磁盘上的迁移目录推导"最新版本号"。
+func latestMigrationVersion(t *testing.T) int {
+	t.Helper()
+	ms, err := LoadMigrations()
+	if err != nil {
+		t.Fatalf("加载迁移失败: %v", err)
+	}
+	return maxMigrationVersion(ms)
+}
+
 func readPreferences(ctx context.Context, d *sql.DB) map[string]string {
 	out := map[string]string{}
 	rows, err := d.QueryContext(ctx, "SELECT key, value FROM preferences")
@@ -386,4 +412,65 @@ func existsVirtual(ctx context.Context, d *sql.DB, name string) bool {
 		"SELECT count(*) FROM sqlite_master WHERE name=? AND sql LIKE 'CREATE VIRTUAL TABLE%'",
 		name).Scan(&n)
 	return err == nil && n > 0
+}
+
+/*
+ * TestBackupDefaultOffFlipsLegacyDB 钉住「存量库的备份开关会被翻成关」。
+ *
+ * 只断言新库默认值是不够的：本轮改的是**默认值**，而真实的用户在升级前库里
+ * 写着 `true`（旧版 003 的默认）。缺了这条翻转迁移，升级后备份会照旧每 24h
+ * 跑一次 —— 用户"我已经改成默认不备份了"的诉求**静默不生效**。
+ *
+ * 判据按迁移内容定位那一条 SQL，不写死文件名/版本号：以后再插一个 00x 也不会假红。
+ */
+func TestBackupDefaultOffFlipsLegacyDB(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, DBFileName)
+	backupDir := filepath.Join(dir, BackupsDirName)
+
+	migrations, err := LoadMigrations()
+	if err != nil {
+		t.Fatalf("加载迁移失败: %v", err)
+	}
+	var flip *Migration
+	for i := range migrations {
+		if strings.Contains(migrations[i].SQL, "backup_enabled") {
+			flip = &migrations[i]
+		}
+	}
+	if flip == nil {
+		t.Fatal("没有找到翻转 backup_enabled 的迁移")
+	}
+
+	d, err := openOne(DSN(dbPath))
+	if err != nil {
+		t.Fatalf("打开库失败: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	// 先只跑到翻转迁移**之前**，再手工造出"存量库"的样子（旧默认 true）。
+	var upto []Migration
+	for _, m := range migrations {
+		if m.Version < flip.Version {
+			upto = append(upto, m)
+		}
+	}
+	if err := Migrate(ctx, d, backupDir, upto); err != nil {
+		t.Fatalf("建旧版库失败: %v", err)
+	}
+	if _, err := d.ExecContext(ctx,
+		"UPDATE preferences SET value='true' WHERE key='backup_enabled'"); err != nil {
+		t.Fatalf("造存量状态失败: %v", err)
+	}
+	if got := readPreferences(ctx, d)["backup_enabled"]; got != "true" {
+		t.Fatalf("前置条件不成立：backup_enabled = %q, want true", got)
+	}
+
+	// 升级到最新：必须被翻成 false。
+	if err := Migrate(ctx, d, backupDir, migrations); err != nil {
+		t.Fatalf("升级失败: %v", err)
+	}
+	if got := readPreferences(ctx, d)["backup_enabled"]; got != "false" {
+		t.Errorf("存量库升级后 backup_enabled = %q, want false", got)
+	}
 }

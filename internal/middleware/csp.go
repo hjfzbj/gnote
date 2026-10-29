@@ -11,6 +11,27 @@ package middleware
 // **不启用 'unsafe-eval'**（第 10 章明文）：自研 fence renderer + Shiki core
 // 与 Mermaid 均不需要运行时 eval。若将来某依赖必须 unsafe-eval，视为
 // **该依赖不适用的信号**，按 2.5 走回退路径，而不是放开 CSP。
+//
+// ── 【第五十六轮】补 'wasm-unsafe-eval'，这是一个真实线上缺陷的修复 ──────────
+//
+// 现场：打开含代码块与 Mermaid 的笔记 → 预览里**代码块没有配色、流程图是源码**，
+// 且控制台**一条错误都没有**（被 NotePreview 的 catch 吞掉）。
+//
+// 根因：Shiki 的 Oniguruma 引擎是编译成 **WebAssembly** 的。按 CSP 规范，
+// WebAssembly 的编译/实例化属于"脚本来源"，需要 `'unsafe-eval'` 或它的**专用窄
+// 端口** `'wasm-unsafe-eval'`；两者都没有时编译器直接拒绝，`createHighlighterCore`
+// 的 promise reject。而 `enhance()` 里它是**第一步**，reject 之后 Mermaid 与公式
+// 回填整段没跑到 —— 于是一个指令缺失让三件事一起静默失效。
+//
+// 为什么不写 `'unsafe-eval'`：那一条会同时放开 `eval` / `new Function` /
+// `setTimeout("字符串")`，等于把 CSP 挡 XSS 的能力还回去一大半。`'wasm-unsafe-eval'`
+// 只放开 **WebAssembly 编译**，JS 动态求值仍然被禁 —— 这正是它的存在意义。
+// 浏览器支持：Chrome/Edge 97+、Safari 15.4+、Firefox 102+。更旧的内核（例如用户
+// 那台 UA 为 Chrome 91 的设备）不认识这条指令，wasm 仍被拦，此时 Shiki 高亮
+// 降级为纯文本 —— 正文与其余增强照常，属于可接受的有序降级。
+//
+// 判据：check_p 的 P225 断言 script-src 含 'wasm-unsafe-eval' 且**不含**未加
+// 前缀的 'unsafe-eval'。
 
 import (
 	"crypto/rand"
@@ -79,7 +100,11 @@ func policy(nonce string) string {
 		// 脚本：同源 + 本请求的 nonce。**不含 'unsafe-eval'**（第 10 章明文）。
 		// 也不含 'unsafe-inline' —— 这正是 M4.2 收紧的目标：内联的 FOUC 脚本
 		// 已带 nonce 占位符（web/index.html），不再需要放开全部内联脚本。
-		"script-src 'self' 'nonce-" + nonce + "'",
+		//
+		// 'wasm-unsafe-eval' 只放开 WebAssembly 编译（Shiki 的 Oniguruma 引擎
+		// 是 wasm），不放开 JS 的 eval / new Function。缺它时高亮与流程图会
+		// 一起静默失效，理由见文件头的第五十六轮记录。
+		"script-src 'self' 'nonce-" + nonce + "' 'wasm-unsafe-eval'",
 
 		// 样式：同源 + 'unsafe-inline'。**这是有意保留的妥协，不是遗漏**：
 		// Shiki 代码高亮与 Mermaid 图都在运行时生成**内联 style 属性**，

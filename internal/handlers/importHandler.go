@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"database/sql"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -121,6 +122,26 @@ func (h *ImportHandler) Create(c *gin.Context) {
 	moved := make([]services.ImportFileRef, 0, len(refs))
 	for _, r := range refs {
 		dst := filepath.Join(tmpDir, sanitizeTempName(r.Name))
+		/*
+		 * 【第五十九轮】同名上传物不再互相覆盖。
+		 *
+		 * dst 原先只按**文件基本名**拼：同时拖入 `a/note.md` 与 `b/note.md`
+		 * 时（浏览器只给文件名，两者都叫 note.md），第二次 os.Rename 会直接
+		 * 覆盖第一次已经挪好的文件 —— 两篇笔记只剩一篇，而报告里的数目
+		 * 完全正常，没有任何异常可查。这是"因为一个普通操作就少一篇"的典型。
+		 * 重名时加序号后缀，**逻辑名 Name 保持原样**，报告里仍能认出是哪一篇。
+		 */
+		if _, statErr := os.Stat(dst); statErr == nil {
+			ext := filepath.Ext(dst)
+			stem := strings.TrimSuffix(dst, ext)
+			for i := 2; ; i++ {
+				cand := fmt.Sprintf("%s-%d%s", stem, i, ext)
+				if _, e := os.Stat(cand); e != nil {
+					dst = cand
+					break
+				}
+			}
+		}
 		if err := os.Rename(r.Path, dst); err != nil {
 			continue
 		}

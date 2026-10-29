@@ -15,9 +15,16 @@ import { generateUuidV4 } from '../state/uid'
 
 const DRAFT_PREFIX = 'draft:'
 /** 篇数上限（5.17.4）。主约束是字节预算，篇数是副约束。 */
-const MAX_ITEMS = 20
-/** 全局字节预算 2 MB（按字符数计，5.17.4）。 */
-const MAX_BYTES = 2 * 1024 * 1024
+const MAX_ITEMS = 30
+/**
+ * 全局字节预算（按字符数计，5.17.4）。
+ *
+ * 【第五十九轮】从 2 MB 提到 4 MB：`localStorage` 的常见配额是 5 MB/来源，
+ * 原预算只用了一半，而**淘汰等于丢掉另一篇的未保存改动**（evictOldest 会连
+ * 草稿键一起删）。多留 2 MB 能显著降低"多篇长文同时离线"时互相淘汰的概率；
+ * 剩下的那点余量留给 preferences / 主题等其它键。
+ */
+const MAX_BYTES = 4 * 1024 * 1024
 /** 单篇正文上限：超过则不写草稿，走 quota 告警（5.17.4）。 */
 const MAX_ITEM_BYTES = 512 * 1024
 
@@ -58,6 +65,16 @@ export interface OutboxItem {
    * see save.ts 的 resolveAndPut：本标记为 true 时改用 **version** 判定。
    */
   fromDraft?: boolean
+  /**
+   * 【第五十九轮】**贴了"存不进去"的标签**（目前只有 `note_gone`：笔记已在别处
+   * 删除 / 移入回收站，PUT 恒回 400/404）。
+   *
+   * 为什么要单独一个字段而不是直接出队：出队会连 localStorage 草稿一起删掉，
+   * 也就是**把用户刚敲的内容连同唯一副本一起扔掉**。原实现正是这么做的 ——
+   * 状态栏还显示"已保存"。贴标签则相反：内容留在队列与草稿里，`flush` 跳过它，
+   * 由 UI 提供"另存为新笔记 / 复制正文 / 下载 .md"三条出口，用户显式处置后才清。
+   */
+  blocked?: 'note_gone'
 }
 
 /** 草稿的持久化形态（5.17.4）。必须含 baseVersion。 */
@@ -78,6 +95,8 @@ interface DraftRecord {
   isNew?: boolean
   /** 与 OutboxItem.metadata 同源：离线期间改的属性也要能恢复（5.17.0 原则 3）。 */
   metadata?: Record<string, unknown>
+  /** 与 OutboxItem.blocked 同源：刷新后不必再朝一个已删除的 uid 发一次注定失败的 PUT。 */
+  blocked?: 'note_gone'
 }
 
 /**
@@ -168,6 +187,7 @@ export function scanDrafts(): OutboxItem[] {
       clientId: rec.clientId,
       fromDraft: true,
       metadata: rec.metadata,
+      blocked: rec.blocked === 'note_gone' ? 'note_gone' : undefined,
     })
   }
   return [...byUid.values()]
@@ -176,6 +196,15 @@ export function scanDrafts(): OutboxItem[] {
 /** 当前全部快照，按 updatedAt 升序（5.17.3：flush 顺序）。 */
 export function items(): OutboxItem[] {
   return [...outbox.values()].sort((a, b) => a.updatedAt - b.updatedAt)
+}
+
+/**
+ * 可以真正发请求的快照：排除被贴了 `blocked` 标签的（它们发一次失败一次）。
+ *
+ * flush 只遍历这个；UI 展示待保存列表仍用 `items()`（用户需要看到"这篇卡住了"）。
+ */
+export function flushable(): OutboxItem[] {
+  return items().filter((it) => !it.blocked)
 }
 
 export function size(): number {
@@ -229,6 +258,7 @@ export function writeDraft(it: OutboxItem): boolean {
     clientId: it.clientId,
     isNew: it.isNew,
     metadata: it.metadata,
+    blocked: it.blocked,
   }
   const raw = JSON.stringify(rec)
   const key = draftKey(it.uid)
@@ -256,6 +286,12 @@ export function writeDraft(it: OutboxItem): boolean {
  */
 export function enqueue(it: Omit<OutboxItem, 'updatedAt' | 'clientId'>): boolean {
   const full: OutboxItem = { ...it, updatedAt: Date.now(), clientId: CLIENT_ID }
+  /*
+   * 新一次入队**清掉 blocked 标签**：用户可能刚把笔记从回收站恢复出来又改了字，
+   * 那一发应当真的发出去（成功就自然解除；仍失败会再贴一次，代价只有一条请求）。
+   * 反之若把标签粘死，恢复后永远存不进去，比误发一次糟得多。
+   */
+  delete full.blocked
   const ok = writeDraft(full)
   outbox.set(full.uid, full)
 
@@ -297,6 +333,52 @@ export function dequeue(uid: string): void {
   } catch {
     /* ignore */
   }
+}
+
+/**
+ * **仅当队列里那份快照仍是刚提交成功的内容时**才出队（第五十九轮）。
+ *
+ * 修的是一个只在"联网恢复"那一刹那出现、却会静默吃掉一次输入的竞态：
+ * 探活 flush 正在处理旧快照 A，编辑器把新内容 B 入队覆盖了 Map 里的同一 uid；
+ * flush 拿到 200 后按 uid 出队——**删掉的是 B**，A 已落库，B 从未发出去。
+ * 用户看到的是一条"已恢复，N 项改动已保存"，而最后那段输入已经没了。
+ *
+ * 按内容比较而不是按时间戳：同一毫秒内的两次入队时间戳可能相同。
+ * 判定为"有新内容"时保留快照并重写草稿（基准已由 `advanceBase` 推进）。
+ *
+ * @returns true = 已出队（服务端内容与队列一致）；false = 队列里还有更新的内容
+ */
+export function dequeueIfUnchanged(uid: string, content: string, title: string): boolean {
+  const it = outbox.get(uid)
+  if (it && (it.content !== content || it.title !== title)) {
+    // 保留：它代表用户在此之后的新输入，草稿也要同步刷新（原文已被 dequeue 前的
+    // 目标内容覆盖过，必须写回最新值，否则关页面恢复出来的是旧内容）。
+    writeDraft(it)
+    return false
+  }
+  dequeue(uid)
+  return true
+}
+
+/**
+ * 给快照贴"存不进去"的标签（第五十九轮）：**保留内容与草稿**，只让 flush 跳过它。
+ *
+ * 用于笔记已被删除 / 在回收站中的终态 4xx。真正的内容清理由用户显式动作触发
+ * （另存为新笔记 → `purgeDraft`），不再由保存链路替用户决定丢弃。
+ */
+export function block(uid: string, reason: 'note_gone'): void {
+  const it = outbox.get(uid)
+  if (!it) return
+  it.blocked = reason
+  writeDraft(it)
+}
+
+/** 取消标签（用户把笔记从回收站恢复后，重新入队即可再试）。 */
+export function unblock(uid: string): void {
+  const it = outbox.get(uid)
+  if (!it) return
+  delete it.blocked
+  writeDraft(it)
 }
 
 /**

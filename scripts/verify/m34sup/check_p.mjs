@@ -2383,15 +2383,20 @@ checks.push(
     const ed = V39(ED)
     if (ed === null) return false
     if (!/class="flag flag-mode"/.test(ed)) return false
-    if (!ed.includes("@click=\"setMode(mode === 'preview' ? 'edit' : 'preview')\"")) return false
+    if (!ed.includes("@click=\"setMode(readOnly ? 'preview' : mode === 'preview' ? 'edit' : 'preview')\"")) return false
     if (!/<Pencil v-if="mode === 'preview'"/.test(ed)) return false
     if (!/<Eye v-else/.test(ed)) return false
-    // 基础显示、≥900 隐藏（桌面端那条路是 `.toolbar` 的三段按钮，不重复给入口）
+    // 只读态（回收站 / 版本快照）也要有回预览的出口：v-if 不能只是 mode 判断
+    if (!/v-if="!readOnly \|\| mode === 'edit'"/.test(ed)) return false
+    // 基础显示、≥840 隐藏（≥840 由 `.toolbar` 的三段按钮接管，任何一档只有一个入口）
     const blocks = (ed.match(/\.flag-mode \{[^}]*\}/g) ?? []).map(
       (b) => (b.match(/display:\s*([a-z-]+)/) ?? [])[1] ?? '',
     )
     if (blocks.length !== 2) return false
-    return blocks[0] === 'inline-flex' && blocks[1] === 'none'
+    if (!(blocks[0] === 'inline-flex' && blocks[1] === 'none')) return false
+    // 断点必须与底栏（.ed-bottom-wrap）的收起线对齐：840–899 曾同时存在三处入口
+    const bp = ed.match(/@media \(min-width: (\d+)px\) \{\s*\.flag-mode \{\s*display: none/)
+    return !!bp && Number(bp[1]) === 840
   })()],
 
   // ⑥ 面板三条入口同源：预览底栏 / 右缘滑动 / ⋯ 菜单都走 togglePanelOf，Esc 也能关
@@ -2413,6 +2418,437 @@ checks.push(
     if (k < 0) return false
     const esc = ed.slice(k, ed.indexOf('\n}', k))
     return /closePanel\(\)/.test(esc)
+  })()],
+
+  // ═══ 第五十五轮：四条实测反馈 ═════════════════════════════════════════════
+
+  /*
+   * ① 手机端设置曾有**八个分类不可达**：`.st-nav` 基础态 `display: none`，
+   *    只有 `@media (min-width: 561px)` 恢复，而窄屏没有任何替代入口 ⇒
+   *    `activeCategory` 恒为 `'appearance'`，用户只看到主题。
+   *
+   * 转正后钉四件事：
+   *   · 基础态**必须**是可见的 `display: flex`（反向：不许再出现 `display: none`）；
+   *   · 基础态 `flex-direction: row`（横向 chip 条），≥561px 转 `column`；
+   *   · 九项都来自同一个 `CATEGORIES`（不新增第二套导航数组）；
+   *   · 命中高度走 `--tap-min`（4.5）。
+   */
+  ['P220 手机端设置分类导航可见（横滑 chip 条，不再是 display:none）', (() => {
+    const s = read('web/src/components/SettingsDialog.vue')
+    if (s === null) return false
+    const i = s.indexOf('\n.st-nav {')
+    if (i < 0) return false
+    const navBase = s.slice(i, s.indexOf('\n}', i))
+    if (!/display:\s*flex/.test(navBase)) return false
+    if (/display:\s*none/.test(navBase)) return false
+    if (!/flex-direction:\s*row/.test(navBase)) return false
+    if (!/overflow-x:\s*auto/.test(navBase)) return false
+    // 宽屏转竖排（且在媒体查询里）
+    const mi = s.indexOf('@media (min-width: 561px)')
+    if (mi < 0) return false
+    const media = s.slice(mi, mi + 900)
+    if (!/flex-direction:\s*column/.test(media)) return false
+    // 九项同一份数据源
+    const ci = s.indexOf('const CATEGORIES')
+    if (ci < 0) return false
+    const tbl = s.slice(ci, s.indexOf('\n]', ci))
+    const n = (tbl.match(/\{ id: '[a-z]+', label: '[^']+' \}/g) ?? []).length
+    if (n < 9) return false
+    // 命中高度走令牌（在 .st-nav-item 上，不在容器上）
+    const item = s.slice(s.indexOf('\n.st-nav-item {'), s.indexOf('\n}', s.indexOf('\n.st-nav-item {')))
+    return /min-height:\s*var\(--tap-min\)/.test(item)
+  })()],
+
+  /*
+   * ② 桌面端**没有可见的搜索入口**（只有 `Ctrl+K`）。按 Notion / Obsidian /
+   *    Linear 的口径补在侧边栏顶部，且**只在 ≥600px** 出现 —— 手机底栏已有
+   *    「搜索」，两处都摆就是第五十三轮刚删掉的那类重复入口。
+   */
+  ['P221 桌面侧栏顶部有搜索行（手机档隐藏，复用命令总线）', (() => {
+    const s = V39(SIDE)
+    if (s === null) return false
+    if (!/class="side-item side-search"/.test(s) && !/side-item side-search/.test(s)) return false
+    if (!/aria-label="`搜索笔记，快捷键 \$\{searchCombo\}`"/.test(s) &&
+        !/搜索笔记，快捷键/.test(s)) return false
+    if (!/gnote:command[\s\S]{0,80}id: 'search'/.test(s)) return false
+    if (!/bindingFor\('search'\)/.test(s)) return false
+    // 基础态隐藏 + ≥600 恢复（只写 min-width，禁 max-width 反推）
+    if (!/\.side-item\.side-search \{[^}]*display:\s*none/.test(s)) return false
+    if (!/@media \(min-width: 600px\) \{\s*\.side-item\.side-search \{\s*display:\s*flex/.test(s)) return false
+    if (/\.side-search[\s\S]{0,80}@media \(max-width/.test(s)) return false
+    // 排在「快速访问」标题之前
+    const a = s.indexOf('side-search')
+    const b = s.indexOf('快速访问', a)
+    return b > a
+  })()],
+
+  /*
+   * ③ 命令面板对标行业标准（VS Code / Obsidian / Linear / Raycast）：
+   *    · 模糊匹配分三档（前缀 / 子串 / 子序列）并按分数排序，不再纯 includes；
+   *    · 命令集补全：快速访问六项 + 写作统计 + 两个保真导出 + 改密码；
+   *    · 分组段头（命令 / 笔记 / 最近查看）；
+   *    · 上下文不可用的命令标灰但保留（`is-off` + aria-disabled）；
+   *    · combobox + `aria-activedescendant`（WAI-ARIA 1.2）。
+   */
+  ['P222 命令面板：模糊匹配 + 命令集完整 + 分组 + 灰态 + combobox 语义', (() => {
+    const s = read('web/src/components/CommandPalette.vue')
+    if (s === null) return false
+    // 三档打分
+    if (!/function scoreOf\(/.test(s)) return false
+    if (!/if \(i === 0\) return 1000/.test(s)) return false
+    if (!/if \(i > 0\) return 700/.test(s)) return false
+    if (!/return Math\.max\(50, 400/.test(s)) return false
+    if (/c\.text\.toLowerCase\(\)\.includes\(term\)/.test(s)) return false
+    // 别名参与匹配
+    if (!/keys\?: string\[\]/.test(s)) return false
+    if (!/\.\.\.\(c\.keys \?\? \[\]\)/.test(s)) return false
+    // 命令集完整
+    for (const id of [
+      'quick.today', 'quick.inbox', 'quick.all', 'quick.favorite', 'quick.archived',
+      'view.stats', 'note.copy', 'note.download', 'security.password',
+    ]) {
+      if (!s.includes(`id: '${id}'`)) return false
+    }
+    // 分组 + 顺序索引
+    if (!/const groups = computed/.test(s)) return false
+    if (!/push\('命令', commandRows\.value\)/.test(s)) return false
+    // 灰态
+    if (!/is-off/.test(s)) return false
+    if (!/aria-disabled/.test(s)) return false
+    // combobox 语义
+    if (!/role="combobox"/.test(s)) return false
+    if (!/aria-activedescendant/.test(s)) return false
+    if (!/aria-controls="cp-list"/.test(s)) return false
+    return /id="cp-list"/.test(s)
+  })()],
+
+  /*
+   * ②' 命令总线要能执行「快速访问」类命令：AppShell 收 `navigate` 并转给
+   *     `onNavigate`（收件箱文件夹解析 / 今日幂等创建 / 统计落设置都在那里）。
+   */
+  ['P223 navigate 命令转给 onNavigate（快速访问类命令的唯一执行者）', (() => {
+    const s = read(SHELL)
+    if (s === null) return false
+    if (!/case 'navigate'/.test(s)) return false
+    const i = s.indexOf("case 'navigate'")
+    const seg = s.slice(i, i + 320)
+    return /onNavigate\(key\)/.test(seg)
+  })()],
+
+  /*
+   * ④ Markdown 预览的响应式与"成熟组件"完整性。
+   *
+   * 本轮实测发现两个真缺陷：
+   *   · **KaTeX 样式表从未被加载**（全仓无引用，产物 CSS 里没有 `KaTeX_Main`），
+   *     公式"结构对、排版全错"，且 `.katex-display` 仍是行内 span ⇒ 375px 下
+   *     把整个预览区撑出 39px 横向滚动；
+   *   · 一块超宽公式没有横向滚动容器，会顶破正文列。
+   * 判据钉的是"样式表必须被静态引到"以及"三处溢出容器各自可横滑"。
+   */
+  ['P224 KaTeX 样式表被引入，且公式/表格/代码块各自可横滑', (() => {
+    const lazy = read('web/src/markdown/lazy.ts')
+    if (lazy === null) return false
+    if (!/^import 'katex\/dist\/katex\.min\.css'$/m.test(lazy)) return false
+    // 反向：不许退回到"只动态 import CSS"（本构建链不会注入，实测无效）
+    if (/import\('katex\/dist\/katex\.min\.css'\)/.test(lazy)) return false
+    const css = read('web/src/styles/markdown.css')
+    if (css === null) return false
+    const kd = block('web/src/styles/markdown.css', '.markdown-body .katex-display {')
+    if (!/overflow-x:\s*auto/.test(kd)) return false
+    const tb = block('web/src/styles/markdown.css', '.markdown-body table {')
+    if (!/display:\s*block/.test(tb) || !/overflow-x:\s*auto/.test(tb)) return false
+    if (!/max-width:\s*100%/.test(tb)) return false
+    const cb = block('web/src/styles/markdown.css', '.markdown-body .code-block pre {')
+    if (!/overflow-x:\s*auto/.test(cb)) return false
+    // 长串不许撑破正文列
+    return /word-wrap:\s*break-word|overflow-wrap:\s*break-word/.test(css)
+  })()],
+
+  // ═══ 第五十六轮：预览渲染在 CSP 之下真的生效（高亮 / 流程图）════════════
+
+  /*
+   * ① Shiki 的 Oniguruma 引擎是 **WebAssembly**。CSP 的 script-src 若既没有
+   *    `'unsafe-eval'` 也没有 `'wasm-unsafe-eval'`，wasm 编译会被直接拒绝 ⇒
+   *    `createHighlighterCore` reject ⇒ `enhance()` 第一步就断，后面的 Mermaid
+   *    与公式回填一步没跑。症状极具欺骗性：代码没颜色、流程图是源码，
+   *    而控制台**一句错都没有**（异常被外层 catch 吞掉）、正文完全正常。
+   *
+   *    `'wasm-unsafe-eval'` 是这条链上正确的口子：只放开 wasm 编译，JS 的
+   *    eval / new Function 仍然被禁 —— 后者才是第 10 章真正在意的东西。
+   */
+  ['P225 CSP 放开 wasm 编译（wasm-unsafe-eval），但仍禁 JS eval', (() => {
+    const raw = read('internal/middleware/csp.go')
+    if (raw === null) return false
+    // 反向断言前先剥 Go 注释：文件头正好在解释"为什么不启用 'unsafe-eval'"。
+    const code = raw
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .split('\n')
+      .map((l) => l.replace(/\/\/.*$/, ''))
+      .join('\n')
+    if (!/script-src 'self' 'nonce-" \+ nonce \+ "' 'wasm-unsafe-eval'"/.test(code)) return false
+    // 反证：`'wasm-unsafe-eval'` 的引号开头是 wasm，不含子串 `'unsafe-eval'`，
+    // 故这条能精确钉住"没有把 JS 动态求值一起放开"。
+    return !/'unsafe-eval'/.test(code)
+  })()],
+
+  /*
+   * ② `enhance()` 过去是三行裸 `await`：任何一步在**自身 try/catch 之外**失败
+   *    （`getHighlighter()` 的 promise reject 正是如此）就会掀掉整条链，而
+   *    NotePreview 的外层 catch 又把异常吞了 —— 三件事一起静默失效。
+   *    修法是把每一步套进独立执行壳，并留一条 warn（完全无声正是排查困难的直接原因）。
+   */
+  ['P226 阶段二三步互不连坐（各自套 step 壳，失败留 warn）', (() => {
+    const s = read('web/src/markdown/phase2.ts')
+    if (s === null) return false
+    const i = s.indexOf('export async function enhance(')
+    if (i < 0) return false
+    const body = s.slice(i, s.indexOf('\n}', i))
+    for (const k of ['代码高亮', '流程图', '公式']) {
+      if (!body.includes(`step('${k}'`)) return false
+    }
+    // 反向：enhance 里不许再出现裸 await 某一步
+    if (/await (highlightCode|renderMermaid|renderMath)\(/.test(body)) return false
+    const j = s.indexOf('async function step(')
+    if (j < 0) return false
+    const shell = s.slice(j, s.indexOf('\n}', s.indexOf('await fn()', j)))
+    return /try \{/.test(shell) && /catch/.test(shell) && /console\.warn/.test(shell)
+  })()],
+
+  /*
+   * ③ Mermaid 的默认值有三个不适合本项目，而且**一个都不会报错**（全是
+   *    "渲染成功但观感错"）：
+   *      · 默认 `theme: 'default'`（浅色）⇒ 深色界面里浮一块白底图；
+   *      · 默认字体 `trebuchet ms` ⇒ 图里中文掉回退字形；
+   *      · 默认 `useMaxWidth` 等比缩到容器 ⇒ 375px 下把 1006px 的图压成 33%，
+   *        字高从 16px 掉到 5px（实测），整张图变成装饰。
+   *
+   *    这里钉住配置、三档宽度策略，以及"切主题必须重画"（mermaid 把配色写进
+   *    svg 结构，不是 CSS 变量）。
+   */
+  ['P227 Mermaid：按主题初始化 + 可读宽度策略 + 切主题重绘', (() => {
+    const s = read('web/src/markdown/phase2.ts')
+    if (s === null) return false
+    if (!/api\.initialize\?\.\(mermaidConfig\(\)\)/.test(s)) return false
+    if (!/theme: dark \? 'dark' : 'default'/.test(s)) return false
+    if (!/securityLevel: 'strict'/.test(s)) return false
+    // 宽度三档：自然 / 内宽 / 保自然宽（下限 560 = 可读下限）
+    if (!/MERMAID_FIT_FLOOR = 560/.test(s)) return false
+    if (!/natural <= inner \? natural : inner >= MERMAID_FIT_FLOOR \? inner : natural/.test(s)) {
+      return false
+    }
+    if (!/dataset\.mermaidNatural/.test(s)) return false
+    // 切主题重绘：源码快照 + 撤 data-processed + 监听主题事件
+    if (!/dataset\.mermaidSrc/.test(s)) return false
+    if (!/removeAttribute\('data-processed'\)/.test(s)) return false
+    if (!/THEME_CHANGE_EVENT/.test(s)) return false
+    // 容器尺寸变了要重算（只改样式，不重画图）
+    return /addEventListener\('resize'/.test(s)
+  })()],
+
+  /*
+   * ④ SPA **回退分支**（/note/<uid> 深链、刷新笔记页）过去直接 `http.ServeFileFS`
+   *    透传 index.html，**没做 nonce 替换**：响应头里是本次请求的真 nonce，
+   *    页面里还是 `__CSP_NONCE__` 占位符 ⇒ 主题引导与启动护栏两个内联脚本被拦
+   *    （首帧闪白回来了、白屏时那张诊断卡也不存在）。
+   *
+   *    首页 "/" 走的是另一条分支、一直是好的，所以"只测首页"的断言全绿 ——
+   *    判据必须落在**回退分支**上，m31 的 E5/E6 再从真实 HTTP 行为上钉一遍。
+   */
+  ['P228 SPA 回退分支也做 nonce 替换（深链不再被 CSP 拦内联脚本）', (() => {
+    const s = read('internal/routes/router.go')
+    if (s === null) return false
+    const i = s.indexOf('func serveSPA(')
+    if (i < 0) return false
+    const body = s.slice(i, s.indexOf('\nfunc ', i + 10))
+    if (!/serveIndexWithNonce\(c, dist\)/.test(body)) return false
+    // 反向：serveSPA 里不许再有"直接透传 index.html"的调用（剥块注释，注释在讲这条历史）
+    return !/ServeFileFS\(c\.Writer, c\.Request, dist, "index\.html"\)/.test(
+      body.replace(/\/\*[\s\S]*?\*\//g, ''),
+    )
+  })()],
+
+  /*
+   * ═══ 第五十七轮：第 1 章红线逐条核对挖出的两处真问题 ═══════════════════
+   *
+   * ① **列表排序键换了，索引没跟上**（1.1「列表首屏 P95 < 50 ms」被违反）
+   *
+   *    第三十九轮给 ORDER BY 前置了 `is_pinned DESC`（置顶恒排最前），而 002 的
+   *    索引全部以 `(is_archived, deleted_at)` 开头、之后直接是排序键。多出一列
+   *    之后索引不再覆盖 ORDER BY，SQLite 退化成"全表取行 + 临时 B 树排序"，
+   *    LIMIT 停止条件失效。实测 1 万篇：104 ms（改造前）→ 0.77 ms（补索引后）。
+   *
+   *    判据钉三件事，缺一条这个 bug 就会再回来：
+   *      · ORDER BY 仍然含 `is_pinned DESC`（它没被"修回去"）；
+   *      · 007 里六个方向各有一条以 `is_pinned` 为第三列（等值两列之后）的索引；
+   *      · 文件夹收窄换了带 is_pinned 的版本，且**没有**旧的无 is_pinned 版本残留。
+   *
+   *    ② **PUT 缺 version 时返回 409 而不是 400**（见 P230）
+   */
+  ['P229 列表排序索引覆盖 is_pinned（六方向 + 文件夹 + 收藏）', (() => {
+    const svc = read('internal/services/noteService.go')
+    if (svc === null) return false
+    // 排序键还在（否则本判据失去意义）
+    if (!/ORDER BY is_pinned DESC, %s %s, id %s/.test(svc)) return false
+    const mig = read('internal/db/migrations/007_pin_order_indexes.sql')
+    if (mig === null) return false
+    const idx = (mig.match(/CREATE INDEX idx_notes_pin_(upd|crt|ttl)_[ad]\b/g) ?? []).length
+    if (idx !== 6) return false
+    // 六个方向：is_pinned DESC 之后接正/反两个方向
+    for (const col of ['updated_at', 'created_at']) {
+      for (const dir of ['DESC', 'ASC']) {
+        if (!new RegExp(`is_pinned DESC, ${col} ${dir}\\s*,\\s*id ${dir}`).test(mig)) return false
+      }
+    }
+    // 文件夹：替换而非并存
+    if (!/DROP INDEX IF EXISTS idx_notes_folder/.test(mig)) return false
+    const folder = block('internal/db/migrations/007_pin_order_indexes.sql', 'CREATE INDEX idx_notes_folder')
+    if (!/is_pinned DESC/.test(folder)) return false
+    // 收藏：is_favorite 必须是**等值前缀**（部分索引实测不被优化器采用）
+    const fav = block('internal/db/migrations/007_pin_order_indexes.sql', 'CREATE INDEX idx_notes_fav_pin')
+    return /is_favorite,\s*is_pinned DESC/.test(fav)
+  })()],
+
+  ['P230 PUT 笔记缺 version 返回 400（1.0 红线，不再伪装成 409）', (() => {
+    const h = read('internal/handlers/noteHandler.go')
+    if (h === null) return false
+    const i = h.indexOf('func (h *NoteHandler) Update(')
+    if (i < 0) return false
+    const body = h.slice(i, h.indexOf('\nfunc ', i + 10))
+    if (!/if req\.Version < 1 \{/.test(body)) return false
+    const seg = body.slice(body.indexOf('if req.Version < 1'))
+    if (!/InvalidArgument/.test(seg)) return false
+    // 乐观锁本身仍在（这是"补校验"，不是"改语义"）
+    return /services\.UpdateNote\(/.test(body)
+  })()],
+
+  /*
+   * ☆ Markdown 语法矩阵：1.2 的「例外语法清单」六项 + 「明确不使用」八项。
+   *
+   * 这两张表是第 1 章的硬约定：前者缺一项 = 功能没做完；后者多一项 =
+   * 正文纯净性被破坏（用户写的 `[[wiki]]` 被悄悄变链接，导出再导入就走形）。
+   * 判据落在单测上，而不是源码 grep —— 源码里写着 `md.use(mark)` 并不代表
+   * `==x==` 真有输出。
+   */
+  ['P231 语法矩阵判据存在且覆盖六项例外 + 八项禁令', (() => {
+    const t = read('web/tests/markdown-syntax.test.ts')
+    if (t === null) return false
+    for (const k of ['mermaid', 'katex', 'footnote-ref', 'markdown-alert-', '<mark>', '😄']) {
+      if (!t.includes(k)) return false
+    }
+    for (const k of ['<dl>', '<sub>', '<sup>', '<ins>']) {
+      if (!t.includes(`not.toContain('${k}')`)) return false
+    }
+    return /\[\[某篇笔记\]\]/.test(t) && /title: 标题/.test(t) && /%%注释%%/.test(t)
+  })()],
+
+  /*
+   * GitHub 警示块是 1.2 例外语法清单第 6 项，此前**只有一条共享样式**：
+   * 左边框恒为 accent、标题零样式 ⇒ 五种类型视觉上无法区分；插件还把
+   * `> [!NOTE]` 标记行留成一个空 `<p>`，在标题与正文之间撑出一整行空隙。
+   * 判据钉"五类各有令牌色 + 标题字重 + 空段落折叠"，不钉具体色值。
+   */
+  ['P232 警示块五类各有配色 + 标题字重 + 空段落折叠', (() => {
+    const css = read('web/src/styles/markdown.css')
+    if (css === null) return false
+    for (const t of ['note', 'tip', 'important', 'warning', 'caution']) {
+      if (!new RegExp(`\\.markdown-alert-${t} \\{\\s*border-left-color:\\s*var\\(--c-`).test(css)) {
+        return false
+      }
+    }
+    const title = block('web/src/styles/markdown.css', '.markdown-body .markdown-alert-title {')
+    if (!/font-weight:\s*[67]00/.test(title)) return false
+    if (!/display:\s*flex/.test(title)) return false
+    if (!/\.markdown-alert > p:empty \{\s*display:\s*none/.test(css)) return false
+    // 反向：不许写死色值（主题切换会失效）
+    return !/\.markdown-alert-(note|tip|important|warning|caution)[\s\S]{0,80}#[0-9a-f]{3,6}/.test(css)
+  })()],
+  ['P233 checkpoint 调度权收归应用（1.1 / 8.2）', (() => {
+    const mig = read('internal/db/migrate.go')
+    const wal = read('internal/db/wal.go')
+    const conn = read('internal/db/connection.go')
+    if (!mig || !wal || !conn) return false
+    // ① 启动顺序：先接管、再起循环。反过来的话，中间那一小段时间里
+    //    autocheckpoint 仍在提交路径上触发，等于给要消除的尖峰留了个窗口。
+    const iTake = mig.indexOf('st.takeOverCheckpointing()')
+    const iLoop = mig.indexOf('st.startMaintenance()')
+    if (iTake < 0 || iLoop < 0 || iTake > iLoop) return false
+    const fn = block('internal/db/wal.go', 'func (s *Store) takeOverCheckpointing() error {')
+    if (!fn) return false
+    // ② 两个池都要覆盖（漏掉任务池 ⇒ 导入路径仍会在请求里做 checkpoint）
+    if (!fn.includes('"主池"') || !fn.includes('"任务池"')) return false
+    if (!/PRAGMA wal_autocheckpoint = 0/.test(fn)) return false
+    // ③ 必须读回断言：PRAGMA 是连接级设置，静默失败会让 1.1 的结论变成假象
+    if (!/pragmaValue\(/.test(fn) || !/!= "0"/.test(fn)) return false
+    // ④ 反向：pragmaStatements 里的 1000 必须保留，作为"连接被重建"时的安全兜底。
+    //    删掉它就退化成"永远不 checkpoint、WAL 无限膨胀"。
+    return conn.includes('PRAGMA wal_autocheckpoint = 1000') &&
+      conn.includes('wantWalAutoCheckpoint = "1000"') &&
+      wal.includes('func (s *Store) startMaintenance() {')
+  })()],
+  ['P234 后台 checkpoint 用 RESTART（否则 -wal 只增不减）', (() => {
+    const fn = block('internal/db/wal.go', 'func walCheckpointOnce(d *sql.DB) error {')
+    if (!fn) return false
+    if (!fn.includes('PRAGMA wal_checkpoint(RESTART)')) return false
+    // 反向：函数体里不许退回 PASSIVE —— PASSIVE 永不重置 WAL 头部，
+    // 400 笔连续保存实测让 -wal 涨到 40.4 MB 且从不复用。
+    return !fn.includes('wal_checkpoint(PASSIVE)')
+  })()],
+  ['P235 checkpoint 按积压触发，不按时间空转', (() => {
+    const wal = read('internal/db/wal.go')
+    const conn = read('internal/db/connection.go')
+    if (!wal || !conn) return false
+    // ① 两个阈值都在，且换成 0 就会变成"每秒一次"，在慢盘上反而更差（实测 128.2 vs 115.8）
+    if (!/walCheckpointMaxTx\s*=\s*32/.test(wal)) return false
+    if (!/walCheckpointMaxIdle\s*=\s*60 \* time\.Second/.test(wal)) return false
+    const loop = block('internal/db/wal.go', 'func (s *Store) walCheckpointLoop() {')
+    if (!loop) return false
+    // ② 无写入时直接跳过（连连接都不开），有写入也要攒够或等满才动手
+    if (!loop.includes('dirty := cur - lastSeq')) return false
+    if (!/if dirty == 0 \{\s*\n\s*continue/.test(loop)) return false
+    if (!loop.includes('dirty < walCheckpointMaxTx')) return false
+    if (!loop.includes('lastSeq = cur')) return false
+    // ③ 真正做 checkpoint 的语句必须排在阈值判断之后
+    const iGuard = loop.indexOf('dirty < walCheckpointMaxTx')
+    const iDo = loop.indexOf('walCheckpointOnce(')
+    if (iDo < 0 || iDo < iGuard) return false
+    // ④ 现开现关：不常驻连接
+    if (!loop.includes('openPlain(s.dbPath)') || !loop.includes('_ = d.Close()')) return false
+    // ⑤ 计数必须在 COMMIT 成功之后（失败的事务产生不了 WAL 帧）
+    const iCommit = conn.indexOf('"COMMIT")')
+    const iSeq = conn.indexOf('txSeq.Add(1)')
+    return iCommit > 0 && iSeq > iCommit
+  })()],
+  ['P236 迁移版本断言从目录推导，不写死数字', (() => {
+    const t = read('internal/db/migrate_test.go')
+    if (!t) return false
+    if (!t.includes('maxMigrationVersion(') || !t.includes('latestMigrationVersion(t)')) return false
+    // 反向：加 007 那次就是漏改这个字面量，让两个用例长期假红并掩盖真问题
+    return !/want 6"/.test(t) && !/!= 6 \{/.test(t)
+  })()],
+
+  /*
+   * 【第 58 轮】横滑提示的分工依据。
+   *
+   * 上一版按 `@media (hover: none)` 分触屏 / 桌面。那张表与事实不符（macOS 桌面、
+   * Win11「自动隐藏滚动条」都是 overlay 滚动条 + 精确指针，正是最需要提示的场合），
+   * 而且 CDP 模拟不了 `hover: none`，那种规则只能靠读源码宣称"写了"，等于没验。
+   * 现在改成**量渲染结果**（滚动条有没有从内容区扣掉厚度），于是两档都能真测。
+   */
+  ['P237 横滑提示按「滚动条占不占位」分工，不按 hover 媒体查询猜平台', (() => {
+    const ts = read('web/src/markdown/scrollHint.ts')
+    const css = read('web/src/styles/markdown.css')
+    if (!ts || !css) return false
+    if (!ts.includes('function scrollbarTakesSpace')) return false
+    // 判据必须是"量结果"：offsetHeight - clientHeight 减去上下边框
+    if (!ts.includes('el.offsetHeight - el.clientHeight - borders')) return false
+    if (!ts.includes("'classic' : 'overlay'")) return false
+    // 不溢出时清掉判定：宽度变化后要重新量，否则会留下"不溢出时量的 overlay"假结论
+    if (!ts.includes("el.removeAttribute('data-scrollbar')")) return false
+    // 三档渐隐都绑在 overlay 上（classic 那一档靠滚动条本身，不叠渐隐）
+    const bound = (css.match(/\[data-scrollbar='overlay'\]\[data-scroll-x='(start|middle|end)'\]/g) ?? [])
+    if (bound.length !== 3) return false
+    // 反向：旧设计整块删除
+    return !css.includes('@media (hover: none)')
   })()],
 )
 

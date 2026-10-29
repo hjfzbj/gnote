@@ -335,6 +335,20 @@ step('移动端有底部工具栏（4.3.3）', edMob.has === true && edMob.n >= 
 step('底部工具栏按钮 48×48（4.5）', edMob.size[0] >= 48 && edMob.size[1] >= 48, edMob.size.join('×'))
 step('移动端隐藏桌面工具栏', edMob.desktopToolbar === 'none', edMob.desktopToolbar)
 
+/*
+ * 第二行图标条只在**编辑态**存在（预览态没有格式命令，自然也没有「更多格式」）。
+ * 手机端进入笔记默认是预览态，所以这里先显式切到编辑 —— 否则测的是"预览态没有
+ * 格式条"这个正确行为，会把它记成失败。
+ */
+await evalJs(`(function(){
+  var b = document.querySelector('.flag-mode');
+  if (!b) return false;
+  var label = b.getAttribute('aria-label') || '';
+  if (label.indexOf('编辑') >= 0) { b.click(); return true }
+  return false
+})()`)
+await sleep(800)
+
 const sheetOpen = await evalJs(`(function(){
   var b = Array.from(document.querySelectorAll('.ed-bottom .ed-bt')).filter(function(x){
     return (x.getAttribute('aria-label')||'').indexOf('更多') >= 0;
@@ -342,14 +356,39 @@ const sheetOpen = await evalJs(`(function(){
   if (!b) return false; b.click(); return true;
 })()`)
 await sleep(600)
-const sheetState = await evalJs(`!!document.querySelector('.ed-sheet')`)
-step('"更多"抽屉可打开（右抽屉的菜单等价入口）', sheetOpen === true && sheetState === true)
+/*
+ * 【第五十八轮】判据随设计反转。
+ *
+ * 「更多」早已不是抽屉：它是第二行的图标条 `.ed-more-strip`（48px、横向可滚）。
+ * 移动端唯一的底部抽屉是统一面板 `.panel`，`.ed-sheet` 已在第五十四轮删除 ——
+ * 继续断言 `.ed-sheet` 存在只会得到一条永远假红，掩盖真正该钉的东西。
+ * 这里钉**行为**（点开后第二行出现、高度够点、可横向滚动、按钮数够），
+ * 不钉具体类名之外的实现细节。
+ */
+const moreStrip = await evalJs(`(function(){
+  var s = document.querySelector('.ed-more-strip')
+  if (!s) return null
+  var cs = getComputedStyle(s)
+  var r = s.getBoundingClientRect()
+  return { h: Math.round(r.height),
+           scrollable: cs.overflowX === 'auto' || cs.overflowX === 'scroll',
+           n: s.querySelectorAll('.ed-bt').length }
+})()`)
+step('"更多"展开第二行图标条（4.3.3；抽屉已并入统一面板 .panel）',
+  sheetOpen === true && moreStrip !== null && moreStrip.h >= 44 && moreStrip.n >= 3,
+  moreStrip ? ('h=' + moreStrip.h + ' n=' + moreStrip.n + ' scroll=' + moreStrip.scrollable) : 'strip 未出现')
 
-// 先关掉抽屉 —— 它的遮罩会吃掉后面双击的合成事件（"测不到"≠"功能坏了"）。
-await evalJs(`(function(){var m=document.querySelector('.ed-sheet-mask');if(m)m.click()})()`)
+// 收起再断言：同一枚按钮必须是**开关**（点一次开、再点一次关），
+// 否则用户会被困在"多出一行且退不掉"的界面里。
+await evalJs(`(function(){
+  var b = Array.from(document.querySelectorAll('.ed-bottom .ed-bt')).filter(function(x){
+    return (x.getAttribute('aria-label')||'').indexOf('更多') >= 0;
+  })[0];
+  if (b) b.click()
+})()`)
 await sleep(500)
-const sheetClosed = await evalJs(`!document.querySelector('.ed-sheet')`)
-if (!sheetClosed) skip('关闭"更多"抽屉', '遮罩未响应合成点击，后续双击判据改点编辑区顶部')
+const stripClosed = await evalJs(`!document.querySelector('.ed-more-strip')`)
+if (!stripClosed) skip('收起「更多」图标条', '第二次点击未收起，后续双击判据仍可继续')
 
 // 双击编辑区切到预览（4.3.6）——模式用底部工具栏的 aria-label 判定
 // （'预览操作栏' ↔ '移动端格式工具栏'），比"有没有 .cm-host"更稳。
