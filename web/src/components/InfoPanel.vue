@@ -11,9 +11,9 @@
 //     规则（见 state/panel.ts 与 NoteEditorView 的 .body / .panel 布局）。
 //
 // 移动端**不引入本组件**：4.4.3.2 明文"移动端沿用 4.3.5 的右抽屉"。
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { api } from '../api/client'
-import type { BacklinkRef, OutgoingLink } from '@shared/types'
+import type { BacklinkRef, OutgoingLink, MentionRef, MentionsResult } from '@shared/types'
 import { buildOutline, type OutlineItem } from '../editor/outline'
 import ConfirmDialog from './ConfirmDialog.vue'
 import { loadMarkmap } from '../markdown/lazy'
@@ -225,6 +225,8 @@ watch(activeOutlineIndex, (i) => {
 
 const outgoing = ref<OutgoingLink[]>([])
 const backlinks = ref<BacklinkRef[]>([])
+/** 第六十三轮：未链接提及（反链面板的 Unlinked mentions 区，对标 Obsidian）。 */
+const unlinked = ref<MentionRef[]>([])
 const loading = ref(false)
 const loaded = ref<Record<string, boolean>>({})
 
@@ -238,6 +240,16 @@ async function loadLinks(kind: 'outgoing' | 'backlinks'): Promise<void> {
     } else {
       const r = await api.get<BacklinkRef[]>(`/api/notes/${props.uid}/backlinks`)
       backlinks.value = r ?? []
+      /*
+       * 【第六十三轮】未链接提及与反链同属"谁在提到本篇"，一起取。
+       * 它是**增强区**：端点失败不应把已取到的反链一起带没，故单独 try/catch。
+       */
+      try {
+        const mn = await api.get<MentionsResult>(`/api/notes/${props.uid}/mentions`)
+        unlinked.value = mn?.incoming ?? []
+      } catch {
+        unlinked.value = []
+      }
     }
     loaded.value[kind] = true
   } catch (e) {
@@ -254,12 +266,24 @@ watch(
     loaded.value = {}
     outgoing.value = []
     backlinks.value = []
+    unlinked.value = []
+    mmApproved.value = false
     destroyMindmap()
   },
 )
 
 function onTab(k: Tab): void {
   tab.value = k
+  /*
+   * 【第六十三轮】离开思维导图就销毁实例。
+   *
+   * 导图容器在模板里是 `v-else` 的最后一条分支 —— 切走的时候**整个 div 会被
+   * 卸载**，再切回来则是一个全新的空 div。而 `renderMindmap()` 开头有
+   * `if (mm) return`（本意是"同一次打开别重复建图"），于是第二次进来直接
+   * 早退，用户看到一栏空白。要么别卸容器，要么卸了就一起销毁实例 ——
+   * 后者更省内存，导图是懒加载的重资产。
+   */
+  if (k !== 'mindmap') destroyMindmap()
   if (k === 'outgoing' || k === 'backlinks') void loadLinks(k)
   if (k === 'mindmap') void renderMindmap()
 }
@@ -277,14 +301,22 @@ const MINDMAP_CONFIRM_BYTES = 50 * 1024
 
 const mmHost = ref<HTMLDivElement | null>(null)
 let mm: { destroy: () => void } | null = null
+/** 正文变化后重画导图的防抖句柄（见文件末尾的 content watch）。 */
+let mmTimer: ReturnType<typeof setTimeout> | null = null
 const mmPending = ref(false)
 const mmBusy = ref(false)
 /** 5.6 / 9.5：> 50 KB 的二次确认载荷（走 4.12 的全局确认对话框）。 */
 const mmConfirm = ref<{ title: string; detail: string; confirmText: string } | null>(null)
+/**
+ * 本篇是否已被用户批准"大正文也渲染"。
+ * 批准一次即可：否则每次输入触发重画都要再弹一次确认，等于把导图变成不可用。
+ */
+const mmApproved = ref(false)
 
 function onMindmapConfirmed(): void {
   mmConfirm.value = null
   mmPending.value = false
+  mmApproved.value = true
   void doRenderMindmap()
 }
 
@@ -303,6 +335,10 @@ const contentBytes = computed(() => {
 })
 
 function destroyMindmap(): void {
+  if (mmTimer !== null) {
+    clearTimeout(mmTimer)
+    mmTimer = null
+  }
   try {
     mm?.destroy()
   } catch {
@@ -314,7 +350,16 @@ function destroyMindmap(): void {
 
 async function renderMindmap(): Promise<void> {
   if (mm) return
-  if (contentBytes.value > MINDMAP_CONFIRM_BYTES && !mmPending.value) {
+  /*
+   * 【第六十三轮】先等这一帧的 patch。
+   *
+   * 宿主 div 是 `v-else` 分支，切到该标签时它**这一帧才被创建**；`onTab()` 里
+   * 同步调进来的话 `mmHost` 仍是 null，`doRenderMindmap()` 会静默早退 ⇒
+   * 第一次点"思维导图"永远是空白。`nextTick` 之后才是真实存在的元素。
+   */
+  await nextTick()
+  if (!mmHost.value) return
+  if (!mmApproved.value && contentBytes.value > MINDMAP_CONFIRM_BYTES && !mmPending.value) {
     // 二次确认：不确认就直接渲染会把主线程钉住数秒，用户只能强制刷新。
     //
     // 【第十轮】改用 4.12 的**全局**确认对话框，不再用 `window.confirm`：
@@ -341,19 +386,51 @@ async function doRenderMindmap(): Promise<void> {
     const { root } = new lib.Transformer().transform(props.content)
     destroyMindmap()
     /*
-     * 【类型口径】markmap 的公开签名要求 `SVGElement`，但它运行时接受任意
-     * 容器并在其中自行创建 `<svg>`（实测 div 容器渲染正常，导图验收过）。
-     * 本项目必须用 div：容器高度要靠 CSS 的 `min(320px, 50dvh)` 夹住
-     * （移动端键盘弹出时小屏会溢出），而 `<svg>` 的高度表现不同。
-     * 故此处只做类型断言，**不改运行时行为**。
+     * 【第六十三轮·修】必须传真正的 `<svg>`，不能传 div。
+     *
+     * 上一版凭一句"实测 div 容器渲染正常"做了 `as unknown as SVGElement` 断言。
+     * 实测下来 markmap 的做法是 `this.svg = select(容器); this.g = this.svg.append('g')`
+     * —— 传 div 时那个 `<g>` 被直接挂在 div 下，而 `<g>` 在 SVG 之外**不渲染**。
+     * 表现是：DOM 里 `<g class="markmap-inner">` 与 `.markmap-node` 都在、断言全过，
+     * 屏幕上却一片空白（用户看到的就是"思维导图打不开"）。
+     *
+     * 现在自己建 `<svg>` 挂进高度受限的 div：容器负责尺寸（`min(320px, 50dvh)`），
+     * svg 只负责承接图形（100% 铺满，见 `.ip-mm-host :deep(svg)`），两个诉求各自成立。
      */
-    mm = view.Markmap.create(mmHost.value as unknown as SVGElement, undefined, root)
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+    svg.setAttribute('width', '100%')
+    svg.setAttribute('height', '100%')
+    mmHost.value.appendChild(svg)
+    mm = view.Markmap.create(svg, undefined, root)
   } catch (e) {
     emit('error', e instanceof Error ? e.message : '导图渲染失败')
   } finally {
     mmBusy.value = false
   }
 }
+
+/*
+ * 【第六十三轮】正文变了要重画。
+ *
+ * `mm` 一旦存在，`renderMindmap()` 就早退（"同一次打开别重复建图"）。但面板
+ * 是常驻的：用户在左侧编辑时正文一直在变，导图却停在打开那一刻。Obsidian 的
+ * 大纲 / 反链 / 局部图谱都是随输入刷新的，导图同理。
+ *
+ * 400 ms 防抖：markmap 每次都是全量重建，逐字重画会把主线程打满。
+ * 只在"导图已经渲染过"时重画（`mm` 非空），没打开过的标签页零成本。
+ */
+watch(
+  () => props.content,
+  () => {
+    if (tab.value !== 'mindmap' || !mm) return
+    if (mmTimer !== null) clearTimeout(mmTimer)
+    mmTimer = setTimeout(() => {
+      mmTimer = null
+      destroyMindmap()
+      void renderMindmap()
+    }, 400)
+  },
+)
 
 onBeforeUnmount(destroyMindmap)
 </script>
@@ -403,8 +480,21 @@ onBeforeUnmount(destroyMindmap)
 
       <!-- 出链 -->
       <ul v-else-if="tab === 'outgoing'" class="ip-list">
-        <li v-for="l in outgoing" :key="l.uid" class="ip-item">
-          <button type="button" class="ip-link" @click="emit('open-note', l.uid)">
+        <li v-for="(l, i) in outgoing" :key="`${l.uid || 'dangling'}:${l.line}:${i}`" class="ip-item">
+          <!--
+            第六十三轮：悬空链接**不可点**。它指向的 uid 在服务端尚不存在，点开只会
+            落到 404 / 空笔记；行业口径（Obsidian）是"点击创建"，但本项目创建流程
+            不接受指定 uid，贸然跳转等于一条坏链。故禁用 + 文字说明，与可跳转的
+            已解析链接在视觉上明确区分。后端已按目标去重并保留 uid（见 linkService）。
+          -->
+          <button
+            type="button"
+            class="ip-link"
+            :class="{ 'is-dangling': l.isDangling }"
+            :disabled="l.isDangling"
+            :title="l.isDangling ? '这篇笔记尚未创建' : `打开《${l.title}》`"
+            @click="emit('open-note', l.uid)"
+          >
             <span class="ip-tx">{{ l.title }}</span>
             <span v-if="l.isDangling" class="ip-badge">未创建</span>
             <span v-else class="ip-line">第 {{ l.line }} 行</span>
@@ -428,8 +518,27 @@ onBeforeUnmount(destroyMindmap)
             <span class="ip-snip">{{ c.snippet }}</span>
           </p>
         </li>
-        <li v-if="!loading && backlinks.length === 0" class="ip-empty">还没有笔记链接到本篇</li>
+        <li v-if="!loading && backlinks.length === 0 && unlinked.length === 0" class="ip-empty">还没有笔记链接到本篇</li>
         <li v-if="loading" class="ip-empty">加载中…</li>
+
+        <!--
+          第六十三轮：**未链接的提及**（对标 Obsidian Backlinks 面板的
+          "Unlinked mentions" 区）。正文里出现了本篇标题/别名，但没写成
+          [[...]] 或 Markdown 链接。它与上面的"已链接"是两类关系，分开展示
+          才不会把"提到过"误读成"链接了"（5.5.1 分表的初衷）。
+          sourceLine 是**来源笔记**里的行号，带 line 跳转与反链上下文同协议。
+        -->
+        <li v-if="!loading && unlinked.length > 0" class="ip-blk ip-unlinked">
+          <p class="ip-subhead">未链接的提及</p>
+          <p class="ip-subhint">提到了本篇的标题或别名，但尚未写成链接</p>
+          <div v-for="(m, i) in unlinked" :key="`${m.uid}:${m.sourceLine}:${i}`" class="ip-mention">
+            <button type="button" class="ip-link" @click="emit('open-note', m.uid, m.sourceLine)">
+              <span class="ip-tx">{{ m.title }}</span>
+              <span class="ip-line">第 {{ m.sourceLine }} 行</span>
+            </button>
+            <span class="ip-snip">「{{ m.matchedText }}」</span>
+          </div>
+        </li>
       </ul>
 
       <!-- 思维导图 -->
@@ -576,6 +685,12 @@ onBeforeUnmount(destroyMindmap)
 .ip-link:hover {
   background: var(--c-bg);
 }
+/* 悬空出链是"禁用控件"而不是"可点条目"：不给 hover 反馈，避免误以为能跳。 */
+.ip-link:disabled,
+.ip-link:disabled:hover {
+  background: transparent;
+  cursor: default;
+}
 .ip-tx {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -616,6 +731,30 @@ onBeforeUnmount(destroyMindmap)
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* 未链接提及：与"已链接"区之间一条分隔，标题用小字加粗，避免抢主区注意力。 */
+.ip-unlinked {
+  margin-top: var(--sp-2);
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--c-border);
+}
+.ip-subhead {
+  margin: 0 0 var(--sp-1);
+  font-size: var(--fs-12);
+  font-weight: 600;
+  color: var(--c-text);
+}
+.ip-subhint {
+  margin: 0 0 var(--sp-1);
+  font-size: var(--fs-12);
+  color: var(--c-muted);
+}
+.ip-mention {
+  padding-left: var(--sp-2);
+}
+.ip-mention .ip-snip {
+  display: block;
+  padding: 0 8px var(--sp-1);
+}
 .ip-mm {
   height: 100%;
 }
@@ -631,10 +770,39 @@ onBeforeUnmount(destroyMindmap)
    * 用 `min(320px, 50dvh)`：大屏维持 320px 的既定观感，小屏自动让位。
    */
   height: min(320px, 50dvh);
+  /*
+   * 【第六十三轮】导图文字取主题色。
+   *
+   * markmap 自己的样式表里文字一律用 `currentColor`（`fill: currentColor` /
+   * 继承 color），而它 `<style>` 里给的是**页面级默认色**。深色主题下若容器
+   * 不显式给色，节点文字会取到浏览器默认的近黑色 ⇒ 深色面板上几乎看不见。
+   * 这里锚到主题变量，两种主题都不用各写一套覆盖。
+   */
+  color: var(--c-text);
 }
 .ip-mm-host :deep(svg) {
   width: 100%;
   height: 100%;
+}
+/*
+ * 【第六十三轮】导图文字取主题色。
+ *
+ * markmap 把自己的样式表（`--markmap-text-color: #333` 等）注入到容器里，
+ * 节点文字实际渲染在 `<foreignObject class="markmap-foreign">` 的 `<div>` 中，
+ * 拿到的是那个写死的 #333。浅色主题看着正常，深色主题上是深灰压深底 ——
+ * 整张图"渲染成功但几乎看不见"（实测 color: rgb(51,51,51) / 背景 #0d1117）。
+ *
+ * 两条一起给：变量（markmap 内部某些规则读它）+ 元素本身（HTML 内容是继承色）。
+ */
+.ip-mm-host {
+  --markmap-text-color: var(--c-text);
+}
+.ip-mm-host :deep(.markmap-foreign),
+.ip-mm-host :deep(.markmap-foreign *) {
+  color: var(--c-text);
+}
+.ip-mm-host :deep(text) {
+  fill: var(--c-text);
 }
 .ip-empty {
   padding: var(--sp-2) 0;

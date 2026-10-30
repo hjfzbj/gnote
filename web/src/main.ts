@@ -12,6 +12,8 @@ import { syncThemeFromServer } from './theme'
 import { loadTabs } from './state/tabs'
 import { loadRecents } from './state/recents'
 import { installNavHistory } from './state/navHistory'
+// 5.16：排版偏好（字号 / 字体 / 行距 / 行宽）→ `:root` 上的 CSS 变量。
+import { loadTypography } from './state/typography'
 // 5.13.1：键位是服务端偏好（跨设备同步），要在首次按键之前读回来。
 import { loadKeybindings } from './composables/useKeybindings'
 
@@ -53,3 +55,9 @@ loadTabs()
 loadRecents()
 installNavHistory(router)
 void loadKeybindings()
+/*
+ * 【第六十一轮】排版偏好。放在 mount 之后、与键位同一批：
+ * 它不是首屏必需（CSS 里已有同值的默认），但**早一点到**能避免"打开后字突然
+ * 变了一号"的跳动 —— 用户把字号调到 20 之后，刷新页面看到的应当是 20。
+ */
+void loadTypography()

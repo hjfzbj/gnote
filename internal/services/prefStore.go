@@ -32,15 +32,55 @@ import (
 // 三者的 id 集合必须与前端 web/src/theme.ts 的 THEMES 注册表一致 ——
 // 前端是唯一真源，这里是它的服务端镜像，改一处必须改另一处。
 var prefKeys = map[string]func(string) (string, error){
-	"theme":                  enumPref("theme", "paper", "graphite", "sand", "graphite-dark", "midnight", "espresso", "system"),
-	"theme_light":            enumPref("theme_light", "paper", "graphite", "sand"),
-	"theme_dark":             enumPref("theme_dark", "graphite-dark", "midnight", "espresso"),
-	"list_view_mode":         enumPref("list_view_mode", "card", "list", "compact"),
-	"kanban_group_by":        kanbanGroupByPref,
-	"keybindings":            keybindingsPref,
-	"typewriter_mode":        boolPref("typewriter_mode"),
-	"editor_font_size":       enumPref("editor_font_size", "14", "16", "18"),
-	"daily_word_goal":        intRangePref("daily_word_goal", 0, 100000),
+	"theme":           enumPref("theme", "paper", "graphite", "sand", "graphite-dark", "midnight", "espresso", "system"),
+	"theme_light":     enumPref("theme_light", "paper", "graphite", "sand"),
+	"theme_dark":      enumPref("theme_dark", "graphite-dark", "midnight", "espresso"),
+	"list_view_mode":  enumPref("list_view_mode", "card", "list", "compact"),
+	"kanban_group_by": kanbanGroupByPref,
+	"keybindings":     keybindingsPref,
+	"typewriter_mode": boolPref("typewriter_mode"),
+	/*
+	 * 【第六十一轮】排版四件套 + 默认打开方式。
+	 *
+	 * 改这三条之前先看体检结果：`editor_font_size` 在白名单里躺了十几轮，
+	 * **前端从来没有把它写进任何 CSS 变量** —— 设置里点"大（18px）"除了把
+	 * 一个数字存进库，屏幕上什么都不会变（典型的"假设置"，比没有更糟：
+	 * 用户会以为是自己看错了）。本轮把四个值全部接到 `state/typography.ts`，
+	 * 由它写进 `:root` 的 `--ed-*` / `--content-max-width`。
+	 *
+	 * 取值范围按行业口径：
+	 *   · 字号 13–22（Apple Notes 是滑杆、Obsidian 14–30、Bear 12–26；
+	 *     中文正文低于 13 会糊、高于 22 一行放不下 45 字，故取中间这段）；
+	 *   · 字体三档 sans/serif/mono（Notion 的 Default/Serif/Mono 同构）；
+	 *   · 行距 1.5/1.7/2.0（排版学 1.4–2.0，中文取偏上）；
+	 *   · 行宽 720/800/960/全宽（Bringhurst 45–75 字符；800 是本项目既有默认）。
+	 */
+	"editor_font_size":       intRangePref("editor_font_size", 13, 22),
+	"editor_font_family":     enumPref("editor_font_family", "sans", "serif", "mono"),
+	"editor_line_height":     enumPref("editor_line_height", "1.5", "1.7", "2"),
+	"editor_line_width":      enumPref("editor_line_width", "720", "800", "960", "100%"),
+	"default_open_mode":      enumPref("default_open_mode", "preview", "edit"),
+	/*
+	 * 【第六十三轮】对标行业笔记/写作软件后补齐的编辑器项（010 迁移）。
+	 *
+	 *   · editor_paragraph_spacing / editor_first_line_indent：Bear 官方 FAQ 与
+	 *     Ulysses 的 General/Typography 都把"段落间距 / 首行缩进"列为排版设置
+	 *     （Ulysses 默认段落间距 0，因为用户习惯用空行分段）。单位是 em，前端
+	 *     拼进 CSS 变量后作用于阅读态段落。
+	 *   · strict_line_breaks：Obsidian Editor 页的 "Strict line breaks"，控制阅读
+	 *     视图里单个换行是否可见（Markdown 规范默认忽略单换行）。
+	 *   · show_line_numbers：Obsidian Editor 页的 "Show line numbers"，编辑态行号。
+	 *   · spellcheck：Obsidian Editor 页的 "Spellcheck"，浏览器原生拼写检查开关。
+	 *
+	 * 只补这五项：括号自动补全 / Markdown 自动配对 / 智能列表 / Vim / Tab 宽度
+	 * 属于代码编辑器范畴，笔记软件非必需，按"设置项太多也不好"不予纳入。
+	 */
+	"editor_paragraph_spacing": enumPref("editor_paragraph_spacing", "0", "0.5", "1"),
+	"editor_first_line_indent": enumPref("editor_first_line_indent", "0", "2"),
+	"strict_line_breaks":       boolPref("strict_line_breaks"),
+	"show_line_numbers":        boolPref("show_line_numbers"),
+	"spellcheck":               boolPref("spellcheck"),
+	"daily_word_goal":          intRangePref("daily_word_goal", 0, 100000),
 	"timezone":               timezonePref,
 	"history_enabled":        boolPref("history_enabled"),
 	"history_retain_days":    intRangePref("history_retain_days", 1, 365),
@@ -69,9 +109,12 @@ var prefIntKeys = map[string]bool{
 
 // prefBoolKeys 是读取侧需要转成布尔的 key。
 var prefBoolKeys = map[string]bool{
-	"typewriter_mode": true,
-	"history_enabled": true,
-	"backup_enabled":  true,
+	"typewriter_mode":    true,
+	"history_enabled":    true,
+	"backup_enabled":     true,
+	"strict_line_breaks": true,
+	"show_line_numbers":  true,
+	"spellcheck":         true,
 }
 
 // prefJSONKeys 是读取侧要原样回传 JSON 的 key。

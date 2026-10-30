@@ -10,8 +10,9 @@
 // 勾选要改正文并走普通 PUT（进 outbox），漏掉它等于阅读模式下勾待办静默丢失。
 // 只读态（回收站）下 checkbox 必须 `disabled`（4.10 补充 / 手动 7 判据）。
 
-import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { render, renderWithMath } from '../markdown/pipeline'
+import { TYPOGRAPHY_EVENT } from '../state/typography'
 import { applyImageSizes, enhance } from '../markdown/phase2'
 import { attachCodeCopy } from '../markdown/fence'
 import { attachLightbox, closeLightbox } from '../markdown/lightbox'
@@ -119,6 +120,23 @@ async function renderNow(): Promise<void> {
   if (signal.aborted) return
   html.value = out
 }
+
+/**
+ * 第六十三轮：设置页改了「严格换行」后，已渲染的预览要即时重画。
+ *
+ * createMarkdown 每次都重新读 getStrictBreaks()，所以只要再跑一次 renderNow
+ * 即可 —— 不必重建组件，也不必缓存/替换 markdown-it 实例。abort 由 renderNow
+ * 开头的 controller 负责，连点几次也只会留最后一次的结果。
+ */
+function onTypographyChange(): void {
+  void renderNow()
+}
+onMounted(() => {
+  window.addEventListener(TYPOGRAPHY_EVENT, onTypographyChange)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener(TYPOGRAPHY_EVENT, onTypographyChange)
+})
 
 // html 落地后再挂交互（早于此拿到的是空容器）。
 watch(html, async () => {

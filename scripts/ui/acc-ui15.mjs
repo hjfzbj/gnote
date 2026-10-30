@@ -13,7 +13,7 @@
 //   ⑧ 5.13.1 `Ctrl+/` 快捷键参考：14 个动作全列。
 //   ⑨ 5.16 归属：键位改一项 → 服务端 preferences.keybindings 落库（跨设备同步）；
 //      多标签/最近查看**不进** preferences（纯本地）。
-//   ⑩ 4.9 设置页 9 个分类逐个点开且右侧 Pane 非空。
+//   ⑩ 4.9 设置页 8 个分类逐个点开且右侧 Pane 非空（第六十一轮删「数据」后为 8）。
 //   ⑪ 4.13 焦点环：键盘 Tab 聚焦按钮 → outline 2px；文本输入框 → 无环。
 //   ⑫ 4.6 / 4.13 prefers-reduced-motion: reduce → 过渡时长被压到 0.01ms。
 //   ⑬ 全程 console.error 计数 0。
@@ -220,12 +220,15 @@ const kbConflict = await api('PUT', '/api/preferences', {
 step('键位冲突被拒绝（5.13.1）', kbConflict.status === 400, 'HTTP ' + kbConflict.status)
 await api('PUT', '/api/preferences', { keybindings: {} })
 
-// ══ ⑩ 设置页 9 分类 ════════════════════════════════════════════════════
+// ══ ⑩ 设置页 8 分类（【第六十一轮】删「数据」：它只是一个跳转按钮）════════
 await go('/', 1600)
 await evalJs(`(function(){var b=document.querySelector('button[title="设置（主题等偏好）"]');if(b)b.click()})()`)
 await sleep(900)
 const cats = await evalJs(`Array.from(document.querySelectorAll('.st-nav button')).map(function(b){return b.textContent.trim()})`)
-step('设置页 9 个分类', cats.length === 9, cats.join('/'))
+// 原为 9（含「数据」）。那一栏只有说明 + 「打开导入 / 导出」按钮，指向与侧边栏
+// 一级入口「导入导出」相同的 /transfer，一个偏好项都没有 —— 设置是偏好清单，
+// 不是功能入口索引（VS Code / Obsidian / Notion / Bear 均无此栏）。
+step('设置页 8 个分类（数据栏已删）', cats.length === 8, cats.join('/'))
 let emptyPanes = 0
 for (let i = 0; i < cats.length; i += 1) {
   await evalJs(`(function(){var b=document.querySelectorAll('.st-nav button')[${i}];if(b)b.click()})()`)

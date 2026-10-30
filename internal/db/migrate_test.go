@@ -72,7 +72,18 @@ var wantPreferences = map[string]string{
 	"theme_light":             "paper",
 	"theme_dark":              "graphite-dark",
 	"editor_font_size":        "16",
-	"timezone":                "Asia/Shanghai",
+	// 【第六十一轮】排版四项 + 默认打开方式（009_editor_typography.sql）。
+	"editor_font_family": "sans",
+	"editor_line_height": "1.7",
+	"editor_line_width":  "800",
+	"default_open_mode":  "preview",
+	// 【第六十三轮】010_reading_editor_prefs.sql：五项补充设置。
+	"editor_paragraph_spacing": "0",
+	"editor_first_line_indent": "0",
+	"strict_line_breaks":       "false",
+	"show_line_numbers":        "false",
+	"spellcheck":               "false",
+	"timezone":                 "Asia/Shanghai",
 }
 
 func TestOpenWithMigrationsOnEmptyDir(t *testing.T) {

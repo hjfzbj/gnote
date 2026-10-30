@@ -519,8 +519,13 @@ const checks = [
     const s = read('web/src/components/CommandPalette.vue') || ''
     return ['info.outline', 'info.outgoing', 'info.backlinks', 'info.mindmap'].every((x) => s.includes(x))
   })()],
-  // 4.9：设置页 9 个分类（外观/编辑器/写作/历史/备份/附件/快捷键/安全/数据）。
-  ['P123 设置页九分类',          (() => {
+  /*
+   * 4.9：设置页分类。原为 9 个（含「数据」），【第六十一轮】删掉「数据」剩 8 个：
+   * 那一栏只有两句说明 + 一个「打开导入 / 导出」跳转按钮，与侧边栏的一级入口
+   * 「导入导出」指向同一个 `/transfer`，**一个偏好项都没有**。设置应当是偏好
+   * 清单，不是功能入口索引（VS Code / Obsidian / Notion / Bear 均无此栏）。
+   */
+  ['P123 设置页八分类（数据栏已删）', (() => {
     const s = read('web/src/components/SettingsDialog.vue') || ''
     const i = s.indexOf('const CATEGORIES')
     if (i < 0) return false
@@ -529,7 +534,7 @@ const checks = [
     const eq = s.indexOf('= [', i)
     if (eq < 0) return false
     const body = s.slice(eq, s.indexOf(']', eq))
-    return (body.match(/\{ id: '/g) || []).length === 9
+    return (body.match(/\{ id: '/g) || []).length === 8
   })()],
   // 4.9：即时生效无保存栏（改一项写一项）。
   ['P124 设置即时生效',          has('web/src/components/SettingsDialog.vue', 'async function putPref')],
@@ -2261,26 +2266,30 @@ checks.push(
   // ═══ 第五十四轮：六条实测反馈 ═════════════════════════════════════════════
 
   /*
-   * ① 手机档笔记页**也没有汉堡**（与列表页 `.list-burger` 同一口径）。
+   * ① 【第六十一轮 · 反转】笔记页的汉堡**整组删除**（原 P213 钉的是
+   *    "<600 无 / ≥600 有 / ≥1081 收"三段显隐）。
    *
-   * 钉的是三段顺序：基础 `none` → ≥600 `inline-flex` → ≥1081 `none`。
-   * 不钉具体字面排版（缩进/换行会变），只按"每个 `.ed-burger {` 块里的 display"
-   * 收集成序列 —— 这正是设计意图的形态：手机档无、平板有、桌面常驻再收。
+   * 为什么删：它的可见区间恰好是 600–1080px，而这一档**列表栏与编辑器并排**，
+   * 列表栏自己的 `.list-burger` 就在同一条水平线上 8px 处 —— 同一屏两个同义按钮
+   * （用户实测原话："显示笔记正文的那一栏顶部左侧有个侧边栏展开按钮，而显示
+   * 全部笔记列表的那一栏顶部左侧也有侧边栏折叠按钮，是否重复了？"）。
+   *
+   * 判据方向随之反转：从"三段显隐顺序正确"改为"文件里既没有这枚按钮、
+   * 也没有它的样式规则"，并且**反向守住入口没丢** —— `.list-burger`
+   * 必须仍在（600–1080px 的唯一入口，见 P207）。
+   *
+   * 只删模板不删 CSS 会留下三条永远匹配不到元素的死规则；只删 CSS 不删模板
+   * 会让按钮变成无样式裸按钮。两条一起判，才能真正钉住"删干净"。
    */
-  ['P213 手机档笔记页去掉汉堡（<600 无 / ≥600 有 / ≥1081 收）', (() => {
+  ['P213 笔记页不再有第二个侧栏汉堡（模板与样式同删，入口仍在列表栏）', (() => {
     const ed = V39(ED)
-    if (ed === null) return false
-    const blocks = (ed.match(/\.ed-burger \{[^}]*\}/g) ?? [])
-      .map((b) => (b.match(/display:\s*([a-z-]+)/) ?? [])[1] ?? '')
-      // 基础几何那条 `.ed-burger {` 不写 display（显隐只有一个真源，见样式注释），
-      // 故只收集**声明了 display 的**块。
-      .filter((d) => d !== '')
-    if (blocks.length !== 3) return false
-    if (blocks[0] !== 'none' || blocks[1] !== 'inline-flex' || blocks[2] !== 'none') return false
-    // 断点方向：不许用 max-width: 59x 从上面减回来（4.1 / P60 的反向）
-    if (/max-width:\s*59\dpx/.test(ed)) return false
-    // 反向：模板里不许还挂着"只在 ≤1080 出现"那套旧注释性说法所对应的无条件按钮
-    return /@media \(min-width: 600px\) \{[\s\S]{0,120}\.ed-burger \{/.test(ed)
+    const lv = V39(LIST)
+    if (ed === null || lv === null) return false
+    if (/class="ed-burger"/.test(ed)) return false
+    if (/\.ed-burger/.test(ed)) return false
+    if (/function openSidebar\(/.test(ed)) return false
+    // 入口没丢：列表栏的汉堡还在，且仍是"<600 无 / ≥600 有"。
+    return /class="list-burger"/.test(lv) && /\.list-burger \{/.test(lv)
   })()],
 
   // ② 底栏「列表」键：不在首页→跳首页；已在首页→回到列表顶部（iOS HIG / Material 3）
@@ -2430,7 +2439,7 @@ checks.push(
    * 转正后钉四件事：
    *   · 基础态**必须**是可见的 `display: flex`（反向：不许再出现 `display: none`）；
    *   · 基础态 `flex-direction: row`（横向 chip 条），≥561px 转 `column`；
-   *   · 九项都来自同一个 `CATEGORIES`（不新增第二套导航数组）；
+   *   · 各项都来自同一个 `CATEGORIES`（不新增第二套导航数组）；
    *   · 命中高度走 `--tap-min`（4.5）。
    */
   ['P220 手机端设置分类导航可见（横滑 chip 条，不再是 display:none）', (() => {
@@ -2448,12 +2457,12 @@ checks.push(
     if (mi < 0) return false
     const media = s.slice(mi, mi + 900)
     if (!/flex-direction:\s*column/.test(media)) return false
-    // 九项同一份数据源
+    // 各项同一份数据源（【第六十一轮】删「数据」后为 8 项）
     const ci = s.indexOf('const CATEGORIES')
     if (ci < 0) return false
     const tbl = s.slice(ci, s.indexOf('\n]', ci))
     const n = (tbl.match(/\{ id: '[a-z]+', label: '[^']+' \}/g) ?? []).length
-    if (n < 9) return false
+    if (n < 8) return false
     // 命中高度走令牌（在 .st-nav-item 上，不在容器上）
     const item = s.slice(s.indexOf('\n.st-nav-item {'), s.indexOf('\n}', s.indexOf('\n.st-nav-item {')))
     return /min-height:\s*var\(--tap-min\)/.test(item)
@@ -2849,6 +2858,344 @@ checks.push(
     if (bound.length !== 3) return false
     // 反向：旧设计整块删除
     return !css.includes('@media (hover: none)')
+  })()],
+
+  /*
+   * ═══ 第六十一轮：响应式三档的"档与档之间不许互相污染" ═══════════════════
+   *
+   * 这一组全部来自同一条实测：桌面 → 缩到平板宽 → 再放大回桌面，**第一栏坏掉**
+   * 且刷新不恢复。根因不是"某条规则写错值"，而是**媒体查询少写上界**：
+   * `.shell-pinned .shell-side`（特异性 0,2,0）落在 `min-width: 840px` 里，
+   * 于是 ≥1081px 时它压过了桌面块的 `.shell-side`（0,1,0），把第一栏从
+   * `position: absolute` 变回 `relative` —— 三栏（两栏绝对定位 + 一栏流内）
+   * 当场叠成一团；而 `pinned` 在 localStorage 里，重进也回不来。
+   *
+   * 判据因此不钉"某条规则的值"，而是钉**三条结构性要求**：
+   *   ① 平板档专属规则必须带上界（840–1080），不许外溢到桌面；
+   *   ② 图标条折叠只在桌面档成立（抽屉档恒展开），否则 280px 抽屉里
+   *      只剩居中图标 + 两侧大片空白；
+   *   ③ 回到桌面档必须收掉抽屉遮罩（否则整屏被一层黑盖住且点不动）。
+   */
+  ['P238 平板档专属规则带上界（840–1080），不外溢到桌面三栏', (() => {
+    const s = V39('web/src/components/AppShell.vue')
+    if (s === null) return false
+    // 固定侧栏那一段必须写在带上下界的媒体查询里
+    if (!/@media \(min-width: 840px\) and \(max-width: 1080px\) \{/.test(s)) return false
+    if (!/\.shell-pinned \.shell-side \{/.test(s)) return false
+    // 反向：不许再有裸的 `@media (min-width: 840px)` —— 那正是外溢的来源
+    if (/@media \(min-width: 840px\) \{/.test(s)) return false
+    // 桌面块里 `.shell-side` 必须仍是绝对定位（三栏的前提）
+    const desk = s.slice(s.indexOf('@media (min-width: 1081px) {'))
+    return /\.shell-side \{[^}]*position: absolute/.test(desk)
+  })()],
+
+  ['P239 抽屉档恒为展开态（图标条只在桌面档成立）+ 回桌面收抽屉', (() => {
+    const s = V39('web/src/components/AppShell.vue')
+    if (s === null) return false
+    // 折叠状态必须按"桌面档"收窄一次，而不是直接把持久化值透给导航
+    if (!/const collapsedNow = computed\(\(\) => collapsed\.value && desktopNow\.value\)/.test(s)) {
+      return false
+    }
+    if (!/:collapsed="collapsedNow"/.test(s)) return false
+    if (!/'shell-collapsed': collapsedNow/.test(s)) return false
+    // 反向：不许再把裸 collapsed 传给导航（那正是"抽屉里只剩图标"的来源）
+    if (/:collapsed="collapsed"/.test(s)) return false
+    // 回桌面档收抽屉：在 syncDesktop 里判桌面并清 drawerOpen
+    const i = s.indexOf('function syncDesktop()')
+    if (i < 0) return false
+    const body = s.slice(i, s.indexOf('\n}', i))
+    return /desktopNow\.value = desktop/.test(body) && /drawerOpen\.value = false/.test(body)
+  })()],
+
+  /*
+   * ═══ 第六十一轮：排版设置必须真的接到 CSS（不许再有"假设置"）═══
+   *
+   * `editor_font_size` 进白名单十几轮、设置里也有按钮，但**前端从来没把它
+   * 写进任何 CSS** —— 点完只有库里多了个数字。这一组钉的是"三处引用 + 一处写入"：
+   * 变量定义（tokens.css）、两个消费方（CM6 编辑区、预览 .markdown-body）、
+   * 以及唯一的写入点（state/typography.ts）。
+   */
+  ['P240 排版偏好真的落到 CSS（字号/字体/行距/行宽四条链路齐全）', (() => {
+    const tokens = read('web/src/styles/tokens.css')
+    const md = read('web/src/styles/markdown.css')
+    const ed = V39(ED)
+    const ty = read('web/src/state/typography.ts')
+    if (!tokens || !md || ed === null || !ty) return false
+    // ① 变量定义（默认值与后端 009 迁移一致：16px / sans / 1.7）
+    if (!/--ed-font-size:\s*16px/.test(tokens)) return false
+    if (!/--ed-line-height:\s*1\.7/.test(tokens)) return false
+    if (!/--font-serif:/.test(tokens)) return false
+    // ② 两个消费方都读同一组变量（编辑与阅读共用 = 所见即所得的前提）
+    if (!/font-size: var\(--ed-font-size\)/.test(md)) return false
+    if (!/font-family: var\(--ed-font-family\)/.test(ed)) return false
+    if (!/line-height: var\(--ed-line-height\)/.test(ed)) return false
+    // ③ 唯一写入点：setProperty 四项，且行宽用 --content-max-width
+    if (!ty.includes("setProperty('--ed-font-size'")) return false
+    if (!ty.includes("setProperty('--ed-font-family'")) return false
+    if (!ty.includes("setProperty('--ed-line-height'")) return false
+    if (!ty.includes("setProperty('--content-max-width'")) return false
+    // ④ 后端白名单与迁移同批存在（否则设置能选、保存被 400）
+    const pref = read('internal/services/prefStore.go')
+    if (!pref) return false
+    if (!pref.includes('"editor_font_family"') || !pref.includes('"editor_line_width"')) return false
+    // ⑤ 存量库也要有这几行（只改 003 等于"新装有、老库没有"）
+    const mig = read('internal/db/migrations/009_editor_typography.sql')
+    return !!mig && mig.includes("'editor_font_family'")
+  })()],
+
+  ['P241 设置里没有"只有跳转按钮"的分类（数据栏已删）', (() => {
+    const raw = read('web/src/components/SettingsDialog.vue')
+    if (!raw) return false
+    // 反向断言必须**先剥注释**：本轮留下的说明注释里就写着「打开导入 / 导出」，
+    // 不剥会把"解释为什么删"当成"还没删"（判据自身会假红）。
+    const s = raw.replace(/<!--[\s\S]*?-->/g, '').replace(/\/\*[\s\S]*?\*\//g, '')
+    if (/\{ id: 'data', label:/.test(s)) return false
+    return !/打开导入 \/ 导出/.test(s)
+  })()],
+
+  /*
+   * 【第六十二轮】搜索与命令面板**分属两个区域**。
+   *
+   * 上一轮把它们排成"搜索整行 + 命令面板图标钮"的一行，用户否了："这两个既然不是
+   * 一个东西，不应该放一起。" 行业口径也一致：VS Code 的搜索在活动栏、命令面板
+   * 只有快捷键与「查看」菜单项；Obsidian 的放大镜在 ribbon、命令面板默认只有 Ctrl+P。
+   *
+   * 判据钉三件事，全部是**区域归属**而不是像素：
+   *   ① 上一轮的行内方案（`.side-find` 容器 / `.side-cp` 图标钮）在模板与样式里
+   *      都不得残留 —— 删了按钮却留着三条永远匹配不到元素的死规则，下一次改动
+   *      最容易把它们误读成"还有这个功能"；
+   *   ② 命令面板的可点入口落在 `.side-foot`（底部动作区，与「设置」同类）；
+   *   ③ `.side-scroll`（内容导航区）里不得再出现 `openPalette`。
+   */
+  ['P242 搜索与命令面板分属两个区域（命令面板移到底部动作区）', (() => {
+    const s = V39(SIDE)
+    if (s === null) return false
+    if (/\.side-find\b/.test(s) || /\.side-cp\b/.test(s)) return false
+    if (/class="side-cp"/.test(s)) return false
+    if (/side-find/.test(s)) return false
+    const scroll = s.indexOf('class="side-scroll"')
+    const foot = s.indexOf('class="side-foot"')
+    const pal = s.indexOf('@click="openPalette"')
+    if (scroll < 0 || foot < 0 || pal < 0) return false
+    // 命令面板入口在底部动作区（页脚在内容区之后，点击点必须更靠后）
+    if (pal < foot) return false
+    // 内容导航区（滚动区到页脚之间）里没有命令面板入口
+    if (s.slice(scroll, foot).includes('openPalette')) return false
+    // 搜索行仍在内容区顶部，且排在「快速访问」之前
+    const sea = s.indexOf('side-search')
+    const quick = s.indexOf('快速访问', sea)
+    return sea > scroll && quick > sea
+  })()],
+
+  /*
+   * 【第六十二轮】行宽**只有一个入口**：编辑区工具栏的「宽度」按钮。
+   *
+   * 设置里删掉四档不是"功能变少"，是"同一件事不再有两个真源"：原来设置写
+   * `--content-max-width`，按钮却按硬编码 800 判断是否窄栏，两者能同时成立
+   * 且互相拆台。判据盯的是"只剩一条链路"，不是某个档位值。
+   */
+  ['P243 行宽单入口：设置无档位，工具栏按钮写同一偏好并持久化', (() => {
+    const rawSet = read('web/src/components/SettingsDialog.vue')
+    const ed = V39(ED)
+    const ty = read('web/src/state/typography.ts')
+    if (!rawSet || ed === null || !ty) return false
+    const set = rawSet.replace(/<!--[\s\S]*?-->/g, '').replace(/\/\*[\s\S]*?\*\//g, '')
+    if (set.includes("putPref('editor_line_width'")) return false
+    if (/const LINE_WIDTHS = \[/.test(set)) return false
+    // 按钮：写同一个偏好 + 走同一写入点 + 初值来自本地镜像（不再写死 false）
+    if (!/editor_line_width: next/.test(ed)) return false
+    if (!ed.includes('applyLineWidth(next)')) return false
+    if (/const previewWide = ref\(false\)/.test(ed)) return false
+    if (!/ref\(initialLineWidth\(\) === '100%'\)/.test(ed)) return false
+    // 阈值与 typography 同源（两处各写一个 800 就是下一次漂移的起点）
+    if (!/const PREVIEW_COMFORT_PX = COMFORT_WIDTH/.test(ed)) return false
+    return ty.includes('export const COMFORT_WIDTH = 800') && ty.includes('export function initialLineWidth')
+  })()],
+
+  /*
+   * 【第六十二轮】两个 diff 宿主共用一份渲染 + 未改动行折叠。
+   *
+   * 用户报的是"长文档加载很慢"，实质是**渲染**全量行而不是计算 diff。
+   * 判据钉"折叠真的存在"与"两个宿主真的共用"，不钉某个具体行数。
+   */
+  ['P244 版本历史与冲突弹窗共用 DiffTable，未改动行折叠（git -U3 口径）', (() => {
+    const dt = read('web/src/components/DiffTable.vue')
+    const vh = read('web/src/components/VersionHistoryDialog.vue')
+    const cf = read('web/src/components/ConflictDialog.vue')
+    const df = read('web/src/markdown/difflines.ts')
+    if (!dt || !vh || !cf || !df) return false
+    if (!/export function foldSame/.test(df)) return false
+    if (!/FOLD_CONTEXT = 3/.test(df)) return false
+    if (!vh.includes("from './DiffTable.vue'")) return false
+    if (!cf.includes("from './DiffTable.vue'")) return false
+    // 两个宿主都不再自带表格（否则又会出现两种 diff 外观）
+    if (/<table/.test(vh) || /<table/.test(cf)) return false
+    // 冲突弹窗真的按 diff 方向算（左 = 服务端，右 = 我的），而不是退回两段全文
+    if (!/diffRows\(p\.serverContent, p\.localContent\)/.test(cf)) return false
+    return /foldSame\(props\.rows/.test(dt)
+  })()],
+
+  /*
+   * 【第六十二轮】"放弃我的修改"二段式的默认焦点必须真的落过去。
+   *
+   * 上一版模板里写了 `ref="cancelBtn"` 却没声明这个 ref —— Vue 把它当成未匹配的
+   * 字符串 ref 静默忽略，于是 4.12「破坏性确认默认焦点在取消」从来没生效过。
+   */
+  ['P245 冲突确认步的「取消」有真实 ref 且被聚焦（4.12）', (() => {
+    const cf = read('web/src/components/ConflictDialog.vue')
+    if (!cf) return false
+    if (!/const cancelBtn = ref<HTMLButtonElement \| null>\(null\)/.test(cf)) return false
+    if (!cf.includes('cancelBtn.value?.focus()')) return false
+    if (!/watch\(confirmingDrop/.test(cf)) return false
+    return /ref="cancelBtn"/.test(cf)
+  })()],
+
+  /*
+   * 【第六十三轮】补充的排版 / 行为偏好必须是「四件套」。
+   *
+   * 只进白名单 = 假设置：读写都成功、断言全绿、屏幕一像素不动
+   * （`editor_font_size` 就这样躺了十几轮）。故这里逐条钉"四处都有"。
+   */
+  ['P246 段落间距 / 首行缩进是四件套（白名单 + 迁移 + 默认值 + 前端写入）', (() => {
+    const ps = read('internal/services/prefStore.go')
+    const mig = read('internal/db/migrations/010_reading_editor_prefs.sql')
+    const tk = read('web/src/styles/tokens.css')
+    const ty = read('web/src/state/typography.ts')
+    if (!ps || !mig || !tk || !ty) return false
+    for (const k of ['editor_paragraph_spacing', 'editor_first_line_indent']) {
+      if (!ps.includes(`"${k}"`)) return false
+      if (!mig.includes(`('${k}'`)) return false
+    }
+    if (!tk.includes('--ed-para-gap') || !tk.includes('--ed-first-indent')) return false
+    if (!ty.includes("'--ed-para-gap'") || !ty.includes("'--ed-first-indent'")) return false
+    // 默认 0：Ulysses 官方默认也是 0（多数人靠空行分段），不给人强加额外间距。
+    return /--ed-para-gap: 0em/.test(tk)
+  })()],
+
+  ['P247 严格换行 / 行号 / 拼写检查真的接到编辑器与预览（不是白名单摆设）', (() => {
+    const ps = read('internal/services/prefStore.go')
+    const ed = read('web/src/views/NoteEditorView.vue')
+    const pv = read('web/src/components/NotePreview.vue')
+    const tk = read('web/src/state/typography.ts')
+    if (!ps || !ed || !pv || !tk) return false
+    for (const k of ['strict_line_breaks', 'show_line_numbers', 'spellcheck']) {
+      if (!ps.includes(`"${k}"`)) return false
+    }
+    // 行号与拼写检查都要能在不重建编辑器的情况下切换 ⇒ Compartment + reconfigure
+    if (!/lineNumbersCompartment\.of\(/.test(ed)) return false
+    if (!/lineNumbersCompartment\.reconfigure\(/.test(ed)) return false
+    if (!/spellcheckCompartment\.reconfigure\(/.test(ed)) return false
+    // 预览读同一个键（而不是自己写死 breaks）
+    return /getStrictBreaks\(\)/.test(pv)
+  })()],
+
+  /*
+   * 【第六十三轮】diff 的展示方式。
+   *
+   * 结论是「单栏为默认、另给双栏切换」：单栏是 git 原生与 GitHub 默认视图，
+   * 双栏是专业比对工具（Beyond Compare / Meld）与 GitHub 齿轮菜单里的等价项。
+   * 判据钉"两种都在、默认单栏、表头语义由宿主给"，不钉像素。
+   */
+  ['P248 diff 单栏为默认、双栏可切换，表头语义由两个宿主各自给', (() => {
+    const dt = read('web/src/components/DiffTable.vue')
+    const vh = read('web/src/components/VersionHistoryDialog.vue')
+    const cf = read('web/src/components/ConflictDialog.vue')
+    const df = read('web/src/markdown/difflines.ts')
+    if (!dt || !vh || !cf || !df) return false
+    if (!/export function alignSplit/.test(df) || !/export function foldSplit/.test(df)) return false
+    if (!/const mode = ref<DiffMode>\('unified'\)/.test(dt)) return false
+    if (!dt.includes("'split'")) return false
+    // 表头不得写死在组件里（写死会让另一个场景读到错的名字）
+    if (!/leftLabel/.test(dt) || !/rightLabel/.test(dt)) return false
+    if (!vh.includes(':left-label=') || !vh.includes(':right-label=')) return false
+    return cf.includes('left-label="服务端最新"') && cf.includes('right-label="我的修改"')
+  })()],
+
+  /*
+   * 【第六十三轮】出链/反链三个真实缺陷。
+   *
+   *   ① `COALESCE(n.uid,'')` 把悬空链接的 uid 抹成空串 ⇒ 前端按 uid 做 key 时
+   *      所有悬空项撞到同一个键（Vue 重复 key、列表错位、点击无反应）。
+   *   ② 同一目标在不同行链接多次会各列一条 ⇒ 面板答不出"我连到了几篇"。
+   *   ③ 悬空项仍可点 ⇒ 跳到不存在的 uid。
+   */
+  ['P249 出链：保留悬空 uid、按目标去重、悬空不可点', (() => {
+    const svc = read('internal/services/linkService.go')
+    const ip = read('web/src/components/InfoPanel.vue')
+    if (!svc || !ip) return false
+    if (!svc.includes('COALESCE(n.uid, nl.target_uid)')) return false
+    if (!/seen := map\[string\]bool\{\}/.test(svc)) return false
+    // 前端 key 必须含行号：同一目标在极端情况下仍可能多行出现
+    if (!/:key="`\$\{l\.uid \|\| 'dangling'\}:\$\{l\.line\}:\$\{i\}`"/.test(ip)) return false
+    return ip.includes(':disabled="l.isDangling"')
+  })()],
+
+  ['P250 反链面板含「未链接的提及」区（对标 Obsidian Unlinked mentions）', (() => {
+    const ip = read('web/src/components/InfoPanel.vue')
+    const sh = read('shared/types.ts')
+    if (!ip || !sh) return false
+    if (!/interface MentionsResult/.test(sh) && !/MentionsResult/.test(sh)) return false
+    if (!ip.includes('/mentions`')) return false
+    if (!ip.includes('未链接的提及')) return false
+    // 提及失败不得把已取到的反链一起带没（增强区独立 try/catch）
+    return /catch \{\s*unlinked\.value = \[\]/.test(ip)
+  })()],
+
+  /*
+   * 【第六十三轮】图谱：节点大小按连边数映射（Obsidian 官方口径
+   * "Node size correlates with the number of incoming links"）。
+   * 原来一律 24px，库一大就分不出枢纽与孤儿，而发现这两类正是图谱的用途。
+   */
+  ['P251 图谱节点大小按 degree 映射（枢纽 / 孤儿一眼可辨）', (() => {
+    const gv = read('web/src/views/GraphView.vue')
+    if (!gv) return false
+    if (!gv.includes('degree?: number')) return false
+    return /width: 'mapData\(degree,/.test(gv) && /height: 'mapData\(degree,/.test(gv)
+  })()],
+
+  /*
+   * 【第六十三轮】图谱三个"看着能用、其实读不了"的缺陷。
+   *
+   *   ① 布局只按圆点直径算间距，不看标签宽度 ⇒ 标题两两叠字，一个都读不完整；
+   *   ② 零连边的图用 cose 没有斥力可算 ⇒ 节点被挤成一条窄带；
+   *   ③ 布局按"容器过渡中的小尺寸"铺开，之后 `resize()` 只改画布不改坐标
+   *      ⇒ 整张图缩在左上角，右边大片空白。
+   */
+  ['P253 图谱布局把标签算进占位、零连边走网格、布局结束后重新取景', (() => {
+    const gv = read('web/src/views/GraphView.vue')
+    if (!gv) return false
+    if (!/nodeDimensionsIncludeLabels: true/.test(gv)) return false
+    if (!/edgeCount === 0/.test(gv)) return false
+    if (!/one\('layoutstop'/.test(gv)) return false
+    // 容器变化只在"用户没自己调过视口"时重新取景
+    return /userMovedView/.test(gv) && /cy\.fit\(undefined, 48\)/.test(gv)
+  })()],
+
+  /*
+   * 【第六十三轮】思维导图两个真实缺陷。
+   *
+   *   ① 宿主 div 在 `v-else` 分支里：切到该标签时它**这一帧才创建**，
+   *      `onTab()` 同步调进来时 ref 还是 null ⇒ `doRenderMindmap()` 静默早退，
+   *      第一次点永远是空白 ⇒ 必须先 `await nextTick()`。
+   *   ② 切走时宿主被卸载、`mm` 实例却还在 ⇒ 再切回来 `if (mm) return` 早退，
+   *      同样空白 ⇒ 离开该标签就销毁实例。
+   */
+  ['P252 思维导图：nextTick 后取宿主、离开标签销毁实例、传真 svg 而非 div', (() => {
+    const ip = read('web/src/components/InfoPanel.vue')
+    if (!ip) return false
+    if (!/await nextTick\(\)/.test(ip)) return false
+    if (!/if \(k !== 'mindmap'\) destroyMindmap\(\)/.test(ip)) return false
+    /*
+     * 传 div 给 `Markmap.create` 时，markmap 会把 `<g>` 直接挂到 div 下 ——
+     * `<g>` 在 SVG 之外不渲染，于是 DOM 齐全、断言全过、屏幕一片空白。
+     * 必须自己建 `<svg>`。
+     */
+    if (!/createElementNS\('http:\/\/www\.w3\.org\/2000\/svg', 'svg'\)/.test(ip)) return false
+    // 反向断言必须先剥注释：本轮的解释性注释里就写着那行旧写法。
+    const code = ip.replace(/\/\*[\s\S]*?\*\//g, '').replace(/<!--[\s\S]*?-->/g, '')
+    if (/as unknown as SVGElement/.test(code)) return false
+    // 正文变了要重画（面板常驻，导图不能停在打开那一刻）
+    return /props\.content/.test(ip) && /mmTimer/.test(ip)
   })()],
 )
 

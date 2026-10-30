@@ -243,6 +243,22 @@ export interface OutgoingLink {
   isDangling: boolean
 }
 
+/** 5.5 未链接提及的一条（对应 services.MentionRef）：提到标题但未写成链接。 */
+export interface MentionRef {
+  uid: string
+  title: string
+  matchedText: string
+  sourceLine: number
+}
+
+/** GET /api/notes/:uid/mentions 的双向结果。 */
+export interface MentionsResult {
+  /** 本篇提及了谁。 */
+  outgoing: MentionRef[]
+  /** 谁提及了本篇（反链面板的"未链接的提及"区）。 */
+  incoming: MentionRef[]
+}
+
 /**
  * 6.5 附件（对应 services.Attachment）。
  *

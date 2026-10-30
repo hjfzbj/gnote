@@ -45,6 +45,8 @@ interface CyElement {
     source?: string
     target?: string
     archived?: boolean
+    /** 连边数：节点大小按它映射（对标 Obsidian 的 node size 口径）。 */
+    degree?: number
   }
 }
 
@@ -74,11 +76,21 @@ const root = ref<HTMLElement | null>(null)
 type CyInstance = {
   destroy(): void
   on(events: string, selector: string, handler: (evt: { target: { id(): string } }) => void): void
+  one(events: string, handler: () => void): void
   resize(): void
+  /** 按当前容器重新取景（`padding` 为四周留白）。 */
+  fit(elements?: unknown, padding?: number): void
   /** 整体替换样式表（主题切换时用，不销毁实例、不重置缩放与节点位置）。 */
   style(s: unknown): void
 }
 let cy: CyInstance | null = null
+/**
+ * 用户是否自己拖过 / 缩放过。
+ *
+ * 只有"没动过"时容器变化才重新取景 —— 用户特意放大看某一片，被一次侧栏
+ * 折叠按住 fit 复位，是比"缩在角落"更烦人的事（Obsidian 同样保留用户视口）。
+ */
+let userMovedView = false
 
 /**
  * 读主题令牌的**计算值**。
@@ -113,8 +125,16 @@ function graphStyle(): unknown[] {
         'text-valign': 'bottom',
         'text-margin-y': 4,
         'font-size': 10,
-        width: 24,
-        height: 24,
+        /*
+         * 【第六十三轮】节点大小与连边数挂钩（对标 Obsidian Graph view 官方
+         * 说明："Node size correlates with the number of incoming links"）。
+         * 后端 GraphNode.degree 已算好，这里用 cytoscape 的 mapData 映射：
+         * 孤立节点 18px、8 条及以上 42px（封顶，避免中心节点大到盖住邻居）。
+         * 原来一律 24px，库一大就分不出"枢纽"与"孤儿"，而发现这两类节点正是
+         * 图谱的核心用途（4.10）。
+         */
+        width: 'mapData(degree, 0, 8, 18, 42)',
+        height: 'mapData(degree, 0, 8, 18, 42)',
         'background-color': token('--c-accent', '#0b6bcb'),
         color: token('--c-text', '#1f2328'),
         'text-outline-color': token('--c-surface', '#ffffff'),
@@ -184,23 +204,56 @@ async function setMode(m: 'all' | 'focus'): Promise<void> {
  * 布局选择（5.5.4 原文）：节点 > 300 时关闭力导向动画。
  *
  * `preset` 需要每个节点带 position —— 我们没有坐标，故用 `grid`（确定性
- * 网格布局，零动画、零迭代）作为"预设布局"的落地形态；≤ 300 节点用 `cose`
- * 力导向（无动画参数时它是同步布局，一次算完，不逐帧重排）。
+ * 网格布局、零动画、零迭代）作为"预设布局"的落地形态；≤ 300 节点用 `cose`
+ * 力导向。
+ *
+ * 【第六十三轮】补两条真实约束：
+ *
+ *  ① **`nodeDimensionsIncludeLabels`**：cytoscape 默认只按**节点圆点**的直径
+ *     算间距，完全不看标签宽度 —— 笔记标题动辄十几个汉字，于是圆点排得整齐、
+ *     标签糊成一团（实测一屏 20 个节点，标签两两叠在一起，一个标题都读不完整）。
+ *     打开它之后布局按"圆点 + 标签"的外接盒排布，这才是图谱能读的前提。
+ *
+ *  ② **无边时用 `grid`**：纯 `cose` 在零连边的图上没有斥力可算（力来自边），
+ *     结果是把所有节点挤成一条窄带。孤立节点占多数恰恰是个人笔记库的常态
+ *     （新库、或用文件夹分类而很少写 `[[链接]]`），必须能看清每一篇。
  */
-function layoutName(nodeCount: number): string {
-  return nodeCount > 300 ? 'grid' : 'cose'
+function layoutOptions(nodeCount: number, edgeCount: number): unknown {
+  const useGrid = nodeCount > 300 || edgeCount === 0
+  if (useGrid) {
+    return {
+      name: 'grid',
+      // 按"标签也算进占位"排格，避免标题互相压字
+      nodeDimensionsIncludeLabels: true,
+      avoidOverlap: true,
+      condense: false,
+      spacingFactor: 1.15,
+      animate: false,
+    }
+  }
+  return {
+    name: 'cose',
+    nodeDimensionsIncludeLabels: true,
+    // 边的理想长度：太短则标签叠、太长则图形松散到看不出聚类
+    idealEdgeLength: 96,
+    nodeOverlap: 24,
+    avoidOverlap: true,
+    animate: false,
+  }
 }
 
 async function render(): Promise<void> {
   const el = host.value
   const g = result.value
   if (!el || !g) return
+  // 换了一张图（全图 ↔ 当前笔记）：视口是新的，重新取景。
+  userMovedView = false
   try {
     const cytoscape = await loadCytoscape()
     const elements: CyElement[] = []
     for (const n of g.nodes) {
       elements.push({
-        data: { id: n.uid, label: n.title || '（无标题）', archived: n.isArchived },
+        data: { id: n.uid, label: n.title || '（无标题）', archived: n.isArchived, degree: n.degree },
       })
     }
     for (const e of g.edges) {
@@ -210,7 +263,7 @@ async function render(): Promise<void> {
     cy = cytoscape.default({
       container: el,
       elements,
-      layout: { name: layoutName(g.nodes.length) },
+      layout: layoutOptions(g.nodes.length, g.edges.length) as never,
       // `as never`：cytoscape 的 StylesheetJson 类型要求从它的包里导入类型名，
       // 而 2.3 的分片契约禁止本文件出现指向该包的 import（含 `import type`，
       // 首屏闸门按纯文本判定）。样式表的**形状**由 graphStyle() 保证。
@@ -225,6 +278,22 @@ async function render(): Promise<void> {
       const uid = evt.target.id()
       if (uid) void router.push({ path: `/note/${uid}` })
     })
+    /*
+     * 【第六十三轮·修】布局结束后按**实际**容器取景。
+     *
+     * 症状：打开图谱，所有节点缩在左上角一小块里，右边大片空白。
+     *
+     * 原因是时序：`render()` 之前只等了一帧，但路由切换后容器宽度要等
+     * `--rail-shift` 与三栏布局落定才稳定 —— cytoscape 拿到的是那个**过渡中的
+     * 小尺寸**，cose 按它把节点铺开；之后容器变宽只走 `cy.resize()`，而 resize
+     * 改的是画布，**不改节点坐标**，于是图留在原来的小坐标区里。
+     *
+     * `layoutstop` 是布局真正结束的时刻（cose 是异步迭代收敛的，创建后立刻
+     * fit 会取到还没铺开的空包围盒），此时 fit 才能算出正确的包围盒。
+     */
+    cy.one('layoutstop', () => {
+      cy?.fit(undefined, 48)
+    })
   } catch (e) {
     pushToast(e instanceof Error ? e.message : '图谱渲染失败', 'error')
   }
@@ -236,12 +305,26 @@ function onResize(): void {
   if (resizeRaf !== 0) return
   resizeRaf = requestAnimationFrame(() => {
     resizeRaf = 0
-    cy?.resize()
+    if (!cy) return
+    cy.resize()
+    // 容器变宽/变窄后若还停在旧视口，图会贴在一角或跑出边界；
+    // 用户自己调过视口就尊重他的选择（见 `userMovedView` 的说明）。
+    if (!userMovedView) cy.fit(undefined, 48)
   })
 }
 
 onMounted(() => {
   window.addEventListener('resize', onResize)
+  /*
+   * 用户自己动过视口就标记下来（滚轮缩放 / 按住拖动）。
+   * 只认 pointer/wheel，不认 cytoscape 的 zoom 事件 —— 我们自己的 `fit()`
+   * 也会触发 zoom，用它判定会把"程序取景"误记成"用户意图"。
+   */
+  const markMoved = (): void => {
+    userMovedView = true
+  }
+  host.value?.addEventListener('pointerdown', markMoved, { passive: true })
+  host.value?.addEventListener('wheel', markMoved, { passive: true })
   /*
    * 【第二十五轮】补 ResizeObserver：视图根宽度是 `calc(100% - rail-shift)`
    * （AppShell 的固定画布补偿），侧栏折叠 / 展开时**视口宽度不变**、

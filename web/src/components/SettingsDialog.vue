@@ -52,6 +52,8 @@ import {
 } from '../theme'
 import ThemeCard from './ThemeCard.vue'
 import { api } from '../api/client'
+// 【第六十一轮】排版四项的落点（写 `:root` 的 `--ed-*` / `--content-max-width`）。
+import { applyTypography } from '../state/typography'
 import { bindingRows, prettyCombo } from '../composables/useKeybindings'
 import { pushToast } from '../ui/toast'
 import type { DailyStatItem } from '@shared/types'
@@ -89,7 +91,6 @@ const CATEGORIES: { id: string; label: string }[] = [
   { id: 'attachments', label: '附件' },
   { id: 'shortcuts', label: '快捷键' },
   { id: 'security', label: '安全' },
-  { id: 'data', label: '数据' },
 ]
 const activeCategory = ref('appearance')
 const navEl = ref<HTMLElement | null>(null)
@@ -122,6 +123,21 @@ const switchEl = ref<HTMLElement | null>(null)
 interface Prefs {
   typewriter_mode?: boolean
   editor_font_size?: number
+  /* 【第六十一轮】排版三件 + 默认打开方式（见 state/typography.ts）。 */
+  editor_font_family?: string
+  editor_line_height?: string
+  /*
+   * `editor_line_width` **不在本窗体编辑**（第六十二轮）：行宽的唯一入口是编辑区
+   * 工具栏的「宽度」按钮。字段仍在服务端白名单里（跨设备同步那份值），这里不读
+   * 也不写 —— 少一个入口，就少一处"设置写 960、按钮按 800 判断"的分叉。
+   */
+  default_open_mode?: string
+  /* 【第六十三轮】010_reading_editor_prefs.sql：阅读态排版两项 + 行为三项。 */
+  editor_paragraph_spacing?: string
+  editor_first_line_indent?: string
+  strict_line_breaks?: boolean
+  show_line_numbers?: boolean
+  spellcheck?: boolean
   daily_word_goal?: number
   timezone?: string
   history_enabled?: boolean
@@ -139,6 +155,9 @@ const prefs = ref<Prefs>({})
 async function loadPrefs(): Promise<void> {
   try {
     prefs.value = (await api.get<Prefs>('/api/preferences')) ?? {}
+    // 【第六十一轮】打开设置时对齐一次排版：可能是另一台设备改的值，
+    // 也可能是启动期那次 `loadTypography` 失败（服务重启中）。
+    applyTypography(prefs.value)
   } catch {
     /* 取不到就用默认值：设置页显示默认值仍可操作，只是不持久 */
   }
@@ -149,14 +168,20 @@ async function loadPrefs(): Promise<void> {
  *
  * 失败一律给 Toast 并**回滚内存值**：静默失败会让"设置了没保存"变成
  * 只有在换设备时才暴露的问题。
+ *
+ * 【第六十一轮】成功后补一次 `applyTypography`：排版四项是**即时预览**类设置，
+ * 用户按下"衬线"就应当当场看到正文变字形 —— 若要关掉设置窗才生效，就等于
+ * 让用户盲选（这与主题卡片的即时切换不一致）。
  */
 async function putPref<K extends keyof Prefs>(key: K, value: Prefs[K]): Promise<void> {
   const prev = prefs.value[key]
   prefs.value = { ...prefs.value, [key]: value }
   try {
     await api.put('/api/preferences', { [key]: value })
+    applyTypography(prefs.value)
   } catch (e) {
     prefs.value = { ...prefs.value, [key]: prev }
+    applyTypography(prefs.value)
     pushToast(e instanceof Error ? e.message : '设置保存失败', 'error')
   }
 }
@@ -438,6 +463,42 @@ const currentLabel = computed(() => {
 // ── 派生取值（缺省值统一在这里，避免模板里散落 ?? x）────────────────────
 const typewriterOn = computed(() => prefs.value.typewriter_mode === true)
 const fontSize = computed(() => prefs.value.editor_font_size ?? 16)
+const fontFamily = computed(() => prefs.value.editor_font_family ?? 'sans')
+const lineHeight = computed(() => prefs.value.editor_line_height ?? '1.7')
+const openMode = computed(() => prefs.value.default_open_mode ?? 'preview')
+const paraGap = computed(() => prefs.value.editor_paragraph_spacing ?? '0')
+const firstIndent = computed(() => prefs.value.editor_first_line_indent ?? '0')
+const strictBreaks = computed(() => prefs.value.strict_line_breaks === true)
+const showLineNumbers = computed(() => prefs.value.show_line_numbers === true)
+const spellcheck = computed(() => prefs.value.spellcheck === true)
+
+/*
+ * 【第六十一轮】排版的档位表。**只列常用档位，不用连续滑杆**：
+ * 字号给 5 档（14/16/18/20/22），与 Apple Notes 的滑杆相比略粗，但可点、
+ * 可键盘、可跨设备复现（滑杆的连续值在多设备间会产生 15.5px 这种没有意义的差异）。
+ * 行距与行宽同理，三/四档足够覆盖"紧凑 / 标准 / 宽松"的诉求。
+ */
+const FONT_SIZES = [14, 16, 18, 20, 22]
+const FONT_FAMILIES = [
+  { id: 'sans', label: '无衬线', hint: '系统 UI 字体（默认）：笔画均匀、屏幕可读性最好' },
+  { id: 'serif', label: '衬线', hint: '宋体 / 思源宋体：长文阅读更稳，纸感' },
+  { id: 'mono', label: '等宽', hint: '字符等宽：表格与代码对齐，中文略松散' },
+]
+const LINE_HEIGHTS = [
+  { id: '1.5', label: '紧凑' },
+  { id: '1.7', label: '标准' },
+  { id: '2', label: '宽松' },
+]
+/** 第六十三轮：段落间距 / 首行缩进，档位与后端 enumPref 同源（单位 em）。 */
+const PARA_GAPS = [
+  { id: '0', label: '无' },
+  { id: '0.5', label: '半行' },
+  { id: '1', label: '一行' },
+]
+const FIRST_INDENTS = [
+  { id: '0', label: '不缩进' },
+  { id: '2', label: '两字符' },
+]
 const wordGoal = computed(() => prefs.value.daily_word_goal ?? 0)
 const timezone = computed(() => prefs.value.timezone ?? 'Asia/Shanghai')
 const historyOn = computed(() => prefs.value.history_enabled !== false)
@@ -612,14 +673,150 @@ function goto(path: string): void {
               </template>
             </template>
 
-            <!-- ── 编辑器（4.9：打字机开关 + 字号档位）── -->
+            <!-- ── 编辑器（4.9 / 5.16：打字机 + 排版 + 打开方式）── -->
             <template v-else-if="activeCategory === 'editor'">
               <h3 class="st-h3">编辑器</h3>
-              <p class="st-desc">打字机模式让光标行始终保持在视口中部（5.13.2）。</p>
+              <p class="st-desc">
+                下面四项同时作用于<strong>编辑态与阅读态</strong>（5.3 / 6.2）—— 两侧用同一组
+                字体与字号，"所见即所得"才成立；分成两套会让同一篇笔记在两种模式下折行位置都不同。
+              </p>
+
+              <!--
+                【第六十一轮】活样本：改任何一项都当场看到效果。
+                它读的是 `:root` 上的 `--ed-*`（由 state/typography.ts 写入），
+                与正文、与 CM6 编辑区是同一批变量 —— 不是另画一个"示意"。
+              -->
+              <div class="st-type-sample" aria-hidden="true">
+                字体的选择应当服务于阅读：正文要稳，标题要有层次。
+              </div>
+
+              <h4 class="st-h4 st-h4-2">正文字号</h4>
+              <div class="st-seg" role="group" aria-label="正文字号">
+                <button
+                  v-for="px in FONT_SIZES"
+                  :key="px"
+                  type="button"
+                  class="st-seg-btn"
+                  :class="{ 'is-on': fontSize === px }"
+                  :aria-pressed="fontSize === px ? 'true' : 'false'"
+                  :aria-label="`正文字号 ${px} 像素`"
+                  @click="putPref('editor_font_size', px)"
+                >
+                  {{ px }}
+                </button>
+              </div>
+              <p class="st-hint">
+                13–22 区间（当前 {{ fontSize }}px）。中文正文低于 13px 会糊，高于 22px
+                一行放不下 45 字 —— 两侧都不利于连续阅读。
+              </p>
+
+              <h4 class="st-h4 st-h4-2">字体</h4>
+              <div class="st-seg" role="group" aria-label="正文字体">
+                <button
+                  v-for="f in FONT_FAMILIES"
+                  :key="f.id"
+                  type="button"
+                  class="st-seg-btn"
+                  :class="{ 'is-on': fontFamily === f.id }"
+                  :aria-pressed="fontFamily === f.id ? 'true' : 'false'"
+                  :title="f.hint"
+                  @click="putPref('editor_font_family', f.id)"
+                >
+                  {{ f.label }}
+                </button>
+              </div>
+              <p class="st-hint">{{ FONT_FAMILIES.find((f) => f.id === fontFamily)?.hint }}</p>
+
+              <h4 class="st-h4 st-h4-2">行距</h4>
+              <div class="st-seg" role="group" aria-label="正文行距">
+                <button
+                  v-for="lh in LINE_HEIGHTS"
+                  :key="lh.id"
+                  type="button"
+                  class="st-seg-btn"
+                  :class="{ 'is-on': lineHeight === lh.id }"
+                  :aria-pressed="lineHeight === lh.id ? 'true' : 'false'"
+                  @click="putPref('editor_line_height', lh.id)"
+                >
+                  {{ lh.label }}（{{ lh.id }}）
+                </button>
+              </div>
+
+              <!--
+                【第六十三轮】段落间距 / 首行缩进：Bear 官方 FAQ 与 Ulysses 的
+                General / Typography 都把这两项列为排版设置。只作用于阅读态
+                （CM6 编辑态按行渲染，没有段落盒模型，见 markdown.css 的说明）。
+              -->
+              <h4 class="st-h4 st-h4-2">段落间距</h4>
+              <div class="st-seg" role="group" aria-label="段落间距">
+                <button
+                  v-for="g in PARA_GAPS"
+                  :key="g.id"
+                  type="button"
+                  class="st-seg-btn"
+                  :class="{ 'is-on': paraGap === g.id }"
+                  :aria-pressed="paraGap === g.id ? 'true' : 'false'"
+                  @click="putPref('editor_paragraph_spacing', g.id)"
+                >
+                  {{ g.label }}
+                </button>
+              </div>
+              <p class="st-hint">
+                段与段之间的额外空白。默认「无」与 Ulysses 同口径（多数人靠空行分段）。作用于阅读态。
+              </p>
+
+              <h4 class="st-h4 st-h4-2">首行缩进</h4>
+              <div class="st-seg" role="group" aria-label="首行缩进">
+                <button
+                  v-for="i in FIRST_INDENTS"
+                  :key="i.id"
+                  type="button"
+                  class="st-seg-btn"
+                  :class="{ 'is-on': firstIndent === i.id }"
+                  :aria-pressed="firstIndent === i.id ? 'true' : 'false'"
+                  @click="putPref('editor_first_line_indent', i.id)"
+                >
+                  {{ i.label }}
+                </button>
+              </div>
+              <p class="st-hint">
+                中文长文常用「两字符」（2em）；Markdown 写作默认不缩进。作用于阅读态。
+              </p>
+
+              <!--
+                【第六十二轮】行宽**不再在这里给档位**。
+
+                用户提问："行宽设置的是什么，我记得第三栏工具栏有个宽度控制按钮，
+                这个行宽的设置会不会与它冲突，我觉得可能不需要行宽设置。"
+
+                冲突是真的，而且是两处真源互相拆台：
+                  · 设置写的是 `--content-max-width`（720/800/960/100%）；
+                  · 工具栏按钮判的是硬编码的 `PREVIEW_COMFORT_PX = 800` 与一个
+                    会话内 `previewWide`，**不读设置**。
+                于是"设置 960 + 按钮认为自己在 800 窄栏"这种状态同时成立，用户
+                点一下按钮又跳回 800 —— 同一件事两个入口、两套阈值。
+
+                行宽该不该有？该有（Bear 的 lineWidth 是 narrow/comfortable/wide
+                三档、Ulysses 的 Line Width 在 General 设置里、iA Writer 的
+                Editor Width 是 Narrow/Wide/Full；连 Obsidian 也用
+                "Readable line length" 开关做同一件事）。但它**只需要一个入口**：
+                编辑器工具栏那个按钮是高频、即时、看得见改动的那个，保留它，
+                并让它持久化到 `editor_line_width`（见 NoteEditorView 的
+                `toggleWidth`）—— 与 Obsidian 把 readable line length 写进
+                appearance.json 同一条口径。
+              -->
+              <h4 class="st-h4 st-h4-2">行宽</h4>
+              <p class="st-hint">
+                行宽（正文列最大宽度）由<strong>编辑区工具栏的「宽度」按钮</strong>切换：舒适窄栏（约 45–75
+                字符，中文 16px 下约 48 字）或铺满。该选择会记住并跨设备同步，因此这里不再重复一份 ——
+                同一件事两个入口、两套阈值只会互相打架。
+              </p>
+
+              <h4 class="st-h4 st-h4-2">打字机模式</h4>
               <div class="st-row">
                 <div class="st-row-text">
-                  <span class="st-row-label">打字机模式</span>
-                  <span class="st-row-hint">光标行保持居中，便于长文连续写作</span>
+                  <span class="st-row-label">光标行保持居中</span>
+                  <span class="st-row-hint">便于长文连续写作（5.13.2）</span>
                 </div>
                 <button
                   type="button"
@@ -633,20 +830,91 @@ function goto(path: string): void {
                 </button>
               </div>
 
-              <h4 class="st-h4 st-h4-2">正文字号</h4>
-              <div class="st-seg" role="group" aria-label="正文字号档位">
+              <!--
+                【第六十三轮】三项行为型开关，逐条对标 Obsidian Editor 设置页：
+                Strict line breaks / Show line numbers / Spellcheck。
+                只补这三项；括号自动配对、Markdown 语法补全、智能列表、Vim、
+                Tab 宽度属于代码编辑器范畴，笔记软件非必需，按"设置项太多也不好"
+                不予纳入。
+              -->
+              <h4 class="st-h4 st-h4-2">严格换行</h4>
+              <div class="st-row">
+                <div class="st-row-text">
+                  <span class="st-row-label">单个换行也换行</span>
+                  <span class="st-row-hint">关闭时按 Markdown 规范忽略单换行</span>
+                </div>
                 <button
-                  v-for="px in [14, 16, 18]"
-                  :key="px"
                   type="button"
-                  class="st-seg-btn"
-                  :class="{ 'is-on': fontSize === px }"
-                  :aria-pressed="fontSize === px ? 'true' : 'false'"
-                  @click="putPref('editor_font_size', px)"
+                  class="st-switch"
+                  role="switch"
+                  :aria-checked="strictBreaks ? 'true' : 'false'"
+                  :aria-label="`严格换行，当前${strictBreaks ? '已开启' : '已关闭'}`"
+                  @click="putPref('strict_line_breaks', !strictBreaks)"
                 >
-                  {{ px === 14 ? '小' : px === 16 ? '中' : '大' }}（{{ px }}px）
+                  <span class="st-switch-dot" />
                 </button>
               </div>
+
+              <h4 class="st-h4 st-h4-2">显示行号</h4>
+              <div class="st-row">
+                <div class="st-row-text">
+                  <span class="st-row-label">编辑态左侧显示行号</span>
+                  <span class="st-row-hint">便于定位与引用长文</span>
+                </div>
+                <button
+                  type="button"
+                  class="st-switch"
+                  role="switch"
+                  :aria-checked="showLineNumbers ? 'true' : 'false'"
+                  :aria-label="`显示行号，当前${showLineNumbers ? '已开启' : '已关闭'}`"
+                  @click="putPref('show_line_numbers', !showLineNumbers)"
+                >
+                  <span class="st-switch-dot" />
+                </button>
+              </div>
+
+              <h4 class="st-h4 st-h4-2">拼写检查</h4>
+              <div class="st-row">
+                <div class="st-row-text">
+                  <span class="st-row-label">编辑态拼写检查</span>
+                  <span class="st-row-hint">浏览器原生检查；对中文无意义，英文专有名词可能误报</span>
+                </div>
+                <button
+                  type="button"
+                  class="st-switch"
+                  role="switch"
+                  :aria-checked="spellcheck ? 'true' : 'false'"
+                  :aria-label="`拼写检查，当前${spellcheck ? '已开启' : '已关闭'}`"
+                  @click="putPref('spellcheck', !spellcheck)"
+                >
+                  <span class="st-switch-dot" />
+                </button>
+              </div>
+
+              <h4 class="st-h4 st-h4-2">打开笔记时</h4>
+              <div class="st-seg" role="group" aria-label="打开笔记时的默认模式">
+                <button
+                  type="button"
+                  class="st-seg-btn"
+                  :class="{ 'is-on': openMode === 'preview' }"
+                  :aria-pressed="openMode === 'preview' ? 'true' : 'false'"
+                  @click="putPref('default_open_mode', 'preview')"
+                >
+                  先看（预览）
+                </button>
+                <button
+                  type="button"
+                  class="st-seg-btn"
+                  :class="{ 'is-on': openMode === 'edit' }"
+                  :aria-pressed="openMode === 'edit' ? 'true' : 'false'"
+                  @click="putPref('default_open_mode', 'edit')"
+                >
+                  直接改（编辑）
+                </button>
+              </div>
+              <p class="st-hint">
+                只影响<strong>打开已存在的笔记</strong>；新建的笔记仍直接进编辑态（空白页没有可看的内容）。
+              </p>
             </template>
 
             <!-- ── 写作（4.9：写作目标 + 时区；4.10：热图完整版）── -->
@@ -918,15 +1186,24 @@ function goto(path: string): void {
               </p>
             </template>
 
-            <!-- ── 数据（4.9：导入 / 导出入口）── -->
+            <!--
+              【第六十一轮】**删掉「数据」分类**。
+              用户提问："设置里面的最后一项数据，我看就是一段介绍然后有个打开导入/导出
+              按钮，这与导入导出的那个设置项不重复了么，数据这个项是否有必要存在"
+
+              核对结论：它确实只是**一条深链**，一点设置都不含 ——
+                 · 内容 = 两句说明 + 一个「打开导入 / 导出」按钮（`goto('/transfer')`）；
+                 · 而侧边栏「导入导出」就是同一个目的地，且是一级入口。
+              设置窗体里出现"只是一个跳转按钮"的分类，会把"设置"从**偏好清单**变成
+              「功能入口索引」，用户翻完九个分类却发现八个没有开关。
+
+              行业口径一致：VS Code / Obsidian / Notion / Bear 的设置里都没有
+              "导入导出"这一栏 —— 导入导出是**动作**，归属它自己的页面（或菜单），
+              不属于偏好。故整栏删除，`/transfer` 仍从侧边栏一级入口直达。
+            -->
+            <!-- 兜底：`activeCategory` 只可能取 CATEGORIES 里的 id，这里不该命中。 -->
             <template v-else>
-              <h3 class="st-h3">数据</h3>
-              <p class="st-desc">
-                导入 ZIP / Markdown，导出全部或按文件夹 / 标签导出（4.11 / 5.11）。
-              </p>
-              <button type="button" class="st-btn st-btn-block" @click="goto('/transfer')">
-                打开导入 / 导出
-              </button>
+              <p class="st-empty">请选择左侧的一项设置。</p>
             </template>
           </section>
         </div>
@@ -1152,6 +1429,29 @@ function goto(path: string): void {
   color: var(--c-muted);
 }
 
+/*
+ * 【第六十一轮】排版活样本。
+ *
+ * 读的就是正文那一组变量（`--ed-font-family / --ed-font-size / --ed-line-height`），
+ * 所以它显示的是"你选完正文会变成什么样"，而不是另画一个示意图 —— 两者的区别在
+ * 用户按下按钮的那一刻就能看出来：真样本立刻变，示意图不会。
+ *
+ * 行宽不参与（样本只有一行）；它由面板宽度天然体现。
+ */
+.st-type-sample {
+  margin: 0 0 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-bg);
+  color: var(--c-text);
+  font-family: var(--ed-font-family);
+  font-size: var(--ed-font-size);
+  line-height: var(--ed-line-height);
+  /* 长样本在窄屏上自然折行，不撑破面板。 */
+  overflow-wrap: anywhere;
+}
+
 .st-row {
   display: flex;
   align-items: center;
@@ -1239,6 +1539,9 @@ function goto(path: string): void {
 .st-seg {
   display: flex;
   gap: 6px;
+  /* 【第六十一轮】档位变多（字号 5 档 / 行宽 4 档）后，窄屏一行放不下：
+   * 允许换行，而不是把每个按钮压到 40px 以内点不中。 */
+  flex-wrap: wrap;
 }
 .st-seg-btn {
   flex: 1 1 0;
@@ -1249,6 +1552,13 @@ function goto(path: string): void {
   border-radius: var(--radius-sm);
   font-size: var(--fs-14);
   cursor: pointer;
+  /*
+   * 【第六十一轮】`min-width` 兜住"自动换行后仍被压成一条":
+   * 字号档 `14` 只需 46px，行距档「标准（1.7）」需要 ~96px ——
+   * 用 72px 作为可点宽度下限，四个汉字以内不会折成两行。
+   */
+  min-width: 72px;
+  padding: 0 10px;
 }
 .st-seg-btn.is-on {
   border-color: var(--c-accent);

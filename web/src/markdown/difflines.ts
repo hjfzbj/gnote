@@ -117,3 +117,167 @@ function changedSpan(a: string, b: string): [number, number, number, number] {
   while (s < max - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s += 1
   return [p, a.length - s, p, b.length - s]
 }
+
+// ── 【第六十二轮】未改动行的折叠 ────────────────────────────────────────
+//
+// 用户原话："比对是会显示全文内容，当文档很长时加载很慢，能否像 git 那样，只显示
+// 差异的部分。"
+//
+// 上一轮的 diff 已经是**行级 + 行内**两层（见 pairMarks），但它把**未改动的行也
+// 全部渲染**：一篇 3000 行的文档改了两行，就要往 DOM 里塞 3000 个 `<tr>`，
+// 滚动条细得要用心找，用户还得自己翻过 2998 行才知道改在哪。
+//
+// 行业口径相当统一（GitHub / GitLab / VS Code / Git 的 `diff -U3`）：
+//   · 改动行前后各留 **3 行上下文**（`-U3` 是 Git 的默认值，也是 GitHub 网页端
+//     的默认值）—— 少于此数看不出改动发生在什么位置，多于此数就是"读全文"；
+//   · 中间那段连续的未改动行**折叠成一条**「展开 N 行」，点开才填进 DOM。
+//     这不是"藏起来"，因为折叠条本身带行数，用户随时知道跳过了多少。
+//
+// 首段与尾段只留**一侧**上下文：开头之前、结尾之后已经没有改动行需要陪衬，
+// 再留 3 行只是白白占三行。整篇相同（没有任何改动）时整段折叠成一条 —— 那正是
+// "这两个版本没区别"最省地方的表达。
+
+/** 折叠条：`count` 行未改动内容，起点是 `rows` 里的下标 `from`。 */
+export interface FoldRow {
+  kind: 'fold'
+  from: number
+  count: number
+}
+
+/** 渲染单元：要么是一行 diff，要么是一条折叠条。 */
+export type DisplayRow = DiffRow | FoldRow
+
+/** 上下文行数，与 `git diff -U3` / GitHub 网页端同值。 */
+export const FOLD_CONTEXT = 3
+
+/**
+ * 把连续的 `same` 行折叠成折叠条。
+ *
+ * 纯函数、无副作用：同一份 `rows` 永远得到同一份结果，便于单测与"展开某一条后
+ * 再算一次"（组件层只维护"哪些折叠条被展开"，不重建 diff）。
+ */
+export function foldSame(rows: DiffRow[], context = FOLD_CONTEXT): DisplayRow[] {
+  const out: DisplayRow[] = []
+  let i = 0
+  while (i < rows.length) {
+    if (rows[i].kind !== 'same') {
+      out.push(rows[i])
+      i += 1
+      continue
+    }
+    let j = i
+    while (j < rows.length && rows[j].kind === 'same') j += 1
+    const len = j - i
+    // 首段没有"前一处改动"，尾段没有"后一处改动"（见上方注释）。
+    const head = i === 0 ? 0 : context
+    const tail = j === rows.length ? 0 : context
+    const hide = len - head - tail
+    // 只藏 1 行时不折叠：一条"展开 1 行"的横条比那一行本身还高，
+    // 折了反而更长，且会让 diff 的视觉节奏碎掉。
+    if (hide < 2) {
+      for (let k = i; k < j; k += 1) out.push(rows[k])
+    } else {
+      for (let k = i; k < i + head; k += 1) out.push(rows[k])
+      out.push({ kind: 'fold', from: i + head, count: hide })
+      for (let k = j - tail; k < j; k += 1) out.push(rows[k])
+    }
+    i = j
+  }
+  return out
+}
+
+// ── 【第六十三轮】双栏（split / side-by-side）对齐 ──────────────────────
+//
+// 用户提问："当前渲染和专业的文件差异比对工具的两栏式不一样，是否符合行业标准？"
+//
+// 评审结论：当前单栏（unified / inline）**就是** git diff 的原生格式，也是
+// GitHub 网页端 commit / PR 的默认视图；两栏（split / side-by-side）是同一份
+// diff 的等价呈现，专业工具（Beyond Compare / Meld / WinMerge）与 GitHub 的
+// 齿轮菜单都**两种都给、让用户切换**。两者都符合标准，差别只在场景：单栏适合
+// 窄面板、长文分散改动、贴进文档；两栏适合逐行对照。
+//
+// 因此默认保持单栏（已验收通过，按用户授权锁定），另补一个切换。对齐规则与
+// GitHub split 一致：连续删除块与新增块按行号一一配对，多出的一侧留空；
+// 未改动行两侧都显示。折叠规则沿用 -U3（改动前后各 context 行）。
+
+export type SplitCellKind = 'same' | 'add' | 'del' | 'blank'
+export interface SplitCell {
+  kind: SplitCellKind
+  text: string
+  oldNo: number | null
+  newNo: number | null
+  mark?: [number, number]
+}
+export interface SplitLine {
+  left: SplitCell
+  right: SplitCell
+}
+
+function cellOf(r: DiffRow): SplitCell {
+  return { kind: r.kind, text: r.text, oldNo: r.oldNo, newNo: r.newNo, mark: r.mark }
+}
+function blankCell(): SplitCell {
+  return { kind: 'blank', text: '', oldNo: null, newNo: null }
+}
+
+/** 行级 diff → 左右对齐的双栏行序列。 */
+export function alignSplit(rows: DiffRow[]): SplitLine[] {
+  const out: SplitLine[] = []
+  let i = 0
+  while (i < rows.length) {
+    if (rows[i].kind === 'same') {
+      const c = cellOf(rows[i])
+      out.push({ left: c, right: { ...c } })
+      i += 1
+      continue
+    }
+    // 一段删除 + 紧随的一段新增，按行配对；多出来的一侧留空（GitHub split 口径）。
+    let dEnd = i
+    while (dEnd < rows.length && rows[dEnd].kind === 'del') dEnd += 1
+    let aEnd = dEnd
+    while (aEnd < rows.length && rows[aEnd].kind === 'add') aEnd += 1
+    const dels = rows.slice(i, dEnd)
+    const adds = rows.slice(dEnd, aEnd)
+    const pairs = Math.min(dels.length, adds.length)
+    for (let k = 0; k < pairs; k += 1) {
+      out.push({ left: cellOf(dels[k]), right: cellOf(adds[k]) })
+    }
+    for (let k = pairs; k < dels.length; k += 1) {
+      out.push({ left: cellOf(dels[k]), right: blankCell() })
+    }
+    for (let k = pairs; k < adds.length; k += 1) {
+      out.push({ left: blankCell(), right: cellOf(adds[k]) })
+    }
+    i = aEnd
+  }
+  return out
+}
+
+/** 双栏序列的未改动行折叠（规则与 foldSame 一致：改动前后各 context 行）。 */
+export function foldSplit(lines: SplitLine[], context = FOLD_CONTEXT): (SplitLine | FoldRow)[] {
+  const out: (SplitLine | FoldRow)[] = []
+  let i = 0
+  const isSame = (l: SplitLine): boolean => l.left.kind === 'same' && l.right.kind === 'same'
+  while (i < lines.length) {
+    if (!isSame(lines[i])) {
+      out.push(lines[i])
+      i += 1
+      continue
+    }
+    let j = i
+    while (j < lines.length && isSame(lines[j])) j += 1
+    const len = j - i
+    const head = i === 0 ? 0 : context
+    const tail = j === lines.length ? 0 : context
+    const hide = len - head - tail
+    if (hide < 2) {
+      for (let k = i; k < j; k += 1) out.push(lines[k])
+    } else {
+      for (let k = i; k < i + head; k += 1) out.push(lines[k])
+      out.push({ kind: 'fold', from: i + head, count: hide })
+      for (let k = j - tail; k < j; k += 1) out.push(lines[k])
+    }
+    i = j
+  }
+  return out
+}

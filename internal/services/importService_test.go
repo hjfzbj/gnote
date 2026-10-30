@@ -66,14 +66,14 @@ func TestImportMarkdownExtRecognition(t *testing.T) {
 
 func TestImportTrimMarkdownExt(t *testing.T) {
 	cases := map[string]string{
-		"a.md":          "a",
-		"a.markdown":    "a",
-		"a.mdown":       "a",
-		"a.mkd":         "a",
-		"a.MD":          "a",
-		"日记.MARKDOWN":   "日记",
-		"a.txt":         "a.txt",
-		"noext":         "noext",
+		"a.md":        "a",
+		"a.markdown":  "a",
+		"a.mdown":     "a",
+		"a.mkd":       "a",
+		"a.MD":        "a",
+		"日记.MARKDOWN": "日记",
+		"a.txt":       "a.txt",
+		"noext":       "noext",
 	}
 	for in, want := range cases {
 		if got := trimMarkdownExt(in); got != want {
@@ -99,10 +99,10 @@ func TestImportStripBOM(t *testing.T) {
 
 func TestImportSafeZipName(t *testing.T) {
 	ok := map[string]string{
-		"notes/a.md":                        "notes/a.md",
-		"a/b/c.md":                          "a/b/c.md",
-		`dir\sub\x.md`:                      "dir/sub/x.md", // Windows 反斜杠归一
-		"notes/../attachments/x.png":        "attachments/x.png", // portable 模式的合法上跳
+		"notes/a.md":                 "notes/a.md",
+		"a/b/c.md":                   "a/b/c.md",
+		`dir\sub\x.md`:               "dir/sub/x.md",      // Windows 反斜杠归一
+		"notes/../attachments/x.png": "attachments/x.png", // portable 模式的合法上跳
 	}
 	bad := []string{
 		"", "../evil", "../../evil", "/abs/path", "C:/evil", "C:evil",
@@ -201,7 +201,7 @@ func TestImportTitleFromBody(t *testing.T) {
 		"# 标题\n\n正文":      "标题",
 		"# 多  空格  标题\n正文": "多 空格 标题",
 		"## 二级标题":         "", // 只认 H1
-		"":                  "",
+		"":                "",
 	}
 	for in, want := range cases {
 		if got := titleFromBody(in); got != want {
@@ -323,10 +323,10 @@ func TestImportConvertWiki(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"看 [[笔记A]] 这里", "看 [笔记A](/note/uid-A) 这里"},
 		{"[[笔记A|显示文本]]", "[显示文本](/note/uid-A)"},
-		{"[[不存在]]", "不存在"}, // 未命中 → 纯文本，不产生悬空链接
-		{"![[img.png]]", "![img.png](img.png)"},         // 文件嵌入 → 相对路径
-		{"![[笔记A]]", "[笔记A](/note/uid-A)"},          // 笔记嵌入 → 降级成可点链接
-		{"![[笔记A#^块id]]", "[笔记A](/note/uid-A)"},    // 块引用 → 笔记级链接
+		{"[[不存在]]", "不存在"},                      // 未命中 → 纯文本，不产生悬空链接
+		{"![[img.png]]", "![img.png](img.png)"}, // 文件嵌入 → 相对路径
+		{"![[笔记A]]", "[笔记A](/note/uid-A)"},      // 笔记嵌入 → 降级成可点链接
+		{"![[笔记A#^块id]]", "[笔记A](/note/uid-A)"}, // 块引用 → 笔记级链接
 	}
 	for _, c := range cases {
 		got, _ := convertWiki(c.in, uid, true)
@@ -420,8 +420,8 @@ func TestImportScanMarkdownURLs(t *testing.T) {
 
 func TestImportClassifyURL(t *testing.T) {
 	cases := map[string]resKind{
-		"data:image/png;base64,xx": resData,
-		"https://x/a.png":          resHTTP,
+		"data:image/png;base64,xx":   resData,
+		"https://x/a.png":            resHTTP,
 		"/api/attachments/x/content": resInternal,
 		"a.png":                      resRelative,
 		"C:/x.png":                   resAbsolute,
@@ -478,8 +478,8 @@ func TestImportLoadSourceUnreadable(t *testing.T) {
 	// 散装 .md 的磁盘路径不存在：读失败必须记入 unreadable（不许静默少一篇）。
 	src, err := loadImportSource(ImportParams{
 		Files: []ImportFileRef{
-		{Name: "ghost.md", Path: filepath.Join(dir, "不存在.md")},
-		{Name: "ok.md", Path: writeTestFile(t, dir, "ok.md", "# OK\n\n正文\n")},
+			{Name: "ghost.md", Path: filepath.Join(dir, "不存在.md")},
+			{Name: "ok.md", Path: writeTestFile(t, dir, "ok.md", "# OK\n\n正文\n")},
 		},
 	})
 	if err != nil {

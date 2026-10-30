@@ -11,8 +11,20 @@
  */
 
 .markdown-body {
-  font-size: var(--fs-16);
-  line-height: 1.7;
+  /*
+   * 【第六十一轮】字号 / 字体 / 行距改为读**共用变量**（与编辑态同源）。
+   *
+   * 之前这里是写死的 `--fs-16` + `1.7`：设置里的"正文字号"只能影响编辑态
+   * （而且实际上连编辑态都没接上），阅读态永远是 16px —— 用户调大字号是为了
+   * 看得清，而"看清"发生在**阅读**时刻。改成变量后，两侧字号永远一致，
+   * 跳转落点、大纲位置、折行位置才不会在切换模式时错位。
+   *
+   * 标题全部是 `em` 相对值（1.6 / 1.35 / 1.15 / 1em），故只改这一行，
+   * 整条字号阶梯会一起缩放 —— 不需要逐个改 h1–h6。
+   */
+  font-size: var(--ed-font-size);
+  font-family: var(--ed-font-family);
+  line-height: var(--ed-line-height);
   color: var(--c-text);
   word-wrap: break-word;
 }
@@ -84,8 +96,25 @@
   font-size: 1em;
 }
 
+/*
+ * 【第六十三轮】段落间距 / 首行缩进（对标 Bear / Ulysses 的排版设置）。
+ *
+ * 只作用于阅读态：CM6 编辑态是**按行**渲染的，没有"段落"这个盒模型，对
+ * `.cm-line` 统一 `text-indent` 会把标题、列表项、引用一起缩进（错误）。阅读态
+ * 有真实的 `<p>`，才能安全地表达这两个偏好。字号 / 字体 / 行距两侧同源（见
+ * tokens.css 与 typography.ts），这两个只影响块间留白与首行，不改变折行的本质，
+ * 两侧差异不会破坏跳转落点。
+ *
+ * 段落间距叠加在既有 `margin: var(--sp-2)` 之上（gap=0 时与旧版逐像素一致），
+ * 用 `margin-bottom` 表达"段与段之间"，规避相邻 `<p>` 的 margin collapse。
+ */
 .markdown-body p {
   margin: var(--sp-2) 0;
+  margin-bottom: calc(var(--sp-2) + var(--ed-para-gap, 0em));
+}
+/* 首行缩进只给顶层段落：列表项 / 引用内的段落不该被缩进。 */
+.markdown-body > p {
+  text-indent: var(--ed-first-indent, 0em);
 }
 
 .markdown-body ul,

@@ -1203,8 +1203,27 @@ watch(tree, (t) => {
     </div>
     <div class="side-scroll">
       <!--
-        第五十五轮：桌面端搜索入口（窄屏由底部导航承担，故本行 ≥600px 才出现）。
-        它排在最前 —— 全站唯一"对任意笔记生效"的入口，位置应当恒定且最高。
+        ── 【第六十二轮】搜索与命令面板**分开**：搜索留在顶部，命令面板下到底部 ──
+
+        上一轮把两者排成"搜索整行 + 命令面板图标钮"的一行，用户看过之后否了：
+        "把命令面板按钮放在搜索框的后面，也就是放在一行不合理，违反行业规范，
+        这两个既然不是一个东西，不应该放一起。"
+
+        这个判断是对的，而且驳回理由比"并排不好看"更硬 —— 两者根本不是同一类东西：
+
+          · 「搜索」（Ctrl+K）→ `SearchPanel`：**内容检索**，全文命中 + 高亮 +
+            文件夹/标签/日期收窄 + 结果内跳转。它属于"找一篇笔记"。
+          · 「命令面板」（Ctrl+P）→ `CommandPalette`：**命令执行** + 按标题跳转。
+            它属于"让应用做一件事"。
+
+        行业里这两类入口的位置从来是分开的：VS Code 的搜索在活动栏（视图），
+        命令面板只有快捷键 + 「查看」菜单项、**活动栏里没有它的图标**；
+        Obsidian 的放大镜在左侧 ribbon，命令面板默认只在 Ctrl+P；
+        Notion / Bear / Craft 干脆没有命令面板。
+
+        所以：搜索独占顶部一行（它需要被看见），命令面板移到**底部动作区**，
+        与「设置」相邻 —— 那里放的都是"应用级动作"，语义正确，也不会被读成
+        "第二个搜索"。
       -->
       <button
         class="side-item side-search"
@@ -1217,29 +1236,6 @@ watch(tree, (t) => {
         <Search :size="18" class="side-ico" />
         <span v-if="showLabels" class="side-text">搜索</span>
         <kbd v-if="showLabels" class="side-kbd">{{ searchCombo }}</kbd>
-      </button>
-
-      <!--
-        【第六十轮】命令面板的**可点入口**。
-
-        `Ctrl+P` 在触屏上不存在，而命令面板是全站唯一能到达"大纲 / 出链 /
-        反链 / 导图、快速访问六项、保真导出"这一整类动作的门 —— 按不到就等于
-        这套能力在手机与平板上**整组缺失**。4.13「菜单等价入口」是双向的：
-        既要求每个手势有菜单入口，也要求只给了键位的菜单额外配可点入口。
-
-        放在搜索的正下方：二者同属"全局找东西"，且都对任意笔记生效。
-      -->
-      <button
-        class="side-item side-search"
-        :class="{ 'side-item-icon': !showLabels }"
-        type="button"
-        :title="`命令面板（${paletteCombo}）`"
-        :aria-label="`打开命令面板，快捷键 ${paletteCombo}`"
-        @click="openPalette"
-      >
-        <Command :size="18" class="side-ico" />
-        <span v-if="showLabels" class="side-text">命令面板</span>
-        <kbd v-if="showLabels" class="side-kbd">{{ paletteCombo }}</kbd>
       </button>
 
       <!-- 4.4.1 ① 快速访问：六项，顺序固定，不随使用频率变化。 -->
@@ -1459,6 +1455,29 @@ watch(tree, (t) => {
         交互本身也不再适用 —— 6 选 1 属于选择，不属于循环）。
       -->
       <WritingStatsPanel v-if="showLabels" />
+      <!--
+        命令面板的可点入口（第六十二轮从搜索行旁移到此处）。
+
+        为什么必须有：`Ctrl+P` 在触屏上不存在，而命令面板是全站唯一能到达
+        "大纲 / 出链 / 反链 / 导图、快速访问六项、保真导出"这一整类动作的门 ——
+        按不到就等于这套能力在手机与平板上**整组缺失**。4.13「菜单等价入口」
+        是双向的：既要求每个手势有菜单入口，也要求只给了键位的菜单额外配可点入口。
+
+        为什么在这里：它属于**应用级动作**，与下面的「设置」同类；底部动作区
+        不参与"内容导航"的视觉分组，放在这里不会被读成"第二个搜索"。
+      -->
+      <button
+        class="side-item"
+        :class="{ 'side-item-icon': !showLabels }"
+        type="button"
+        :title="`命令面板（${paletteCombo}）`"
+        :aria-label="`打开命令面板，快捷键 ${paletteCombo}`"
+        @click="openPalette"
+      >
+        <Command :size="18" class="side-ico" />
+        <span v-if="showLabels" class="side-text">命令面板</span>
+        <kbd v-if="showLabels" class="side-kbd">{{ paletteCombo }}</kbd>
+      </button>
       <button
         class="side-item"
         :class="{ 'side-item-icon': !showLabels }"
@@ -1667,7 +1686,14 @@ watch(tree, (t) => {
   /* 两个类：`.side-item` 的 `display: flex` 在本文件里排在后面且特异性相同，
    * 单写 `.side-search` 会被它覆盖（基础态失效、手机上又冒出搜索行）。 */
   display: none;
+  /*
+   * 搜索独占一行（第六十二轮）：`width: 100%` 而不是 `flex: 1`，
+   * 因为它已经不在任何 flex 行容器里 —— 行高与其它 `.side-item` 一致。
+   */
+  width: 100%;
+  min-width: 0;
 }
+
 .side-kbd {
   flex: 0 0 auto;
   margin-left: auto;

@@ -16,6 +16,7 @@ import { tasklist } from '@mdit/plugin-tasklist'
 import anchor from 'markdown-it-anchor'
 import { lineNumbers } from './lines'
 import { fenceRenderer } from './fence'
+import { getStrictBreaks } from '../state/typography'
 
 export interface PipelineOptions {
   /** 5.6 大纲跳转依赖标题锚点 id。 */
@@ -30,7 +31,13 @@ export function createMarkdown(options: PipelineOptions = {}): MarkdownInstance 
     html: false, // 第 10 章：渲染侧 XSS 防线
     linkify: true,
     typographer: false,
-    breaks: false,
+    /*
+     * 【第六十三轮】严格换行（对标 Obsidian Editor 的 "Strict line breaks"）。
+     * Markdown 规范默认忽略单个换行（渲染为空格），需行尾两空格或空行才换行；
+     * 开启后单个换行即 `<br>`。默认值由 typography.ts 的本地镜像首屏同步给出，
+     * 改设置会派发事件触发重新渲染（见 NoteEditorView 的监听）。
+     */
+    breaks: getStrictBreaks(),
   })
 
   md.use(footnote)

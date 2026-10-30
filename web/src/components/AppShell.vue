@@ -581,7 +581,9 @@ const railShiftPx = computed<string>(() => {
    * 直接看不见。这里必须与 `.shell-view .shell-mid { display: none }` 同源判断。
    */
   const mid = viewOpen.value && !forceMid.value ? 0 : 320
-  return `${(collapsed.value ? 56 : 240) + mid}px`
+  // 【第六十一轮】用 `collapsedNow`：抽屉档恒为展开态（56px 图标条只在桌面档成立），
+  // 否则平板档会按 56 算出 376 的位移量而实际轨道是 240 + 280。
+  return `${(collapsedNow.value ? 56 : 240) + mid}px`
 })
 
 /*
@@ -602,7 +604,17 @@ const desktopNow = ref(false)
 /** 4.14：resize 每帧至多合并一次（不做逐次响应式更新）。 */
 let vwRaf = 0
 function syncDesktop(): void {
-  desktopNow.value = window.matchMedia('(min-width: 1081px)').matches
+  const desktop = window.matchMedia('(min-width: 1081px)').matches
+  desktopNow.value = desktop
+  /*
+   * 【第六十一轮】回到桌面档必须**收掉抽屉**。
+   *
+   * 抽屉只在 ≤1080px 存在（`.shell-side` 平移出屏 + `.shell-mask` 遮罩）。
+   * 在平板档开着抽屉把窗口拉宽时，遮罩（`v-if="drawerOpen"`）不会自己消失，
+   * 而桌面档的侧边栏早已常驻 —— 屏幕上只剩一层盖住全部内容的半透明黑，
+   * 用户看到的就是"放大之后整个界面不能点了"。
+   */
+  if (desktop && drawerOpen.value) drawerOpen.value = false
 }
 function onViewportResize(): void {
   if (vwRaf !== 0) return
@@ -611,6 +623,20 @@ function onViewportResize(): void {
     syncDesktop()
   })
 }
+
+/**
+ * 【第六十一轮】**折叠（图标条）只在桌面档成立**。
+ *
+ * `ui:sidebar-collapsed` 是跨档持久的偏好，而 56px 图标条的前提是"第一栏是
+ * 常驻的 240px 列"—— ≤1080px 时第一栏是**抽屉浮层**（`min(280px, 86vw)`），
+ * 把抽屉里的导航切成图标条的结果是：一个 280px 宽的面板里居中摆着几枚 18px
+ * 图标、文字全无、两侧大片空白（用户实测原话："侧边栏打开后很宽，但图标居中
+ * 显示也没有文字，布局明显不合理图标两边留很多空白"）。
+ *
+ * 处置：抽屉档**恒为展开态**，用户的图标条偏好原样留在 localStorage，回到
+ * 桌面档自动生效 —— 与 `pinned`（只在平板横屏档生效）同一取舍。
+ */
+const collapsedNow = computed(() => collapsed.value && desktopNow.value)
 
 watch(
   [railShiftPx, desktopNow],
@@ -810,7 +836,7 @@ onBeforeUnmount(() => {
     class="shell"
     :style="{ '--rail-shift': railShiftPx }"
     :class="{
-      'shell-collapsed': collapsed,
+      'shell-collapsed': collapsedNow,
       'shell-pinned': pinned,
       'shell-drawer': drawerOpen,
       'shell-editor': editorOpen,
@@ -916,7 +942,7 @@ onBeforeUnmount(() => {
     -->
     <aside id="gnote-sidebar" class="shell-side" aria-label="侧边栏">
       <SidebarNav
-        :collapsed="collapsed"
+        :collapsed="collapsedNow"
         :pinned="pinned"
         :zen="zenMode"
         @navigate="onNavigate"
@@ -1356,8 +1382,29 @@ onBeforeUnmount(() => {
   }
 }
 
-/* ── ≥ 840px：Tablet Landscape —— 双栏 + 侧边栏可固定 ────────────────── */
-@media (min-width: 840px) {
+/* ── 840–1080px：Tablet Landscape —— 双栏 + 侧边栏可固定 ──────────────── */
+/*
+ * 【第六十一轮 · 实测致命缺陷】**上界必须写出来**。
+ *
+ * 这里原本只有 `min-width: 840px`，注释却写着"本档只加 840px 特有的『侧边栏
+ * 可固定』（4.4.4：**840–1080px**…）"—— 也就是**文档写了区间、代码漏了上界**。
+ *
+ * 后果不是"多一条无用规则"，而是桌面端布局被整条打坏，且**刷新不恢复**：
+ *   · `.shell-pinned .shell-side` 的特异性是 (0,2,0)，高于下方 Desktop 块的
+ *     `.shell-side` (0,1,0) —— 两条都命中 ≥1081px 时，先写的反而赢；
+ *   · 于是桌面档的第一栏从 `position: absolute` 变回 `position: relative`，
+ *     重新**占据流内空间**；而第二、三栏是绝对定位（`left: 240px` / `left: 0`），
+ *     三栏当场合成一团：第一栏被压成一窄条、列表与正文叠在它下面；
+ *   · `pinned` 存在 localStorage（`ui:sidebar-pinned`），所以**退出重进、
+ *     重启浏览器都回不到正常布局** —— 用户只能手动点一次"取消固定"才救得回来，
+ *     而固定按钮在桌面档根本不显示。
+ *
+ * 复现路径就是用户报的那条：桌面 → 缩到平板宽（在那一档点了"固定"，或此前
+ * 点过）→ 再放大回桌面 → 第一栏坏掉。
+ *
+ * 修法：把区间写全。桌面档的侧栏形态**只由**下方 1081 块决定。
+ */
+@media (min-width: 840px) and (max-width: 1080px) {
   /*
    * 双栏与 280px 中栏已由上面的 600px 断点给出（600–1080px 全程沿用 280，
    * 到 Desktop 才放宽到 320），**这里不再重复**。

@@ -15,7 +15,7 @@ import {
 } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Annotation, Compartment, EditorState } from '@codemirror/state'
-import { EditorView, keymap, type KeyBinding, type ViewUpdate } from '@codemirror/view'
+import { EditorView, keymap, lineNumbers, type KeyBinding, type ViewUpdate } from '@codemirror/view'
 import { history, historyKeymap, defaultKeymap } from '@codemirror/commands'
 import { markdown } from '@codemirror/lang-markdown'
 import { api, ApiRequestError, classifyFetchError, downloadFile } from '../api/client'
@@ -32,6 +32,18 @@ import {
 import { setBackupProvider, copyContent, downloadMarkdown } from '../sync/backup'
 import { pushToast } from '../ui/toast'
 import { railShiftPx } from '../state/layout'
+// 【第六十一轮】排版偏好 → CSS 变量 / 初始打开模式（见 state/typography.ts 文件头）。
+import {
+  applyLineWidth,
+  applyTypography,
+  COMFORT_WIDTH,
+  initialLineWidth,
+  initialOpenMode,
+  getShowLineNumbers,
+  getSpellcheck,
+  TYPOGRAPHY_EVENT,
+  type TypographyPrefs,
+} from '../state/typography'
 import { generateUid as uidGenerate } from '../state/uid'
 import { publishNoteTitle } from '../state/noteTitle'
 import { runCommand, type CommandName } from '../editor/commands'
@@ -121,7 +133,6 @@ import {
   Minimize2,
   SlidersHorizontal,
   Info,
-  PanelLeft,
   Copy,
   FileDown,
   ChevronLeft,
@@ -144,7 +155,16 @@ import {
  */
 type Mode = 'edit' | 'preview' | 'split'
 const NEW_NOTE_EDIT_QUERY = 'edit'
-const mode = ref<Mode>('preview')
+/*
+ * 【第六十一轮】初始模式改为读偏好（`preferences.default_open_mode`，
+ * 经 `state/typography.ts` 的**本地镜像**同步取得）。
+ *
+ * 为什么不用异步读回来的值再切：路由就绪到首帧之间没有等待 HTTP 的余地，
+ * 晚一步切会先画一帧预览再跳成编辑（可见的闪动，长文下更明显）。
+ * 镜像由设置改动时写入，读起来是同步的 —— 与 `index.html` 用内联脚本
+ * 先定主题是同一条理由。默认值仍是 `'preview'`（下方原始口径不变）。
+ */
+const mode = ref<Mode>(initialOpenMode())
 
 /** 4.4.2.3：分屏后每栏需 ≥ 420px，反推视口需 ≥ 1440px。 */
 const SPLIT_MIN_PANE_PX = 420
@@ -174,11 +194,39 @@ const SPLIT_DIVIDER_PX = 4
  * 【M3.3 第三轮 UI 修正】720 → 800，与 tokens.css 的令牌同步（排版学
  * 45–75 字符区间，正文 768px ≈ 48 个中文字符）。**这两个数必须一起改**：
  * 阈值小于令牌时，视口落在两者之间会出现"窄栏已满却仍居中"的怪状态。
+ *
+ * 【第六十二轮】改为引用 `state/typography.ts` 的 `COMFORT_WIDTH`：这个阈值
+ * 同时也是"设置里没有行宽档位、只有工具栏按钮"那条决定的判据来源，两处各写
+ * 一个 800 就是下一次"改了这边忘了那边"的起点。
  */
-const PREVIEW_COMFORT_PX = 800
+const PREVIEW_COMFORT_PX = COMFORT_WIDTH
 
-/** 用户显式选择：true = 全屏铺满；false（默认）= 舒适宽度窄栏。 */
-const previewWide = ref(false)
+/**
+ * 用户显式选择：true = 全屏铺满；false = 舒适宽度窄栏。
+ *
+ * 【第六十二轮】**初值来自本地镜像**（`ui:line-width`），不再是写死的 `false`。
+ * 原来这个选择是会话级的：切到全屏、离开笔记再回来又变回窄栏，用户会以为
+ * "按钮没记住"。行宽是偏好（Bear / Ulysses / Obsidian 都会记住），
+ * 持久化后与设置里的其它排版项同一语义。
+ */
+const previewWide = ref(initialLineWidth() === '100%')
+
+/**
+ * 切换"舒适宽度 ↔ 铺满"。
+ *
+ * 一次点击做三件事：改视觉（CSS 变量）、记本地（首帧宽度）、同步服务端
+ * （跨设备）。**顺序不能反**：先落视觉，用户立刻看到；网络失败只影响下一次
+ * 首帧（读到旧值），不会让按钮"点了没反应"。
+ */
+function toggleWidth(): void {
+  const next = previewWide.value ? String(PREVIEW_COMFORT_PX) : '100%'
+  previewWide.value = !previewWide.value
+  applyLineWidth(next)
+  void api.put('/api/preferences', { editor_line_width: next }).catch(() => {
+    // 偏好同步失败：视觉已经变了，不回滚（回滚会让按钮"闪一下又回去"）。
+    // 下一次进笔记读到的是服务端旧值，属于可自愈的偏差，不打扰用户。
+  })
+}
 
 
 /**
@@ -1229,6 +1277,9 @@ const focusMode = ref(false)
 const typewriterOn = ref(false)
 /** 打字机模式的装载位：便于按 5.13.2「关闭时完全卸载」做 reconfigure。 */
 const typewriterCompartment = new Compartment()
+/** 第六十三轮：显示行号 / 拼写检查的装载位（设置页改完即时 reconfigure）。 */
+const lineNumbersCompartment = new Compartment()
+const spellcheckCompartment = new Compartment()
 
 /**
  * 5.13.1 四个编辑器内动作（findInNote / replaceInNote / focusMode / typewriter）的装载位。
@@ -2268,6 +2319,12 @@ function buildEditor(): void {
         typewriterCompartment.of(
           typewriterOn.value ? typewriterMode(typewriterEnabled) : [],
         ),
+        // 第六十三轮：显示行号（默认关，与 Obsidian「Show line numbers」同款）。
+        lineNumbersCompartment.of(getShowLineNumbers() ? lineNumbers() : []),
+        // 第六十三轮：浏览器原生拼写检查（默认关）。
+        spellcheckCompartment.of(
+          EditorView.contentAttributes.of({ spellcheck: getSpellcheck() ? 'true' : 'false' }),
+        ),
         EditorView.editable.of(!readOnly.value),
         EditorView.lineWrapping,
         // 形参显式标注：沙箱与部分环境拿不到 @codemirror/view 的类型声明，
@@ -2626,6 +2683,31 @@ stopBindingsWatch = onBindingsChange(() => {
   view.dispatch({
     effects: keybindingsCompartment.reconfigure(keymap.of(editorActionKeymap())),
   })
+})
+
+/**
+ * 第六十三轮：设置页改了排版/行为开关后，已挂载的编辑器即时跟随。
+ *
+ * applyTypography 写完 localStorage 镜像后派发 TYPOGRAPHY_EVENT；这里只负责
+ * CM6 的两项（行号、拼写检查），阅读态的严格换行由 NotePreview 自己监听重渲染。
+ * 用 Compartment.reconfigure 而不是销毁重建：滚动位置、选区、撤销栈全部保留。
+ */
+function onTypographyChange(): void {
+  if (!view) return
+  view.dispatch({
+    effects: [
+      lineNumbersCompartment.reconfigure(getShowLineNumbers() ? lineNumbers() : []),
+      spellcheckCompartment.reconfigure(
+        EditorView.contentAttributes.of({ spellcheck: getSpellcheck() ? 'true' : 'false' }),
+      ),
+    ],
+  })
+}
+onMounted(() => {
+  window.addEventListener(TYPOGRAPHY_EVENT, onTypographyChange)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener(TYPOGRAPHY_EVENT, onTypographyChange)
 })
 
 // ── 4.4.2.2 工具栏 ────────────────────────────────────────────────────
@@ -3406,10 +3488,16 @@ onMounted(async () => {
   window.addEventListener('gnote:right-drawer', onRightDrawer)
   // 5.13.2：打字机模式开关存 `preferences.typewriter_mode`（跨设备同步）。
   // 取不到就按默认关闭，不阻断编辑器渲染 —— 与列表页取 `list_view_mode` 同一口径。
+  // 【第六十一轮】同一次请求顺带把排版四项应用一遍：启动期那次 `loadTypography`
+  // 有可能比编辑器晚到（深链直开 /note/xxx 时尤其明显），这里补一次幂等调用，
+  // 代价是零（都是同一批 `setProperty`）。
   void (async () => {
     try {
-      const res = await api.get<{ typewriter_mode?: boolean }>('/api/preferences')
+      const res = await api.get<{ typewriter_mode?: boolean } & TypographyPrefs>(
+        '/api/preferences',
+      )
       if (res?.typewriter_mode === true) typewriterOn.value = true
+      if (res) applyTypography(res)
     } catch {
       // 偏好取不到 → 关闭。
     }
@@ -3789,16 +3877,6 @@ async function loadCrumbs(): Promise<void> {
 function openFolderOf(id: number): void {
   window.dispatchEvent(new CustomEvent('gnote:open-folder', { detail: { id } }))
   void router.push('/')
-}
-
-/**
- * 4.2 / 4.4.4：≤ 1080px 时左栏退化为抽屉，这是它的**打开入口**。
- *
- * 与列表页那一枚同源同义：抽屉此前没有任何入口，窄屏下导航整体不可达。
- * 显隐由纯 CSS 媒体查询控制，不引入额外的断点状态。
- */
-function openSidebar(): void {
-  window.dispatchEvent(new CustomEvent('gnote:open-sidebar'))
 }
 
 // ── 4.4.2.1 标题栏「更多（⋯）」菜单 ─────────────────────────────────────
@@ -5296,19 +5374,21 @@ watch(
     <!-- 4.4.2.1 标题栏 -->
     <header class="titlebar">
       <!--
-        4.4.4：抽屉入口（汉堡）。**≥ 600px 才出现，≥ 1081px 再隐藏**（见下方媒体查询）。
-        手机档（< 600px）不给 —— 屏幕上已有返回首页箭头，那是回到列表、从列表
-        再开侧栏的路径（第五十四轮，与列表页 `.list-burger` 同一口径）。
+        【第六十一轮 · 删掉这里的汉堡】用户实测："平板端显示笔记正文的那一栏顶部左侧
+        有个侧边栏展开按钮，而显示全部笔记列表的那一栏顶部左侧也有侧边栏折叠按钮，
+        是否重复了？"—— 确实重复。
+
+        抽屉入口**应当只出现在最左侧那一栏的标题行**（`.list-burger`，列表页）。
+        本按钮的可见区间是 600–1080px（<600 隐藏、≥1081 隐藏），而这一段里
+        列表栏**始终与编辑器并排**，它自己的汉堡就在左边 8px 处 —— 同一屏上有两个
+        同义按钮，中间只隔一条分隔线，用户会以为是"两个不同的开关"。
+
+        行业口径一致：VS Code / Obsidian / Notion / Bear 在双栏或三栏形态下，
+        侧栏开关只出现在**最左栏**的标题行，不会每栏各摆一个。
+
+        删掉之后 600–1080px 的入口仍在（列表栏汉堡）；<600px 仍是"返回首页 → 再开
+        抽屉"那条路（第五十四轮已定），≥1081px 侧栏常驻，本来就不需要。
       -->
-      <button
-        class="ed-burger"
-        type="button"
-        aria-label="打开侧边栏"
-        title="侧边栏"
-        @click="openSidebar"
-      >
-        <PanelLeft :size="20" />
-      </button>
       <!--
         4.4.2.1：移动端返回箭头；桌面端面包屑（同一行的两种形态）。
         【第五轮】返回箭头的条件是"**列表列不可见**"而不是"非桌面"：
@@ -5804,7 +5884,7 @@ watch(
         :disabled="mode === 'split' || !narrowAvailable"
         :aria-label="contentNarrow ? '切换为全屏宽度' : '切换为舒适宽度'"
         :title="widthToggleTitle"
-        @click="previewWide = !previewWide"
+        @click="toggleWidth"
       >
         <Maximize2 v-if="contentNarrow" :size="18" />
         <Minimize2 v-else :size="18" />
@@ -6436,67 +6516,17 @@ watch(
   padding: 0 12px;
 }
 /*
- * 4.4.4：抽屉入口（汉堡）。桌面（> 1080px）侧边栏常驻，按钮隐藏 ——
- * 显隐是纯表现的事，交给 CSS 就不需要把视口宽度搬进 JS 并监听 resize。
+ * 【第六十一轮】`.ed-burger` 整组规则随按钮一起删除。
+ *
+ * 它不是"少了个快捷方式"而是**重复入口**：可见区间恰好是 600–1080px，
+ * 而这一档列表栏与编辑器始终并排、列表栏自己的 `.list-burger` 就在同一条
+ * 水平线上 8px 处。两个按钮都只做 `drawerOpen = true`，用户看到的是
+ * "两个侧边栏开关"，点了之后的效果还完全一样。
+ *
+ * 删按钮必须同时删这三段（基础几何 / ≥600 恢复 / ≥1081 隐藏），否则会留下
+ * 三条永远匹配不到元素的选择器 —— 那种"死规则"下一次改动时最容易被误读成
+ * "这个按钮还在"。判据 P213 同批反转成"文件里不存在 .ed-burger"。
  */
-.ed-burger {
-  /* 显隐统一由下方"手机档去掉汉堡"那一段给（基础态 none → ≥600 恢复 → ≥1081 再隐藏），
-   * 这里只放几何与配色，避免两处各写一次 display 形成两个真源。 */
-  align-items: center;
-  justify-content: center;
-  flex: 0 0 auto;
-  width: var(--tap-min);
-  height: var(--tap-min);
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--c-muted);
-  border-radius: var(--radius-xs);
-  cursor: pointer;
-  padding: 0;
-}
-.ed-burger:hover {
-  color: var(--c-text);
-  border-color: var(--c-border);
-}
-/*
- * 【第五十四轮 · 手机档去掉汉堡】基础态 `display: none`，≥ 600px 才出现。
- *
- * 用户原话："进入某一篇笔记的时候，顶部最左边还是有侧边栏的折叠按钮，请取消。
- * 如果要调出它，可以先点击顶部的返回首页。"
- *
- * 判据与列表页的 `.list-burger` 完全同一条（第五十三轮定下的口径）：**手机档
- * 没有底栏，但也没有"第二栏在旁边"** —— 屏幕上已经有一枚返回首页箭头，汉堡
- * 是它的第二个入口，且两枚并排时标题被挤掉（393px 实测量过）。
- *
- * 600–1080px 必须保留：那一档是"双栏，但左栏退化为抽屉"，抽屉没有别的入口，
- * 汉堡就是唯一入口；这一档也没有底部 tab bar 可以接管。
- * ≥ 1081px 隐藏（左栏常驻），见下方断点。
- *
- * 断点方向写 `min-width`（4.1 / P60：禁止 `max-width: 59x` 这种"从上面减回去"
- * 的写法，同一屏宽两处写法方向相反时迟早打架）。
- */
-.ed-burger {
-  display: none;
-}
-@media (min-width: 600px) {
-  .ed-burger {
-    display: inline-flex;
-  }
-}
-/*
- * 【M3 第 4 批 · 移动优先】汉堡按钮：**≥ 1080px（侧边栏常驻）隐藏**。
- * 与 NoteListView 的 .list-burger 同一口径。
- */
-@media (min-width: 1081px) {
-  /*
-   * 【M3 第 4 批 · 审查修正】1081 而非 1080：1080px 属 Tablet Landscape
-   * （4.2 / 4.4.4），那时侧边栏仍是抽屉，汉堡入口不能消失。
-   * 与 AppShell 的三栏断点、编辑器的 isDesktop 判定同口径。
-   */
-  .ed-burger {
-    display: none;
-  }
-}
 /*
  * 4.4.2.1 标题输入框的**框线口径**（M3 第 4 批 · 第十二轮定稿）。
  *
@@ -7962,17 +7992,31 @@ watch(
  * 才留得住。
  *
  * 取值刻意与 baseTheme 同值而不是"设计上更想要的值"：本条的职责是消除
- * 时序抖动，不是改编辑器排版。要改行距/字体请另起一轮，并同步改这里的
- * 钉定值（否则两处会来回打架）。
+ * 时序抖动，不是改编辑器排版。【第六十一轮】起排版确实改成可配置了，
+ * 故这里读 `--ed-*`（默认值仍是 sans / 1.7 / 16px），钉定的**时机**不变。
  */
 .cm-host :deep(.cm-scroller) {
   overflow-y: auto;
   overflow-x: hidden;
   /* 滚动锚定会在 CM6 重测量时反向补偿 scrollTop，是"颤抖"的放大器。 */
   overflow-anchor: none;
-  /* 与 baseTheme `.cm-scroller` 同值（monospace / 1.4）。 */
-  font-family: monospace;
-  line-height: 1.4;
+  /*
+   * 【第六十一轮】**改成读共用排版变量**（字体 / 字号 / 行距）。
+   *
+   * 上面那段"钉定值必须与 baseTheme 同值"的理由，本质是**消除首帧跳变**：
+   * 三条排版属性必须在第一帧就已是终值，否则 HeightOracle 会作废刚测好的全量
+   * 高度。这一点换不换值都成立 —— 项目 CSS 的特异性（(0,3,0)）高于 baseTheme
+   * （(0,1,0)），且三个变量的默认值写在 `tokens.css` 里、随首屏一起到位，
+   * 所以"从第一帧起就是终值"这条前提没有变。
+   *
+   * 真正变了的是取值来源：原来写死 monospace/1.4，于是设置里的字号根本调不动
+   * 编辑区（连字号都没写，继承 body 的 16px），而右侧预览用的是 sans ——
+   * 同一篇笔记在编辑与阅读两种模式下字形不同，"所见即所得"无从谈起。
+   * 现在两侧同读 `--ed-*`，默认值（sans / 1.7 / 16px）也与阅读态一致。
+   */
+  font-family: var(--ed-font-family);
+  font-size: var(--ed-font-size);
+  line-height: var(--ed-line-height);
 }
 /*
  * 同上：`white-space` 三件套对应 baseTheme 的 `.cm-lineWrapping`。

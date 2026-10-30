@@ -4,10 +4,12 @@
 // 为什么必须有"另存为副本"：本方案无 OT / CRDT，冲突只能靠用户二选一，而
 // 二选一意味着必有一方的编辑成果消失——"放弃我的"这一侧从未成功 PUT 过，因此
 // 不在版本历史里，一旦丢弃就是无任何痕迹的永久丢失。先保证两边都还在，再谈取舍。
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '../api/client'
 import { pushToast } from '../ui/toast'
 import type { ConflictPayload } from '../sync/save'
+import { diffRows, type DiffRow } from '../markdown/difflines'
+import DiffTable from './DiffTable.vue'
 
 const props = defineProps<{ payload: ConflictPayload | null }>()
 const emit = defineEmits<{
@@ -16,6 +18,50 @@ const emit = defineEmits<{
 }>()
 
 const confirmingDrop = ref(false)
+
+/** 确认态里的「取消」：切过去之后焦点必须落在这里（见下方 watch）。 */
+const cancelBtn = ref<HTMLButtonElement | null>(null)
+
+/*
+ * 【第六十二轮】冲突比对 = **diff**，不是两段全文并排。
+ *
+ * 原来的弹窗把 `serverContent` 与 `localContent` 各塞进一个 `<pre>`：两栏几千字
+ * 并排，谁改了哪一句全靠人眼逐行对齐；长文档时两栏各自滚到不同位置，比对直接
+ * 失效。用户的原话是"版本冲突时的文本比对功能，要确保正确合理"。
+ *
+ * 行业口径（VS Code 的冲突编辑器、GitHub 的 merge conflict、Google Docs 的
+ * 版本对比）一律是"行级定位 + 行内高亮 + 未改动行折叠"三层 —— 与本项目版本
+ * 历史同一套（第五十轮已实现前两层，第六十二轮补第三层并抽成 `DiffTable`）。
+ *
+ * 方向：**左（旧）= 服务端最新，右（新）= 我的修改**。`diffRows(旧, 新)` 的
+ * `add` 就是"我加的"，`del` 就是"服务端有而我没有的"——与弹窗上两个列头
+ * 一一对应，不会出现"绿色其实是别人的改动"这种反向解读。
+ */
+const rows = ref<DiffRow[]>([])
+const diffing = ref(false)
+
+watch(
+  () => props.payload,
+  async (p) => {
+    rows.value = []
+    if (!p) return
+    diffing.value = true
+    try {
+      rows.value = await diffRows(p.serverContent, p.localContent)
+    } catch {
+      /*
+       * diff 包懒加载失败（离线切换 / 分包 404）时不能把弹窗变成空白：
+       * 下面模板里 `rows` 为空会退回两段全文并排 —— 那种降级"难读"但不丢信息，
+       * 而空白弹窗会让用户以为内容丢了。冲突是数据安全的最后一道门，
+       * 任何失败都必须**仍然看得见两份原文**。
+       */
+      rows.value = []
+    } finally {
+      diffing.value = false
+    }
+  },
+  { immediate: true },
+)
 
 function keepMine(): void {
   emit('resolve', 'mine')
@@ -96,6 +142,22 @@ function restoreFocus(): void {
   prevFocus = null
 }
 
+/*
+ * 【第六十二轮】"放弃我的修改"是二段式：先切到确认态，再点「仍要放弃」。
+ *
+ * 切过去时整个动作行被 `v-if` 拆掉，原来聚焦的按钮不复存在 —— 焦点会掉到
+ * `body`，键盘用户按 Tab 从整页开头重新开始，读屏用户也听不到那句"修改将被
+ * 丢弃"。4.12 明写破坏性确认的默认焦点落在「取消」，必须真的落过去。
+ *
+ * 此前的实现里模板写了 `ref="cancelBtn"` 却没有声明这个 ref（Vue 只当作
+ * 未匹配的字符串 ref，静默忽略），所以这条要求从来没生效过。
+ */
+watch(confirmingDrop, async (on) => {
+  if (!on) return
+  await nextTick()
+  cancelBtn.value?.focus()
+})
+
 // 4.12：模态框打开时**锁滚动**。
 //
 // 【第十轮】此前本弹窗做了焦点管理但没有锁滚动 —— 4.12 的模态框通用要求里
@@ -112,32 +174,100 @@ function unlockScroll(): void {
   document.body.style.overflow = prevBodyOverflow
 }
 
+/*
+ * ── 【第六十二轮 · 修真实缺陷】焦点 / 锁滚动必须跟着 `payload` 走 ──────
+ *
+ * 此前两者都写在 `onMounted` 里。但本组件在 App.vue / NoteEditorView 里是**常驻
+ * 挂载**的（`<ConflictDialog :payload="conflict" />`），内层用 `v-if="payload"`：
+ * 组件首次挂载时 `payload` 是 `null`，`.btn.primary` 根本不存在 ——
+ *
+ *   · `focusIn()` 找不到按钮，焦点留在编辑器里（用户实测：弹窗开着，光标还在正文）；
+ *   · `lockScroll()` 却在**弹窗没打开时**就锁了 `body.overflow`；
+ *   · 之后载荷真的到来只是切了内层 `v-if`，不会再触发 `onMounted`，
+ *     所以"打开时聚焦主出口"这条 4.13 要求**从来没生效过**。
+ *
+ * 改成 watch：打开时锁滚动 + 聚焦主出口，关闭时解锁 + 归还焦点。
+ * 同时复位两步式的确认态与 `saving`，否则上一次的"确认放弃"会带到下一次冲突。
+ */
+watch(
+  () => props.payload,
+  (p) => {
+    confirmingDrop.value = false
+    saving.value = false
+    if (p) {
+      lockScroll()
+      focusIn()
+    } else {
+      unlockScroll()
+      restoreFocus()
+    }
+  },
+)
+
 onMounted(() => {
-  lockScroll()
   window.addEventListener('keydown', onKeydown)
-  focusIn()
+  // 挂载时就已有载荷（父组件先设值再挂载）：直接进入打开态。
+  if (props.payload) {
+    lockScroll()
+    focusIn()
+  }
 })
 onBeforeUnmount(() => {
-  unlockScroll()
+  if (props.payload) unlockScroll()
   window.removeEventListener('keydown', onKeydown)
   restoreFocus()
 })
 </script>
 
 <template>
+  <!--
+    【第六十二轮 · 修真实缺陷】必须 Teleport 到 body。
+
+    与 `VersionHistoryDialog` 第五十轮踩的是同一个坑：`.shell-main` 上有
+    `contain: layout paint`（性能优化），而 CSS Containment 规定 `paint` 会让该
+    元素**成为 fixed 后代的包含块**并按它的 padding box 裁剪后代。于是
+    `.mask { position: fixed; inset: 0 }` 并不铺满视口，而是以 `.shell-main`
+    （被 `--rail-shift` 推到 x≈560）为原点，弹窗整体右移、右侧被裁掉一截 ——
+    实测 1400 视口下弹窗左缘落在 645、右缘超出屏幕，用户看到的是"冲突弹窗
+    偏到右边、右边看不全"。
+
+    改 absolute / z-index 都没用，包含块与裁剪都是 containment 给的，只有
+    Teleport 能跳出这棵子树。`ConfirmDialog` 本来就是这么做的。
+  -->
+  <Teleport to="body">
   <div v-if="payload" class="mask" role="dialog" aria-modal="true">
     <div ref="dialogEl" class="dialog" tabindex="-1">
       <h3 class="title">笔记已在其他设备被修改</h3>
       <p class="hint">服务端版本 v{{ payload.serverVersion }}，你的修改尚未保存。</p>
 
+      <!--
+        比对区：左（−）= 服务端最新，右（+）= 我的修改。
+        `rows` 为空（diff 包没加载出来）时退回两段全文并排 —— 见 script 里的说明。
+      -->
       <div class="cols">
-        <div class="col">
-          <div class="col-head">服务端最新</div>
-          <pre class="body">{{ payload.serverContent }}</pre>
+        <div class="cols-head">
+          <span class="cols-tag del">− 服务端最新</span>
+          <span class="cols-arrow" aria-hidden="true">→</span>
+          <span class="cols-tag add">+ 我的修改</span>
+          <span class="cols-hint">红 = 仅服务端有 · 绿 = 仅我有</span>
         </div>
-        <div class="col">
-          <div class="col-head">我的修改</div>
-          <pre class="body">{{ payload.localContent }}</pre>
+        <p v-if="diffing" class="cols-loading">计算差异中…</p>
+        <DiffTable
+          v-else-if="rows.length > 0"
+          :rows="rows"
+          label="冲突内容对比"
+          left-label="服务端最新"
+          right-label="我的修改"
+        />
+        <div v-else class="fallback">
+          <div class="col">
+            <div class="col-head">服务端最新</div>
+            <pre class="body">{{ payload.serverContent }}</pre>
+          </div>
+          <div class="col">
+            <div class="col-head">我的修改</div>
+            <pre class="body">{{ payload.localContent }}</pre>
+          </div>
         </div>
       </div>
 
@@ -168,6 +298,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
   </div>
+  </Teleport>
 </template>
 
 <style scoped>
@@ -188,7 +319,10 @@ onBeforeUnmount(() => {
   padding: var(--sp-6);
   width: min(880px, 92vw);
   max-height: 84vh;
-  overflow: auto;
+  /* 纵向 flex：比对区吃剩余高度、内部自己滚，动作行永远钉在底部可见。 */
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 .title {
   margin: 0 0 4px;
@@ -199,10 +333,61 @@ onBeforeUnmount(() => {
   color: var(--c-muted);
   font-size: var(--fs-14);
 }
+/*
+ * 比对区：默认是 `DiffTable`（撑满、内部滚动）；只有 diff 包加载失败时才退回
+ * 两段全文并排（`.fallback`），那条路径同样要能滚。
+ */
 .cols {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.cols-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: var(--fs-12);
+  color: var(--c-muted);
+}
+.cols-tag {
+  color: var(--c-text);
+}
+/* 列头直接用 diff 的两色：不必再让用户记"绿色到底是谁的"。 */
+.cols-tag.del {
+  color: var(--c-danger);
+}
+.cols-tag.add {
+  color: var(--c-success);
+}
+.cols-arrow {
+  color: var(--c-accent);
+}
+/*
+ * 方向说明：diff 的颜色含义不是所有人都默认知道，一句话成本极低。
+ *
+ * `flex: 0 0 auto` 是必须的 —— 默认 `flex-shrink: 1` 会让这句在窄弹窗里被压到
+ * 几个字一行的竖条（实测 880px 弹窗里直接看不见）。宁可它把整行挤到换行，
+ * 也不能压没。
+ */
+.cols-hint {
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+.cols-loading {
+  margin: 8px 0;
+  color: var(--c-muted);
+  font-size: var(--fs-14);
+}
+.fallback {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 12px;
+  min-height: 0;
+  overflow: auto;
 }
 .col-head {
   font-size: var(--fs-12);

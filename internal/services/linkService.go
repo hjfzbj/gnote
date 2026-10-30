@@ -259,8 +259,12 @@ func OutgoingLinks(ctx context.Context, d *sql.DB, uid string) ([]OutgoingLink, 
 		}
 		return nil, err
 	}
+	// 【第六十三轮】悬空链接的 uid 必须保留：原写法 `COALESCE(n.uid, '')` 在目标
+	// 未创建时把 uid 抹成空串 —— 前端 `v-for :key="l.uid"` 于是把**所有**悬空项
+	// 都键到同一个空串上（Vue 报重复 key、列表错位），点击 `open-note('')` 也不会
+	// 有任何结果。nl.target_uid 在 InsertLinks 时就已写入，这里应回落到它。
 	rows, err := d.QueryContext(ctx,
-		`SELECT COALESCE(n.uid, ''), COALESCE(n.title, nl.target_title), nl.source_line,
+		`SELECT COALESCE(n.uid, nl.target_uid), COALESCE(n.title, nl.target_title), nl.source_line,
 		        CASE WHEN nl.target_note_id IS NULL THEN 1 ELSE 0 END
 		   FROM note_links nl
 		   LEFT JOIN notes n ON n.id = nl.target_note_id AND n.deleted_at IS NULL
@@ -271,7 +275,18 @@ func OutgoingLinks(ctx context.Context, d *sql.DB, uid string) ([]OutgoingLink, 
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
+	/*
+	 * 【第六十三轮】按目标去重（行业口径：Obsidian 的 Outgoing links 面板列的是
+	 * "这篇链接到了哪些笔记"，每个目标一条，而不是"链接出现了几次"）。
+	 *
+	 * note_links 的唯一约束是 (source, target_uid, source_line) —— 同一篇在**不同行**
+	 * 链接同一目标会存入多行。不去重的话面板里同一个目标出现多次，行号还各不一样，
+	 * 用户无法回答"我到底连到了几篇笔记"。保留首次出现的行（ORDER BY source_line
+	 * 已排序），与"出链是目标清单"的语义一致；反链面板仍按来源展示全部命中行，
+	 * 两者互不干扰。
+	 */
 	out := []OutgoingLink{}
+	seen := map[string]bool{}
 	for rows.Next() {
 		var it OutgoingLink
 		var dangling int
@@ -279,6 +294,11 @@ func OutgoingLinks(ctx context.Context, d *sql.DB, uid string) ([]OutgoingLink, 
 			return nil, err
 		}
 		it.IsDangling = dangling != 0
+		key := it.UID + "\x00" + it.Title
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		out = append(out, it)
 	}
 	return out, rows.Err()

@@ -92,6 +92,34 @@
   /* 字体族 */
   --font-sans: -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  /*
+   * 【第六十一轮】衬线档。中文优先思源宋体 / 宋体，西文优先 Iowan / Georgia ——
+   * 两者都是"屏幕上的正文衬线"这一档的通行选择（iBooks / Kindle / Pocket 同款
+   * 思路：不追字形花哨，只要在小字号下笔画够稳）。
+   * 系统缺字体时逐级回落，最后兜到通用 `serif`，不会出现空字形。
+   */
+  --font-serif: 'Iowan Old Style', 'Source Han Serif SC', 'Noto Serif SC', 'Songti SC',
+    SimSun, Georgia, 'Times New Roman', serif;
+
+  /*
+   * ── 正文排版（5.16，可由设置覆盖）─────────────────────────────────────
+   *
+   * **这三个变量是"编辑与预览共用"的唯一真源**：`.cm-host .cm-scroller`
+   * （编辑态）与 `.markdown-body`（预览态）都只读它们。
+   *
+   * 值必须与后端默认值逐条一致（`003` / `009_editor_typography.sql`）：
+   * 服务端偏好读回来之前、以及未登录时不发请求，界面用的就是这里的值 ——
+   * 两边不一致会表现为"登录后字突然大了一号"。
+   *
+   * 覆盖方式见 `web/src/state/typography.ts`：它往 `documentElement` 内联
+   * 写同名变量，特异性和继承链都不变，故这里给的是**默认值**而不是最终值。
+   */
+  --ed-font-size: 16px;
+  --ed-font-family: var(--font-sans);
+  --ed-line-height: 1.7;
+  /* 第六十三轮：阅读态段落间距 / 首行缩进（与 010 迁移默认值同源）。 */
+  --ed-para-gap: 0em;
+  --ed-first-indent: 0em;
 
   /*
    * 内容列最大宽度：分屏模式下由布局层覆盖为 none（4.4.2.3）。

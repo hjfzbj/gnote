@@ -18,6 +18,7 @@ import type { DiffResult, VersionItem } from '@shared/types'
 import { diffRows, type DiffRow } from '../markdown/difflines'
 import { pushToast } from '../ui/toast'
 import ConfirmDialog from './ConfirmDialog.vue'
+import DiffTable from './DiffTable.vue'
 
 const props = defineProps<{ uid: string }>()
 /**
@@ -339,39 +340,21 @@ async function doRestore(): Promise<void> {
           <p v-else-if="selected === null" class="vh-hint">
             在左侧选择一个版本，查看它与当前版本的差异
           </p>
-          <div v-else class="vh-diff-scroll">
-            <table class="vh-table">
-              <!-- 固定列宽：行号从 9 变到 10 时不得让正文列横跳一步。 -->
-              <colgroup>
-                <col class="vh-c-no" />
-                <col class="vh-c-no" />
-                <col class="vh-c-sign" />
-                <col />
-              </colgroup>
-              <tbody>
-                <tr v-for="(r, i) in diffRowsData" :key="i" :class="r.kind">
-                  <td class="vh-no">{{ r.oldNo ?? '' }}</td>
-                  <td class="vh-no">{{ r.newNo ?? '' }}</td>
-                  <td class="vh-sign" aria-hidden="true">
-                    {{ r.kind === 'add' ? '+' : r.kind === 'del' ? '−' : '' }}
-                  </td>
-                  <td class="vh-line">
-                    <!--
-                      行内差异（第五十轮）：`.mark` 区间内的字符是**真正改动的部分**，
-                      前后缀保持原样。没有 mark 的行（整行新增/删除、或完全相同）
-                      走下面那条普通分支，整行着色即可。
-                    -->
-                    <template v-if="r.mark">
-                      <span>{{ r.text.slice(0, r.mark[0]) }}</span
-                      ><mark>{{ r.text.slice(r.mark[0], r.mark[1]) }}</mark
-                      ><span>{{ r.text.slice(r.mark[1]) }}</span>
-                    </template>
-                    <template v-else>{{ r.text || ' ' }}</template>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
+          <!--
+            【第六十二轮】改用共用的 `DiffTable`：它只渲染"改动行 + 前后各 3 行上下文"，
+            其余未改动行折叠成一条可展开的横条（GitHub / `git diff -U3` 口径）。
+
+            原来这里把**全量行**塞进 `<tr>`：一篇 3000 行的笔记只改了两行，也要渲染
+            3000 行 DOM —— 打开慢、滚动条细如发丝，用户还得自己翻过 2998 行找改动。
+            diff 计算本身没有变（仍是 `diffRows`），省下的是渲染。
+          -->
+          <DiffTable
+            v-else
+            :rows="diffRowsData"
+            label="与当前版本的差异"
+            :left-label="selected === null ? '旧版本' : `版本 #${selected}`"
+            :right-label="rightTitle"
+          />
         </section>
       </div>
 
@@ -537,26 +520,11 @@ async function doRestore(): Promise<void> {
 
 /*
  * ── 对比栏（第二栏）──────────────────────────────────────────────────────
- * 【第五十轮】用户反馈："第二栏的内容感觉布局不对，它的右侧贴边了。"
  *
- * 量下来是**两个独立缺陷叠在一起**：
- *   ① `.vh-diff-scroll` 只有 `padding: 8px 0`（左右都是 0），正文列自己的右内边距
- *      也是 0 ⇒ 最长的那几行**直接顶到对话框右缘**，连 1px 呼吸都没有。加上行级
- *      底色之后更明显：色块一路铺到边框，读作"内容被裁掉了"而不是"这里有一段
- *      留白"。修法不是给滚动容器加 padding（滚动条会浮在 padding 外面、内容还能
- *      滚到它下面），而是给**正文列**加右内边距 —— 色块仍然延伸到底，与 GitHub
- *      同口径。
- *   ② `word-break: break-all` 在**任意字符间**断行，把英文单词 / 路径 / URL 从中间
- *      劈开（`conte` + `nt-type`）。中文排版该用 `overflow-wrap: anywhere`：只在
- *      "一行放不下且找不到断点"时才强制断，正常文本按词断。
- *
- * 同时补齐"比对格式"缺的三样（缺了就不成立，逐条对标 GitHub / VS Code / Obsidian）：
- *   · **两列行号 + 符号列**：左号 = 旧版本、右号 = 新版本，各自从 1 独立计数 ——
- *     用户才能说清"旧版第 3 行改成了新版第 4 行"；
- *   · **改动统计** `+N −M`（模板里的 `.vh-chips`）：没有它，用户看不出这次是
- *     "改了一个字"还是"重写了全文"，只能一行行读过去；
- *   · **行内高亮**（`mark`）：行级着色只说"这行变了"，说不清"改了哪几个字"，
- *     改一个标点也整行涂红再涂绿 —— 这正是"比对格式感觉不对"的实质。
+ * 这里只剩"壳"：页头（两侧版本 + `+N −M` 统计）、提示/错误行，以及一个撑满
+ * 剩余高度的 `DiffTable`。表格的逐条口径（双行号 / 符号列 / 行内高亮 / 未改动行
+ * 折叠）都在 `components/DiffTable.vue` 里 —— 第五十轮把它们写在本文件时，
+ * 冲突弹窗那边还是"两段全文并排"，同一个产品出现了两种比对格式。
  */
 .vh-diff {
   display: flex;
@@ -640,83 +608,11 @@ async function doRestore(): Promise<void> {
   margin: auto 16px;
   text-align: center;
 }
-.vh-diff-scroll {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow: auto;
-  overscroll-behavior: contain;
-}
-.vh-table {
-  width: 100%;
-  /* 固定布局 + `<colgroup>`：行号从 9 变到 10 时正文列**不得横跳一步**。 */
-  table-layout: fixed;
-  border-collapse: collapse;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: var(--fs-12);
-  line-height: 1.6;
-}
-.vh-c-no {
-  width: 3.4em;
-}
-.vh-c-sign {
-  width: 1.8em;
-}
-.vh-table td {
-  padding: 0 8px;
-  vertical-align: top;
-  white-space: pre-wrap;
-  /* 见上文 ②：`break-all` 会劈开英文单词。 */
-  overflow-wrap: anywhere;
-}
-/* 见上文 ①：正文列的右侧留白（色块仍铺到底，留白在色块内侧）。 */
-.vh-table td:last-child {
-  padding-right: 20px;
-}
-.vh-no {
-  text-align: right;
-  color: var(--c-muted);
-  user-select: none;
-  /* 两列行号之间一条发丝线，读作"左边是旧、右边是新"的分界。 */
-}
-.vh-table td.vh-no + td.vh-no {
-  /* 行号区与内容区之间的发丝线：两列数字读作一个"行号槽"，槽与正文之间有边界。
-   * 用相邻兄弟选择器而不是类名，是为了让模板少一个"第二个行号"的临时类。 */
-  border-right: 1px solid var(--c-border);
-}
-.vh-sign {
-  text-align: center;
-  color: var(--c-muted);
-  user-select: none;
-  font-weight: 600;
-}
-.vh-line {
-  color: var(--c-text);
-}
-/* 行级底色只铺在**符号列 + 正文列**：整行铺到行号上会让两列数字也带上色，
- * 一屏下来像三块彩条。 */
-.vh-table tr.add .vh-sign,
-.vh-table tr.add .vh-line {
-  background: color-mix(in srgb, var(--c-success) 12%, var(--c-surface));
-}
-.vh-table tr.del .vh-sign,
-.vh-table tr.del .vh-line {
-  background: color-mix(in srgb, var(--c-danger) 12%, var(--c-surface));
-}
-.vh-table tr.add .vh-sign {
-  color: var(--c-success);
-}
-.vh-table tr.del .vh-sign {
-  color: var(--c-danger);
-}
-/* 行内差异：同一套色相加深一档 —— 用户一眼看出"这一行整体变了"里的"哪几个字变了"。 */
-.vh-table mark {
-  background: color-mix(in srgb, var(--c-success) 38%, transparent);
-  color: inherit;
-  border-radius: 2px;
-}
-.vh-table tr.del mark {
-  background: color-mix(in srgb, var(--c-danger) 38%, transparent);
-}
+/*
+ * 表格本身的样式（双行号 / 符号列 / 行内 mark / 折叠条）已随渲染逻辑一起移进
+ * `components/DiffTable.vue`（第六十二轮）—— 那边与冲突弹窗共用同一份，
+ * 在这里再写一遍就会出现"同一个产品两种 diff 外观"。
+ */
 
 .vh-foot {
   display: flex;
