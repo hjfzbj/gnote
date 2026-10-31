@@ -30,8 +30,10 @@ function step(name, ok, detail = '') {
 }
 
 // ── 六套主题的期望值（与 web/src/styles/tokens.css 逐值对齐）──────────────
+// 【第六十五轮】paper 三值随纸白重排更新（正文 / 强调 / 底色都换了，判据必须
+// 同批改 —— 否则本轮不改这条脚本，它就一直红着没人看）。
 const EXPECT = {
-  paper: { bg: '#f7f6f3', text: '#37352f', accent: '#0b6bcb', dark: false },
+  paper: { bg: '#f7f5f0', text: '#33312c', accent: '#0f62b0', dark: false },
   graphite: { bg: '#ffffff', text: '#1f2328', accent: '#0969da', dark: false },
   sand: { bg: '#f6f1e7', text: '#38352d', accent: '#c0392b', dark: false },
   'graphite-dark': { bg: '#191919', text: '#e9e9e9', accent: '#3b95e8', dark: true },
@@ -201,7 +203,7 @@ step('跟随系统：OS 切深色 → 界面实时变深（data-theme=graphite-d
 await setOsScheme('light')
 ts = await themeState()
 step('跟随系统：OS 切回浅色 → 界面实时变浅（theme_light=paper）',
-  ts.attr === 'paper' && !ts.dark && ts.bg === '#f7f6f3', JSON.stringify(ts))
+  ts.attr === 'paper' && !ts.dark && ts.bg === '#f7f5f0', JSON.stringify(ts))
 
 // pair 即时生效：跟随系统开着，OS 深色时点"深色时使用·午夜蓝"
 await setOsScheme('dark')

@@ -10,8 +10,8 @@ import (
 // 第三方语法的导入期转换（5.11.6）。
 //
 // 这些转换**只在导入时执行一次**，转换后库内正文为纯 GFM。
-// `cleanup=off` 是**降级模式不是等价模式**：它会把 [[wiki]]、行内 #tag、%%注释%%
-// 原样写进 notes.content，使库内正文不再保证纯 GFM，故报告必须显式警告。
+// `cleanup=off` 是**降级模式不是等价模式**：它会把 `![[嵌入]]` 原样写进
+// notes.content，使库内正文不再保证纯 GFM，故报告必须显式警告。
 
 // ── Frontmatter ──────────────────────────────────────────────────────
 
@@ -208,12 +208,6 @@ func unquote(s string) string {
 var (
 	// 形如 ![[x]]、![[x|显示]]、![[x#^块id]]
 	embedRe = regexp.MustCompile(`!\[\[([^\]\n|#]+)(?:#\^?[^\]\n|]*)?(?:\|([^\]\n]*))?\]\]`)
-	// 形如 [[x]]、[[x|显示]]、[[x#标题]]
-	//
-	// **不能用 `(?<!!)` 排除嵌入**：Go 的 RE2 不支持后向断言，编译会直接失败。
-	// 也不需要 —— 嵌入在上一趟已被全部改写掉（转成 ![]( ) 或 [[x]]），
-	// 走到这里时正文里已不存在 `![[`。
-	wikiRe = regexp.MustCompile(`\[\[([^\]\n|#]+)(?:#[^\]\n|]*)?(?:\|([^\]\n]*))?\]\]`)
 )
 
 // embedExts 判定 `![[x]]` 里的 x 是不是**文件**而不是笔记名。
@@ -225,10 +219,11 @@ var embedExts = map[string]bool{
 	"ppt": true, "pptx": true,
 }
 
-// convertWiki 处理 [[wiki]] 与 ![[嵌入]]。
+// convertWiki 处理 `![[嵌入]]`（第六十九轮起 `[[标题]]` 是本系统主语，**不再转换**）。
 //
-// 返回值 usedWiki 表示本文件里出现过 wiki 语法（用于 cleanup=off 的告警计数）。
-func convertWiki(content string, uidByTitle map[string]string, cleanup bool) (string, int) {
+// 返回值 used 表示本文件里出现过的**非 GFM** wiki 语法处数（只计 `![[嵌入]]`，
+// 用于 cleanup=off 的告警计数）。
+func convertWiki(content string, cleanup bool) (string, int) {
 	if !cleanup {
 		return content, 0
 	}
@@ -238,9 +233,10 @@ func convertWiki(content string, uidByTitle map[string]string, cleanup bool) (st
 	scan := stripCode(content)
 	used := 0
 
-	// ① 嵌入：`![[image.png]]` → `![image.png](image.png)`（交给 5.11.3.3 按相对路径导入）；
+	// 嵌入：`![[image.png]]` → `![image.png](image.png)`（交给 5.11.3.3 按相对路径导入）；
 	//    `![[笔记名]]` / `![[笔记名#^块id]]` → 降级为 `[[笔记名]]` 的链接形态
-	//    （块级引用不在支持范围内，见 14.2）。
+	//    （块级引用不在支持范围内，见 14.2；降级后 `[[笔记名]]` 即原生链接，
+	//    不再二次转换 —— 第六十九轮起 wiki 链接是主语）。
 	var out strings.Builder
 	last := 0
 	for _, m := range embedRe.FindAllStringSubmatchIndex(scan, -1) {
@@ -252,44 +248,14 @@ func convertWiki(content string, uidByTitle map[string]string, cleanup bool) (st
 		} else {
 			// 块引用 `![[笔记名#^块id]]` 必须**降级为 `[[笔记名]]`**（5.11.6 表格第 4 行）：
 			// 块级引用不在支持范围内，但**笔记级链接仍然成立**。若把 `#^块id` 一起留着，
-			// 后续 wiki 查找会用 "笔记名#^块id" 去匹配标题，必然落空 → 退化成纯文本
+			// 后续 wiki 解析会用 "笔记名#^块id" 去匹配标题，必然落空 → 退化成死文本
 			// `笔记名#^块id`，用户看到的是一句带着乱码尾巴的死文本，而不是一个可点的链接。
 			out.WriteString("[[" + stripBlockRef(target) + "]]")
 		}
 		last = m[1]
 	}
 	out.WriteString(content[last:])
-	content = out.String()
-	scan = stripCode(content)
-
-	// ② 普通 wiki 链接：命中则转 [标题](/note/<uid>)，未命中转**纯文本**
-	//    （不产生悬空链接 —— 悬空链接会在反链面板里显示成一条永远点不开的记录）。
-	var out2 strings.Builder
-	last = 0
-	for _, m := range wikiRe.FindAllStringSubmatchIndex(scan, -1) {
-		target := strings.TrimSpace(scan[m[2]:m[3]])
-		display := ""
-		if m[4] >= 0 {
-			display = scan[m[4]:m[5]]
-		}
-		out2.WriteString(content[last:m[0]])
-		if uid, ok := uidByTitle[target]; ok {
-			text := display
-			if text == "" {
-				text = target
-			}
-			out2.WriteString("[" + text + "](/note/" + uid + ")")
-		} else {
-			text := display
-			if text == "" {
-				text = target
-			}
-			out2.WriteString(text) // 未命中 → 纯文本
-		}
-		last = m[1]
-	}
-	out2.WriteString(content[last:])
-	return out2.String(), used
+	return out.String(), used
 }
 
 // stripBlockRef 去掉 wiki 目标里的 `#^块id` / `#标题` 部分，只留笔记名。
@@ -422,14 +388,15 @@ func validTagName(s string) bool {
 	return false
 }
 
-// countWikiSyntax 统计正文里 wiki 语法的出现处数。
+// countWikiSyntax 统计正文里 `![[嵌入]]` 语法的出现处数。
 //
 // 只在 cleanup=off 时用：那种模式下我们**不转换**但必须知道有多少处，
 // 否则 5.11.6 要求的"导入报告必须显式警告"永远触发不了 ——
 // 转换函数不被调用，计数自然恒为 0。
 //
-// 按 "[[ 计数：它同时覆盖 [[wiki]] 与 ![[嵌入]]，正是"非 GFM 语法"的处数。
+// 【第六十九轮】只计 `![[`（非 GFM 的嵌入形态），**不计** `[[标题]]`：
+// wiki 链接已是本系统主语，导入后照常渲染成链接，无需警告。
 func countWikiSyntax(content string) int {
 	scan := stripCode(content)
-	return strings.Count(scan, "[[")
+	return strings.Count(scan, "![[")
 }

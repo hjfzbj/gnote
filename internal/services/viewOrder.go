@@ -182,7 +182,12 @@ func ReorderNoteInView(ctx context.Context, d *sql.DB, viewKey string, p ListPar
 		}
 
 		// 3) 按邻居推算新位置。
-		newPos := curPos
+		//
+		// `newPos` **没有"沿用原位置"的缺省值**：下面三个分支各自给出具体位置，
+		// 既没有 prev 也没有 next 时无法定位，走 default 直接返回（第 224 行）。
+		// 旧写法给的是 `newPos := curPos` —— 那个初值在不返回的分支里全被覆盖，
+		// 是一处死赋值（ineffassign）。用零值声明，语义上也不暗示"可以沿用"。
+		var newPos int64
 		switch {
 		case prevPos.Valid && nextPos.Valid:
 			if prevPos.Int64 > nextPos.Int64 {

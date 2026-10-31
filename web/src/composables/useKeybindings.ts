@@ -77,14 +77,53 @@ export const DEFAULT_BINDINGS: Record<ActionId, string> = {
  *
  * 它们**不可用作默认**，用户强行绑定时也要给出提示 —— 绑了之后按下去走的是
  * 浏览器行为，用户会以为"快捷键坏了"，而这种 bug 从代码上看毫无异常。
+ *
+ * 【第六十六轮 · 补齐】原来只有 7 条，漏掉的都是**浏览器/窗口管理器层面**处理的
+ * 那批：用户把它们绑上之后按下去毫无反应，且没有任何报错。收录标准是"交给浏览器
+ * 处理、页面拿不到可取消的 keydown"，不是"看起来像系统键"：
+ *   · 窗口 / 标签页：Ctrl+N、Ctrl+T、Ctrl+W、Ctrl+Shift+N/T/W、Ctrl+Tab、
+ *     Ctrl+Shift+Tab、Ctrl+1…9、Ctrl+0 —— 归浏览器窗口模型；
+ *   · 地址栏 / 下载 / 开发者工具：Ctrl+L、Ctrl+J、Ctrl+Shift+I/J/C；
+ *   · 退出与全屏：Ctrl+Shift+Q、Alt+F4、F11。
+ *
+ * 【刻意不收的两类】：
+ *   · `Ctrl+K`（搜索笔记）、`Ctrl+P`（命令面板）、`Ctrl+E` 这类**地址栏搜索键** ——
+ *     它们是否可拦取决于浏览器版本，而 Gmail / Google Docs 长期拦下 Ctrl+K，
+ *     说明多数浏览器会把 keydown 交给页面；把它们列入禁止会无端砍掉用户的选择。
+ *     默认表里 `Ctrl+K` 仍是"搜索"（Linear / Slack / GitHub 同一口径）。
+ *   · `Ctrl+F` / `Ctrl+H` / `Ctrl+S`：浏览器在**页面内**的查找与保存可以被拦，
+ *     且业界（Obsidian / VS Code / Word）就是这么用的。
  */
 export const RESERVED_COMBOS: string[] = [
+  // 窗口 / 标签页
   'Ctrl+N',
   'Ctrl+Shift+N',
   'Ctrl+T',
+  'Ctrl+Shift+T',
   'Ctrl+W',
+  'Ctrl+Shift+W',
+  'Ctrl+Tab',
+  'Ctrl+Shift+Tab',
+  'Ctrl+0',
+  'Ctrl+1',
+  'Ctrl+2',
+  'Ctrl+3',
+  'Ctrl+4',
+  'Ctrl+5',
+  'Ctrl+6',
+  'Ctrl+7',
+  'Ctrl+8',
+  'Ctrl+9',
+  // 地址栏 / 下载 / 开发者工具 / 书签栏
+  'Ctrl+L',
+  'Ctrl+J',
+  'Ctrl+Shift+I',
+  'Ctrl+Shift+J',
+  'Ctrl+Shift+C',
   'Ctrl+Shift+B',
+  // 退出 / 全屏
   'Ctrl+Shift+Q',
+  'Alt+F4',
   'F11',
 ]
 

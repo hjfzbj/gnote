@@ -677,8 +677,8 @@ function goto(path: string): void {
             <template v-else-if="activeCategory === 'editor'">
               <h3 class="st-h3">编辑器</h3>
               <p class="st-desc">
-                下面四项同时作用于<strong>编辑态与阅读态</strong>（5.3 / 6.2）—— 两侧用同一组
-                字体与字号，"所见即所得"才成立；分成两套会让同一篇笔记在两种模式下折行位置都不同。
+                字号、字体与行距同时作用于<strong>编辑与阅读</strong>两种状态，同一篇笔记在两边
+                排出来是一样的。
               </p>
 
               <!--
@@ -706,8 +706,9 @@ function goto(path: string): void {
                 </button>
               </div>
               <p class="st-hint">
-                13–22 区间（当前 {{ fontSize }}px）。中文正文低于 13px 会糊，高于 22px
-                一行放不下 45 字 —— 两侧都不利于连续阅读。
+                当前 {{ fontSize }}px。16px 是三端的正文基准，不随屏幕大小变——字号由可读性
+                决定，不由设备决定（iOS HIG 正文 17pt / Material bodyLarge 16sp 同一档）；
+                14px 在手机上有两个代价：iOS 聚焦正文时会把整页放大，且 375px 屏上只剩 24 字一行。
               </p>
 
               <h4 class="st-h4 st-h4-2">字体</h4>
@@ -762,7 +763,7 @@ function goto(path: string): void {
                 </button>
               </div>
               <p class="st-hint">
-                段与段之间的额外空白。默认「无」与 Ulysses 同口径（多数人靠空行分段）。作用于阅读态。
+                段与段之间的额外空白。多数人用空行分段，故默认「无」。只在阅读时生效。
               </p>
 
               <h4 class="st-h4 st-h4-2">首行缩进</h4>
@@ -780,7 +781,7 @@ function goto(path: string): void {
                 </button>
               </div>
               <p class="st-hint">
-                中文长文常用「两字符」（2em）；Markdown 写作默认不缩进。作用于阅读态。
+                中文长文常用两字符缩进；Markdown 写作习惯不缩进。只在阅读时生效。
               </p>
 
               <!--
@@ -807,16 +808,15 @@ function goto(path: string): void {
               -->
               <h4 class="st-h4 st-h4-2">行宽</h4>
               <p class="st-hint">
-                行宽（正文列最大宽度）由<strong>编辑区工具栏的「宽度」按钮</strong>切换：舒适窄栏（约 45–75
-                字符，中文 16px 下约 48 字）或铺满。该选择会记住并跨设备同步，因此这里不再重复一份 ——
-                同一件事两个入口、两套阈值只会互相打架。
+                正文列的宽度由<strong>编辑区工具栏的「宽度」按钮</strong>切换（舒适窄栏 / 铺满），
+                选择会被记住并在各设备间同步，因此这里不再重复一份。
               </p>
 
               <h4 class="st-h4 st-h4-2">打字机模式</h4>
               <div class="st-row">
                 <div class="st-row-text">
                   <span class="st-row-label">光标行保持居中</span>
-                  <span class="st-row-hint">便于长文连续写作（5.13.2）</span>
+                  <span class="st-row-hint">长文连续写作时眼睛不必上下追行</span>
                 </div>
                 <button
                   type="button"
@@ -877,7 +877,7 @@ function goto(path: string): void {
               <div class="st-row">
                 <div class="st-row-text">
                   <span class="st-row-label">编辑态拼写检查</span>
-                  <span class="st-row-hint">浏览器原生检查；对中文无意义，英文专有名词可能误报</span>
+                  <span class="st-row-hint">对中文无效；英文专有名词可能误报</span>
                 </div>
                 <button
                   type="button"
@@ -921,8 +921,7 @@ function goto(path: string): void {
             <template v-else-if="activeCategory === 'writing'">
               <h3 class="st-h3">写作目标</h3>
               <p class="st-desc">
-                每日目标字数（5.8.2）。设 0 表示不设目标 —— 目标进度条随之隐藏，
-                而不是显示一条永远为 0% 的进度。
+                每天想写多少字。设为 0 表示不设目标，每日笔记里的进度条会一并隐藏。
               </p>
               <div class="st-row">
                 <div class="st-row-text">
@@ -942,8 +941,8 @@ function goto(path: string): void {
 
               <h4 class="st-h4 st-h4-2">时区</h4>
               <p class="st-desc st-desc-2">
-                决定"每日笔记"与统计按哪一天归组（5.8.1）。修改时区<strong>不重写</strong>历史
-                记录 —— 历史日期是当时的事实。
+                决定「每日笔记」与写作统计按哪一天归组。改动时区<strong>不会改写</strong>已有记录，
+                历史日期保持写下的那一天。
               </p>
               <select
                 class="st-select field-select"
@@ -1001,8 +1000,8 @@ function goto(path: string): void {
             <template v-else-if="activeCategory === 'history'">
               <h3 class="st-h3">历史版本</h3>
               <p class="st-desc">
-                每次保存前把旧内容存入历史。保留策略是<strong>数量优先的双上限</strong>
-                （最近 N 天 ∩ 单篇最近 M 个版本），数量上限通常先触发。
+                每次保存前给旧内容留一份，随时可以查看差异并恢复。旧版本同时受
+                <strong>保留天数</strong>与<strong>单篇上限</strong>限制，超出任一项的会被清理。
               </p>
               <div class="st-row">
                 <div class="st-row-text">
@@ -1061,8 +1060,8 @@ function goto(path: string): void {
             <template v-else-if="activeCategory === 'backup'">
               <h3 class="st-h3">数据库备份</h3>
               <p class="st-desc">
-                按间隔自动把数据库复制一份到备份目录（5.12）。备份是<strong>整库拷贝</strong>，
-                恢复时停服替换数据文件即可。
+                按间隔把<strong>整个数据库</strong>复制一份到备份目录。需要恢复时，用它替换
+                数据目录里的数据库文件即可。
               </p>
               <div class="st-row">
                 <div class="st-row-text">
@@ -1115,8 +1114,8 @@ function goto(path: string): void {
                 />
               </label>
               <p class="st-hint">
-                路径须为绝对路径或以 <code>{DATA_DIR}</code> 开头，且规范化后不含
-                <code>..</code>；否则服务端返回 400。
+                路径须为绝对路径，或以 <code>{DATA_DIR}</code> 开头；不能包含
+                <code>..</code> 上级目录。格式不符时不会保存。
               </p>
             </template>
 
@@ -1124,7 +1123,8 @@ function goto(path: string): void {
             <template v-else-if="activeCategory === 'attachments'">
               <h3 class="st-h3">附件</h3>
               <p class="st-desc">
-                附件脱离笔记后进入待清理队列，按保留天数自动删除（5.2.2）。
+                笔记里删掉的图片等附件会先进待清理队列，超过保留天数后自动删除。在此之前
+                仍可恢复关联。
               </p>
               <div class="st-row">
                 <div class="st-row-text">
@@ -1154,8 +1154,7 @@ function goto(path: string): void {
             <template v-else-if="activeCategory === 'shortcuts'">
               <h3 class="st-h3">快捷键</h3>
               <p class="st-desc">
-                键位存服务端 <code>preferences.keybindings</code>，跨设备同步
-                （5.16）。自定义与冲突校验在参考面板里完成。
+                键位保存在账号里，在各设备间同步。可打开参考面板自定义，冲突会当场提示。
               </p>
               <ul class="st-keys">
                 <li v-for="r in keyRows" :key="r.id" class="st-key-row">
@@ -1173,8 +1172,7 @@ function goto(path: string): void {
             <template v-else-if="activeCategory === 'security'">
               <h3 class="st-h3">安全</h3>
               <p class="st-desc">
-                修改密码会让<strong>所有设备下线</strong>（<code>token_version</code> 递增的必然
-                结果，5.1），提交成功后需要重新登录。
+                修改密码后，<strong>其它设备会退出登录</strong>，需要用新密码重新登录。
               </p>
               <button type="button" class="st-btn st-btn-block" @click="goto('/change-password')">
                 修改密码
@@ -1536,15 +1534,32 @@ function goto(path: string): void {
 }
 
 /* ── 档位选择 / 数字输入 / 下拉 ── */
+/*
+ * 【第六十五轮】档位组从 flex-wrap 改成**等宽网格**。
+ *
+ * 起因（375px 实测，tmp/probe65b.mjs）：字号有 5 档，一行放不下就换行，
+ * 而 flex 的 `flex: 1 1 0` 是**逐行**分配剩余空间的 —— 实测得到
+ * 95 / 95 / 95 / 146 / 146：前三个挤、后两个各占半行宽，同一组档位读出
+ * 大小两档，看着像两组控件。任何"允许换行的 flex 分段控件"都有这个毛病，
+ * 换行点不同则分到的宽度不同。
+ *
+ * 修法用 `grid-auto-flow: column` + `grid-auto-columns: minmax(0, 1fr)`：
+ * **子元素有几个就生成几列、列列等宽**，模板不需要知道档位数量（加一档
+ * 不用改样式）。`minmax(0, …)` 的下界必须是 0 —— grid item 的 `min-width`
+ * 默认是 `auto`，下界留在 auto 上时列宽会被最长文案撑开，又回到不等宽。
+ *
+ * 为什么不是"永远一行不换行"：360px 上 5 列各 51px、320px 上各 44px，
+ * 「14」「16」这种两字符文案仍然放得下（3 列的行距档在 320px 上也是 76px，
+ * 与改动前完全一致），故不做换行兜底。
+ */
 .st-seg {
-  display: flex;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
   gap: 6px;
-  /* 【第六十一轮】档位变多（字号 5 档 / 行宽 4 档）后，窄屏一行放不下：
-   * 允许换行，而不是把每个按钮压到 40px 以内点不中。 */
-  flex-wrap: wrap;
 }
 .st-seg-btn {
-  flex: 1 1 0;
+  min-width: 0;
   min-height: var(--tap-min);
   border: 1px solid var(--c-border);
   background: var(--c-surface);
@@ -1552,12 +1567,6 @@ function goto(path: string): void {
   border-radius: var(--radius-sm);
   font-size: var(--fs-14);
   cursor: pointer;
-  /*
-   * 【第六十一轮】`min-width` 兜住"自动换行后仍被压成一条":
-   * 字号档 `14` 只需 46px，行距档「标准（1.7）」需要 ~96px ——
-   * 用 72px 作为可点宽度下限，四个汉字以内不会折成两行。
-   */
-  min-width: 72px;
   padding: 0 10px;
 }
 .st-seg-btn.is-on {

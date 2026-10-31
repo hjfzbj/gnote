@@ -1237,7 +1237,7 @@ func partB(f *fixture) {
 // ── C. 散装 .md 与第三方语法转换（5.11.6）─────────────────────────────
 
 func partC(f *fixture) {
-	// C1 Frontmatter → title / tags / aliases；[[wiki]] → /note/<uid>
+	// C1 Frontmatter → title / tags / aliases；[[wiki]] 原样保留为原生链接
 	//
 	// 【第四十一轮 · 判据反转】行内 `#tag` **默认不再提取**（`inlineTags` 缺省 off）。
 	// 旧断言（"从正文移除并进 tags 表"）已被设计删除，必须同批反转 —— 留着就是
@@ -1313,12 +1313,12 @@ func partC(f *fixture) {
 			"C3b 落库标签名均为合法 UTF-8（不得被字节级扫描截断）",
 			fmt.Sprintf("tags=%v", names))
 
-		// wiki 链接
+		// wiki 链接（第六十九轮起 [[标题]] 是主语，cleanup=on 也不转换）
 		if yi != "" {
-			check(strings.Contains(content, "/note/"+yi),
-				"C2 [[wiki]] 命中标题 → /note/<uid>", trim(content))
-			check(!strings.Contains(content, "[[乙标题]]"),
-				"C2 转换后正文不含 [[wiki]] 语法", trim(content))
+			check(strings.Contains(content, "[[乙标题]]"),
+				"C2 [[wiki]] 命中标题 → 原样保留为原生链接（不再转 /note/<uid>）", trim(content))
+			check(!strings.Contains(content, "/note/"+yi),
+				"C2 原生 wiki 链接不写成 /note/<uid>", trim(content))
 		}
 	}
 
@@ -1357,9 +1357,10 @@ func partC(f *fixture) {
 			fmt.Sprintf("fromDataUri=%d failed=%v", j5.Assets.FromDataUri, j5.Assets.Failed))
 	}
 
-	// C6 cleanup=off 是降级模式：保留非 GFM 语法且报告必须警告
+	// C6 cleanup=off 是降级模式：`[[标题]]` 原生保留（不转换、也不警告）、
+	// `![[嵌入]]` 原样保留但必须显式警告（第六十九轮起 wiki 链接已是主语）。
 	files6 := map[string]string{
-		"戊.md": "戊正文 [[未命中]] 与 #标签 保留\n",
+		"戊.md": "戊正文 [[未命中]] 与 ![[img.png]] 保留\n",
 	}
 	j6, ok := importLoose(f, files6, "cleanup=off")
 	if !ok {
@@ -1367,11 +1368,11 @@ func partC(f *fixture) {
 	}
 	warned := false
 	for _, w := range j6.Warnings {
-		if strings.Contains(w, "非 GFM") {
+		if strings.Contains(w, "![[") {
 			warned = true
 		}
 	}
-	check(warned, "C6 cleanup=off 时报告显式警告（5.11.6 强制性要求）",
+	check(warned, "C6 cleanup=off 时报告对 ![[嵌入]] 显式警告（5.11.6 强制性要求）",
 		fmt.Sprintf("warnings=%v", j6.Warnings))
 	var wu string
 	for _, uid := range listNotesAll(f) {
@@ -1386,7 +1387,9 @@ func partC(f *fixture) {
 	if wu != "" {
 		c6, _ := getNote(f, wu)["content"].(string)
 		check(strings.Contains(c6, "[[未命中]]"),
-			"C6 cleanup=off 时 [[wiki]] 原样保留（降级模式）", trim(c6))
+			"C6 cleanup=off 时 [[wiki]] 原样保留（原生链接）", trim(c6))
+		check(strings.Contains(c6, "![[img.png]]"),
+			"C6 cleanup=off 时 ![[嵌入]] 原样保留（降级模式）", trim(c6))
 	}
 
 	// C7 锚点链接不得被行内 #tag 提取破坏（5.11.6 的提取范围）
@@ -1447,7 +1450,7 @@ func partC(f *fixture) {
 			fmt.Sprintf("tags=%v", tags7))
 	}
 
-	// C8 ![[笔记名#^块id]] 降级为笔记级链接（5.11.6 表格第 4 行）
+	// C8 ![[笔记名#^块id]] 降级为笔记级原生链接（5.11.6 表格第 4 行）
 	files8 := map[string]string{
 		"块甲.md": "块甲正文\n",
 		"块乙.md": "块乙正文\n\n引用 ![[块甲#^abc123]] 结束\n",
@@ -1473,8 +1476,8 @@ func partC(f *fixture) {
 		check(false, "C8 找到块甲 / 块乙 两篇", fmt.Sprintf("甲=%q 乙=%q", jiaUID, yiUID))
 	} else {
 		c8, _ := getNote(f, yiUID)["content"].(string)
-		check(strings.Contains(c8, "/note/"+jiaUID),
-			"C8 ![[块甲#^abc123]] 降级为指向块甲的笔记链接",
+		check(strings.Contains(c8, "[[块甲]]"),
+			"C8 ![[块甲#^abc123]] 降级为指向块甲的 wiki 链接",
 			trim(c8))
 		check(!strings.Contains(c8, "^abc123"),
 			"C8 块 id 不残留在正文里", trim(c8))
@@ -1730,7 +1733,7 @@ func partC(f *fixture) {
 		}
 	}
 	check(strings.Contains(c14, "[[未建笔记]]"),
-		"C14 缺省不转语法：[[wiki]] 原样留在正文（宁可不可点，也不丢语法）", trim(c14))
+		"C14 缺省不转语法：[[wiki]] 原样留在正文（原生链接，不丢语法）", trim(c14))
 	check(strings.Contains(c14, "#可能的标签"),
 		"C14 缺省不认标签：正文 #标签 原样保留", trim(c14))
 	check(strings.Contains(c14, "http://127.0.0.1/a.png"),

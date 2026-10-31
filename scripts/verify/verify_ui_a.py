@@ -61,7 +61,7 @@ MUST_HAVE = [
     # 三套浅色取 Notion / GitHub Primer / Bear 三口径，三套深色同族反转。
     # 每条钉一套的**标志值**（六套全量 WCAG 验算见 docs §24 与 check_p P90）。
     ("A1  六套主题变量块（midnight 块在）", "web/src/styles/tokens.css", ":root[data-theme='midnight']"),
-    ("A2  浅色默认主题 paper 正文",     "web/src/styles/tokens.css", "--c-text: #37352f"),
+    ("A2  浅色默认主题 paper 正文",     "web/src/styles/tokens.css", "--c-text: #33312c"),
     ("A3  深色默认主题 graphite-dark 底", "web/src/styles/tokens.css", "--c-bg: #191919"),
     ("A4  有成片选中用的浅底",          "web/src/styles/tokens.css", "--c-selected-soft"),
 

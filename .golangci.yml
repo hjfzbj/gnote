@@ -29,6 +29,20 @@ linters:
         linters:
           - errcheck   # 烟囱测试里大量"尽力而为"的忽略，不要求逐个检查
           - bodyclose
+      # tmp/ 是**本地草稿目录**（.gitignore 的「临时、日志、覆盖率」段已忽略），
+      # 里面是历轮压测 / 复现 / 定位脚本：不是产品代码，也不随仓库分发。
+      # 它们**故意**不检查 `defer rows.Close()` 这类"进程退出即消失"的错误，
+      # 逐个补 `_ =` 只会让草稿更难读。范围写 `^tmp/` 通配在这里不生效（path
+      # 是正则），故用 `^tmp/` 前缀锚定，避免误伤将来某个包名里含 tmp 的正式代码。
+      - path: ^tmp/
+        linters:
+          - errcheck
+          - bodyclose
+          - govet
+          - ineffassign
+          - staticcheck
+          - unused
+          - misspell
 
 formatters:
   enable:

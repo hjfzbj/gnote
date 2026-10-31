@@ -6,6 +6,7 @@
 
 import { computed } from 'vue'
 import type { NoteListItem } from '@shared/types'
+import { coverUrl } from '../metadata/cover'
 
 const props = withDefaults(
   defineProps<{
@@ -134,9 +135,16 @@ const extraTagCount = computed(() => Math.max(0, props.note.tags.length - MAX_TA
 /** 4.3.2：封面只在**卡片视图**下作为 16:9 横幅显示；列表 / 紧凑不显示。 */
 const showCover = computed(() => props.mode === 'card' && !!props.note.cover)
 
-const coverUrl = computed(() =>
-  props.note.cover ? `/api/attachments/${props.note.cover}/content` : '',
-)
+/**
+ * 封面地址。
+ *
+ * 【第六十八轮】`note.cover` 是**附件 uid**（`metadata.cover` 的新口径），
+ * 这里不再手写拼串，统一交给 `coverUrl()` —— 它同时兼容历史数据里存的整条路径
+ * `/api/attachments/<uid>/content`。原来手拼 `/api/attachments/${cover}/content`
+ * 遇到历史数据会拼出两层前缀，图片静默 404（`<img>` 不会报错，只是一片空白），
+ * 这正是"上传了封面但列表里看不到"的直接原因。
+ */
+const coverSrc = computed(() => coverUrl(props.note.cover))
 
 const badges = computed(() => {
   const out: { key: string; text: string }[] = []
@@ -213,7 +221,7 @@ const dailyDateText = computed(() => {
     @click="onCardClick"
     @contextmenu="$emit('contextmenu', $event)"
   >
-    <img v-if="showCover" class="card-cover" :src="coverUrl" alt="" loading="lazy" />
+    <img v-if="showCover" class="card-cover" :src="coverSrc" alt="" loading="lazy" />
 
     <div class="card-main" @click="onCardClick">
       <label v-if="selectable" class="card-check">
@@ -434,34 +442,103 @@ const dailyDateText = computed(() => {
 }
 
 /*
- * 列表：**横向一行** —— [标题] [摘要] [时间·徽标·标签]，只有底部一条分隔线，
- * **无卡片框、无背景**。
+ * 列表：**两行式** —— 第一行「标题 ……… 时间」，第二行「摘要」，底部一条分隔线，
+ * 无卡片框、无圆角、无背景。
  *
- * 差异必须落在**结构**上（横排 vs 竖排、有无边框背景），不能只改内边距 ——
- * 只改 padding / radius 时两种视图在用户眼里仍然是"同一种卡片"。
+ * 【第六十九轮重做】此前是"标题 | 摘要 | 元信息"横向挤一行，问题是**没有层级**：
+ * 三个字段同一基线上平铺，标题被压成 2–3 个字、摘要消失、右列的标签宽度逐行
+ * 不同导致整列参差 —— 看起来像一张没画好线的表格，不像列表。
+ *
+ * 行业口径（Obsidian 的 list view、Notion 的 List view、Apple Notes、Bear）一致
+ * 是**两行**：标题独占第一行（主信息、可扫读），摘要另起一行做次要信息，时间
+ * 右对齐在同一视线上。行高 56–64px，行间用极淡的分隔线，悬停整行变色。
+ *
+ * 差异必须落在**结构**上（banner / 两行 / 分隔线），不能只改内边距 —— 只改
+ * padding 时两种视图在用户眼里仍然是"同一种卡片"。
  */
 .card-list {
-  flex-direction: row;
-  align-items: center;
+  display: block;
   background: transparent;
   border: none;
   border-bottom: 1px solid var(--c-border);
   border-radius: 0;
-  padding: var(--sp-2) var(--sp-3);
+  padding: 0;
+  transition: background-color 120ms ease;
 }
 
+/* 悬停整行变色（列表视图的通行反馈：列表行是"可点的一行"，不是"一张卡"）。 */
+.card-list:hover {
+  background: var(--c-hover);
+}
+
+/*
+ * 两行两列：左列吃剩余宽度，右列放时间 / 徽标（宽度按内容，右对齐）。
+ *
+ * 用 `grid-template-areas` 而不是自动流：`.card-main` 里还有「多选勾选框」与
+ * 「回收站的删除说明」两个可选子元素，自动流会把它们插到不该在的格子里。
+ */
 .card-list .card-main {
-  flex-direction: row;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: auto auto auto;
+  grid-template-areas:
+    'head meta'
+    'excerpt meta'
+    'trash meta';
+  column-gap: var(--sp-3);
+  row-gap: 2px;
   align-items: center;
-  gap: var(--sp-3);
-  padding: 0;
+  padding: var(--sp-3) var(--sp-4);
+}
+
+/* 多选态：勾选框靠左独立摆放，不参与两行的排布。 */
+.card-list .card-check {
+  position: absolute;
+  left: var(--sp-3);
+  top: 50%;
+  transform: translateY(-50%);
+}
+.card-list:has(.card-check) .card-main {
+  padding-left: calc(var(--sp-4) + 24px);
+}
+
+.card-list .card-head {
+  grid-area: head;
+  min-width: 0;
 }
 
 .card-list .card-excerpt {
+  grid-area: excerpt;
+  min-width: 0;
   -webkit-line-clamp: 1;
   line-clamp: 1;
-  flex: 1;
-  min-width: 0;
+  /* 列表态摘要降**两档**到 12px：它是次要信息，与标题拉不开档位就会两行等重，
+   * 用户扫读时眼睛没有落点。字号阶梯只有 12/14/16…（不为此新增 13，阶梯本身
+   * 就是设计要求）。 */
+  font-size: var(--fs-12);
+}
+
+.card-list .card-meta {
+  grid-area: meta;
+  justify-self: end;
+  margin-left: 0;
+  flex-wrap: nowrap;
+  /*
+   * 右列**只放时间与状态徽标**，不放标签。
+   *
+   * 标签是变长内容（"工作" vs "2026 年度规划"），逐行宽度不同会让右列边缘
+   * 参差 —— 这正是"丑"的主因。行业里 Obsidian 的 "Show tags in list" 默认
+   * 是**关**的，Notion / Apple Notes 的列表也不显示标签：列表负责"定位"，
+   * 标签在卡片视图和属性面板里看。
+   */
+}
+
+.card-list .card-tag {
+  display: none;
+}
+
+.card-list .card-trash {
+  grid-area: trash;
 }
 
 /* 列表行的标题降一档（16 → 14）：卡片态标题是"封面下的主标题"，列表态是
@@ -471,22 +548,9 @@ const dailyDateText = computed(() => {
   font-weight: 500;
 }
 
-/* 元信息推到行尾 —— 列表行的通行排布，也是"横排"最直观的证据。 */
-.card-list .card-meta {
-  margin-left: auto;
-  /*
-   * 【M3 第 4 批 · 响应式审查】由 `flex: none` 改为**可收缩**。
-   *
-   * 列表态是横排单行（标题 / 摘要 / 时间·徽标·标签）。`flex: none` 意味着 meta
-   * 按 max-content 定宽、拒绝收缩 —— 在 840–1080px 的双栏下中间栏只有 280px，
-   * 容器宽 248px，而 meta 可能含"时间 + 2 个徽标 + 3 个标签"（约 200px）；
-   * 剩下 48px 要塞标题与摘要，标题被挤成两三个字、摘要直接消失。
-   * 改为 `0 1 auto` + `overflow:hidden` 后，meta 让位于标题与摘要，
-   * 极端情况下自身截断 —— 主信息（标题）优先，这是列表态的通则。
-   */
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
+/* 列表行的图标做小一档，避免 emoji 把行高撑起来。 */
+.card-list .card-icon {
+  font-size: var(--fs-14);
 }
 
 /* ── 多选选中态 ──────────────────────────────────────────────────────────

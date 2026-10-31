@@ -11,12 +11,14 @@
 // 只读态（回收站）下 checkbox 必须 `disabled`（4.10 补充 / 手动 7 判据）。
 
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { render, renderWithMath } from '../markdown/pipeline'
 import { TYPOGRAPHY_EVENT } from '../state/typography'
 import { applyImageSizes, enhance } from '../markdown/phase2'
 import { attachCodeCopy } from '../markdown/fence'
 import { attachLightbox, closeLightbox } from '../markdown/lightbox'
-import { attachInternalAnchor } from '../markdown/anchor'
+import { attachInternalAnchor, attachInternalNoteLinks } from '../markdown/anchor'
+import { hydrateWikiLinks } from '../markdown/wikiLink'
 import { applyAttachmentPreview } from '../markdown/attachment'
 import { attachScrollHint, refreshScrollX } from '../markdown/scrollHint'
 
@@ -57,8 +59,38 @@ const el = ref<HTMLElement | null>(null)
 let detachCopy: (() => void) | null = null
 let detachLightbox: (() => void) | null = null
 let detachAnchor: (() => void) | null = null
+let detachNoteLinks: (() => void) | null = null
 let detachScroll: (() => void) | null = null
 let controller: AbortController | null = null
+
+/**
+ * 站内笔记链接（双链）走路由跳转，而不是整页刷新（第六十八轮）。
+ *
+ * 注意只**换路由**、不碰 lightbox：容器上因此会有两个 click 委托（锚点滚动 +
+ * 笔记跳转），各自只认自己的 `href` 前缀，互相不干扰。
+ */
+const router = useRouter()
+function openNoteByUid(uid: string): void {
+  void router.push(`/note/${uid}`)
+}
+
+/*
+ * 悬空 wiki 链接（`[[不存在的标题]]`）被点击时的说明（第六十九轮）。
+ *
+ * 它是"没有 href 的 <a>"，点上去浏览器不会有任何反应 —— 静默无响应会被读成
+ * "链接坏了"。Obsidian 在这种情况下直接创建那篇笔记；这里**不自动创建**
+ * （一次误点就在库里留一篇空笔记，代价不对称），改为给出可操作的说明。
+ */
+let missingTimer: number | null = null
+function onWikiMissing(title: string): void {
+  if (title === '') return
+  warn.value = `《${title}》这篇笔记还不存在。先在列表里新建它，这段 [[${title}]] 会自动连上。`
+  if (missingTimer !== null) window.clearTimeout(missingTimer)
+  missingTimer = window.setTimeout(() => {
+    warn.value = ''
+    missingTimer = null
+  }, 4000)
+}
 
 /** 5.3.1：data-line 是 1-based（与后端 taskService 的 LineNo 同一口径）。 */
 function lineOf(node: Element): number {
@@ -150,6 +182,14 @@ watch(html, async () => {
   applyTaskState(root)
   detachAnchor?.()
   detachAnchor = attachInternalAnchor(root)
+  detachNoteLinks?.()
+  detachNoteLinks = attachInternalNoteLinks(root, openNoteByUid, onWikiMissing)
+  /*
+   * `[[标题]]` 的占位 `<a>` 需要解析成 uid 才能点（第六十九轮）。
+   *
+   * 不 await：解析是网络往返，正文不该等它；resolve 回来后自己回填 href。
+   */
+  void hydrateWikiLinks(root)
   // 横滑提示：先挂监听（初始状态在里面算一次），增强跑完后再补算一次 ——
   // Shiki / KaTeX 是在这之后才把占位换成真实结构的，届时宽度才定下来。
   detachScroll?.()
@@ -212,10 +252,13 @@ watch(
 
 onBeforeUnmount(() => {
   if (debounce !== null) window.clearTimeout(debounce)
+  if (missingTimer !== null) window.clearTimeout(missingTimer)
   controller?.abort()
   detachCopy?.()
   detachLightbox?.()
   detachAnchor?.()
+  detachNoteLinks?.()
+  detachNoteLinks = null
   detachScroll?.()
   detachScroll = null
   // 遮罩是**追加到 body** 上的（不在本组件的 DOM 里），卸载组件不会带走它。

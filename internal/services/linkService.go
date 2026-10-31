@@ -15,8 +15,91 @@ import (
 	"notes/internal/apierr"
 )
 
-// linkRe 是 5.5.3 规定的内部链接正则（标准 Markdown 链接 + /note/<uid>）。
+// linkRe 是**显式**内部链接的语法（标准 Markdown 链接 + `/note/<uid>`）。
 var linkRe = regexp.MustCompile(`\[([^\]]*)\]\(/note/([A-Za-z0-9_-]{16,32})\)`)
+
+/*
+ * 【第六十九轮】`[[标题]]` 升级为一等语法（wiki link）。
+ *
+ * 行业口径：双链这一概念本身诞生于 wiki 系（MediaWiki `[[页面]]`），Obsidian /
+ * Logseq / Roam / Bear / Trilium 全部以 `[[标题]]` 为主语法，`[文字](url)` 只作为
+ * 通用 Markdown 兼容层。此前本系统**只认** `[文字](/note/<uid>)`，`[[ ]]` 仅在导入
+ * 转换里出现（`importConvert.go`），导出/编辑时用户写下的 `[[标题]]` 会变成纯文本、
+ * 出链面板空空 —— 与"双链笔记"的行业预期不符。
+ *
+ * 解析口径（与 Obsidian 对齐）：
+ *   · `[[标题]]`        —— 按标题解析到 uid；
+ *   · `[[标题|显示文字]]` —— 方括号后段只改显示文字，解析仍按标题；
+ *   · 标题匹配**忽略首尾空白与大小写**，命中标题优先、其次命中别名；
+ *   · 目标在回收站 ⇒ 视为未解析（与"软删除目标不出现在链表面板"同一口径）。
+ *
+ * 正则用 `[^\[\]|\n]` 限定字符集：标题里出现 `|`、`[`、`]` 或换行即不是 wiki 链接，
+ * 宁可当普通文本，也不要贪婪匹配把两段正文吞进一个链接（解析错比不解析更难排查）。
+ */
+var noteWikiRe = regexp.MustCompile(`\[\[([^\[\]|\n]{1,200})(?:\|([^\[\]\n]{0,200}))?\]\]`)
+
+/*
+ * wikiUIDPrefix 是 wiki 链接 `[[标题]]` 的占位 uid 前缀（无论已解析还是悬空）。
+ *
+ * 为什么不存空串：`note_links.target_uid` 是 NOT NULL，且唯一约束是
+ * (source_note_id, target_uid, source_line) —— 同一行里两个不同的悬空链接
+ * （`[[A]] 与 [[B]]`）都存空串会撞唯一约束，后一条被 INSERT OR IGNORE 静默吞掉。
+ * 占位 uid 保证"同一行不同标题各记一行"。
+ *
+ * 它可以被识别（前缀 + 小写标题），因此**改名跟随**只处理 wiki 链接、
+ * **显式 Markdown 链接**（带真 uid）不受影响，两类关系不会串。
+ * 解析结果存在 `target_note_id` 上，`target_uid` 恒为占位 —— 这也是为什么
+ * 悬空与已解析的 wiki 链接共用同一个 `wiki:` 前缀，改名跟随才能一条不漏。
+ */
+const wikiUIDPrefix = "wiki:"
+
+// wikiPlaceholderUID 是 wiki 链接的占位 uid（确定性，故可回填可去重）。
+func wikiPlaceholderUID(title string) string {
+	return wikiUIDPrefix + strings.ToLower(strings.TrimSpace(title))
+}
+
+// rowQueryer 让同一段查询既能跑在 *sql.DB 上、也能跑在事务内的 *sql.Conn 上。
+//
+// 不加这层抽象就得写两份（事务内必须用 conn，否则读不到未提交的写入）。
+type rowQueryer interface {
+	QueryRowContext(ctx context.Context, query string, args ...interface{}) *sql.Row
+}
+
+/*
+ * lookupNoteByTitle 把标题解析成笔记（供 wiki 链接与标题解析端点共用）。
+ *
+ * 返回的 uid 为空表示"没有这篇"（悬空），**不是错误** —— 悬空链接是合法状态
+ * （Obsidian 里那叫 unresolved link，界面上必须能区分出来）。
+ *
+ * 排序：标题精确命中优先于别名命中；同为别名命中时取最近更新的那篇。
+ * 不加 `ORDER BY` 时 SQLite 按 rowid 返回，同名笔记（标题允许重复）会稳定地
+ * 连到最早建的那篇 —— 用户点开的是哪篇全看创建顺序，属不可解释行为。
+ *
+ * 这里**不掺 `is_pinned`**：置顶是浏览偏好，与"这个名字指哪篇笔记"无关，
+ * 掺进来会让"置顶一篇同名笔记"改变所有旧链接的指向。
+ */
+func lookupNoteByTitle(ctx context.Context, q rowQueryer, title string) (int64, string, error) {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return 0, "", nil
+	}
+	var id int64
+	var uid string
+	err := q.QueryRowContext(ctx,
+		`SELECT id, uid FROM notes
+		  WHERE deleted_at IS NULL
+		    AND (lower(trim(title)) = lower(?)
+		         OR instr(' ' || lower(aliases) || ' ', ' ' || lower(?) || ' ') > 0)
+		  ORDER BY (lower(trim(title)) = lower(?)) DESC, updated_at DESC, id
+		  LIMIT 1`, title, title, title).Scan(&id, &uid)
+	if err == sql.ErrNoRows {
+		return 0, "", nil
+	}
+	if err != nil {
+		return 0, "", err
+	}
+	return id, uid, nil
+}
 
 var (
 	fenceRe  = regexp.MustCompile("(?s)```.*?```")
@@ -65,6 +148,9 @@ func RebuildLinks(ctx context.Context, conn *sql.Conn, noteID int64, content, no
 }
 
 // InsertLinks 只插入不删除，供导入期批量写入使用。
+//
+// 两遍扫描：先显式链接（带 uid，无需查库），再 wiki 链接（按标题/别名解析）。
+// 顺序不影响结果，但把"零查询"的那一遍放前面，绝大多数文档第一遍就结束了。
 func InsertLinks(ctx context.Context, conn *sql.Conn, noteID int64, content, now string) error {
 	scan := stripCode(content)
 	for _, m := range linkRe.FindAllStringSubmatchIndex(scan, -1) {
@@ -88,6 +174,43 @@ func InsertLinks(ctx context.Context, conn *sql.Conn, noteID int64, content, now
 			return err
 		}
 	}
+	// 第二遍：`[[标题]]` / `[[标题|显示]]`。
+	//
+	// target_title 存**解析用的标题**（不是显示文字）：出链面板要显示"我要连的
+	// 是哪篇"，而显示文字是作者随手写的别名，两者不是一回事。
+	//
+	// 名字叫 `noteWikiRe` 是为了与导入侧的 `embedRe`（`importConvert.go`，它认
+	// `![[嵌入]]`）区分开：两者的语法子集不同（`[[标题]]` vs `![[x]]`），
+	// 合成一个正则会漏掉或误抓。
+	for _, m := range noteWikiRe.FindAllStringSubmatchIndex(scan, -1) {
+		title := strings.TrimSpace(scan[m[2]:m[3]])
+		if title == "" {
+			continue
+		}
+		targetID, targetUID, err := lookupNoteByTitle(ctx, conn, title)
+		if err != nil {
+			return err
+		}
+		if targetID == noteID {
+			continue // 自链接不写入（5.5.3 末条）
+		}
+		var nid sql.NullInt64
+		if targetUID != "" {
+			nid = sql.NullInt64{Int64: targetID, Valid: true}
+		}
+		// target_uid **恒为** wiki:<title> 占位，已解析也不覆盖：
+		// 它是"这条关系是 wiki 链接"的唯一标记，改名跟随（RewriteWikiLinks）
+		// 靠它把 wiki 链接与显式 Markdown 链接区分开；解析结果只落在
+		// target_note_id（及 target_title），不写进 target_uid。
+		uid := wikiPlaceholderUID(title)
+		if _, err := conn.ExecContext(ctx,
+			`INSERT OR IGNORE INTO note_links(source_note_id, target_note_id, target_uid,
+			                                  target_title, source_line, created_at)
+			 VALUES(?, ?, ?, ?, ?, ?)`,
+			noteID, nid, uid, title, lineOf(content, m[0]), now); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -103,11 +226,120 @@ func BackfillByUID(ctx context.Context, conn *sql.Conn, noteID int64, uid string
 // BackfillByTitle 按标题精确匹配回填（5.5.3 辅助路径）。
 //
 // 用于"先写了链接、后创建目标笔记"的场景，补的是 target_title 已写但 uid 不可知的旧链接。
+//
+// 【第六十九轮】三条口径与 wiki 链接对齐：
+//
+//	· 忽略首尾空白与大小写（`[[项目周报]]` 与 `[[ 项目周报 ]]` 指同一篇）；
+//	· 同时按占位 uid 匹配（`target_uid = 'wiki:<小写标题>'`），不再只依赖 target_title；
+//	· **不覆盖已有 target_uid**：占位 uid 是"这条关系是 wiki 链接"的唯一标记，
+//	  改名跟随（RewriteWikiLinks）靠它把 wiki 链接与显式 Markdown 链接区分开。
+//	  抹掉它就会让改名连带改掉 `[文字](/note/<uid>)` 的正文 —— 那种链接本不需要改。
 func BackfillByTitle(ctx context.Context, conn *sql.Conn, noteID int64, title string) error {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return nil
+	}
 	_, err := conn.ExecContext(ctx,
-		`UPDATE note_links SET target_note_id = ?
-		  WHERE target_note_id IS NULL AND target_title = ?`, noteID, title)
+		`UPDATE note_links SET target_note_id = ?, target_title = ?
+		  WHERE target_note_id IS NULL
+		    AND (lower(trim(target_title)) = lower(?) OR target_uid = ?)`,
+		noteID, title, title, wikiPlaceholderUID(title))
 	return err
+}
+
+// ── 改名跟随（第六十九轮）────────────────────────────────────────────
+
+/*
+ * RewriteWikiLinks 在标题变更后，改写其它笔记里指向它的 `[[旧标题]]`。
+ *
+ * 行业口径：Obsidian 的 "Automatically update internal links"、Logseq / Roam 同款 ——
+ * wiki 链接与标题耦合，**改名必须跟随**，否则一次改名就让全库引用同时断掉。
+ * 这也是 `[[标题]]` 敢作为主语法的前提：不能只靠 uid 稳定就放弃改名跟随，
+ * 否则用户看到的是"改了标题，所有链接变红"。
+ *
+ * 只处理 wiki 链接（`target_uid LIKE 'wiki:%'`）：
+ *   · 显式 Markdown 链接带真 uid，标题怎么改都指得对，**改它的正文是错的**；
+ *   · 占位 uid 是"关系类型"的唯一可靠标记（见 wikiUIDPrefix 的说明）。
+ *
+ * 会 `version + 1`：被改到的笔记如果正开在别人（或另一个标签页）的编辑器里，
+ * 保存时应当 409，而不是静默覆盖掉这次机器改写。Obsidian 在同样情形下也是
+ * 提示"文件已被外部修改"。反过来若偷偷把 version 保持不变，用户下一次敲键盘
+ * 就会把这次改写悄悄抹掉，链接又断 —— 那种"偶尔没生效"最难排查。
+ *
+ * 不写版本历史（recordVersion）：这是机器行为，把它塞进"这篇笔记的历史版本"
+ * 会让用户以为自己在那一刻编辑过。
+ */
+func RewriteWikiLinks(ctx context.Context, conn *sql.Conn, noteID int64, oldTitle, newTitle, now string) error {
+	oldTitle = strings.TrimSpace(oldTitle)
+	newTitle = strings.TrimSpace(newTitle)
+	if oldTitle == "" || newTitle == "" || oldTitle == newTitle {
+		return nil
+	}
+	rows, err := conn.QueryContext(ctx,
+		`SELECT DISTINCT source_note_id FROM note_links
+		  WHERE target_note_id = ? AND target_uid LIKE ?`, noteID, wikiUIDPrefix+"%")
+	if err != nil {
+		return err
+	}
+	// 先收齐再关：同一个 conn 上边遍历 rows 边跑 UPDATE，在 SQLite 下容易撞上
+	// "database table is locked"（语句未结束时又开了写事务里的新语句）。
+	srcIDs := []int64{}
+	for rows.Next() {
+		var sid int64
+		if err := rows.Scan(&sid); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		srcIDs = append(srcIDs, sid)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	for _, sid := range srcIDs {
+		var content string
+		if err := conn.QueryRowContext(ctx,
+			`SELECT content FROM notes WHERE id = ?`, sid).Scan(&content); err != nil {
+			if err == sql.ErrNoRows {
+				continue
+			}
+			return err
+		}
+		next := replaceWikiTitle(content, oldTitle, newTitle)
+		if next == content {
+			continue
+		}
+		if _, err := conn.ExecContext(ctx,
+			`UPDATE notes SET content = ?, word_count = ?, version = version + 1, updated_at = ?
+			  WHERE id = ?`, next, codePoints(next), now, sid); err != nil {
+			return err
+		}
+		if err := RebuildLinks(ctx, conn, sid, next, now); err != nil {
+			return err
+		}
+		// 正文变了，tasks 是派生索引 → 必须重建（与所有写正文的路径同一口径）。
+		if err := RebuildTasks(ctx, conn, sid, next, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// replaceWikiTitle 把 `[[旧]]` / `[[旧|显示]]` 换成 `[[新]]` / `[[新|显示]]`。
+//
+// 用 `ReplaceAllStringFunc` 而不是 `ReplaceAllString`：新标题里若出现 `$`，
+// 后者会把它当成分组引用，改出一个既不是旧标题也不是新标题的第三者。
+func replaceWikiTitle(content, oldTitle, newTitle string) string {
+	re := regexp.MustCompile(`\[\[\s*` + regexp.QuoteMeta(oldTitle) + `\s*(\|[^\[\]\n]*)?\]\]`)
+	return re.ReplaceAllStringFunc(content, func(m string) string {
+		sub := re.FindStringSubmatch(m)
+		if len(sub) < 2 {
+			return m
+		}
+		return "[[" + newTitle + sub[1] + "]]"
+	})
 }
 
 // ── 查询（5.6 面板）──────────────────────────────────────────────────

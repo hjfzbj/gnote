@@ -55,11 +55,11 @@ var prefKeys = map[string]func(string) (string, error){
 	 *   · 行距 1.5/1.7/2.0（排版学 1.4–2.0，中文取偏上）；
 	 *   · 行宽 720/800/960/全宽（Bringhurst 45–75 字符；800 是本项目既有默认）。
 	 */
-	"editor_font_size":       intRangePref("editor_font_size", 13, 22),
-	"editor_font_family":     enumPref("editor_font_family", "sans", "serif", "mono"),
-	"editor_line_height":     enumPref("editor_line_height", "1.5", "1.7", "2"),
-	"editor_line_width":      enumPref("editor_line_width", "720", "800", "960", "100%"),
-	"default_open_mode":      enumPref("default_open_mode", "preview", "edit"),
+	"editor_font_size":   intRangePref("editor_font_size", 13, 22),
+	"editor_font_family": enumPref("editor_font_family", "sans", "serif", "mono"),
+	"editor_line_height": enumPref("editor_line_height", "1.5", "1.7", "2"),
+	"editor_line_width":  enumPref("editor_line_width", "720", "800", "960", "100%"),
+	"default_open_mode":  enumPref("default_open_mode", "preview", "edit"),
 	/*
 	 * 【第六十三轮】对标行业笔记/写作软件后补齐的编辑器项（010 迁移）。
 	 *
@@ -81,17 +81,17 @@ var prefKeys = map[string]func(string) (string, error){
 	"show_line_numbers":        boolPref("show_line_numbers"),
 	"spellcheck":               boolPref("spellcheck"),
 	"daily_word_goal":          intRangePref("daily_word_goal", 0, 100000),
-	"timezone":               timezonePref,
-	"history_enabled":        boolPref("history_enabled"),
-	"history_retain_days":    intRangePref("history_retain_days", 1, 365),
-	"history_max_versions":   intRangePref("history_max_versions", 1, 200),
-	"history_dedup_minutes":  intRangePref("history_dedup_minutes", 0, 1440),
-	"trash_retain_days":      intRangePref("trash_retain_days", 1, 365),
-	"attachment_retain_days": intRangePref("attachment_retain_days", 1, 365),
-	"backup_enabled":         boolPref("backup_enabled"),
-	"backup_interval_hours":  intRangePref("backup_interval_hours", 1, 168),
-	"backup_retain_count":    intRangePref("backup_retain_count", 1, 30),
-	"backup_dir":             backupDirPref,
+	"timezone":                 timezonePref,
+	"history_enabled":          boolPref("history_enabled"),
+	"history_retain_days":      intRangePref("history_retain_days", 1, 365),
+	"history_max_versions":     intRangePref("history_max_versions", 1, 200),
+	"history_dedup_minutes":    intRangePref("history_dedup_minutes", 0, 1440),
+	"trash_retain_days":        intRangePref("trash_retain_days", 1, 365),
+	"attachment_retain_days":   intRangePref("attachment_retain_days", 1, 365),
+	"backup_enabled":           boolPref("backup_enabled"),
+	"backup_interval_hours":    intRangePref("backup_interval_hours", 1, 168),
+	"backup_retain_count":      intRangePref("backup_retain_count", 1, 30),
+	"backup_dir":               backupDirPref,
 }
 
 // prefIntKeys 是读取侧需要转成整数的 key。

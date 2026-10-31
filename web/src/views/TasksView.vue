@@ -14,6 +14,9 @@
 //  ⑤ **看板列 = 分组（tag / meta:<属性名>）**（5.7 验收 B③），列内再按状态分
 //     「未完成 / 已完成」两区；拖拽（5.7.2）改的是**状态**——服务端没有"改任务
 //     归属标签"的写端点，唯一可拖拽改变的维度就是 `- [ ]` ↔ `- [x]`；
+//     【第六十六轮】拖拽因此**只在本列内成立**：跨列拖放不接受（不亮高亮、松手
+//     不动作），否则是"拖进别的列 → 实际改了状态 → 卡片跳回原列"的假动作。
+//     同一轮还修掉一个真 bug：拖拽发出的 status 被取反过（拖到已完成发的是 0）；
 //  ⑥ **拖拽用 Pointer Events 自研**（4.3.6：不引入手势库），**只由把手发起**
 //     （把手 `touch-action: none`，卡片本体 `touch-action: auto`）—— HTML5
 //     Drag and Drop 在触屏上根本不派发事件，用它等于移动端没有拖拽。
@@ -107,13 +110,27 @@ const doneItems = computed(() => items.value.filter((t) => t.status === 1))
 /** 正在切换的行（`noteUid + ':' + lineNo`），用于禁用该行的重复点击。 */
 const pendingKey = ref('')
 
-async function toggleTask(t: TaskItem): Promise<boolean> {
+/**
+ * 改任务状态（5.7.2 三级定位 + 乐观锁）。
+ *
+ * 【第六十六轮 · 修 bug】`next` 必须能**显式指定目标状态**。
+ *
+ * 原来的签名只吃一个 `t`，目标状态恒为 `t.status === 0 ? 1 : 0`。而拖拽路径传进来的
+ * `moved` 已经把 `status` 改成了目标值（`{ ...d.task, status: target }`）——
+ * 于是"拖到已完成"实际发出的是 `status: 0`。服务端幂等返回 200、toast 照弹
+ * 「已完成」，界面重取后卡片纹丝不动：**看板拖拽从来没生效过**，且没有任何报错。
+ *
+ * 现在两条路径分开表达：点击 = "翻转"（不传 `next`），拖拽 = "置为某个值"。
+ * 这也是语义上更诚实的形状 —— 拖拽的目标是"放到哪一区"，不是"取反"。
+ */
+async function toggleTask(t: TaskItem, next?: 0 | 1): Promise<boolean> {
   if (!interactive.value) {
     pushToast('当前离线，暂不能修改任务状态，可在笔记内勾选', 'info')
     return false
   }
   const key = `${t.noteUid}:${t.lineNo}`
   if (pendingKey.value === key) return false
+  const target: 0 | 1 = next ?? (t.status === 0 ? 1 : 0)
   pendingKey.value = key
   try {
     // version 必须现取：任务响应不含笔记版本，而 PUT 的乐观锁要求它精确匹配。
@@ -126,10 +143,11 @@ async function toggleTask(t: TaskItem): Promise<boolean> {
     await api.put(`/api/notes/${t.noteUid}/task-status`, {
       lineNo: t.lineNo,
       anchorHash: t.anchorHash,
-      status: t.status === 0 ? 1 : 0,
+      status: target,
       version,
     })
-    t.status = t.status === 0 ? 1 : 0
+    // 写的是**原对象**：拖拽路径传的是原任务，这里改它，列表 / 看板两处引用同一份。
+    t.status = target
     return true
   } catch (e) {
     if (e instanceof ApiRequestError && e.status === 409) {
@@ -311,6 +329,16 @@ const columns = computed(() => {
   return out
 })
 
+/**
+ * 只有一列、且那一列是「未分类」（`key === null`）—— 见模板里的说明。
+ *
+ * 这个标记只用来**解释**布局，不用来改变布局：把唯一一列藏起来或者强行拆成
+ * "未完成 / 已完成"两列，都会让"列 = 分组属性"这个语义当场自相矛盾。
+ */
+const singleUntagged = computed(
+  () => columns.value.length === 1 && (columns.value[0].key ?? null) === null,
+)
+
 /** 列内按状态分区（5.7.2 拖拽的目标就是这两个区）。 */
 function openOf(col: { tasks: TaskItem[] }): TaskItem[] {
   return col.tasks.filter((t) => t.status === 0)
@@ -334,7 +362,7 @@ onMounted(() => {
 // 待拖任务与一个跟随光标的浮动层 → pointermove 用 elementFromPoint 找当前
 // 命中哪个放置区（`.tv-zone[data-status]`）→ pointerup 执行切换。
 
-const dragging = ref<{ task: TaskItem; x: number; y: number } | null>(null)
+const dragging = ref<{ task: TaskItem; x: number; y: number; col: Element | null } | null>(null)
 const overStatus = ref<number | null>(null)
 
 function detachDrag(): void {
@@ -349,7 +377,9 @@ function onHandleDown(e: PointerEvent, t: TaskItem): void {
     return
   }
   e.preventDefault()
-  dragging.value = { task: t, x: e.clientX, y: e.clientY }
+  // 记下起始列：拖拽只在**本列的两个状态区**之间成立，见 onDragMove。
+  const col = (e.currentTarget as HTMLElement | null)?.closest('.tv-col') ?? null
+  dragging.value = { task: t, x: e.clientX, y: e.clientY, col }
   window.addEventListener('pointermove', onDragMove)
   window.addEventListener('pointerup', onDragUp)
   window.addEventListener('pointercancel', onDragUp)
@@ -364,7 +394,21 @@ function onDragMove(e: PointerEvent): void {
   // elementFromPoint 当成分割目标，overStatus 恒为 null。
   const el = document.elementFromPoint(e.clientX, e.clientY)
   const zone = el?.closest<HTMLElement>('.tv-zone')
-  overStatus.value = zone ? Number(zone.dataset.status) : null
+  /*
+   * 【第六十六轮】只认**本列**的放置区。
+   *
+   * 列 = 分组维度（标签 / metadata），可拖拽改的只有「未完成 ↔ 已完成」这一个
+   * 维度。跨列拖拽原来也会命中（把别的列当成放置区），结果是：卡片在视觉上被
+   * 拖进「生活」，松手后却被判为"标记完成"，然后**跳回自己那一列** —— 用户读到的
+   * 是"我明明拖过去了，它跑回去了"，而真正发生的事（改状态）完全不可见。
+   *
+   * 行业口径一致：Notion 的看板列就是那列的分组属性值，拖进另一列 = 改属性；
+   * 分组维度不可写时不接受拖放（不是悄悄改成别的动作）。本项目的分组是**笔记的**
+   * 标签，任务级别没有归属可改（改标签会动整篇笔记），故唯一诚实的做法是
+   * **不接受跨列拖放**：不亮高亮、松手不动作。
+   */
+  const sameCol = zone && d.col && zone.closest('.tv-col') === d.col
+  overStatus.value = sameCol ? Number(zone!.dataset.status) : null
 }
 
 async function onDragUp(): Promise<void> {
@@ -374,8 +418,9 @@ async function onDragUp(): Promise<void> {
   const target = overStatus.value
   overStatus.value = null
   if (!d || target === null || target === d.task.status) return
-  const moved: TaskItem = { ...d.task, status: target }
-  const ok = await toggleTask(moved)
+  // 传**原任务 + 显式目标**：传一份改过 status 的副本会让 toggleTask 再取反一次
+  // （那条路径曾把"拖到已完成"发成 status=0，见 toggleTask 的说明）。
+  const ok = await toggleTask(d.task, target === 1 ? 1 : 0)
   if (ok) {
     pushToast(target === 1 ? '已完成' : '已恢复未完成', 'info')
     await loadKanban()
@@ -415,7 +460,25 @@ async function onCardToggle(t: TaskItem): Promise<void> {
       （嵌入同一份 CalendarView 组件），只是不再有库内标签入口。
     -->
     <header class="tv-head">
-      <h1 class="tv-title">{{ mode === 'kanban' ? '看板' : '任务' }}</h1>
+      <div class="tv-head-main">
+        <h1 class="tv-title">{{ mode === 'kanban' ? '看板' : '任务' }}</h1>
+        <!--
+          【第六十八轮】一句话说清「任务」与「看板」的关系。
+          用户实测反馈："它和第一栏的任务是一个功能吗？"—— 它们是**同一批数据**
+          （都读 `- [ ]`，同一端点）的两种视图，但侧栏两个入口长得像两个功能，
+          页面上没有任何字说明这件事。行业口径（Notion database views /
+          Todoist 的 List 与 Board / Linear 的 Board）都是"一个数据集、多个视图"，
+          区别只在"维度不同"：列表按**状态**分组，看板按**分组依据**分列。
+        -->
+        <p class="tv-sub">
+          <template v-if="mode === 'kanban'">
+            与「任务」是同一批任务：列表按状态分组，看板按下面的「分组依据」分列。
+          </template>
+          <template v-else>
+            汇总所有笔记里的 <code>- [ ]</code>；看板是同一批任务的分列视图。
+          </template>
+        </p>
+      </div>
       <!-- 看板：顶部下拉切分组依据（4.10 桌面布局；移动端同样保留）。 -->
       <div v-if="mode === 'kanban'" class="tv-groupby">
         <label for="kanban-groupby">分组依据</label>
@@ -535,7 +598,18 @@ async function onCardToggle(t: TaskItem): Promise<void> {
         <div v-if="columns.length === 0" class="tv-empty">
           <p>还没有在笔记中创建任务，在笔记里写 <code>- [ ]</code> 即可创建</p>
         </div>
-        <div v-else class="tv-board">
+        <!--
+          【第六十八轮】只有一列且那列是「未分类」时，说明**为什么**只有一列。
+          这不是布局出错：看板列 = 分组属性（默认是笔记的标签），所有任务都来自
+          没有标签的笔记时，按定义就只有一列 —— Notion 的 board 视图在分组属性
+          为空时同样只给一个 "No value" 列。不解释的话，用户看到的就是一根窄柱，
+          只能归因为"布局坏了"。
+        -->
+        <p v-if="singleUntagged" class="tv-banner tv-banner-soft" role="note">
+          当前所有任务都来自<strong>没有标签</strong>的笔记，因此只有「未分类」一列。
+          给笔记打上标签后，这里会按标签分列（列内仍按未完成 / 已完成分区）。
+        </p>
+        <div v-if="columns.length > 0" class="tv-board">
           <section
             v-for="col in columns"
             :key="col.key ?? '__none__'"
@@ -675,6 +749,25 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   color: var(--c-text);
 }
 
+/* 标题下的副标题：说明「任务」与「看板」是同一批数据的两种视图（第六十八轮）。 */
+.tv-head-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.tv-sub {
+  margin: 0;
+  font-size: var(--fs-12);
+  line-height: 1.5;
+  color: var(--c-muted);
+}
+.tv-sub code {
+  padding: 0 3px;
+  border-radius: var(--radius-sm);
+  background: var(--c-bg);
+}
+
 .tv-groupby {
   display: flex;
   align-items: center;
@@ -736,6 +829,17 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   background: var(--c-surface);
   color: var(--c-text);
   font-size: var(--fs-14);
+}
+
+/*
+ * 「说明」型横幅（第六十八轮）：解释"为什么只有一列"。
+ *
+ * 用中性描边而不是警告色 —— 它不是错误，也不是"数据被截断"那种需要用户处置的
+ * 状态。把说明画成警告，用户会去排查一个并不存在的问题。
+ */
+.tv-banner-soft {
+  border-color: var(--c-border);
+  color: var(--c-muted);
 }
 
 .tv-group {
@@ -859,8 +963,19 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   padding: 12px 16px;
   align-items: flex-start;
 }
+/*
+ * 【第六十八轮 · 布局真缺陷】列宽原来是 `flex: 0 0 260px`（**固定 260px、不参与
+ * 分配**）。只有一组（绝大多数库都没给笔记打标签 ⇒ 全部落在「未分类」）时，
+ * 屏幕上就是一根 260px 的窄柱贴着左边，右侧一片空白 —— 用户原话："只使用了一个
+ * 窄列，右侧大片区域空白"。
+ *
+ * 改成 `flex: 1 1 260px`：260 变成**最小舒适宽度**而不是固定宽度。一列时铺满、
+ * 两列时各占一半、四列以上仍从 260 起按比例分，超宽再横向滚动（Trello / Notion
+ * 看板同款行为）。`min-width` 守住 240：再窄卡片里的标题会一行只剩两三个字。
+ */
 .tv-col {
-  flex: 0 0 260px;
+  flex: 1 1 260px;
+  min-width: 240px;
   display: flex;
   flex-direction: column;
   gap: 8px;

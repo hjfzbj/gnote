@@ -12,7 +12,7 @@
  * 也不受 Vue 管理），逐条绑会随节点消失而泄漏。委托在容器上挂一次即可。
  *
  * 只认 `href` **以 `#` 开头**的链接 —— 外链（http / mailto）与本应用的
- * `/note/xxx` 链接都不在本函数职责内。
+ * `/note/xxx` 链接都不在本函数职责内（后者见 `attachInternalNoteLinks`）。
  */
 /**
  * 滚动到标题锚点 id —— 5.6 要求"大纲与内部锚点链接复用同一套滚动函数"。
@@ -62,6 +62,54 @@ export function attachInternalAnchor(container: HTMLElement): () => void {
     scrollToAnchor(id)
   }
 
+  container.addEventListener('click', onClick)
+  return () => container.removeEventListener('click', onClick)
+}
+
+/**
+ * 站内笔记链接（`[标题](/note/<uid>)` 与回填了 href 的 `[[标题]]`）的点击拦截。
+ *
+ * 不拦会怎样：`<a href="/note/xxx">` 是**整页跳转** —— 浏览器重新拉一次
+ * index.html、重建整个 SPA，表现为白屏一闪、正在读的位置丢失、面板状态归零。
+ * 双链正是要"在笔记之间穿行"，每次穿行都刷一次页面，这个功能就没法用。
+ *
+ * 与 `attachInternalAnchor` 分开的原因：那个只管 `#锚点`（滚到标题），这个要
+ * **换路由**（换整篇笔记）。两件事的失败后果不同，混在一个 listener 里会让
+ * "锚点没找到就静默 return"这条规则把它也带偏。
+ *
+ * 修饰键（Ctrl/Cmd/Shift/Alt）与中键**不拦**：那是"在新标签页打开"的原生语义，
+ * 单页应用里同样应该有。
+ *
+ * 【第六十九轮】新增悬空 wiki 链接（`[[不存在的标题]]`）的处理：它没有 href，
+ * 点上去浏览器不会有任何反应。这里接住并回调 `onMissing`，由宿主给出说明 ——
+ * 静默无响应会被读成"功能坏了"。
+ */
+export function attachInternalNoteLinks(
+  container: HTMLElement,
+  open: (uid: string) => void,
+  onMissing?: (title: string) => void,
+): () => void {
+  function onClick(e: MouseEvent): void {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+      return
+    }
+    const target = e.target as HTMLElement | null
+    const missing = target?.closest?.('a.wiki-missing') as HTMLAnchorElement | null
+    if (missing) {
+      e.preventDefault()
+      onMissing?.(missing.getAttribute('data-wiki-title') ?? '')
+      return
+    }
+    const a = target?.closest?.('a') as HTMLAnchorElement | null
+    if (!a) return
+    // 用 getAttribute 而不是 a.pathname：后者会被解析成绝对路径，判断更绕。
+    const href = a.getAttribute('href') ?? ''
+    if (!href.startsWith('/note/')) return
+    const uid = href.slice('/note/'.length).split(/[?#]/)[0]
+    if (!uid) return
+    e.preventDefault()
+    open(decodeURIComponent(uid))
+  }
   container.addEventListener('click', onClick)
   return () => container.removeEventListener('click', onClick)
 }

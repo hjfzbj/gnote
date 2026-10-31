@@ -89,6 +89,13 @@ for (const d of [mPrev1, mPrev2]) {
   )
 }
 
+// 【第六十四轮】再铺 20 篇本月日记：光靠上面 4 篇，第二栏根本撑不出滚动条，
+// 而本轮要钉的正是**滚动时吸顶标题有没有漏缝**（见下面 2b 节）。
+// 只造**本年**的：`onThisDayRows()` 本来就剔除本年，不会污染"往年今天"那两条断言。
+for (let day = 1; day <= 20; day += 1) {
+  await makeDaily(`${YY}-${MM}-${p2(day)}`, `本月的日记 ${day} 号，用于把列表撑出滚动条`)
+}
+
 // ② 文件夹 + 两篇（创建入口与排序记忆都要用）
 const folder = un(
   await fetch(BASE + '/api/folders', {
@@ -154,6 +161,19 @@ const cardCount = () =>
 const monthLabels = () =>
   ev(
     "Array.prototype.map.call(document.querySelectorAll('.daily-month .daily-month-label'),function(e){return (e.textContent||'').trim()})",
+  )
+
+/**
+ * 月份标题里的**年份前缀**（跨年时才有，第六十五轮）。
+ *
+ * 第六十四轮曾把年份做成**第二层折叠标题**（`.daily-year`），用户实测后否掉：
+ * 两个可点区域管同一片内容，用户要在"该点哪一个"上停一下。现行口径是
+ * **标题自带年份** —— Apple Notes「2026年10月」/ Google Photos「October 2026」
+ * 同款，重复的"10 月"靠前缀消歧，而不是靠一层父级。
+ */
+const yearPrefixes = () =>
+  ev(
+    "Array.prototype.map.call(document.querySelectorAll('.daily-month .daily-month-year'),function(e){return (e.textContent||'').trim()})",
   )
 
 /**
@@ -224,11 +244,36 @@ step('进入每日笔记上下文', await clickSideLink('每日笔记'))
 await sleep(1400)
 
 const labels = (await monthLabels()) ?? []
+const yprefix = (await yearPrefixes()) ?? []
 // 判据需要的月份：今年本月 / 去年同月 / 前两个更早的月 —— 至少 3 个不同月份
 step('月分组标题已渲染（≥3 个月）', labels.length >= 3, `labels=${JSON.stringify(labels)}`)
+// 【第六十五轮】回顾只有**一层折叠**（月）。跨年时的"月份重复"由标题里的
+// 年份前缀解决 —— 种子数据跨了年（今年本月 + 去年同月），故每个月份标题都
+// 必须带前缀，且**每一条都带**（列表随时可能从中间被滚到，只在换年时写一次
+// 会让中途滚入的视口读不出年份）。
 step(
-  '月份标题文案为「YYYY 年 M 月」',
-  labels.every((t) => /^\d{4} 年 \d{1,2} 月$/.test(t)),
+  '只有一层折叠：DOM 里不存在独立的年标题',
+  (await ev("document.querySelectorAll('.daily-year').length")) === 0,
+)
+step(
+  '跨年时每个月份标题都自带「YYYY 年」前缀',
+  yprefix.length === labels.length && yprefix.every((t) => /^\d{4} 年$/.test(t)),
+  `prefix=${JSON.stringify(yprefix)} labels=${JSON.stringify(labels)}`,
+)
+// 前缀是"限定语"、月份是"内容"：靠字重差建立层次，行内读得出来。
+const prefixWeight = await ev(
+  "(function(){var e=document.querySelector('.daily-month-year');if(!e)return null;" +
+    "var m=document.querySelector('.daily-month-label');if(!m)return null;" +
+    'return {y:getComputedStyle(e).fontWeight, m:getComputedStyle(m).fontWeight}})()',
+)
+step(
+  '年份前缀与月份标题有字重差（层次在标题内部表达）',
+  prefixWeight !== null && Number(prefixWeight.y) < Number(prefixWeight.m),
+  JSON.stringify(prefixWeight),
+)
+step(
+  '月份标题文案为「M 月」（年份在前缀里，不混进月份文案）',
+  labels.length > 0 && labels.every((t) => /^\d{1,2} 月$/.test(t)),
   `labels=${JSON.stringify(labels)}`,
 )
 
@@ -250,6 +295,62 @@ await ev("(function(){var b=document.querySelector('.daily-month');if(b)b.click(
 await sleep(500)
 const afterExpand = await cardCount()
 step('再点一次 → 展开恢复（折叠可逆）', afterExpand === before, `before=${before} after=${afterExpand}`)
+
+// ── 2b【第六十四轮 / 第六十五轮】吸顶分组标题**上方不许漏出卡片** ─────────
+//
+// 用户报的原话："滚动条向下滚动，列表向上移动会超出折叠按钮的上边"。
+//
+// 根因是 `position: sticky` 的**钳制规则**：吸顶元素被限制在自己的**包含块**
+// （`.list-body` 的 content box）之内，而 `.list-body` 原本带 `padding: 12px 16px`
+// —— 于是标题吸在 padding 下沿而不是容器顶边，标题上方那条 12px 的缝里会持续
+// 穿过正在滚动的卡片。
+//
+// 判据取**几何**而不是截图比对，且只验"吸顶生效后"的位置（scrollTop = 0 时
+// 标题本来就该在 first-child 的 12px margin 之下）。第六十五轮删掉年层后只剩
+// 一条吸顶带：月标题顶边 == 滚动容器顶边（0 缝）。
+const stuck = await ev(`(function(){
+  var body = document.querySelector('.list-body');
+  if(!body) return null;
+  body.scrollTop = 240;
+  var b = body.getBoundingClientRect();
+  var months = Array.prototype.map.call(document.querySelectorAll('.daily-month'), function(e){
+    return { top: e.getBoundingClientRect().top };
+  });
+  return { scrollTop: body.scrollTop, bodyTop: b.top, months: months };
+})()`)
+const bodyTop = stuck?.bodyTop ?? NaN
+// 吸顶的那一枚 = 顶边最接近容器顶边的那一枚（滚到中途，被顶出去的那些 top 更小）
+const monthGap = Math.min(...(stuck?.months ?? []).map((m) => Math.abs(m.top - bodyTop)))
+step(
+  '列表确实可滚动（前置条件，否则本节后面两条无意义）',
+  (stuck?.scrollTop ?? 0) > 0,
+  `scrollTop=${stuck?.scrollTop}`,
+)
+step(
+  '吸顶的月标题顶边与滚动容器顶边**齐平**（标题上方无漏缝）',
+  Number.isFinite(monthGap) && monthGap <= 1,
+  `gap=${monthGap} bodyTop=${bodyTop} monthTops=${JSON.stringify((stuck?.months ?? []).map((m) => m.top))}`,
+)
+// 反向补一条：滚动中不许有卡片画在吸顶带**上方**（漏缝的可见形态）。
+const aboveBand = await ev(`(function(){
+  var body = document.querySelector('.list-body');
+  if(!body) return null;
+  var b = body.getBoundingClientRect();
+  var band = document.querySelector('.daily-month');
+  if(!band) return null;
+  var bandTop = band.getBoundingClientRect().top;
+  var cards = Array.prototype.filter.call(document.querySelectorAll('.card:not(.card-skeleton)'), function(e){
+    if (e.offsetParent === null) return false;
+    var r = e.getBoundingClientRect();
+    // 卡片与滚动容器上沿相交、且顶边高于吸顶带顶边 => 从缝里穿出来了
+    return r.bottom > b.top + 1 && r.top < bandTop - 1;
+  });
+  return cards.length;
+})()`)
+step('滚动中没有卡片穿到吸顶带上方', aboveBand === 0, `count=${aboveBand}`)
+// 反向补一条：把滚动条归零，避免影响后面几节的点击（点击依赖元素在视口内）。
+await ev("(function(){var b=document.querySelector('.list-body');if(b)b.scrollTop=0})()")
+await sleep(300)
 
 // ── 3–4 往年今天 ──────────────────────────────────────────────────────
 const otdText = await ev("(document.querySelector('.daily-otd')||{}).textContent||''")

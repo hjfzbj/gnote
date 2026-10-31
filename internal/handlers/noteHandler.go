@@ -347,6 +347,66 @@ func (h *NoteHandler) Move(c *gin.Context) {
 	WriteData(c, n)
 }
 
+// RemoveCover 是 DELETE /api/notes/:uid/cover（第六十八轮）。
+//
+// 一件事在服务端做完：清 `metadata.cover` + 把不再被正文引用的封面附件标记为
+// 待清理。分两个请求做的话，中间失败会停在"封面没了、附件还在"或者更糟的
+// "附件没了、正文里的图 404"（判据与理由见 services.RemoveNoteCover）。
+func (h *NoteHandler) RemoveCover(c *gin.Context) {
+	n, err := services.RemoveNoteCover(c.Request.Context(), h.db, c.Param("uid"), services.NowISO())
+	if err != nil {
+		WriteError(c, err)
+		return
+	}
+	WriteData(c, n)
+}
+
+// Suggest 是 GET /api/notes/suggest（链接补全，第六十九轮）。
+//
+// 【为什么不复用 GET /api/notes】那个端点做的是"某个集合的投影"（文件夹 / 标签 /
+// 收件箱 + 排序 + 游标分页），补全要的是"全库按标题检索"。用列表端点凑合就是
+// 之前那版的做法（拉第一页、本地过滤）—— 第 51 篇之后的笔记永远搜不到。
+//
+// 也不复用 /api/search：那是 FTS5 全文检索（带 BM25 排序与摘要高亮），对
+// "打了两个字就要出候选"来说太重，且分词器对中文子串的行为不是补全要的语义。
+func (h *NoteHandler) Suggest(c *gin.Context) {
+	limit, ae := services.ParseLimit(c.Query("limit"))
+	if ae != nil {
+		WriteError(c, ae)
+		return
+	}
+	list, err := services.SuggestNotes(c.Request.Context(), h.db, c.Query("q"), limit)
+	if err != nil {
+		WriteError(c, err)
+		return
+	}
+	WriteData(c, list)
+}
+
+// resolveTitlesBody 是 POST /api/notes/resolve-titles 的请求体。
+type resolveTitlesBody struct {
+	Titles []string `json:"titles"`
+}
+
+// ResolveTitles 是 POST /api/notes/resolve-titles（第六十九轮）。
+//
+// 预览渲染要把正文里的 `[[标题]]` 变成可点的 `/note/<uid>`，而渲染发生在浏览器、
+// 它没有全库标题表。用 POST 而不是 `?titles=a,b,c`：标题里可以有逗号、空格、
+// `#`、`&`，拼进 query string 要么被截断要么需要两次编码，是自找的坑。
+func (h *NoteHandler) ResolveTitles(c *gin.Context) {
+	var body resolveTitlesBody
+	if err := c.ShouldBindJSON(&body); err != nil {
+		WriteError(c, apierr.New(apierr.InvalidArgument, "请求体须为 {\"titles\":[...]}"))
+		return
+	}
+	m, err := services.ResolveTitles(c.Request.Context(), h.db, body.Titles)
+	if err != nil {
+		WriteError(c, err)
+		return
+	}
+	WriteData(c, m)
+}
+
 // Reorder 是 PUT /api/notes/:uid/reorder（手动排序，第四十轮改为视图级）。
 //
 // 请求体是**当前列表视图里**目标位置的前后邻居（uid，可空），不是"目标序号"：

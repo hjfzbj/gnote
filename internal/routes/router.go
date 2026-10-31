@@ -158,6 +158,10 @@ func New(d Deps) *gin.Engine {
 			notes.DELETE("/trash", noteH.EmptyTrash)
 			notes.POST("/batch", noteH.Batch)
 			notes.POST("/merge", noteH.Merge)
+			// 第六十九轮：链接补全的服务端检索 + wiki 标题解析。
+			// **必须排在 `/:uid` 之前**（静态段先于通配段注册，否则 gin 直接 panic）。
+			notes.GET("/suggest", noteH.Suggest)
+			notes.POST("/resolve-titles", noteH.ResolveTitles)
 
 			notes.GET("", noteH.List)
 			notes.POST("", noteH.Create)
@@ -172,6 +176,9 @@ func New(d Deps) *gin.Engine {
 			notes.PUT("/:uid/archive", noteH.Archive)
 			notes.PUT("/:uid/tags", noteH.SetTags)
 			notes.PUT("/:uid/move", noteH.Move)
+			// 第六十八轮：移除封面（清 metadata.cover + 释放附件）。
+			// 与 /tags / move 同族 —— `:uid` 之后的静态子路径，同层无通配冲突。
+			notes.DELETE("/:uid/cover", noteH.RemoveCover)
 			// 第三十九轮：手动排序（拖拽落点）。与 pin/favorite 同族 ——
 			// :uid 之后的静态子路径，同层无静态/通配冲突。
 			notes.PUT("/:uid/reorder", noteH.Reorder)
@@ -202,6 +209,9 @@ func New(d Deps) *gin.Engine {
 			// 路径第一段是 `notes` 而非 `export`，因此不会命中迅雷那条
 			// 「GET + 首段 = export」的拦截规则（见本节末尾 /api/exports 的注释）。
 			notes.GET("/:uid/export/docx", exportH.NoteDOCX)
+			// 【第六十五轮】PDF 也走 `notes` 段（同一条理由），由服务端排版成
+			// 真 PDF 文件，不再走"打开打印页 + window.print()"。
+			notes.GET("/:uid/export/pdf", exportH.NotePDF)
 		}
 
 		// ── 5.7 任务与看板（6.5）──────────────────────────────────

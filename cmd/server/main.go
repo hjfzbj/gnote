@@ -230,6 +230,27 @@ func run() error {
 	// Start 同步跑一轮（等同 5.12 的"启动时补一次"），再起 30 min 判定循环。
 	sched := jobs.New(
 		func(c context.Context) *time.Location { return services.UserLocation(c, store.TaskDB) },
+		// 【第六十五轮 · 补缺】回收站到期清理。**必须排在孤儿附件清理之前**：
+		// 它会给"超过保留期"的笔记打上 `orphaned_at`（然后把笔记删掉），
+		// 紧接着跑的附件清理才可能在同一轮里看到这批新孤儿。顺序反了不会出错
+		// （孤儿有 30 天缓冲），但会让每批附件的释放晚一天。
+		//
+		// 这个任务此前只写在方案书 5.2.2 与回收站界面的文案里（"剩余 N 天自动
+		// 清理"），**代码里不存在** —— 删掉的笔记其实永远不会被清走。
+		&jobs.DailyJob{
+			Name: "回收站到期清理（5.2.2，04:00）",
+			Hour: 4,
+			Run: func(c context.Context) error {
+				n, err := services.PruneTrash(c, store.TaskDB, services.NowISO())
+				if err != nil {
+					return err
+				}
+				if n > 0 {
+					log.Printf("已清理 %d 篇超过保留期的回收站笔记", n)
+				}
+				return nil
+			},
+		},
 		&jobs.DailyJob{
 			Name: "孤儿附件清理（5.10，04:00）",
 			Hour: 4,

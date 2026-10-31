@@ -148,6 +148,30 @@
   text-decoration: underline;
 }
 
+/*
+ * `[[标题]]` 的两种状态（第六十九轮）。
+ *
+ * 已解析 = 普通站内链接，用同一种颜色 —— 它就是链接，不需要第二种强调。
+ *
+ * 未解析（hydrate 还没回来 / 解析失败）：先按**正文色**显示，避免出现"看起来
+ * 能点、点了没反应"的假链接，几十毫秒后回填成链接色。
+ *
+ * 悬空（`[[不存在的标题]]`）单独一档：虚线 + 次要色 + `cursor: help`。必须与
+ * 可点的链接在视觉上分开 —— Obsidian 也把 unresolved link 用另一种样式标出来，
+ * 静默当普通文字处理会让用户以为"链接语法没生效"。
+ */
+.markdown-body a.wiki-link:not([href]) {
+  color: inherit;
+  text-decoration: none;
+}
+.markdown-body a.wiki-link.wiki-missing {
+  color: var(--c-muted);
+  text-decoration: underline;
+  text-decoration-style: dashed;
+  text-underline-offset: 3px;
+  cursor: help;
+}
+
 .markdown-body img {
   max-width: 100%;
   height: auto;

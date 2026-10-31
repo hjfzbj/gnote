@@ -342,7 +342,7 @@ window.addEventListener('afterprint', () => {
 .pv-toc li {
   font-size: 13px;
   line-height: 1.7;
-  color: #37352f;
+  color: #33312c;
 }
 .pv-toc li.lv2 {
   padding-left: 16px;

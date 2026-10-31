@@ -512,11 +512,13 @@ func partC(f *fixture) {
 	check(err == nil && r != nil && r.Status == 200,
 		"C2 文件夹视图内 reorder -> 200", fmt.Sprintf("status=%d err=%v", stOf(r), err))
 	fo = relOrder(orderIn(f, folderScope), a, b, cc)
-	want := []string{cc}
-	for _, u := range fo[2:] {
-		want = append(want, u)
-	}
-	check(indexOf(fo, cc) == 0, "C3 文件夹视图顺序变为 C 在最前", fmt.Sprintf("order=%v", fo))
+	/* C3 一并用上 `want`：只断言"cc 在最前"漏掉了"其余相对顺序不变"这一半语义
+	   （移动一篇不该把别的笔记打乱）。`want` 早就算好了却没人读，是死代码，
+	   staticcheck 在 S1011 处只是碰巧先报了那条循环。 */
+	want := append([]string{cc}, fo[2:]...)
+	check(indexOf(fo, cc) == 0 && sameSeq(fo, want...),
+		"C3 文件夹视图顺序变为 C 在最前（其余相对顺序不变）",
+		fmt.Sprintf("want=%v order=%v", want, fo))
 
 	// C4：**全部笔记视图一格不动** —— 这就是"视图之间互不干扰"。
 	allAfter := relOrder(orderIn(f, ""), a, b, cc)
@@ -817,7 +819,7 @@ func partF(ctx context.Context, d *sql.DB) {
 		check(false, "F4 fixture: 批量顺序行", err.Error())
 		return
 	}
-	var best time.Duration = time.Hour
+	best := time.Hour
 	for i := 0; i < 3; i++ {
 		t0 := time.Now()
 		if _, _, err := services.ListNotes(ctx, d,

@@ -2,11 +2,10 @@
 //
 // 为什么单独成文件，而不是塞进 markdown.test.ts：那个文件钉的是 2.5 的
 // **插件赌注**（哪个包能不能用），本文件钉的是 1.2 的两张表 ——
-//   · 「例外语法清单」六项**必须生效**（Mermaid / 公式 / 脚注 / Emoji /
-//     ==高亮== / GitHub 警示块）；
-//   · 「明确不使用的正文约定」八项**必须降级为纯文本**（不报错、不崩版）。
-// 前者缺一项 = 功能没做完；后者多一项 = 正文纯净性被破坏（用户写的
-// `[[wiki]]` 会被悄悄变成链接，导出再导入就走形了）。
+//   · 「例外语法清单」七项**必须生效**（Mermaid / 公式 / 脚注 / Emoji /
+//     ==高亮== / GitHub 警示块 / [[标题]] Wiki 链接）；
+//   · 「明确不使用的正文约定」七项**必须降级为纯文本**（不报错、不崩版）。
+// 前者缺一项 = 功能没做完；后者多一项 = 正文纯净性被破坏。
 //
 // 另补 GFM 本体：方案书说「正文遵循 GFM 标准」，那表格对齐、删除线、自动
 // 链接、硬换行、嵌套列表这些也得逐条钉住 —— 只钉插件不钉语法，等于只验
@@ -82,7 +81,7 @@ describe('GFM 本体（1.2「正文遵循 GFM 标准」）', () => {
   })
 })
 
-describe('1.2 例外语法清单（六项必须生效）', () => {
+describe('1.2 例外语法清单（七项必须生效）', () => {
   it('① Mermaid：围栏交给阶段二，源码原样保留、不进 Shiki', () => {
     const html = render('```mermaid\ngraph LR\n  A --> B\n```')
     expect(html).toContain('class="mermaid"')
@@ -136,52 +135,63 @@ describe('1.2 例外语法清单（六项必须生效）', () => {
       expect(html).toContain('内容')
     }
   })
-})
 
-describe('1.2 明确不使用的正文约定（八项必须降级为纯文本）', () => {
-  it('① 不使用 [[wiki]] 链接 —— 必须原样留字，不得变成 <a>', () => {
+  it('⑦ Wiki 链接：[[标题]] → 占位 <a data-wiki-title>（href 由 resolve 回填）', () => {
     const html = render('见 [[某篇笔记]]')
-    expect(html).not.toContain('<a')
-    expect(textOf(html)).toContain('[[某篇笔记]]')
+    expect(html).toContain('<a class="wiki-link" data-wiki-title="某篇笔记">某篇笔记</a>')
   })
 
-  it('② 不使用 #行内标签 —— 行内 #tag 不得被特殊处理', () => {
+  it('⑦ Wiki 链接：[[标题|显示文字]] 显示别名、用标题解析', () => {
+    const html = render('见 [[某篇笔记|别名]]')
+    expect(html).toContain('data-wiki-title="某篇笔记"')
+    expect(html).toContain('>别名</a>')
+  })
+
+  it('⑦ Wiki 链接：跨行 / 内嵌方括号等非法形态降级为纯文本', () => {
+    expect(render('[[某篇\n笔记]]')).not.toContain('wiki-link')
+    expect(render('[[a[b]]')).not.toContain('wiki-link')
+    expect(render('[[]]')).not.toContain('wiki-link')
+  })
+})
+
+describe('1.2 明确不使用的正文约定（七项必须降级为纯文本）', () => {
+  it('① 不使用 #行内标签 —— 行内 #tag 不得被特殊处理', () => {
     const html = render('这是 #标签 不是标题')
     expect(html).not.toContain('<h1')
     expect(textOf(html)).toContain('#标签')
   })
 
-  it('③ 不使用 Frontmatter —— YAML 头按普通文本/分隔线处理，不解析成元数据', () => {
+  it('② 不使用 Frontmatter —— YAML 头按普通文本/分隔线处理，不解析成元数据', () => {
     const html = render('---\ntitle: 标题\ntags: [a]\n---\n正文')
     // 出现 <hr> 是 CommonMark 对 `---` 的正常解释；要紧的是没有元数据表格之类
     expect(html).not.toContain('<table')
     expect(textOf(html)).toContain('title: 标题')
   })
 
-  it('④ 不使用上下标 ~text~ / ^text^', () => {
+  it('③ 不使用上下标 ~text~ / ^text^', () => {
     expect(render('H~2~O')).not.toContain('<sub>')
     expect(render('x^2^')).not.toContain('<sup>')
   })
 
-  it('⑤ 不使用容器/折叠块 :::', () => {
+  it('④ 不使用容器/折叠块 :::', () => {
     const html = render('::: note\n内容\n:::')
     expect(html).not.toContain('<div class="note"')
     expect(textOf(html)).toContain(':::')
   })
 
-  it('⑥ 不使用插入文本 ++text++ 与注释 %%text%%', () => {
+  it('⑤ 不使用插入文本 ++text++ 与注释 %%text%%', () => {
     expect(render('++插入++')).not.toContain('<ins>')
     const html = render('%%注释%%')
     expect(textOf(html)).toContain('%%注释%%')
   })
 
-  it('⑦ 不使用定义列表', () => {
+  it('⑥ 不使用定义列表', () => {
     const html = render('术语\n: 定义')
     expect(html).not.toContain('<dl>')
     expect(html).toContain('<p')
   })
 
-  it('⑧ 不使用图片尺寸语法 —— 整段按纯文本，不产出 <img>', () => {
+  it('⑦ 不使用图片尺寸语法 —— 整段按纯文本，不产出 <img>', () => {
     /*
      * `![alt](/x.png =100x200)` 在 CommonMark 里**不是图片**：destination 里不能
      * 出现空格，`=100x200` 也不是合法的 title 定界形式，于是整段退回纯文本。

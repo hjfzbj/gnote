@@ -318,30 +318,45 @@ func TestImportBuildPendingFromZip(t *testing.T) {
 // ── Wiki 转换（cleanup=on）──────────────────────────────────────────
 
 func TestImportConvertWiki(t *testing.T) {
-	uid := map[string]string{"笔记A": "uid-A", "笔记B": "uid-B"}
-
+	// 【第六十九轮】`[[标题]]` 是本系统主语（原生 wiki 链接），导入**不再转换**；
+	// 只有 `![[嵌入]]` 走导入期转换（文件嵌入 → `![]()`，笔记/块引用 → 降级为 `[[标题]]`）。
 	cases := []struct{ in, want string }{
-		{"看 [[笔记A]] 这里", "看 [笔记A](/note/uid-A) 这里"},
-		{"[[笔记A|显示文本]]", "[显示文本](/note/uid-A)"},
-		{"[[不存在]]", "不存在"},                      // 未命中 → 纯文本，不产生悬空链接
+		{"看 [[笔记A]] 这里", "看 [[笔记A]] 这里"},
+		{"[[笔记A|显示文本]]", "[[笔记A|显示文本]]"},
+		{"[[不存在]]", "[[不存在]]"},                  // 原生保留，悬空与否交给渲染期回填
 		{"![[img.png]]", "![img.png](img.png)"}, // 文件嵌入 → 相对路径
-		{"![[笔记A]]", "[笔记A](/note/uid-A)"},      // 笔记嵌入 → 降级成可点链接
-		{"![[笔记A#^块id]]", "[笔记A](/note/uid-A)"}, // 块引用 → 笔记级链接
+		{"![[笔记A]]", "[[笔记A]]"},                 // 笔记嵌入 → 降级成原生 wiki 链接
+		{"![[笔记A#^块id]]", "[[笔记A]]"},            // 块引用 → 笔记级 wiki 链接
 	}
 	for _, c := range cases {
-		got, _ := convertWiki(c.in, uid, true)
+		got, _ := convertWiki(c.in, true)
 		if got != c.want {
 			t.Errorf("convertWiki(%q) = %q, want %q", c.in, got, c.want)
 		}
 	}
 
 	// cleanup=false：一个字都不动。
-	if got, used := convertWiki("[[笔记A]]", uid, false); got != "[[笔记A]]" || used != 0 {
+	if got, used := convertWiki("![[img.png]]", false); got != "![[img.png]]" || used != 0 {
 		t.Errorf("cleanup=false 应原样返回：%q used=%d", got, used)
 	}
-	// 代码块里的 [[ 不转换（stripCode 先剔除）。
-	if got, _ := convertWiki("```\n[[笔记A]]\n```", uid, true); !strings.Contains(got, "[[笔记A]]") {
-		t.Errorf("代码块里的 wiki 不该被转换：%q", got)
+	// 代码块里的 ![[ 不转换（stripCode 先剔除）。
+	if got, _ := convertWiki("```\n![[img.png]]\n```", true); !strings.Contains(got, "![[img.png]]") {
+		t.Errorf("代码块里的嵌入不该被转换：%q", got)
+	}
+	// 普通 [[标题]] 即使 cleanup=true 也一字不动。
+	if got, used := convertWiki("[[笔记A]]", true); got != "[[笔记A]]" || used != 0 {
+		t.Errorf("普通 wiki 链接不应转换：%q used=%d", got, used)
+	}
+}
+
+func TestCountWikiSyntax(t *testing.T) {
+	// 只计 ![[嵌入]]，不计 [[标题]]。
+	if got := countWikiSyntax("[[笔记A]] 与 ![[img.png]] 与 [[笔记B|别名]]"); got != 1 {
+		t.Errorf("countWikiSyntax = %d, want 1", got)
+	}
+	// 代码块里的 ![[ 不计。
+	if got := countWikiSyntax("```\n![[img.png]]\n```"); got != 0 {
+		t.Errorf("代码块里的嵌入不应计数：%d", got)
 	}
 }
 

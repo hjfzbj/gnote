@@ -113,7 +113,9 @@ const COMMANDS: Command[] = [
   { id: 'editor.focus', text: '专注模式', hint: '隐藏工具栏与状态栏', combo: 'Alt+Z', needsNote: true, keys: ['focus', 'zen'] },
   { id: 'editor.typewriter', text: '打字机模式', hint: '光标行保持居中', combo: 'Alt+Shift+Z', needsNote: true, keys: ['typewriter'] },
   // ── 4.7：命令面板必须提供"导出 PDF"，否则打印路径被 Ctrl+P 吃掉后无路可走 ──
-  { id: 'editor.exportPdf', text: '导出 PDF', hint: 'window.print()', needsNote: true, keys: ['pdf', 'print'] },
+  // 【第六十五轮】产物改为服务端排版的真 PDF（不再弹打印对话框）——
+  // hint 同步改掉，否则面板里还写着 `window.print()`，与实际行为不符。
+  { id: 'editor.exportPdf', text: '导出 PDF', hint: 'A4 版式，随笔记内容排版', needsNote: true, keys: ['pdf', 'print'] },
   /*
    * 【第五十五轮】两个"保真导出"动作（5.17.4）此前**只**出现在两处兜底 UI 里：
    * 编辑器状态栏的 error 态、顶部连接条的 quota 态 —— 都是"出问题了才出现"的

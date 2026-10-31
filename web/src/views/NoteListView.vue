@@ -613,6 +613,191 @@ function notifyNotesChanged(): void {
   window.dispatchEvent(new CustomEvent('gnote:notes-changed'))
 }
 
+/* ── 【第六十七轮】属性面板 → 第二栏的**就地更新** ────────────────────────
+ *
+ * 用户报的是三件事，其实是一个：在属性面板里改笔记本 / 标签 / 图标，第二栏
+ * 不跟着变，"必须刷新页面才显示"。
+ *
+ * 根因不是列表不会更新，而是**没有人告诉它**：编辑器在属性变更后只广播了
+ * `gnote:notes-changed`，而那一条只有左栏（SidebarNav）在听 —— 它要做的是
+ * 重拉文件夹树与标签树来刷新**计数**。第二栏（本组件）作为常驻子组件不会
+ * 重新挂载（见 router 里"中间栏列表常驻"的说明），于是它手里的 `items`
+ * 永远是打开页面那一刻的那一份。
+ *
+ * ── 行业口径：要不要实时更新？**必须** ────────────────────────────────
+ *
+ * Notion（移动页面即时从数据库视图消失）、Obsidian（改文件所在目录，文件树
+ * 即时移动）、Apple Notes（移出当前文件夹，列表立刻少一条）、Evernote 同理。
+ * 反例没有：列表是"某个集合的投影"，集合变了而投影不动，用户会认为操作没生效，
+ * 进而重复操作 —— 这正是本次反馈的来源。
+ *
+ * ── 性能：三类事件、三种代价，不做"一律重拉" ─────────────────────────
+ *
+ *   · `meta`（图标 / 封面）：**零请求**。只改当前这一条的 `icon` / `cover`
+ *     两个字段，Vue 的 keyed diff 只会重绘那一张卡片。
+ *   · `folder` / `tags` 且判定为"确定还在列表里"：同样零请求，只改字段。
+ *   · 判不准：**一次** `GET /api/notes?...`（≤50 条，与翻页同一个端点），
+ *     并且**保持滚动位置**（原地刷新，不是切上下文）。
+ *
+ * 判不准的情况刻意少：只有在"收件箱视图 + 笔记被移出到无归属"这类**服务端
+ * 语义带特例**的地方才问服务端（收件箱把 `folder_id IS NULL` 也算在内，见
+ * 后端 `noteService.go` 的收件箱语义说明）。本地的收窄判断只做**能确定的**
+ * 那一半，说不准就交给服务端 —— 猜错的代价是"笔记凭空消失"，比多一次请求贵。
+ *
+ * 高频场景由 150 ms 合并兜住：连点五个标签只会合并成一次刷新。
+ */
+
+interface NotePropsDetail {
+  uid: string
+  kind: 'meta' | 'folder' | 'tags'
+  metadata?: Record<string, unknown>
+  folderId?: number | null
+  tags?: { id: number; name: string }[]
+}
+
+/** 合并窗口：连点标签 / 连续改属性时只刷一次。 */
+const PROPS_MERGE_MS = 150
+let propsTimer: number | null = null
+
+function schedulePropsRefresh(): void {
+  if (propsTimer !== null) clearTimeout(propsTimer)
+  propsTimer = window.setTimeout(() => {
+    propsTimer = null
+    refreshInPlace()
+  }, PROPS_MERGE_MS)
+}
+
+/**
+ * 原地刷新：重取**当前查询的第一页**，但**不动滚动位置、不清空选择**。
+ *
+ * 与 `reload()` 的差别只有一处，但很关键：`reload` 是"换了一个浏览上下文"
+ * （点另一个筛选 / 文件夹），按行业口径要回到顶部；这里只是"同一批东西里
+ * 少了一条 / 多了一条"，用户视线还停在原处，滚回顶部等于把他的位置弄丢。
+ *
+ * 代价说明：已加载的第 2..N 页会被首屏替换掉（游标分页没有"第 N 页"的概念）。
+ * 这是可接受的 —— 触发它的是一个低频动作（改归属），而正确性（列表与服务端
+ * 一致）优先于"保留已滚过的页"。`refreshing` 只画一条 2px 进度条，不出现骨架屏。
+ */
+function refreshInPlace(): void {
+  applySortIfViewChanged()
+  querySeq += 1
+  cursor.value = null
+  reachedEnd.value = false
+  atCap.value = false
+  refreshing.value = true
+  void loadMore(true)
+}
+
+/**
+ * 这一篇**还在不在当前列表里**。
+ *
+ * 三态：`true` 确定在 / `false` 确定不在 / `null` 判不准（交给服务端）。
+ * 只做能确定的那一半判断 —— 见上面"判不准的代价"那段。
+ */
+function stillInScope(d: NotePropsDetail): boolean | null {
+  // 每日笔记 / 热图按日期取，成员资格与 folder、tag 都无关，也不在载荷里
+  if (dailyMode.value || dateRange.value) return null
+  // 收藏 / 置顶 / 归档：判据是 flag，而载荷里没有 flag ⇒ 一律问服务端
+  if (filter.value !== ListFilter.ALL) return null
+
+  const folderScoped = scope.value.folderId !== null
+  const tagScoped = scope.value.tagId !== null || scope.value.tagName !== ''
+
+  // 没有任何收窄（"全部笔记"）：归属怎么变都还在这个列表里
+  if (!folderScoped && !tagScoped) return true
+
+  if (folderScoped) {
+    // 标签变化不改变文件夹归属（两个维度正交）
+    if (d.kind !== 'folder') return true
+    const f = d.folderId ?? null
+    if (f === scope.value.folderId) return true
+    /*
+     * 移到"未归入"：收件箱（系统文件夹）把 `folder_id IS NULL` 也算成员，
+     * 普通文件夹不算 —— 而本地不知道当前这个 id 是不是收件箱。问服务端。
+     */
+    if (f === null) return null
+    return false
+  }
+
+  /*
+   * 标签收窄：文件夹变化不改变标签归属。
+   *
+   * 【第六十七轮 · 真缺陷】这里原来写的是 `d.kind !== 'folder'` —— 与本意
+   * 「除 folder 外一律不管」正好反过来：它把 `kind === 'tags'` 的载荷本身
+   * 也挡在了门外，于是"在标签视图里摘掉当前标签"永远返回 `true`，卡片
+   * 不移除。事件与服务端都是对的，唯独这一步把答案吃掉了。
+   */
+  if (d.kind !== 'tags') return true
+
+  const ids = new Set((d.tags ?? []).map((t) => t.id))
+  /*
+   * 空载荷（刚摘掉最后一个标签）是**确定性**情形：当前标签一定不在里面。
+   * 写成显式返回，不依赖 `[].every() === true` 这种隐式语义 —— 免得下一轮
+   * 有人把下面改成 `(d.tags ?? []).every(...)` 之外的写法就悄悄失效。
+   */
+  if (ids.size === 0) return false
+  if (scope.value.tagId !== null && ids.has(scope.value.tagId)) return true
+  const prefix = scope.value.tagName
+  if (prefix === '') return false
+  const names = (d.tags ?? []).map((t) => t.name)
+  // 层级标签按前缀命中整棵子树（与服务端 TagPrefix 同一条口径）
+  if (names.some((n) => n === prefix || n.startsWith(prefix + '/'))) return true
+  /*
+   * 名字解析不到就说不准：载荷里带的是 id+name，而 `tags` 字典可能还没加载完
+   * （首屏与属性面板并行请求）。此时"没命中"可能只是名字未知，不能据此摘卡片。
+   */
+  const allKnown = (d.tags ?? []).every((t) => tags.value.some((x) => x.id === t.id))
+  return allKnown ? false : null
+}
+
+function onNoteProps(e: Event): void {
+  const d = (e as CustomEvent<NotePropsDetail>).detail
+  if (!d?.uid) return
+  const item = items.value.find((n) => n.uid === d.uid)
+
+  if (d.kind === 'meta') {
+    if (!item) return // 不在列表里：图标变化不会让它进来
+    const m = d.metadata ?? {}
+    /*
+     * 与后端同一个口径：列表接口是
+     * `json_extract(metadata,'$.icon') AS icon`（`noteService.go`），
+     * 缺键 / 空串 / 非字符串都要落成 null，否则会渲染出一个空白的图标位。
+     */
+    item.icon = typeof m['icon'] === 'string' && m['icon'] !== '' ? m['icon'] : null
+    item.cover = typeof m['cover'] === 'string' && m['cover'] !== '' ? m['cover'] : null
+    return
+  }
+
+  const keep = stillInScope(d)
+  if (!item) {
+    // 不在列表里：只有"可能刚进来"才值得问一次服务端（判不准 ⇒ 问）
+    if (keep !== false) schedulePropsRefresh()
+    return
+  }
+  if (keep === true) {
+    // 确定还在：就地改字段，零请求
+    if (d.kind === 'folder') item.folderId = d.folderId ?? null
+    if (d.kind === 'tags') {
+      // 载荷只带 id+name（颜色是标签自己的属性，与"这篇打了哪些标签"无关）：
+      // 已存在的引用保留原色，新出现的暂时留空，等下次拉列表时由服务端补齐。
+      const prev = item.tags
+      item.tags = (d.tags ?? []).map((t) => ({
+        id: t.id,
+        name: t.name,
+        color: prev.find((x) => x.id === t.id)?.color ?? '',
+      }))
+    }
+    return
+  }
+  if (keep === false) {
+    // 确定离开：立刻摘掉，不等服务端 —— 用户刚做的动作，反馈必须是即时的
+    items.value = items.value.filter((n) => n.uid !== d.uid)
+    return
+  }
+  // 判不准：以服务端为准（保持滚动位置）
+  schedulePropsRefresh()
+}
+
 function reload(): void {
   // 【第四十一轮】切到新视图时先把它记住的排序应用回来，再发请求 ——
   // 必须在 buildQuery 之前，否则第一次请求会用上一个视图的排序键。
@@ -791,7 +976,29 @@ async function loadOnThisDay(): Promise<void> {
   }
 }
 
-/** 已折叠的月份（`YYYY-MM`）。默认全展开：折叠是用户主动收窄，不是默认隐藏。 */
+/**
+ * 已折叠的月份（`YYYY-MM`）。默认全展开：折叠是用户主动收窄，不是默认隐藏。
+ *
+ * **时间分组只有这一层**（第六十五轮定稿）。第六十四轮曾做成"年 → 月"两级
+ * 折叠，用户实测后否掉了它，理由很具体：
+ *
+ *   · 两级折叠意味着**两个可点区域管同一片内容**（点"2026 年"收起 12 个月，
+ *     其中每个月又能各自收起），用户在"我该点哪一个"上要停一下；
+ *   · 单一年份的库里那一行更是纯噪音 —— 它折叠的就是整张列表。
+ *
+ * 那"跨年时月份标题会重复"怎么解？行业给出的答案是**让标题自解释**，
+ * 而不是**加一层父级**：Apple Notes 的分组标题是「2026年10月」、
+ * Google Photos 是「October 2026」、Day One 的月份锚点同样带年份。
+ * 一份列表可能从中间被滚到，任何一个标题都必须能独立回答"这是哪个月"。
+ *
+ * 所以本实现的口径是：
+ *   · 折叠粒度 = 月（一个标题一次收起一个月的卡片）——只有一个折叠维度；
+ *   · 标题 = 「年份（次要色）+ 月份（强调色）」，**是否带年份由整份列表决定**：
+ *     库里的日记全在同一年时不带（年份零信息量，全列表一样），跨年时全带
+ *     （否则「10 月」会出现 N 次，这才是用户担心的"月份重复"）。
+ *     整份列表统一，不做"今年省略、往年保留"的相对写法 —— 那种写法在滚到
+ *     中间时反而分不清边界。
+ */
 const collapsedMonths = ref<string[]>([])
 
 function toggleMonth(key: string): void {
@@ -801,7 +1008,20 @@ function toggleMonth(key: string): void {
 }
 
 type DailyListRow =
-  | { kind: 'month'; key: string; monthKey: string; label: string; count: number; collapsed: boolean }
+  | {
+      kind: 'month'
+      key: string
+      monthKey: string
+      /**
+       * 年份前缀（`2026 年`）。**恒定非空**（除日期缺失的兜底组）——
+       * 见 `listRows` 里"标题恒定带年份"的说明：跨年判定依赖分页窗口，
+       * 会在滚动加载时把已渲染的标题改写。
+       */
+      yearLabel: string
+      label: string
+      count: number
+      collapsed: boolean
+    }
   | { kind: 'note'; key: string; note: NoteListItem; hidden: boolean }
 
 const MONTH_RE = /^(\d{4})-(\d{2})$/
@@ -837,35 +1057,66 @@ const listRows = computed<DailyListRow[]>(() => {
   if (!dailyMode.value) {
     return items.value.map((n) => ({ kind: 'note' as const, key: n.uid, note: n, hidden: false }))
   }
-  // 分组：`items` 已按日期倒序，故"和上一条同月"就归到当前组，不必先排序。
-  const groups: { key: string; label: string; notes: NoteListItem[] }[] = []
+  // 单层分组：`items` 已按日期倒序，故"和上一条同月"就归到当前组，不必先排序。
+  const months: {
+    key: string
+    year: string
+    label: string
+    notes: NoteListItem[]
+  }[] = []
   for (const n of items.value) {
     const month = (n.dailyDate ?? '').slice(0, 7)
-    let g = groups[groups.length - 1]
-    if (!g || g.key !== month) {
-      const m = MONTH_RE.exec(month)
-      g = {
+    let m = months[months.length - 1]
+    if (!m || m.key !== month) {
+      const mm = MONTH_RE.exec(month)
+      m = {
         key: month,
-        label: m ? `${m[1]} 年 ${Number(m[2])} 月` : '其他',
+        year: month.slice(0, 4),
+        // 日期缺失（`dailyDate` 为空）时归到一个兜底组，不能渲染成" 月"这种空标题。
+        label: mm ? `${Number(mm[2])} 月` : '其他',
         notes: [],
       }
-      groups.push(g)
+      months.push(m)
     }
-    g.notes.push(n)
+    m.notes.push(n)
   }
+  /*
+   * 【第六十五轮 / 第六十六轮】**月份标题恒定带年份。**
+   *
+   * 用户的原话："现在回退到只有一个折叠按钮，那后期笔记多了、写了好几年，
+   * 这个不会有月份重复问题吗？"
+   *
+   * 会 —— 如果标题只写「10 月」，三年就是三个「10 月」，且**折叠按钮本身**就是
+   * 唯一能区分它们的地方（卡片上虽有日期，但收起后只剩标题）。所以标题必须写全
+   * 「2026 年 10 月」。行业同款：Apple Notes「2026年10月」、Google Photos
+   * 「October 2026」、Day One / Bear 的月份分组，年份一律在标题里，不做第二层。
+   *
+   * 【第六十六轮 · 修】上一轮的做法是"只在列表跨年时加年份"（`multiYear`），
+   * 这是**错的**，因为它有两个真缺陷：
+   *   ① 判定基于**当前已加载的窗口**，而第二栏是游标分页的（`PAGE_SIZE` 一页）。
+   *      只有今年的笔记时是「10 月」，滚到底部加载出去年的那一页后，**已经渲染
+   *      在屏上的标题会突然从「10 月」变成「2026 年 10 月」** —— 文字在滚动过程中
+   *      自己改写，比重复更糟；
+   *   ② "同一年时省略"这个省噪优化省掉的信息是**零成本的**：年份占的是一枚
+   *      400 字重、muted 色的限定语，扫视时不抢焦点，但它是唯一能回答"哪一年"的
+   *      线索。
+   * 现在按**恒定口径**渲染：年份永远在，判定不再依赖窗口内容，滚动不会改写历史行。
+   */
   const out: DailyListRow[] = []
-  for (const g of groups) {
-    const collapsed = collapsedMonths.value.includes(g.key)
+  for (const m of months) {
     out.push({
       kind: 'month',
-      key: `h-${g.key}`,
-      monthKey: g.key,
-      label: g.label,
-      count: g.notes.length,
-      collapsed,
+      key: `h-${m.key}`,
+      monthKey: m.key,
+      // 日期缺失的兜底组（label 为「其他」）不编年份。
+      yearLabel: m.year ? `${m.year} 年` : '',
+      label: m.label,
+      count: m.notes.length,
+      collapsed: collapsedMonths.value.includes(m.key),
     })
-    for (const n of g.notes) {
-      out.push({ kind: 'note', key: n.uid, note: n, hidden: collapsed })
+    const hidden = collapsedMonths.value.includes(m.key)
+    for (const n of m.notes) {
+      out.push({ kind: 'note', key: n.uid, note: n, hidden })
     }
   }
   return out
@@ -1747,6 +1998,12 @@ onMounted(async () => {
    */
   window.addEventListener('gnote:list-top', scrollListToTop)
 
+  /*
+   * 【第六十七轮】属性面板改归属 / 标签 / 图标 → 原地更新本列表。
+   * 见 `onNoteProps` 上方那一段（含行业口径与性能取舍）。
+   */
+  window.addEventListener('gnote:note-props', onNoteProps)
+
   await loadMore()
 })
 
@@ -2023,6 +2280,7 @@ function onDocKeydown(e: KeyboardEvent): void {
 
 onBeforeUnmount(() => {
   if (noticeTimer) clearTimeout(noticeTimer)
+  if (propsTimer !== null) clearTimeout(propsTimer)
   resizeObserver?.disconnect()
   sentinelObserver?.disconnect()
   for (const f of unbindGestures) f()
@@ -2030,6 +2288,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', onDocPointerDown)
   window.removeEventListener('keydown', onDocKeydown)
   window.removeEventListener('gnote:list-top', scrollListToTop)
+  window.removeEventListener('gnote:note-props', onNoteProps)
 })
 
 // ── 4.4.3.1 桌面端右键菜单（笔记列表项） ────────────────────────────────
@@ -3059,7 +3318,7 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
     <div
       ref="listEl"
       class="list-body"
-      :class="`list-body-${effectiveMode}`"
+      :class="[`list-body-${effectiveMode}`, { 'list-body-daily': dailyMode }]"
       :aria-busy="refreshing ? 'true' : 'false'"
     >
       <!--
@@ -3114,8 +3373,11 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
       </div>
 
       <!--
-        【第四十一轮】`listRows` 把"月份标题"与"卡片"打平成一个数组渲染，
+        【第四十一轮】`listRows` 把"分组标题"与"卡片"打平成一个数组渲染，
         而不是用 `<section>` 分组 —— 理由写在 listRows 处（直接子节点依赖）。
+        【第六十五轮】分组是**单层月份带**：一个可点标题 = 一个月的卡片。
+        年份不是第二层折叠，而是标题的前缀（跨年时才出现），理由见
+        `collapsedMonths` 上方那段注释。
       -->
       <template v-for="row in listRows" :key="row.key">
         <button
@@ -3125,7 +3387,8 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
           :aria-expanded="!row.collapsed"
           @click="toggleMonth(row.monthKey)"
         >
-          <ChevronRight :size="14" class="daily-month-chev" :class="{ open: !row.collapsed }" />
+          <ChevronRight :size="12" class="daily-month-chev" :class="{ open: !row.collapsed }" />
+          <span v-if="row.yearLabel" class="daily-month-year">{{ row.yearLabel }}</span>
           <span class="daily-month-label">{{ row.label }}</span>
           <span class="daily-month-count">{{ row.count }} 篇</span>
         </button>
@@ -3764,8 +4027,25 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
   display: flex;
   flex-direction: column;
   gap: var(--sp-3);
-  /* 与 .list-bar 同一梯度：侧向 16px（见 .list-bar 处说明）。 */
-  padding: var(--sp-3) var(--sp-4);
+  /*
+   * 与 .list-bar 同一梯度：侧向 16px（见 .list-bar 处说明）。
+   *
+   * **纵向内边距必须为 0**（【第六十四轮】修"吸顶分组标题上方漏出卡片"）。
+   * `position: sticky` 的元素被钳制在**包含块**（这里是 `.list-body` 的 content
+   * box）之内：滚动容器只要带 `padding-top`，吸顶标题就停在 padding 下沿而不是
+   * 容器顶边，标题上方那条 padding 高的缝隙里会持续穿过正在滚动的卡片 —— 用户
+   * 看到的就是"列表从折叠按钮的上边冒出去"。纵向间距改由首尾子元素的 margin 承担
+   * （见下一条），滚动容器本身不留纵向 padding，这是吸顶列表的行业通解。
+   */
+  padding: 0 var(--sp-4);
+}
+
+/* 上一条的配套：把原先的 padding 换成首尾间距，视觉与改动前一致。 */
+.list-body > :first-child {
+  margin-top: var(--sp-3);
+}
+.list-body > :last-child {
+  margin-bottom: var(--sp-3);
 }
 
 /*
@@ -3966,11 +4246,21 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
 }
 
 /*
- * 月份标题：整行可点（点击折叠）。`position: sticky` 让滚动时"我在哪个月"
- * 始终可见 —— 时间线列表的标准做法（Apple Photos / Day One 同款），否则
- * 滚到一年前就完全失去了时间参照。
+ * 【第六十五轮】单层月份带：整行可点（点击折叠该月），`position: sticky`
+ * 让滚动时"我在哪个月"始终可见 —— 时间线列表的标准做法（Apple Notes /
+ * Day One / Google Photos 同款）。
  *
- * `top: 0` 而不是某个负值：`.list-body` 自己就是滚动容器，sticky 相对它定位。
+ * **只有一个折叠维度**：点一次收起一个月。上一轮试过的"年 → 月"两级已删除，
+ * 理由写在 `collapsedMonths` 上方 —— 两个可点区域管同一片内容时，用户要在
+ * "该点哪一个"上停一下；而重复的月份标题用**标题自带年份**解决，不用加一层。
+ *
+ * 层级留在**标题内部**用颜色表达，而不是用缩进（没有父级了，缩进无所依附）：
+ *   · 年份 `--c-muted` / 字重 400 / 字号 11px —— 它是限定语，不是内容；
+ *   · 月份 `--c-text` / 字重 600 —— 扫视列表时眼睛抓的是月份。
+ * 这也是 Apple Notes 分组标题（"October 2026"，年份轻、月份重）的信息层次。
+ *
+ * `top: 0`：`.list-body` 的纵向 padding 已归零（见该处说明），吸顶标题直接
+ * 贴住容器顶边，上方不会留出能穿过卡片的缝。
  */
 .daily-month {
   position: sticky;
@@ -3984,7 +4274,7 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
   border: 0;
   border-bottom: 1px solid var(--c-border);
   background: var(--c-surface-2);
-  color: var(--c-muted);
+  color: var(--c-text);
   font: inherit;
   font-size: var(--fs-12);
   font-weight: 600;
@@ -3993,7 +4283,7 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
 }
 
 .daily-month:hover {
-  color: var(--c-text);
+  color: var(--c-accent);
 }
 
 .daily-month:focus-visible {
@@ -4009,6 +4299,18 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
 
 .daily-month-chev.open {
   transform: rotate(90deg);
+}
+
+/*
+ * 标题里的年份（第六十六轮起**恒定存在**）。见 `.daily-month` 处的层级说明。
+ *
+ * 单独一格 `font-weight: 400` 而不是靠父级 600：它是限定语，与月份的强调
+ * 必须在同一行里读得出来（父级字重对它无效，font-weight 是可继承但这里要覆盖）。
+ */
+.daily-month-year {
+  flex: 0 0 auto;
+  font-weight: 400;
+  color: var(--c-muted);
 }
 
 .daily-month-label {

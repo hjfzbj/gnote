@@ -26,6 +26,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { api, ApiRequestError } from '../api/client'
 import type { Attachment, NoteTagRef, TagItem } from '@shared/types'
+import { coverUid, coverUrl } from '../metadata/cover'
 import {
   aliasesOf,
   customPropsOf,
@@ -52,11 +53,26 @@ const props = defineProps<{
   updatedAt: string
   charCount: number
   readOnly: boolean
+  /**
+   * 只读的原因，用于面板顶部那一行提示（第六十八轮）。
+   *
+   * 只读现在有**两种**来源：笔记在回收站（`readOnly`）与**预览态**（编辑器把
+   * `mode === 'preview'` 也算进只读）。原来那句文案写死了"此笔记在回收站中"，
+   * 预览态下会误导用户去回收站找这篇笔记。文案由持有上下文的一方给。
+   */
+  readOnlyHint?: string
 }>()
 
 const emit = defineEmits<{
   /** metadata 变更：由编辑器的保存链路提交（PUT + 乐观锁）。 */
   (e: 'metadata', value: Record<string, unknown>): void
+  /**
+   * metadata 已由**服务端**落库（第六十八轮：移除封面）。
+   *
+   * 与 `metadata` 分开是因为两者对"脏标记"的语义相反：那个要置脏并触发一次
+   * PUT，这个不能再 PUT（数据已经在库里了，再发一次只会白涨一个版本）。
+   */
+  (e: 'metadata-adopted', value: Record<string, unknown>): void
   /** 标签已成功写入（本组件直接打端点，无需走保存链路）。 */
   (e: 'tags-changed', value: NoteTagRef[]): void
   /** 文件夹已成功写入。 */
@@ -209,6 +225,9 @@ async function onFolderChange(e: Event): Promise<void> {
  */
 let lastEmittedMeta: Record<string, unknown> | null = null
 
+/** 「移除封面」的进行中标记（防连点发出两个 DELETE）。 */
+const clearBusy = ref(false)
+
 function commitMetadata(next: Record<string, unknown>): void {
   if (props.readOnly) return
   lastEmittedMeta = next
@@ -231,7 +250,11 @@ const EMOJI_PRESETS = [
 ]
 
 const icon = computed(() => metaString(props.metadata, 'icon'))
-const cover = computed(() => metaString(props.metadata, 'cover'))
+/** cover 的**原始取值**（新数据是附件 uid，历史数据是整条路径）。 */
+const coverRaw = computed(() => metaString(props.metadata, 'cover'))
+/** 预览用的图片地址 —— 一律经 `coverUrl()` 归一（口径只此一份）。 */
+const coverSrc = computed(() => coverUrl(coverRaw.value))
+const coverAttachmentUID = computed(() => coverUid(coverRaw.value))
 
 function setIcon(v: string): void {
   const next = { ...(props.metadata ?? {}) }
@@ -240,10 +263,61 @@ function setIcon(v: string): void {
   commitMetadata(next)
 }
 
-function clearCover(): void {
-  const next = { ...(props.metadata ?? {}) }
+/**
+ * 移除封面（第六十八轮）。
+ *
+ * 走 `DELETE /api/notes/:uid/cover` 而不是"清 metadata + 单独删附件"：
+ * 后者需要判断"正文里是否还引用这张图"，面板看不到正文（它拿到的是编辑器可能
+ * 尚未保存的内容），判错就会让正文里的图 404。服务端在同一个事务边界里做完
+ * "清 metadata"，再在提交后按正文实际内容决定要不要把附件标为待清理。
+ *
+ * 服务端返回的是**更新后的笔记**，这里把 metadata 回灌给编辑器 —— 不回灌的话
+ * 面板自己的 `metadata` prop 仍是旧值，"封面预览"要等下一次保存才消失。
+ */
+async function clearCover(): Promise<void> {
+  if (props.readOnly || clearBusy.value) return
+  clearBusy.value = true
+  try {
+    // `api.del` 默认剥掉外层 `data`，直接拿到笔记对象。
+    const n = await api.del<{ metadata?: Record<string, unknown> }>(`/api/notes/${props.uid}/cover`)
+    // 服务端已落库 ⇒ 不算"待保存的改动"，走 adopt 而非 commit。
+    adoptFromServer(n?.metadata ?? withoutCover(props.metadata))
+    /*
+     * 本篇附件列表必须重拉（第六十九轮）。
+     *
+     * 移除封面时服务端会把附件标为待清理（`MarkOrphan`），它**不再是这篇的
+     * 附件** —— 但那份列表是本组件自己 `loadRefs()` 拉的，metadata 变了不会
+     * 让它变。之前只在"上传"路径手工 push 了一条，移除路径没管，于是用户看到的
+     * 是"封面没了、附件还在，必须刷新页面才消失"。
+     *
+     * 这里不手工 `attachments.value = filter(...)`：服务端可能**不**释放附件
+     * （正文里还引用着这张图），前端猜不出来，重拉才是唯一真相。
+     */
+    void loadRefs()
+    emit('saved', '封面已移除')
+  } catch (err) {
+    emit('error', err instanceof ApiRequestError ? err.message : '移除封面失败')
+  } finally {
+    clearBusy.value = false
+  }
+}
+
+/** 去掉 cover 键（服务端没回 metadata 时的兜底，保证界面一定会变）。 */
+function withoutCover(m: Metadata): Record<string, unknown> {
+  const next = { ...(m ?? {}) }
   delete next['cover']
-  commitMetadata(next)
+  return next
+}
+
+/**
+ * 把"服务端已确认的 metadata"并入本地引用。
+ *
+ * 与 `commitMetadata` 的区别只在**要不要置脏**：这条路径数据已经在库里了，
+ * 再置脏会让 1.5s 后白发一次 PUT（且那一次提交的是同一份内容，只多一个版本）。
+ */
+function adoptFromServer(m: Record<string, unknown>): void {
+  lastEmittedMeta = m
+  emit('metadata-adopted', m)
 }
 
 // 别名：多行输入（一行一个），参与 FTS 的 aliases 列与提及匹配。
@@ -293,6 +367,84 @@ const uploadBusy = ref(false)
 const fileInput = ref<HTMLInputElement | null>(null)
 
 /**
+ * 封面的尺寸口径（第六十八轮）。
+ *
+ * 为什么必须定：旧实现"上传多大就存多大" —— 一张 4000×3000 的手机照片会原样
+ * 落盘（6 MB），而卡片上它只显示成 16:9 的 300px 宽横幅。既浪费磁盘与带宽，
+ * 又让列表滚动时解码大图。行业口径（Notion 封面 1500px、Twitter 1200px、
+ * WordPress 大图上限 2560px）一致是"按显示尺寸留一点余量"。
+ *
+ * 取 1600×1600：卡片横幅在 2× 屏、宽栏下最长约 800px，1600 已够 2 倍图；
+ * 单边超过就等比缩到 1600，**短边不裁切**（裁切会改变用户构图，那是编辑功能）。
+ */
+const COVER_MAX_SIDE = 1600
+/** 允许直接上传的原始体积上限（超过就先压缩再看）。 */
+const COVER_MAX_BYTES = 5 << 20
+/** 服务端硬上限（单边像素），与 `services.MaxImageSide` 同值。 */
+const COVER_HARD_SIDE = 12000
+
+/**
+ * 把选中的图片压到 `COVER_MAX_SIDE` 以内。
+ *
+ * 用 canvas 而不是交给服务端：服务端只有 512 字节文件头可用于嗅探，且标准库
+ * 没有 WebP/AVIF 编码器；浏览器天生能解这些格式，也**不需要**把 6 MB 原图先
+ * 传上去再缩。
+ *
+ * 返回**原图**（不压缩）的三个条件：本来就够小、浏览器解不开、压缩后反而更大。
+ * 任何一条成立都退回原文件 —— 压缩是优化，不该成为上传失败的原因。
+ */
+async function shrinkCover(file: File): Promise<File> {
+  if (!file.type.startsWith('image/') || file.type === 'image/gif') return file
+  if (file.size <= COVER_MAX_BYTES) {
+    // 体积小但像素可能很大（高压缩率 PNG），一并检查。
+    const [w0, h0] = await imageSide(file)
+    if (w0 === 0 || Math.max(w0, h0) <= COVER_MAX_SIDE) return file
+  }
+  try {
+    const bmp = await createImageBitmap(file)
+    const long = Math.max(bmp.width, bmp.height)
+    if (long <= COVER_MAX_SIDE) {
+      bmp.close?.()
+      return file
+    }
+    const scale = COVER_MAX_SIDE / long
+    const w = Math.max(1, Math.round(bmp.width * scale))
+    const h = Math.max(1, Math.round(bmp.height * scale))
+    const canvas = document.createElement('canvas')
+    canvas.width = w
+    canvas.height = h
+    const ctx = canvas.getContext('2d')
+    if (!ctx) {
+      bmp.close?.()
+      return file
+    }
+    ctx.imageSmoothingQuality = 'high'
+    ctx.drawImage(bmp, 0, 0, w, h)
+    bmp.close?.()
+    // 统一转 WebP（无损保留透明度、体积通常比 JPEG 小 30%）。
+    const blob = await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob((b) => resolve(b), 'image/webp', 0.92)
+    })
+    if (!blob || blob.size >= file.size) return file
+    return new File([blob], file.name.replace(/\.[^.]+$/, '') + '.webp', { type: 'image/webp' })
+  } catch {
+    return file
+  }
+}
+
+/** 读图片像素尺寸；解不开返回 `[0, 0]`（调用方据此放行）。 */
+async function imageSide(file: File): Promise<[number, number]> {
+  try {
+    const bmp = await createImageBitmap(file)
+    const r: [number, number] = [bmp.width, bmp.height]
+    bmp.close?.()
+    return r
+  } catch {
+    return [0, 0]
+  }
+}
+
+/**
  * 上传走 `POST /api/attachments`（multipart），**不经 api.request** ——
  * 那层会强加 `Content-Type: application/json`，把 multipart 边界冲掉。
  * CSRF 头（5.1.1）必须自己带上，否则 403。
@@ -300,10 +452,20 @@ const fileInput = ref<HTMLInputElement | null>(null)
 async function onPickFile(e: Event): Promise<void> {
   if (props.readOnly) return
   const input = e.target as HTMLInputElement
-  const file = input.files?.[0]
-  if (!file) return
+  const picked = input.files?.[0]
+  if (!picked) return
   uploadBusy.value = true
   try {
+    if (!picked.type.startsWith('image/')) {
+      throw new Error('封面必须是图片（PNG / JPEG / WebP / GIF）')
+    }
+    // 服务端硬上限先在前端拦一次：超过它必然被拒，先给出人能读懂的原因，
+    // 而不是等上传完 6 MB 再看一句 400。
+    const side = await imageSide(picked)
+    if (side[0] > COVER_HARD_SIDE || side[1] > COVER_HARD_SIDE) {
+      throw new Error(`图片尺寸过大（${side[0]}×${side[1]}），单边不得超过 ${COVER_HARD_SIDE} 像素`)
+    }
+    const file = await shrinkCover(picked)
     const fd = new FormData()
     fd.append('file', file)
     const res = await fetch(`/api/attachments?noteUid=${encodeURIComponent(props.uid)}`, {
@@ -316,8 +478,15 @@ async function onPickFile(e: Event): Promise<void> {
     if (!res.ok || !json.data) {
       throw new Error(json.error?.message ?? `上传失败（HTTP ${res.status}）`)
     }
+    /*
+     * 存的是**附件 uid**，不是整条 URL（第六十八轮）。
+     *
+     * 卡片按"cover 就是 uid"拼 `/api/attachments/<uid>/content`，两处口径必须
+     * 一致；存整条路径时卡片会拼出两层的非法地址、封面永远不显示。历史数据由
+     * `metadata/cover.ts` 统一兼容，不需要迁移。
+     */
     const next = { ...(props.metadata ?? {}) }
-    next['cover'] = `/api/attachments/${json.data.uid}/content`
+    next['cover'] = json.data.uid
     commitMetadata(next)
     // 本篇附件列表是**只读**展示，上传后要跟着变（否则用户以为没传上去）。
     attachments.value = [json.data, ...attachments.value].slice(0, ATTACHMENT_LIMIT)
@@ -354,7 +523,7 @@ function fmtSize(n: number): string {
     <h2 class="pp-title">属性</h2>
 
     <p v-if="props.readOnly" class="pp-ro" role="status">
-      此笔记在回收站中，属性只读
+      {{ props.readOnlyHint || '此笔记在回收站中，属性只读' }}
     </p>
 
     <!-- ① 标签 -->
@@ -445,7 +614,11 @@ function fmtSize(n: number): string {
     <!-- ④ 封面 -->
     <section class="pp-sec">
       <h3 class="pp-h">封面</h3>
-      <img v-if="cover" class="pp-cover" :src="cover" alt="封面预览" />
+      <!--
+        预览地址一律经 `coverUrl()`：`metadata.cover` 存的是附件 uid，
+        直接当 src 用会 404（这正是"列表卡片不显示封面"的同源缺陷）。
+      -->
+      <img v-if="coverSrc" class="pp-cover" :src="coverSrc" alt="封面预览" />
       <p v-else class="pp-empty">未设置封面</p>
       <div class="pp-row">
         <input
@@ -458,15 +631,21 @@ function fmtSize(n: number): string {
           @change="onPickFile"
         />
         <button
-          v-if="cover"
+          v-if="coverRaw"
           class="pp-btn pp-btn-ghost"
           type="button"
-          :disabled="props.readOnly"
+          :disabled="props.readOnly || clearBusy"
           @click="clearCover"
         >
           移除
         </button>
       </div>
+      <!-- 尺寸口径必须写给用户看：不给数字，"没有尺寸要求吗"就只能靠猜。 -->
+      <p class="pp-hint">
+        建议 16:9 横图，单边不超过 {{ COVER_MAX_SIDE }} px（更大的会自动等比缩小）；
+        单边硬上限 {{ COVER_HARD_SIDE }} px。
+        <template v-if="coverAttachmentUID">已存为附件 {{ coverAttachmentUID }}。</template>
+      </p>
     </section>
 
     <!-- ⑤ 别名（参与搜索与提及匹配） -->
@@ -685,10 +864,61 @@ function fmtSize(n: number): string {
   border-radius: var(--radius-sm);
   border: 1px solid var(--c-border);
 }
+/*
+ * 【第六十七轮】**原生 `<input type="file">` 的按钮也是要画样式的**。
+ *
+ * 用户原话："封面的选择文件按钮没有样式，请美化。"
+ *
+ * 根因是浏览器给 `::file-selector-button` 的**默认 UA 样式**：灰色凸起的
+ * 3D 按钮 + 系统字体，与本站的自绘控件（`.pp-btn` / `.pp-input`，圆角 8、
+ * 发丝描边、`--tap-min` 高度）完全不是一个世界的。只给外层 input 设宽高是
+ * 没用的 —— 那个灰块是伪元素画的。
+ *
+ * 行业口径（Notion / Craft / Obsidian 的封面上传）：**不把原生控件当成
+ * "系统的选择文件"露出一半**，而是让"选择文件"这一个按钮与页面其它按钮同款，
+ * 文件名作为正文一并显示。做法就是给 `::file-selector-button` 上同一套令牌。
+ *
+ * 不用"隐藏 input + 自绘 label"那套：那会让键盘可达性与 `aria-label` 都要
+ * 重做一遍，而这里只是外观问题，用伪元素刚好。
+ */
 .pp-file {
   flex: 1 1 auto;
   min-width: 0;
   font-size: var(--fs-12);
+  color: var(--c-muted);
+  /* 与 `.pp-input` 同一个盒子：文件区也是"一格表单"。 */
+  padding: var(--sp-1);
+  background: var(--c-bg);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  min-height: var(--tap-min);
+  cursor: pointer;
+}
+.pp-file::file-selector-button {
+  /* 与 `.pp-btn` 逐项对齐（尺寸 / 圆角 / 描边 / 字色），改一处要同改另一处。 */
+  margin-right: var(--sp-2);
+  padding: var(--sp-1) var(--sp-3);
+  font-family: inherit;
+  font-size: var(--fs-14);
+  line-height: 20px;
+  color: var(--c-text);
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  min-height: calc(var(--tap-min) - 10px);
+  cursor: pointer;
+}
+.pp-file:hover::file-selector-button {
+  border-color: var(--c-accent);
+  color: var(--c-accent);
+}
+.pp-file:focus-visible {
+  outline: 2px solid var(--c-accent);
+  outline-offset: 1px;
+}
+.pp-file:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 .pp-kv {
   display: flex;
@@ -750,5 +980,20 @@ function fmtSize(n: number): string {
   margin: 0;
   font-size: var(--fs-12);
   color: var(--c-muted);
+}
+
+/*
+ * 说明文字（封面尺寸口径，第六十八轮）。
+ *
+ * 比 `.pp-empty` 更淡、更小：它解释的是"这个控件怎么用"，不是内容本身。
+ * 换行按容器宽自动折（`line-height` 1.5），不用 `nowrap` —— 322px 的面板里
+ * 一行放不下二十来个汉字。
+ */
+.pp-hint {
+  margin: var(--sp-1) 0 0;
+  font-size: var(--fs-12);
+  line-height: 1.5;
+  color: var(--c-muted);
+  overflow-wrap: anywhere;
 }
 </style>

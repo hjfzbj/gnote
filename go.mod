@@ -11,6 +11,7 @@ go 1.27.2
 // 本批未用到，故不预先声明（避免 unused 依赖）。
 require (
 	github.com/gin-gonic/gin v1.12.0
+	github.com/go-pdf/fpdf v0.9.0
 	github.com/golang-jwt/jwt/v5 v5.3.1
 	// 【审查修正 F8｜已本地复核通过】go-sqlite3 被 internal/db/connection.go 与
 	// internal/db/bigram **直接 import**，tidy 后不应带 // indirect。

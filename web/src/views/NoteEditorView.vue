@@ -95,6 +95,8 @@ import { autocompletion } from '@codemirror/autocomplete'
 // 与笔记内查找替换（Ctrl+F / Ctrl+H）此前无子阶段认领，随编辑器本体一并落地。
 import { typewriterEnabled, typewriterMode } from '../editor/typewriter'
 import { completionSources, invalidateTitles } from '../editor/completion'
+// 第六十九轮：`[[标题]]` 在编辑态也着色（markdown 语言不认识这套语法）。
+import { wikiHighlight } from '../editor/wikiHighlight'
 // 5.6：锚点滚动与预览区内部锚点链接**共用**这一个实现。
 import { scrollToAnchor } from '../markdown/anchor'
 import { buildOutline } from '../editor/outline'
@@ -390,39 +392,95 @@ const dirty = ref(false)
 let autoPaused = false
 
 /**
- * 5.8.3：字符数按**码点**计算（不用 `.length`，它按 UTF-16 code unit，一个
- * emoji 会被算成 2）。
+ * 5.8.3：字符数与词数**一趟扫描**同时算出来。
  *
- * 这里用 `codePointAt` 步进而不是 `[...s].length`：后者会先建一个长度等于字数
- * 的临时数组，长文每次统计多一次 O(n) 分配（见下方 scheduleStats 的防抖说明）。
+ * 口径（第六十六轮修订）：
+ *   · 字符数按**码点**计（不用 `.length`，它按 UTF-16 code unit，一个 emoji 算 2）；
+ *   · 词数 = **CJK 逐字** + **西文按连续字母数字串**。
+ *
+ * 【为什么 CJK 要逐字】旧实现只有 `/[\p{L}\p{N}]+/gu` 一条规则，而 Han 属于
+ * `\p{L}` —— 一整段中文只算 1 个词（"今天天气不错" = 1），中文用户看到的「词」
+ * 越写越不动，会被读成"统计坏了"。MS Word / WPS 的「字数」口径就是 CJK 一字一词，
+ * 这里照此对齐：CJK 一个字算一个词，西文仍按串。
+ *
+ * 【为什么是单趟 + 码点分类，而不是两条正则】三种实现实测（80 万字符中文文档，
+ * `tmp/r66-stats2.mjs` / `r66-stats3.mjs`）：
+ *   · 旧口径（单条正则数西文串）        48 ms / 次 —— 中文还数错了；
+ *   · exec 循环逐字数 CJK + replace 一次 129 ms / 次；
+ *   · 本实现（一趟码点循环，区间判定 CJK）**11.7 ms / 次**，且口径正确。
+ * 慢在"正则扫全串"与"建一份等长的临时串"这两件上，都是可以省掉的：CJK 的区间
+ * 是固定的几段码点（汉字 / 假名 / 谚文），比 `\p{Script=…}` 的属性查表快一个量级；
+ * 非 ASCII 且非 CJK 的字符才退回去问一次 `\p{L}\p{N}`（中文文档里这类字符极少）。
+ *
+ * 规模参照（同一台机器，均为单次耗时）：1 万字符 0.3 ms / 10 万 1.6 ms /
+ * 51.2 万（单篇上限）7.5 ms。调用点每 200 ms 最多一次，故 51 万字的长文也只占
+ * 约 4% 的主线程。
  */
-function charCount(s: string): number {
-  let n = 0
-  for (let i = 0; i < s.length; ) {
-    i += (s.codePointAt(i) ?? 0) > 0xffff ? 2 : 1
-    n++
-  }
-  return n
+const WORD_ONE_RE = /[\p{L}\p{N}]/u
+
+/** 汉字 / 假名 / 谚文的码点区间（`\p{Script=Han}` 等的等价手写版）。 */
+function isCJKCodePoint(cp: number): boolean {
+  return (
+    (cp >= 0x1100 && cp <= 0x11ff) || // 谚文字母
+    (cp >= 0x3040 && cp <= 0x309f) || // 平假名
+    (cp >= 0x30a0 && cp <= 0x30ff) || // 片假名
+    (cp >= 0x3400 && cp <= 0x4dbf) || // 汉字扩展 A
+    (cp >= 0x4e00 && cp <= 0x9fff) || // 汉字基本区
+    (cp >= 0xac00 && cp <= 0xd7af) || // 谚文音节
+    (cp >= 0xf900 && cp <= 0xfaff) || // 汉字兼容
+    (cp >= 0x20000 && cp <= 0x3ffff) // 汉字扩展 B 及以后
+  )
 }
 
-/** 词数：`match` 返回全部匹配同样会建中间数组，改用 exec 循环计数。 */
-function wordCount(s: string): number {
-  const re = /[\p{L}\p{N}]+/gu
-  let n = 0
-  while (re.exec(s) !== null) n++
-  return n
+/** 是否"词字符"（西文口径：字母或数字，**不含** CJK，CJK 另行逐字计）。 */
+function isWordCodePoint(cp: number): boolean {
+  if ((cp >= 0x30 && cp <= 0x39) || (cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a)) return true
+  if (cp < 0x80) return false
+  if (isCJKCodePoint(cp)) return false
+  return WORD_ONE_RE.test(String.fromCodePoint(cp))
+}
+
+/** 一次遍历同时得到字符数与词数（见上方口径与实测）。 */
+function scanText(s: string): { chars: number; words: number } {
+  let chars = 0
+  let cjk = 0
+  let latin = 0
+  let inRun = false
+  for (let i = 0; i < s.length; ) {
+    const cp = s.codePointAt(i) ?? 0
+    chars += 1
+    if (isCJKCodePoint(cp)) {
+      cjk += 1
+      inRun = false
+    } else if (isWordCodePoint(cp)) {
+      // 连续串只记一次（"hello" = 1 词，不是 5 词）。
+      if (!inRun) {
+        latin += 1
+        inRun = true
+      }
+    } else {
+      inRun = false
+    }
+    i += cp > 0xffff ? 2 : 1
+  }
+  return { chars, words: cjk + latin }
 }
 
 /**
- * 4.4.2.4：字符数 · 词数（**200 ms 防抖**，与预览渲染同一拍）。
+ * 4.4.2.4：字符数 · 词数（**200 ms 节流**，与预览渲染同一拍）。
  *
  * 【第七轮】原实现是 `computed(() => charCount(currentText()))`。`currentText()`
  * 读的是**非响应式**的 `view` / `docText`，这个 computed 实际只依赖 `note.value`
  * —— Vue 于是把它永久缓存住：编辑正文时状态栏的计数**纹丝不动**（只有替换
  * note 对象的少数几条路径会刷新它）。5.8.3 的口径是对的，问题出在响应式上。
  *
- * 改成 ref + 防抖后副作用还有两个：① 计数真的会跟着输入走；② O(n) 的统计从
- * "每击键一次"降为"每 200 ms 一次"。
+ * 改成 ref + 定时器后副作用还有两个：① 计数真的会跟着输入走；② O(n) 的统计从
+ * "每击键一次"降为"每 200 ms 最多一次"。
+ *
+ * 【第六十六轮 · 措辞校正】这里是**节流**（trailing throttle），不是防抖：
+ * `statsTimer !== null` 时直接 return，后续击键**不重置**定时器。对统计来说节流
+ * 才是对的 —— 防抖会在连续输入时一直不刷新（一边打字一边看不到字数变化），
+ * 而节流保证每 200 ms 最多重算一次、匀速更新。上限固定为 5 次/秒。
  */
 const stats = ref({ chars: 0, words: 0 })
 let statsTimer: number | null = null
@@ -433,7 +491,7 @@ let statsTimer: number | null = null
  * **必须是 ref**：模板里直接写 `:content="currentText()"` 读的是非响应式的
  * `view` / `docText`，Vue 建立不起依赖 —— 表现为"打开信息面板，输入一大段，
  * 大纲纹丝不动"。与状态栏计数同一个坑（4.4.2.4 那条），故挂在**同一个 200 ms
- * 防抖**上，不额外增加每击键一次的开销。
+ * 节流**上，不额外增加每击键一次的开销。
  */
 const panelContent = ref('')
 
@@ -442,7 +500,7 @@ function scheduleStats(): void {
   statsTimer = window.setTimeout(() => {
     statsTimer = null
     const t = currentText()
-    stats.value = { chars: charCount(t), words: wordCount(t) }
+    stats.value = scanText(t)
     /*
      * 【M3 第 4 批 · 第十二轮 · 修 bug】`panelContent` **无条件更新**。
      *
@@ -792,8 +850,25 @@ function applyAutoPause(s: SyncStatus): void {
   }
 }
 
+/**
+ * metadata 的**唯一本地真源**。
+ *
+ * 属性面板改的是 metadata，而 metadata 走 `PUT /api/notes/:uid`（带乐观锁、
+ * 与正文同一个 version）。若面板自己去发 PUT，就会与编辑器的自动保存争用同一
+ * 个 version —— "两个请求都拿同一个 version 提交" 的必然结果是后者 409。
+ * 故面板只把新的 metadata 上抛到这里，由既有保存链路统一提交。
+ *
+ * 【第六十七轮 · 声明位置上移】原声明在属性面板那一节（约 +3600 行）。移到
+ * 这里是**功能性的**：`adoptBaseline()` / `currentMetaKey()` 要读它，而
+ * `subscribe()` **订阅即回调**（`connection.ts` 里 `listeners.add(l); l(cur)`），
+ * 那句回调在 setup 期间就会同步执行一次 —— 声明留在后面，第一次广播就会踩
+ * `<script setup>` 的 TDZ，整个编辑页白屏。本文件已因同类问题栽过一次
+ * （见 setup 声明顺序相关的说明）。
+ */
+const metadataObj = ref<Record<string, unknown>>({})
+
 /** 最近一次**提交给服务端**的内容（用于推进本地基准）。 */
-let lastSubmitted: { content: string; title: string } | null = null
+let lastSubmitted: { content: string; title: string; meta: string } | null = null
 
 /**
  * 采用服务端已确认的基准。
@@ -811,10 +886,51 @@ function adoptBaseline(): void {
   baseVersion.value = v
   baseContent.value = lastSubmitted.content
   baseTitle.value = lastSubmitted.title
-  // 已确认落库：清掉脏标记，避免卸载/切模式时又发一次重复 PUT。
-  if (currentText() === lastSubmitted.content && title.value === lastSubmitted.title) {
+  /*
+   * 已确认落库：清掉脏标记，避免卸载 / 切模式时又发一次重复 PUT。
+   *
+   * 【第六十七轮 · 真缺陷】比较必须**带上 metadata**。
+   *
+   * 原判据只看正文与标题，而属性面板改的恰好是**既不显示在正文、也不显示在
+   * 标题**里的那类东西（图标 / 封面 / 别名 / 自定义属性）。于是：
+   *
+   *   `onMetadata` 把 dirty 置真 → `markDirty()` 广播状态 → 本函数被订阅回调
+   *   同步调用 → 正文与标题都没变 ⇒ **dirty 被抹回 false**。
+   *
+   * 之后 1.5 s 定时器照常触发 `doSave`，而 `doSave` 见到 `dirty === false`
+   * 就早退（见那里的注释）——**这一发永远不会发出**。用户看到的就是
+   * "图标 / 封面改了，属性面板里显示新值，第二栏与刷新后的页面仍是旧值"，
+   * 与正文编辑(能存)形成鲜明对比。
+   */
+  if (
+    currentText() === lastSubmitted.content &&
+    title.value === lastSubmitted.title &&
+    currentMetaKey() === lastSubmitted.meta
+  ) {
     dirty.value = false
   }
+}
+
+/**
+ * metadata 的**比较键**（稳定序列化）。
+ *
+ * 为什么不用引用比较：`metadataObj` 每次提交都是新对象（属性面板按不可变方式
+ * 构造），引用相等永远为假，脏标记就再也清不掉了。键按 key 排序后用 JSON 串，
+ * 既不受键顺序影响，也是"服务端收到的字节"的忠实近似。
+ */
+function metaKeyOf(m: Record<string, unknown> | null | undefined): string {
+  const o = m ?? {}
+  const keys = Object.keys(o).sort()
+  try {
+    return JSON.stringify(keys.map((k) => [k, o[k]]))
+  } catch {
+    // 循环引用等异常输入：退化成"永远不等"，宁可多发一次 PUT 也不吞改动。
+    return String(Date.now())
+  }
+}
+
+function currentMetaKey(): string {
+  return metaKeyOf(metadataObj.value)
 }
 
 /**
@@ -845,14 +961,38 @@ async function doSave(manual: boolean, targetUid?: string): Promise<void> {
   if (readOnly.value || !note.value) return
   if (savingInFlight) {
     await savingInFlight.catch(() => undefined)
-    // 在途那一发可能已经把本次改动带走了；内容没再变就不必重复发。
+    /*
+     * 在途那一发可能已经把本次改动带走了；内容没再变就不必重复发。
+     *
+     * 【第六十七轮 · 注意】这道早退**只对"内容类改动"成立**：
+     * `dirty` 现在由 `adoptBaseline()` 按 正文 / 标题 / metadata 三者一起判定
+     * （见那里的说明），所以"只改了图标"的脏标记不会再被抹掉，第二次保存也
+     * 就不会被这里吞掉。
+     */
     if (!dirty.value) return
   }
-  const run = doSaveOnce(manual, targetUid ?? note.value.uid)
-  savingInFlight = run.finally(() => {
-    if (savingInFlight === run) savingInFlight = null
+  /*
+   * 【第六十七轮 · 真缺陷】`savingInFlight` 原来**永远清不掉**。
+   *
+   * 旧写法 `savingInFlight = run.finally(() => { if (savingInFlight === run) ... })`
+   * 比较的是两个不同的 Promise：`run` 是 `doSaveOnce` 的原始 promise，而
+   * `savingInFlight` 是它 `.finally()` 出来的**另一个** promise —— 恒不相等，
+   * 于是 `savingInFlight` 一旦被赋值就永远是那个已结算的 promise。
+   *
+   * 后果不在第一发，而在**之后每一发**：`doSave` 每次都进上面那个分支，
+   * `await` 一个早已结算的 promise 后按 `dirty` 决定去留。正文改动时 dirty
+   * 还是真的，所以"写字能存"；而属性面板改的 metadata 会被 adoptBaseline
+   * 抹掉 dirty（第六十七轮同批修的另一半），于是**第二次以后的所有属性改动
+   * 一律发不出去**，且全程不报错、状态栏还会闪一下"未保存"。
+   *
+   * 修法：闭包里比较**被记住的那个**变量，而不是捕获时那个 promise。
+   */
+  let tracked: Promise<void>
+  tracked = doSaveOnce(manual, targetUid ?? note.value.uid).finally(() => {
+    if (savingInFlight === tracked) savingInFlight = null
   })
-  await savingInFlight
+  savingInFlight = tracked
+  await tracked
 }
 
 async function doSaveOnce(manual: boolean, target: string): Promise<void> {
@@ -864,7 +1004,13 @@ async function doSaveOnce(manual: boolean, target: string): Promise<void> {
    * 内容其实没发出去"的根源。快照之后，下面的判定才有意义：
    * **只有当前内容仍等于快照，才能宣告已保存**。
    */
-  const sent = { content: currentText(), title: title.value }
+  /*
+   * 快照里**必须带 metadata**（第六十七轮）。与 `adoptBaseline` 同一个理由：
+   * 属性面板改的东西不在正文 / 标题里，只比这两项会把"在途期间又改了图标"
+   * 判成"已保存"，那段改动就再也不会被补发。
+   */
+  const sentMeta = { ...(metadataObj.value ?? {}) }
+  const sent = { content: currentText(), title: title.value, meta: metaKeyOf(sentMeta) }
   lastSubmitted = sent
   await save.save(
     {
@@ -886,6 +1032,20 @@ async function doSaveOnce(manual: boolean, target: string): Promise<void> {
   )
   const it = outbox.get(target)
   if (!it) {
+    /*
+     * 服务端已确认这一发。**第二栏要立刻知道**（第六十七轮）。
+     *
+     * 图标 / 封面 / 别名都不在正文里，而第二栏的卡片是 `NoteListItem` 的独立
+     * 快照（`icon` / `cover` 由后端从 metadata 里抽出来），不会因为编辑器里
+     * 的对象变了就跟着变。只靠"整页刷新"才更新，用户看到的就是"改了图标，
+     * 列表里还是旧的"。
+     *
+     * 广播的是**这一发提交的** metadata 快照（`sentMeta`）而不是当前值：
+     * 请求在途期间用户可能又改了别的属性，那些还没落库，广播出去会让列表
+     * 显示一份服务端并不存在的状态 —— 与"已保存"文案的判定同一条口径。
+     */
+    notifyNoteProps({ uid: target, kind: 'meta', metadata: sentMeta })
+
     // 出队即成功：推进本地基准。
     //
     // version 必须取**服务端响应**确认过的值。原实现用
@@ -913,7 +1073,11 @@ async function doSaveOnce(manual: boolean, target: string): Promise<void> {
        *
        * 不清脏标记、并立刻补发一次，B 才有机会真正落库。
        */
-      if (currentText() === sent.content && title.value === sent.title) {
+      if (
+        currentText() === sent.content &&
+        title.value === sent.title &&
+        currentMetaKey() === sent.meta
+      ) {
         dirty.value = false
         // 队列里可能还有**别的**笔记待落库，此时不能宣告"已保存"。
         if (outbox.size() === 0) setState('synced')
@@ -1099,7 +1263,9 @@ async function restoreDraft(): Promise<void> {
   //    一概不知。拿草稿里的 baseVersion 直接 PUT，只要期间有写入就是 409 →
   //    弹窗 → 队列不清 → 草稿留着 → 下次打开又提示恢复，用户被钉在循环里。
   //    正确顺序：先入队落草稿，再由 flush 做 GET + 三方比较，按三行表处置。
-  lastSubmitted = { content: d.content, title: title.value }
+  // 【第六十七轮】快照补齐 `meta`：漏了它，恢复草稿后的第一次属性改动会被
+  // `adoptBaseline` 判成"没变过"而清掉脏标记（见那里的说明）。
+  lastSubmitted = { content: d.content, title: title.value, meta: currentMetaKey() }
   await save.save(
     {
       uid: uid.value,
@@ -1185,7 +1351,7 @@ async function onConflictAction(action: 'mine' | 'copy' | 'theirs'): Promise<voi
     clearTimeout(timer)
     timer = null
   }
-  lastSubmitted = { content: p.serverContent, title: p.serverTitle }
+  lastSubmitted = { content: p.serverContent, title: p.serverTitle, meta: currentMetaKey() }
   setState('synced')
 }
 
@@ -2312,8 +2478,10 @@ function buildEditor(): void {
          */
         cmSearch(),
         markdown(),
-        // 5.13：语法自动补全（`@` 提及 / `[` 链接 / 行首 `/` 斜杠命令）。
+        // 5.13：语法自动补全（`@` 提及 / `[[` `[` 链接 / 行首 `/` 斜杠命令）。
         autocompletion({ override: completionSources() }),
+        // 第六十九轮：`[[标题]]` 在源码里着色（否则链接与普通方括号无法区分）。
+        wikiHighlight(),
         // 5.13.2：打字机模式。用 Compartment 装载 —— 关闭时**完全卸载**
         // 该扩展（reconfigure 见下方 watch），而不是留一个空跑的监听器。
         typewriterCompartment.of(
@@ -3907,15 +4075,31 @@ async function onVersionsRestored(): Promise<void> {
   await load()
 }
 
-const MORE_ITEMS = computed<{ key: string; text: string; hint?: string; danger?: boolean }[]>(() => {
+/**
+ * 导出类动作的子菜单（第六十五轮）。
+ *
+ * 之前「导出 PDF（打印）」「导出 Word (.docx)」「下载 .md」在 ⋯ 菜单里各占一行 ——
+ * 三行都只是同一件事（拿到一份文件）的三个格式，而菜单本身已经很长。
+ * 行业口径（Notion 的 ⋯ → Export ▸、macOS 的 File ▸ Export ▸）一律是
+ * **一个入口 + 一个格式列表**，故这里收成子菜单。
+ *
+ * 「打印…」留在外面、不进子菜单：打印是"送到打印机"，导出是"得到一个文件"，
+ * 两者的产物与后续操作都不同，混在一起会让人以为打印也要另存。
+ */
+const EXPORT_CHILDREN: { key: string; text: string; hint: string }[] = [
+  { key: 'md', text: 'Markdown (.md)', hint: '纯文本，保留全部 Markdown 语法' },
+  { key: 'docx', text: 'Word (.docx)', hint: '带标题样式与目录域，Word 里可直接改' },
+  { key: 'pdf', text: 'PDF (.pdf)', hint: 'A4 版式、带页码，文字可选可搜索' },
+]
+
+const MORE_ITEMS = computed<{ key: string; text: string; hint?: string; danger?: boolean; children?: typeof EXPORT_CHILDREN }[]>(() => {
   // 4.10：只读态（回收站）"不提供任何编辑入口"。写操作**整项移除**而不是置灰 ——
   // 置灰仍会让人去找"为什么不能点"，而回收站笔记根本不该出现这些动作。
-  // 保留的三项都是**只读**：导出 PDF、下载 .md、版本历史。
+  // 保留的三项都是**只读**：导出、打印、版本历史。
   if (readOnly.value) {
     return [
-      { key: 'pdf', text: '导出 PDF（打印）' },
-      { key: 'docx', text: '导出 Word (.docx)' },
-      { key: 'md', text: '下载 .md' },
+      { key: 'export', text: '导出', children: EXPORT_CHILDREN },
+      { key: 'print', text: '打印…', hint: '交给打印机（版式与 PDF 一致）' },
       { key: 'versions', text: '版本历史' },
     ]
   }
@@ -3941,9 +4125,8 @@ const MORE_ITEMS = computed<{ key: string; text: string; hint?: string; danger?:
           { key: 'daily-next', text: '后一天' },
         ]
       : []),
-    { key: 'pdf', text: '导出 PDF（打印）' },
-    { key: 'docx', text: '导出 Word (.docx)' },
-    { key: 'md', text: '下载 .md' },
+    { key: 'export', text: '导出', children: EXPORT_CHILDREN },
+    { key: 'print', text: '打印…', hint: '交给打印机（版式与 PDF 一致）' },
     { key: 'versions', text: '版本历史' },
     { key: 'trash', text: '移入回收站', danger: true },
   ]
@@ -4143,20 +4326,31 @@ async function onMoreSelect(key: string): Promise<void> {
         return
       case 'pdf':
         /*
-         * 【第四十九轮】"导出 PDF"不再是"对应用界面按 Ctrl+P"。
+         * 【第六十五轮】**真正的 PDF 导出**：服务端排版成文件，前端只负责下载。
          *
-         * 旧实现：切到预览态 → 等 260ms → `window.print()`，靠 print.css 把外壳
-         * 藏起来。问题不在样式，在**打印的对象**：打印的是应用（带高度约束、
-         * 内部滚动的容器），任何一处 `overflow` 没掰开就只出第一页；而且拿不到
-         * 文档级结构（标题页、目录），用户看到什么取决于他此刻在哪个模式。
+         * 上一版这里是"打开 `/print/:uid` 再 `window.print()`"。那条路的问题不在
+         * 样式，而在**产物归属**：文件是用户在打印对话框里自己另存的，版式取决于
+         * 他当时选的纸张方向 / 缩放 / 是否勾了页眉页脚，两次导出可能不一样；
+         * 而且没有客户端就导不出，也没法批量导。
          *
-         * 现在打开 `/print/:uid` —— 一份只含这篇笔记的独立文档（带标题、目录、
-         * A4 版心），打印引擎仍然用浏览器的（这是 Obsidian / Joplin 的同款路径），
-         * 但喂给它的是文档而不是界面。
+         * 现在的链路与 Word 一致（`downloadFile` = fetch → Blob → `<a download>`），
+         * 理由见下方 docx 分支的注释。字体由服务端探测（`internal/services/pdfFont.go`），
+         * 宿主没有中文字体时后端会返回带解决步骤的错误，这里照原样弹出。
+         */
+        await downloadFile(`/api/notes/${uid}/export/pdf`, `${note.value?.title || 'note'}.pdf`)
+        pushToast('已开始下载 PDF', 'info')
+        return
+      case 'print':
+        /*
+         * 「打印…」= 把这篇笔记交给打印机。与"导出 PDF"是两个动作：
+         * 前者送达设备（份数、单双面、装订），后者得到一个文件。
          *
-         * 新标签页而不是原地跳转：导出 PDF 是"顺便拿一份文件"，不该把用户从
-         * 正在编辑的笔记里搬走（回来还要重新定位光标）。`noopener` 是必须的，
-         * 否则新窗口能通过 `window.opener` 反向操作本页。
+         * 落点仍是 `/print/:uid` 这份**只含这篇笔记的独立文档**（不是对应用界面
+         * 按 Ctrl+P）：应用界面带高度约束与内部滚动，任何一处 `overflow` 没掰开
+         * 就只出第一页；而这份文档有自己的版心、目录与分页规则。
+         *
+         * 新标签页而不是原地跳转：打印是"顺便打一份"，不该把用户从正在编辑的
+         * 笔记里搬走。`noopener` 是必须的，否则新窗口能反向操作本页。
          */
         {
           const url = router.resolve({
@@ -4398,16 +4592,6 @@ function onZoneFocusOut(e: FocusEvent): void {
   peekPanel.value = null
 }
 
-/**
- * metadata 的**唯一本地真源**。
- *
- * 属性面板改的是 metadata，而 metadata 走 `PUT /api/notes/:uid`（带乐观锁、
- * 与正文同一个 version）。若面板自己去发 PUT，就会与编辑器的自动保存争用同一
- * 个 version —— "两个请求都拿同一个 version 提交" 的必然结果是后者 409。
- * 故面板只把新的 metadata 上抛到这里，由既有保存链路统一提交。
- */
-const metadataObj = ref<Record<string, unknown>>({})
-
 /** 属性面板的 metadata 变更 → 并入保存链路。 */
 function onMetadata(next: Record<string, unknown>): void {
   metadataObj.value = next
@@ -4421,16 +4605,65 @@ function onMetadata(next: Record<string, unknown>): void {
   armTimer()
 }
 
+/**
+ * 属性面板的只读态：**只由"这篇笔记能不能改"决定**（回收站 / 归档回收 = 只读）。
+ *
+ * 【第六十九轮回退】第六十八轮曾按用户口径把**预览态**也算成只读，那是决策
+ * 偏离行业标准：Notion / Obsidian / Bear / Craft 的阅读视图都能改属性（阅读态
+ * 约束的是**正文**，不是元数据）。用户的后续指示是"当我的决策与行业标准偏离时，
+ * 以行业标准为唯一参考" —— 因此这里退回只认 `readOnly`（回收站）。
+ *
+ * 判据也跟着反过来（见 check_p 的 P266）：预览态下同一个控件必须**可写**，
+ * 只读提示不得出现。反向断言是必要的 —— 只删标记不改判据，这条会永远绿。
+ */
+const panelReadOnly = computed(() => readOnly.value)
+const panelReadOnlyHint = computed(() => '此笔记在回收站中，属性只读')
+
+/**
+ * 服务端已落库的 metadata（第六十八轮：移除封面）。
+ *
+ * 与 `onMetadata` 的关键差别：**不置脏、不排期保存**。数据已经在库里，再走一遍
+ * 保存链路只会白涨一个版本，而版本号正是乐观锁的判据 —— 无谓的版本跳变会让
+ * 另一个标签页的保存凭空 409。
+ */
+function onMetadataAdopted(next: Record<string, unknown>): void {
+  metadataObj.value = next
+  // 第二栏的卡片要跟着变（图标 / 封面都在这一份 metadata 里）。
+  notifyNoteProps({ uid: uid.value, kind: 'meta', metadata: next })
+}
+
 /** 标签写入成功（端点在面板内打），只回写本地引用，不重载整篇。 */
 function onTagsChanged(tags: { id: number; name: string; color?: string }[]): void {
   if (note.value) note.value = { ...note.value, tags }
   // 左栏的标签计数也要跟着变（见 SidebarNav 的 gnote:notes-changed 监听）。
   notifyNotesChanged()
+  /*
+   * 【第六十七轮】第二栏也要立刻跟上。
+   *
+   * 标签是**多对多**、且左栏的标签树就是第二栏的一种收窄维度：在"工作"标签
+   * 视图里给一篇笔记新打一个标签、或者把某个标签摘掉，都会改变"这篇还在不在
+   * 当前列表里"。原来只有左栏收到通知，第二栏要整页刷新才变 —— 用户原话
+   * "新建标签也是，必须刷新页面"。
+   *
+   * 广播的是**这一篇的完整标签集**（不是增量）：列表侧要判断"是否仍命中
+   * 当前 tag 收窄"，只有全集才判得出来。
+   */
+  notifyNoteProps({ uid: uid.value, kind: 'tags', tags: tags.map((t) => ({ id: t.id, name: t.name })) })
 }
 
 /** 移动成功：端点返回的是更新后的 folderId。 */
 function onFolderChanged(folderId: number | null): void {
   if (note.value) note.value = { ...note.value, folderId }
+  /*
+   * 【第六十八轮 · 真缺陷】面包屑必须跟着重拉。
+   *
+   * 用户实测："改完笔记本，第二栏同步了，但笔记顶部标题左边的归属没变，
+   * 必须刷新网页才行。" `crumbs` 只在换篇时由 `loadCrumbs()` 拉一次
+   * （`GET /api/folders/:id/path`），移动之后没有人再拉 —— 于是 title 左边
+   * 那条路径停在旧文件夹上，和第二栏显示的归属**互相矛盾**。
+   * 这里**不 await**：面包屑是装饰性信息，慢一点不能拖住移动的成功反馈。
+   */
+  void loadCrumbs()
   /*
    * 【第九轮 · 文件夹计数恒为 0】
    *
@@ -4443,11 +4676,44 @@ function onFolderChanged(folderId: number | null): void {
    * 也不引入新的全局状态（与 `gnote:open-folder` 同一惯例）。
    */
   notifyNotesChanged()
+  /*
+   * 【第六十七轮】第二栏：文件夹是**归属维度**，"改笔记本"直接决定这篇还在不在
+   * 当前列表里。用户原话："从某个文件夹改为收件箱后，如果第二栏处于收件箱的
+   * 视图，其列表不能立即显示，必须刷新页面才显示。"
+   *
+   * `gnote:notes-changed` 只有左栏在听（标签树 / 文件夹计数），第二栏听不到
+   * —— 这是"必须刷新页面"的唯一原因，不是列表本身不会更新。
+   */
+  notifyNoteProps({ uid: uid.value, kind: 'folder', folderId })
 }
 
 /** 笔记归属 / 标签变化 → 通知左栏刷新文件夹树与标签计数。 */
 function notifyNotesChanged(): void {
   window.dispatchEvent(new CustomEvent('gnote:notes-changed'))
+}
+
+/**
+ * 广播"**这一篇的属性变了**"，供第二栏就地更新（第六十七轮）。
+ *
+ * 为什么不复用 `gnote:notes-changed`：那条是"左侧导航的计数脏了"，接收方
+ * （SidebarNav）会合并 120 ms 后重拉两棵树（`/api/folders/tree` + `/api/tags`）。
+ * 第二栏需要的是**另一件事**：知道哪一篇、变了什么。合并重拉两个树对列表毫无
+ * 用处，而让第二栏跟着重拉整页列表则会在"只改了图标"时白付一次往返、还会
+ * 把已经滚了几页的位置打回去。两件事、两条事件。
+ *
+ * 载荷是**判别联合**，接收方按 kind 分支：
+ *   · `meta`   —— 图标 / 封面等（不影响归属，列表就地改两个字段即可）；
+ *   · `folder` —— 归属变了，可能进入 / 离开当前列表；
+ *   · `tags`   —— 标签全集，同上（标签也是左栏的收窄维度）。
+ */
+function notifyNoteProps(d: {
+  uid: string
+  kind: 'meta' | 'folder' | 'tags'
+  metadata?: Record<string, unknown>
+  folderId?: number | null
+  tags?: { id: number; name: string }[]
+}): void {
+  window.dispatchEvent(new CustomEvent('gnote:note-props', { detail: d }))
 }
 
 /** 面板内的失败统一走 Toast（4.12：失败反馈全局唯一）。 */
@@ -4476,7 +4742,7 @@ const JUMP_MARGIN_PX = 0
 /**
  * 点击大纲时的行号校正。
  *
- * 大纲由 `panelContent` 驱动，而它挂在 **200 ms 的字数防抖**上（4.4.2.4 口径）。
+ * 大纲由 `panelContent` 驱动，而它挂在 **200 ms 的字数节流**上（4.4.2.4 口径）。
  * 于是在"刚敲完字 / 刚回车"的 200 ms 内点击大纲，条目携带的仍是**旧行号**：
  *   · 行号已越过文档末尾时 `view.state.doc.line(ln)` 直接抛异常（旧实现被
  *     `catch` 吞掉 → 表现为"点了完全没反应，再点一次才行"）；
@@ -5632,7 +5898,9 @@ watch(
       >
         {{ statusText() }}
       </span>
-      <span class="edm-stat">{{ stats.chars }} 字</span>
+      <!-- 与桌面状态栏同一个口径、同一个词（原来这里写「字」、桌面写「字符」，
+           同一个数在两端两个名字，会被当成两个指标）。 -->
+      <span class="edm-stat">{{ stats.chars }} 字符</span>
     </div>
 
     <!--
@@ -6124,8 +6392,10 @@ watch(
           :created-at="note?.createdAt ?? ''"
           :updated-at="note?.updatedAt ?? ''"
           :char-count="stats.chars"
-          :read-only="readOnly"
+          :read-only="panelReadOnly"
+          :read-only-hint="panelReadOnlyHint"
           @metadata="onMetadata"
+          @metadata-adopted="onMetadataAdopted"
           @tags-changed="onTagsChanged"
           @folder-changed="onFolderChanged"
           @error="onPanelError"
@@ -7366,7 +7636,32 @@ watch(
   align-items: center;
   border-bottom: 1px solid var(--c-border);
   padding: 0 12px;
+  /*
+   * ╔══════════════════════════════════════════════════════════════════╗
+   * ║ 【第六十七轮 · 真缺陷】这里的 `z-index` 是**功能性的**，不是修饰。 ║
+   * ╚══════════════════════════════════════════════════════════════════╝
+   *
+   * 现象：编辑模式下点工具栏的「⋯」，**看起来什么都没发生** —— 菜单其实已经
+   * 渲染进 DOM（实测 `.tb-menu` 有 168×84 的真实宽高），只是被正文盖住了。
+   * 判据：`document.elementFromPoint(菜单中心)` 命中的是 `.cm-line`，不是菜单。
+   *
+   * 根因不在 `.tb-menu` 的 `z-index: 30`，而在**它的祖先成了一个层叠上下文**：
+   * AppShell 为了让工具栏按钮排"折叠侧栏后仍居中在可见区"，给 `.tb-row` 加了
+   * `transform: translateX(-rail/2)`（见 AppShell 的右缘补偿登记处）。按规范，
+   * 非 none 的 transform 会创建层叠上下文 —— 于是 `z-index: 30` 只在 `.tb-row`
+   * **内部**有效，对外整体退化成"一个 z-index: auto 的块"，与正文
+   * `.cm-editor`（`position: relative`，DOM 在后）同层，后者按文档顺序盖住了它。
+   *
+   * `overflow` 也是同一个家族的坑（第六十六轮的导出子菜单）：**浮层能不能被
+   * 看见，取决于它的祖先有没有被"关进"某个层叠上下文，而不是它自己的 z-index。**
+   *
+   * 修法：把整条工具栏抬到正文之上（`position: relative` 早已有，这里补
+   * `z-index`）。工具栏是"浮动层（下拉 / 菜单）的宿主"，本来就该在内容层之上；
+   * 20 是给本栏留的层级号，全站更大的浮层（`ContextMenu` 400、模态 500+）都在
+   * body 下，与这里不冲突。
+   */
   position: relative;
+  z-index: 20;
 }
 @media (min-width: 840px) {
   .toolbar {

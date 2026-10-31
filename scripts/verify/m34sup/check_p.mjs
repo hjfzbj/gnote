@@ -33,6 +33,8 @@ const SHELL = 'web/src/components/AppShell.vue'
 const SIDE = 'web/src/components/SidebarNav.vue'
 const LIST = 'web/src/views/NoteListView.vue'
 const IP = 'web/src/components/InfoPanel.vue'
+/** 【第六十七轮】属性面板：本轮四处修复里有两处落在它身上。 */
+const PP = 'web/src/components/PropertyPanel.vue'
 const TOK = 'web/src/styles/tokens.css'
 /** 取某条 CSS 规则的块体（从选择器到其后第一个顶格 `}`）。 */
 function block(rel, sel) {
@@ -52,12 +54,17 @@ const checks = [
   ['P2  color-scheme 同步',       has(THEME, 'colorScheme') || has(TOK, 'color-scheme')],
   ['P3  六套主题变量块', (() => {
     // 第二十轮：:root = paper（浅色默认，无属性选择器），其余五套各一个属性块。
-    // paper 的身份靠 :root 里的正文色钉住（它的标志值 #37352f）。
+    // paper 的身份靠 :root 里的正文色钉住。
+    //
+    // 【第六十五轮】正文色 #37352f → #33312c：纸白本轮按 WCAG 相对亮度实算
+    // 重排，正文对三面（surface / surface-2 / bg）的对比度全部收在 10.6–13.0。
+    // 判据钉的仍是"这一块就是 paper"这个事实，只是标志值跟着设计走 ——
+    // 换了值不同批改判据，就是永远假红。
     const s = read(TOK)
     if (!s) return false
     return ["data-theme='graphite'", "data-theme='sand'", "data-theme='graphite-dark'",
       "data-theme='midnight'", "data-theme='espresso'"].every((x) => s.includes(x)) &&
-      s.includes('--c-text: #37352f')
+      s.includes('--c-text: #33312c')
   })()],
   ['P4  首屏免闪白内联脚本',      has(IDX, 'data-theme')],
   ['P5  theme-color 不再写死',    hasnt(IDX, 'name="theme-color" content="#ffffff"')],
@@ -293,14 +300,25 @@ const checks = [
 
   // ── 响应式溢出防御（38–40）────────────────────────────────────────────
   ['P32 批量按钮防溢出',          has(LIST, '.act-btn {') && has(LIST, 'text-overflow: ellipsis')],
-  ['P33 列表 meta 可收缩',        (() => {
-    // 精确取 `.card-list .card-meta { ... }` 块：不能只判"全文有 flex: none"
-    // （基础态的 .card-meta 可能另有用途），必须落在这条覆写规则里。
+  ['P33 列表两行式（标题/时间一行、摘要一行），右列右对齐且标签不显示', (() => {
+    // 第六十九轮把列表重做成"两行两列"（Obsidian / Notion / Apple Notes 口径），
+    // 旧的"标题|摘要|时间 横向挤一行"正是用户说"丑"的根因。判据钉 grid 结构：
+    // 左列吃剩余宽、右列右对齐，标签在列表态不显示（密度优先）。
     const s = read('web/src/components/NoteCard.vue') || ''
-    const i = s.indexOf('.card-list .card-meta {')
+    const i = s.indexOf('.card-list .card-main {')
     if (i < 0) return false
     const body = s.slice(i, s.indexOf('}', i))
-    return body.includes('flex: 0 1 auto') && body.includes('overflow: hidden')
+    if (!/grid-template-columns:\s*minmax\(0, 1fr\)\s+auto/.test(body)) return false
+    if (!body.includes('grid-template-areas:')) return false
+    if (!/head meta/.test(body) || !/excerpt meta/.test(body)) return false
+    const mi = s.indexOf('.card-list .card-meta {')
+    if (mi < 0) return false
+    const mbody = s.slice(mi, s.indexOf('}', mi))
+    if (!/grid-area:\s*meta/.test(mbody) || !/justify-self:\s*end/.test(mbody)) return false
+    // 列表态不显示标签（变长内容会让右列逐行参差，行业里默认关）
+    const ti = s.indexOf('.card-list .card-tag {')
+    if (ti < 0) return false
+    return /display:\s*none/.test(s.slice(ti, s.indexOf('}', ti)))
   })()],
   ['P34 菜单项防溢出',            has('web/src/components/ContextMenu.vue', '.ctx-item {') &&
                                   has('web/src/components/ContextMenu.vue', 'text-overflow: ellipsis')],
@@ -1443,27 +1461,137 @@ checks.push(
     return true
   })()],
 
-  // 折叠某个月：**保留卡片 DOM，只打 hidden**。
+  // 折叠某个分组：**保留卡片 DOM，只打 hidden**。
   //
   // 旧实现 `if (collapsed) continue` = 折叠时销毁该月全部卡片、展开时重建。三年的
   // 日记（1000+ 篇）连续点几个月标题，每次都要新建/销毁上千个组件实例，还会让
   // 图片重新解码。改成数组稳定 + `display:none` 后，Vue 只做一次 class patch。
   //
+  // 【第六十五轮】分组回到**月一层**（第六十四轮的年 → 月两级已被用户否掉，
+  // 见 P254 / P256）。不变式与第六十四轮之前完全一致：折叠只打 `hidden`，
+  // 不增删行；但 `hidden` 的唯一来源改回"该月的 key 在 `collapsedMonths` 里"，
+  // 故 `hiddenByYear` / `monthCollapsed` / `.list-row-hidden` 三串都已不存在
+  // —— 留着就是断言一个被替换掉的实现（P155–P164 同批作废的同一处理方式）。
+  //
   // 断言要**成对**：只断言"有 hidden 字段"不够 —— 必须同时确认旧的 `continue`
   // 剔行已经不在了，否则两套逻辑并存（数组仍在变长变短）等于没修。
-  ['P186 月分组折叠：保留 DOM 只打 hidden（不再销毁重建）', (() => {
+  ['P186 分组折叠：保留 DOM 只打 hidden（单层月折叠，不再销毁重建）', (() => {
     const v = V39(LIST)
     if (v === null) return false
-    // ① 类型带上 hidden
+    // ① 笔记行带 hidden；月标题行只带 collapsed、**不带 hidden** —— 它自己就是
+    //    折叠把手，隐藏自己等于把唯一的展开入口也藏起来（第六十四轮给它加
+    //    hidden 是因为上面还有年层兜底，年层删了之后那条路径就不存在了）。
     if (!/kind: 'note'; key: string; note: NoteListItem; hidden: boolean/.test(v)) return false
+    if (!/kind: 'month'[\s\S]{0,300}collapsed: boolean/.test(v)) return false
     // ② 折叠只写 hidden，不再 continue
-    if (!v.includes('hidden: collapsed')) return false
-    if (/if \(collapsed\)\s*continue/.test(v)) return false
-    // ③ 模板把 hidden 落到 class 上，且该 class 是 display:none
+    if (!v.includes('const hidden = collapsedMonths.value.includes(m.key)')) return false
+    if (/if \((collapsed|yearCollapsed|monthCollapsed|hiddenByYear)\)\s*continue/.test(v)) return false
+    if (v.includes('hiddenByYear')) return false
+    // ③ 模板把 hidden 落到 class 上，且该 class 必须是 display:none
     if (!v.includes("'list-card-hidden': row.hidden")) return false
     if (!/\.list-card-hidden \{\s*display: none;/.test(v)) return false
-    // ④ 折叠状态只参与 hidden 的计算，不参与行的取舍（顺序与长度都稳定）
-    return v.includes('const collapsed = collapsedMonths.value.includes(g.key)')
+    // ④ 旧的两套隐藏机制不许残留（.list-row-hidden 第六十五轮已整体删除）
+    if (v.includes('list-row-hidden')) return false
+    // ⑤ 折叠状态只参与 hidden 的计算，不参与行的取舍
+    return /const collapsedMonths = ref<string\[\]>\(\[\]\)/.test(v)
+  })()],
+
+  // 【第六十五轮】每日笔记的回顾结构：**只有一层折叠**（月）+ 吸顶不漏缝。
+  //
+  // 用户原话（第六十五轮）："第二栏现在是回退到了只有一个折叠按钮，那么后期
+  // 笔记多了，写了好几年，这个不会有月份重复问题吗？"
+  //
+  // "月份重复"的解法**不是第二层折叠**（第六十四轮那样，用户实测后否掉：两个
+  // 可点区域管同一片内容，用户要在"该点哪一个"上停一下），而是**标题自带年份**
+  // —— 见 P256。本判据钉两件事：
+  //   ① 折叠维度只有"月"一层：`collapsedYears` / `.daily-year` / `--daily-year-h`
+  //      三处必须全部消失（反向断言，防两套并存）；
+  //   ② 吸顶不漏缝：`position: sticky` 被钳制在包含块 content box 内，滚动容器
+  //      只要带纵向 `padding`，标题就吸在 padding 下沿、上方缝隙里持续穿过卡片。
+  //      通解是滚动容器纵向 padding 归零，间距交给首尾子元素 margin。
+  //
+  // 几何断言（标题顶边贴滚动容器顶边、滚动中不露缝）由 `acc-ui27` 在真实浏览器
+  // 里量；这里只钉**代码侧的成因**。
+  ['P254 每日笔记回顾：只有一层月折叠，且吸顶标题上方不许漏缝', (() => {
+    const v = V39(LIST)
+    if (v === null) return false
+    // ① 折叠维度只有一层
+    if (!/const collapsedMonths = ref<string\[\]>\(\[\]\)/.test(v)) return false
+    if (v.includes('collapsedYears')) return false
+    if (v.includes('toggleYear')) return false
+    // ② 标题只写月（年份是**前缀**，不是第二层标题）。两处都写是同一信息的
+    //    第二处真源，吸顶时会叠成"2026 年 / 2026 年 10 月"。
+    if (!/\$\{Number\(mm\[2\]\)\} 月/.test(v)) return false
+    if (/\$\{m\[1\]\} 年 \$\{Number\(m\[2\]\)\} 月/.test(v)) return false
+    // ③ 滚动容器的纵向 padding 必须是 0（这是"漏缝"的唯一根因）。
+    //    用 `block()` 取规则块体：块内那段解释性注释很长，
+    //    「`.list-body {` 后 N 字符内必须出现」这种窗口断言会因注释变长而假红。
+    const body = block(LIST, '\n.list-body {')
+    if (!/padding: 0 var\(--sp-4\);/.test(body)) return false
+    if (/padding: var\(--sp-3\) var\(--sp-4\);/.test(body)) return false
+    // ④ 月标题吸顶且贴 0。选择器前加 `\n` 锚定到**行首**：`.daily-month-chev`
+    //    之类的派生规则里也含 `.daily-month`，不带锚点会取错块（实测踩过）。
+    const mb = block(LIST, '\n.daily-month {')
+    if (!/position: sticky/.test(mb)) return false
+    if (!/\btop: 0;/.test(mb)) return false
+    // ⑤ 年层的东西一样都不许残留（CSS 变量 / 类名 / 元素）
+    return !/--daily-year-h/.test(v) && !/\.daily-year/.test(v)
+  })()],
+
+  // 【第六十五轮 / 第六十六轮】用户真正担心的问题：**跨年后月份标题会重复**。
+  //
+  // 第六十五轮的解法是"只在列表跨年时加年份"（`multiYear`），第六十六轮推翻它，
+  // 判据同批反转 —— 理由与代码注释同源：
+
+  //   · 第二栏是**游标分页**的，`multiYear` 只看已加载窗口 ⇒ 滚到底部加载出去年
+  //     那一页后，**已经渲染在屏上的**标题会当场从「10 月」变成「2026 年 10 月」；
+  //   · 跨年时每个标题都必须带年份（列表随时可能从中间被滚到），单年份时省略只是
+  //     省噪的优化，而它省掉的是唯一能回答"哪一年"的线索。
+  // 现在钉**恒定口径**：没有 `multiYear`，`yearLabel` 只看 `m.year`。
+  // 层次仍是 Apple Notes 那套：年份 `--c-muted`/400，月份 `--c-text`/600。
+  ['P256 每日笔记：月份标题恒带年份（不依赖分页窗口），非第二层折叠', (() => {
+    const v = V39(LIST)
+    if (v === null) return false
+    // ① 反向下钉：跨年判定必须已经消失（它会随分页改写已渲染的标题）
+    if (/multiYear/.test(v)) return false
+    // ② 年份恒在：只看 `m.year` 是否存在（日期缺失的兜底组不编年份）
+    if (!/yearLabel: m\.year \? `\$\{m\.year\} 年` : ''/.test(v)) return false
+    // ③ 模板把它渲染成前缀（与月份同一行、不同字重）
+    if (!/<span v-if="row\.yearLabel" class="daily-month-year">/.test(v)) return false
+    const yb = block(LIST, '\n.daily-month-year {')
+    if (!/font-weight: 400;/.test(yb)) return false
+    if (!/color: var\(--c-muted\)/.test(yb)) return false
+    const mb = block(LIST, '\n.daily-month {')
+    if (!/font-weight: 600;/.test(mb)) return false
+    if (!/color: var\(--c-text\)/.test(mb)) return false
+    // ④ 折叠箭头只有一个、一个尺寸（两枚 = 两级折叠的残留）
+    if (!/<ChevronRight :size="12" class="daily-month-chev"/.test(v)) return false
+    return !/daily-year-chev/.test(v)
+  })()],
+
+  // 【第六十四轮】图谱"点了就是几个点、看不出有什么用" + "当前笔记恒灰点不了"。
+  //
+  // 两条都是**可发现性**缺陷，判据必须钉住成因而不是现象：
+  //   · 中心只取自 URL ⇒ 从侧栏进图谱时 `centerUid` 恒为空 ⇒ 按钮永远 disabled。
+  //     修法是补"最近查看"这个缺省来源（Obsidian 的 Local graph 随当前活动笔记）。
+  //   · 没有悬停高亮 ⇒ 一屏几十个节点时"这条线连到谁"根本追不出来，图就退化成
+  //     一堆点。这是图谱的主要读法，必须存在。
+  ['P255 图谱：当前笔记有可用的中心 + 悬停高亮邻域 + 顶部说清在看什么', (() => {
+    const g = V39('web/src/views/GraphView.vue')
+    if (g === null) return false
+    // ① 中心不再只认 URL：URL 的 focus 优先，回退到最近查看
+    if (!/const focusFromUrl = typeof route\.query\.focus/.test(g)) return false
+    if (!/recentNotes\.value\[0\]\?\.uid/.test(g)) return false
+    if (/^const centerUid = typeof route\.query\.focus/m.test(g)) return false
+    // ② 悬停高亮邻域：整体压暗 + 邻域提亮，且用 rAF 合并连发
+    if (!/mouseover', 'node'/.test(g)) return false
+    if (!/closedNeighborhood\(\)/.test(g)) return false
+    if (!/scheduleHover/.test(g)) return false
+    // ③ 顶部统计：规模与稀疏度（孤立数兼作待整理指标）
+    if (!/statIsolated/.test(g)) return false
+    if (!/悬停看关联 · 点击打开/.test(g)) return false
+    // ④ 「隐藏孤立」是查看开关不是范围切换：过滤发生在渲染层，后端契约不变
+    return /if \(hideIsolated\.value && \(n\.degree \?\? 0\) === 0\) continue/.test(g)
   })()],
 
   // 沉浸模式原来被 `editorOpen` 门控：没打开笔记时按了没反应、离开笔记又自动退出。
@@ -2731,14 +2859,13 @@ checks.push(
   })()],
 
   /*
-   * ☆ Markdown 语法矩阵：1.2 的「例外语法清单」六项 + 「明确不使用」八项。
+   * ☆ Markdown 语法矩阵：1.2 的「例外语法清单」七项 + 「明确不使用」七项。
    *
    * 这两张表是第 1 章的硬约定：前者缺一项 = 功能没做完；后者多一项 =
-   * 正文纯净性被破坏（用户写的 `[[wiki]]` 被悄悄变链接，导出再导入就走形）。
-   * 判据落在单测上，而不是源码 grep —— 源码里写着 `md.use(mark)` 并不代表
-   * `==x==` 真有输出。
+   * 正文纯净性被破坏。判据落在单测上，而不是源码 grep —— 源码里写着
+   * `md.use(mark)` 并不代表 `==x==` 真有输出。
    */
-  ['P231 语法矩阵判据存在且覆盖六项例外 + 八项禁令', (() => {
+  ['P231 语法矩阵判据存在且覆盖七项例外 + 七项禁令', (() => {
     const t = read('web/tests/markdown-syntax.test.ts')
     if (t === null) return false
     for (const k of ['mermaid', 'katex', 'footnote-ref', 'markdown-alert-', '<mark>', '😄']) {
@@ -3196,6 +3323,563 @@ checks.push(
     if (/as unknown as SVGElement/.test(code)) return false
     // 正文变了要重画（面板常驻，导图不能停在打开那一刻）
     return /props\.content/.test(ip) && /mmTimer/.test(ip)
+  })()],
+
+  /*
+   * 【第六十六轮】用户报"⋯ → 导出 ▸ 子菜单被屏幕截断，hover 上去什么都没有"。
+   *
+   * 根因不是翻转判定，是**裁剪**：`.ctx` 为"菜单比视口高时能滚"设了
+   * `max-height + overflow-y: auto`，而按规范**一个轴不是 visible 时另一轴会被
+   * 计算成 auto** —— 于是绝对定位的子菜单作为它的后代，整个落在 padding box 之外，
+   * 一个像素都不显示。加多少翻转判定都救不回来（越界判定的前提是先能看见）。
+   *
+   * 修法（与 Radix / floating-ui 同路）：滚动只留给内层 `.ctx-body`，子菜单升级为
+   * 它的**兄弟**并 `position: fixed`，坐标由锚点行的 `getBoundingClientRect()` 实算。
+   * 判据钉这套机制，不钉像素。
+   */
+  ['P257 ⋯ 子菜单不被滚动容器裁剪（父级不滚、子级 fixed + 实算坐标）', (() => {
+    const CM = 'web/src/components/ContextMenu.vue'
+    const cm = read(CM)
+    if (!cm) return false
+    // 断言的对象是**规则本身**，注释里出现这些词不算数，先剥掉
+    const strip = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '')
+    const ctx = strip(block(CM, '\n.ctx {'))
+    // ① 根因必须消失：`.ctx` 自己既不是滚动容器，也没有高度上限
+    if (/overflow/.test(ctx)) return false
+    if (/max-height/.test(ctx)) return false
+    // ② 滚动与高度上限搬到内层
+    const body = strip(block(CM, '\n.ctx-body {'))
+    if (!/overflow-y: auto/.test(body)) return false
+    if (!/max-height/.test(body)) return false
+    // ③ 子菜单：fixed + 实算坐标；不许再用相对父级的 `left: 100%`
+    const sub = strip(block(CM, '\n.ctx-sub {'))
+    if (!/position: fixed/.test(sub)) return false
+    if (/left: 100%/.test(sub)) return false
+    if (!/r\.right \+ GAP/.test(cm)) return false
+    if (!/subAnchor/.test(cm)) return false
+    // ④ 父菜单滚动时子菜单坐标失效，必须收起
+    return /@scroll\.passive="closeSub"/.test(cm) && /function closeSub/.test(cm)
+  })()],
+
+  /*
+   * 【第六十六轮】看板拖拽两个缺陷（实测发现，都是"看起来能用"的那种）：
+   *   ① **状态被取反**：`onDragUp` 造了一个 `{ ...d.task, status: target }` 传进去，
+   *      而 `toggleTask` 内部又算 `t.status === 0 ? 1 : 0` ⇒ "拖到已完成"发出的是
+   *      `status: 0`。服务端幂等回 200、toast 照弹「已完成」，卡片纹丝不动 ——
+   *      拖拽从来没生效过，且没有任何报错。
+   *   ② **跨列拖放是假动作**：列 = 分组维度（标签），可改的只有状态；拖进别的列
+   *      会真的改状态，然后卡片跳回自己那一列。分组维度不可写时不接受拖放。
+   */
+  ['P258 看板拖拽：目标状态显式传入、只在本列内成立', (() => {
+    const tv = read('web/src/views/TasksView.vue')
+    if (!tv) return false
+    // 反向断言先剥注释：本轮的解释性注释里就写着那行旧写法
+    const code = tv.replace(/\/\*[\s\S]*?\*\//g, '')
+    // ① 拖拽只传**原任务 + 显式目标**
+    if (!/await toggleTask\(d\.task, target === 1 \? 1 : 0\)/.test(code)) return false
+    // ② 传"改过 status 的副本"这条路径不许回来（就是它导致取反）
+    if (/\{ \.\.\.d\.task, status: target \}/.test(code)) return false
+    // ③ toggleTask 接受显式目标，写回原对象
+    if (!/const target: 0 \| 1 = next \?\? \(t\.status === 0 \? 1 : 0\)/.test(code)) return false
+    if (!/status: target,/.test(code)) return false
+    if (!/\bt\.status = target\b/.test(code)) return false
+    // ④ 放置区只认本列（`d.col` 是 pointerdown 时记下的起始列）
+    if (!/closest\('\.tv-col'\) === d\.col/.test(code)) return false
+    return /const col = /.test(code) && /\.closest\('\.tv-col'\) \?\? null/.test(code)
+  })()],
+
+  /*
+   * 【第六十六轮】状态栏「字符 · 词」两件事：
+   *   ① 口径错：`[\p{L}\p{N}]+` 把一整段中文算 1 个词（"今天天气不错" = 1）；
+   *      MS Word / WPS 的「字数」是 CJK 一字一词。
+   *   ② 实现慢：三种写法实测 80 万字符 —— 单条正则 48ms、exec 逐字 + replace
+   *      129ms、码点单趟 11.7ms。慢在"正则扫全串"和"建等长临时串"上。
+   */
+  ['P259 状态栏字数：CJK 逐字 + 单趟码点扫描（无逐字 exec、无临时串）', (() => {
+    const ed = read('web/src/views/NoteEditorView.vue')
+    if (!ed) return false
+    if (!/function scanText\(s: string\): \{ chars: number; words: number \}/.test(ed)) return false
+    if (!/stats\.value = scanText\(t\)/.test(ed)) return false
+    const code = ed.replace(/\/\*[\s\S]*?\*\//g, '')
+    // 反向：逐字 exec 与"把 CJK 换成空格建临时串"都不许回来
+    if (/CJK_RE\.exec/.test(code)) return false
+    if (/s\.replace\(CJK_RE/.test(code)) return false
+    // CJK 区间判定 + 非 CJK 的字母数字兜底（\p{L}\p{N} 只逐字问一次）
+    if (!/cp >= 0x4e00 && cp <= 0x9fff/.test(code)) return false
+    if (!/WORD_ONE_RE\.test/.test(code)) return false
+    // 连续西文串只记一次（否则 "hello" = 5 词）
+    return /if \(!inRun\) \{/.test(code)
+  })()],
+
+  // ── 第六十七轮：工具栏浮层 / 属性面板与第二栏联动 / 封面文件按钮 ────────
+  /*
+   * 【第六十七轮 · 最值钱的一条】"看起来什么都没发生"是**浮层类**缺陷的默认形态。
+   *
+   * 工具栏「⋯」从上线起就没生效过：`.tb-menu` 有 168×84 的真实宽高、z-index:30、
+   * DOM 齐全，但 `document.elementFromPoint(菜单中心)` 命中的是 `.cm-line`。
+   * 根因不是 z-index 数值不够，是**层叠上下文**：AppShell 为右缘 rail 补偿给
+   * `.tb-row` 加了 `transform`，而 `transform !== none` 会创建层叠上下文 ⇒
+   * 菜单的 z-index 只在 `.tb-row` 内部成立，对外整体退化成 `auto`，被 DOM 在后的
+   * `.cm-editor` 盖住。跟第六十六轮导出子菜单的 `overflow` 是同一家族：
+   * **浮层能不能被看见取决于祖先，而不是它自己的 z-index**。
+   *
+   * 所以修法是给 `.toolbar` 自己建立层叠上下文（`position: relative` +
+   * `z-index`），让 z-index 的比较发生在 `.toolbar` 与 `.cm-editor` 这一层。
+   * 判据钉的正是这两个声明 —— 删掉任一条，菜单会重新被盖住，而单测/构建全绿。
+   */
+  ['P260 工具栏「⋯」浮层：`.toolbar` 自建层叠上下文（position+z-index，非 only .tb-menu 的 z-index）', (() => {
+    const tb = block('web/src/views/NoteEditorView.vue', '.toolbar {')
+    if (!tb) return false
+    if (!/position:\s*relative/.test(tb)) return false
+    if (!/z-index:\s*20/.test(tb)) return false
+    // 菜单自己的 z-index 还在（同一层叠上下文内部仍要压过工具栏内的相邻元素）
+    const menu = block('web/src/views/NoteEditorView.vue', '.tb-menu {')
+    return /z-index:\s*30/.test(menu)
+  })()],
+
+  /*
+   * 属性面板改的元数据（图标 / 封面 / 别名…）**既不显示在正文也不显示在标题**，
+   * 而 `adoptBaseline()` 只看正文与标题 ⇒ 它把 `dirty` 抹回 false ⇒ 1.5s 自动
+   * 保存定时器照常触发，但 `doSave` 见 `dirty === false` 早退 ⇒ **这一发永远
+   * 发不出去**。表现就是"清除图标点了没反应、刷新页面图标还在"。
+   * 基线快照必须带上 metadata 的规范化键（排序后 JSON），否则漏掉一整类改动。
+   */
+  ['P261 保存基线含 metadata：`adoptBaseline` 同时比对正文 / 标题 / metaKey', (() => {
+    const ed = read('web/src/views/NoteEditorView.vue')
+    if (!ed) return false
+    const code = ed.replace(/\/\*[\s\S]*?\*\//g, '')
+    // 快照类型带 meta 字段
+    if (!/let lastSubmitted:\s*\{[^}]*meta:\s*string/.test(code)) return false
+    // 两个入口都算得出来
+    if (!/function currentMetaKey\(\): string/.test(code)) return false
+    if (!/function metaKeyOf\(/.test(code)) return false
+    // doSaveOnce 里的 sent 快照带 meta，成功后比对的三个条件齐全
+    if (!/const sent = \{ content: currentText\(\), title: title\.value, meta: metaKeyOf\(sentMeta\) \}/.test(code)) return false
+    if (!/currentMetaKey\(\) === sent\.meta/.test(code)) return false
+    // 真正抹 dirty 的那一处（adoptBaseline）也要带
+    const i = code.indexOf('function adoptBaseline(')
+    if (i < 0) return false
+    const body = code.slice(i, i + 900)
+    return /currentMetaKey\(\) === lastSubmitted\.meta/.test(body)
+  })()],
+
+  /*
+   * `savingInFlight = run.finally(() => { if (savingInFlight === run) … })`——
+   * 比较的是「原 promise」与「`.finally()` 的产物」，两个对象恒不相等 ⇒ 一旦
+   * 赋值就**永久残留**。为 null 之后 `doSave` 才会新建飞行；残留时它在
+   * "已有飞行"分支里合并请求，第二次 PUT 就被静默并掉了（正是"清除图标只
+   * 清掉面板选中态、服务端不变"的直接成因）。
+   *
+   * 正解：把 `.finally()` 的产物先存进变量，闭包里比较它自己。
+   */
+  ['P262 `savingInFlight` 自清：闭包比较的是 `tracked` 而不是原始 promise', (() => {
+    const ed = read('web/src/views/NoteEditorView.vue')
+    if (!ed) return false
+    const code = ed.replace(/\/\*[\s\S]*?\*\//g, '')
+    if (!/let tracked: Promise<void>/.test(code)) return false
+    if (!/if \(savingInFlight === tracked\) savingInFlight = null/.test(code)) return false
+    // 反向：比较原始 promise 的旧写法不许回来
+    return !/savingInFlight === run/.test(code)
+  })()],
+
+  /*
+   * 第二栏是「某个集合的投影」：集合变了而投影不动，用户只会认为操作没生效并
+   * 重复操作。用户报的就是这件事 —— 改笔记本 / 标签 / 图标后"必须刷新页面"。
+   *
+   * 两类事件分开：`gnote:notes-changed`（左栏计数脏了，接收方合并 120ms 重拉
+   * 两棵树）与 `gnote:note-props`（**这一篇的哪一面变了**，第二栏就地改）。
+   * 载荷是判别联合 `meta | folder | tags`，三种代价不同：meta 零请求、
+   * folder/tags 能判定则零请求、判不准才问服务端一次。
+   *
+   * 【真缺陷】`stillInScope` 的标签分支曾写成 `if (d.kind !== 'folder') return true` ——
+   * 与本意「除 folder 外一律不管」正好反过来，把 `kind === 'tags'` 的载荷本身
+   * 也挡在门外 ⇒ 标签视图里摘掉当前标签永远返回 true，卡片不移除。
+   * 这一类"守卫条件写反"任何类型检查都发现不了（`true` 是合法返回值），
+   * 只能靠判据钉住那个常量。
+   */
+  ['P263 属性变更广播 `gnote:note-props`（判别联合）+ 第二栏三态就地更新，且标签分支守卫不写反', (() => {
+    const ed = read('web/src/views/NoteEditorView.vue')
+    const list = read('web/src/views/NoteListView.vue')
+    if (!ed || !list) return false
+    if (!/new CustomEvent\('gnote:note-props'/.test(ed)) return false
+    // 三种 kind 的发送点齐（meta 在保存成功后、folder / tags 在各自端点回调里）
+    if (!/notifyNoteProps\(\{ uid: target, kind: 'meta'/.test(ed)) return false
+    if (!/notifyNoteProps\(\{ uid: uid\.value, kind: 'folder', folderId \}\)/.test(ed)) return false
+    if (!/notifyNoteProps\(\{ uid: uid\.value, kind: 'tags', tags:/.test(ed)) return false
+    // 列表侧：订阅 + 退订成对（只 add 不 remove = 离开视图后仍收到广播）
+    if (!/addEventListener\('gnote:note-props', onNoteProps\)/.test(list)) return false
+    if (!/removeEventListener\('gnote:note-props', onNoteProps\)/.test(list)) return false
+    // 三态函数
+    if (!/function stillInScope\(d: NotePropsDetail\): boolean \| null/.test(list)) return false
+    // 标签分支的守卫必须是 'tags'（写反成 'folder' 就是本轮那个 bug：
+    // `if (d.kind !== 'folder') return true` 会把 tags 载荷本身挡在门外）
+    const gi = list.indexOf("if (d.kind !== 'tags') return true")
+    if (gi < 0) return false
+    const seg = list.slice(gi, gi + 900)
+    // 空标签集是确定性情形，不许退化成 null 去问服务端
+    return /if \(ids\.size === 0\) return false/.test(seg)
+  })()],
+
+  /*
+   * 原生 `<input type="file">` 里那个灰块是 **`::file-selector-button` 伪元素**
+   * 画的 —— 只给外层 input 设 border/background 完全无效，看起来就是"没样式"。
+   * 伪元素还不继承字体（会退回 UA 默认的按钮字体），必须显式 `font-family: inherit`。
+   */
+  ['P264 封面「选择文件」：样式写在 `::file-selector-button` 上（含字体继承）', (() => {
+    const s = read(PP)
+    if (!s) return false
+    // 模板里那枚 input 用的就是 .pp-file
+    const tpl = s.replace(/<!--[\s\S]*?-->/g, '')
+    if (!/class="pp-file"/.test(tpl)) return false
+    const btn = block(PP, '.pp-file::file-selector-button {')
+    if (!btn) return false
+    if (!/font-family:\s*inherit/.test(btn)) return false
+    if (!/border-radius:\s*var\(--radius-sm\)/.test(btn)) return false
+    if (!/min-height:\s*calc\(var\(--tap-min\)/.test(btn)) return false
+    // 外层 input 也要有可点区域下限与边框，否则空文件状态下看不出是个控件
+    const outer = block(PP, '.pp-file {')
+    if (!outer) return false
+    return /border:\s*1px solid var\(--c-border\)/.test(outer)
+  })()],
+
+  // ── 第六十八轮：预览只读 / 面包屑 / 封面四处 / 看板 / PDF 书签 / 双链 ────
+  /*
+   * 用户原话："笔记预览模式下，是只读的，不允许执行属性面板的修改操作。"
+   *
+   * 旧代码的只读口径只有一条来源：`readOnly`（回收站）。预览模式下属性面板
+   * 全部可编辑 —— 改一个图标就会把只读视图里的笔记保存掉，而用户此时**以为**
+   * 自己在看书。
+   *
+   * 判据钉的是"模式参与判定"这个事实，而不是某个具体按钮的 disabled：
+   * 只要 `panelReadOnly` 的表达式里少了 `mode === 'preview'`，这一整类就回来了。
+   */
+  /*
+   * 【第六十九轮修订】预览态**恢复可改属性** —— 用户上一轮"预览只读"的决策被
+   * 本人否决：行业惯例（Notion / Obsidian 阅读态）允许改属性，属性面板在预览态
+   * 与编辑态同权。故 `panelReadOnly` 只由 `readOnly`（回收站）决定，`mode` 不再
+   * 参与。只读文案只剩"回收站"一种来源。
+   */
+  ['P265 预览态属性面板可改（只读仅回收站），`mode` 不参与只读判定', (() => {
+    const ed = read(ED)
+    if (!ed) return false
+    // mode 不得参与只读：预览态必须可改属性（行业口径）
+    if (!/const panelReadOnly = computed\(\(\) => readOnly\.value\)/.test(ed)) {
+      return false
+    }
+    // 必须真的接到属性面板上（算了不用 = 什么也没发生）
+    if (!/:read-only="panelReadOnly"/.test(ed)) return false
+    // 只读文案只剩回收站一种来源，不得再出现"预览中为只读"
+    const i = ed.indexOf('const panelReadOnlyHint')
+    if (i < 0) return false
+    const hint = ed.slice(i, i + 200)
+    return /回收站/.test(hint) && !/预览中为只读/.test(hint)
+  })()],
+
+  /*
+   * 用户原话："改完笔记本，第二栏同步了，但标题左边的归属没变，必须刷新网页。"
+   *
+   * `crumbs` 只在换篇时 `loadCrumbs()` 拉一次；`onFolderChanged` 是移动成功的
+   * 回调，它此前只广播了「左栏计数脏了」，没人重拉路径 ⇒ 面包屑停在旧文件夹上。
+   */
+  ['P266 移动笔记后重拉面包屑（`onFolderChanged` 内调 `loadCrumbs`）', (() => {
+    const ed = read(ED)
+    if (!ed) return false
+    const i = ed.indexOf('function onFolderChanged(')
+    if (i < 0) return false
+    const body = ed.slice(i, ed.indexOf('\n}', i))
+    if (!/void loadCrumbs\(\)/.test(body)) return false
+    // 不 await：装饰性信息不能拖住移动的成功反馈
+    return !/await loadCrumbs\(\)/.test(body)
+  })()],
+
+  /*
+   * 封面口径 —— 本轮"上传了封面但卡片不显示"的根因。
+   *
+   * 属性面板存的是**整条路径** `/api/attachments/<uid>/content`，卡片却按
+   * "cover 就是 uid" 拼 URL ⇒ `/api/attachments//api/attachments/<uid>/content/content`，
+   * 必然 404，而 `<img>` 静默空白、控制台一个字都没有。
+   *
+   * 现在只有一个解析口径（`metadata/cover.ts`），两侧都调它；写入侧存 uid。
+   */
+  ['P267 封面口径唯一：存 uid、两侧都走 `coverUrl()`，历史整条路径也能读', (() => {
+    const cov = read('web/src/metadata/cover.ts')
+    const pp = read(PP)
+    const card = read('web/src/components/NoteCard.vue')
+    if (!cov || !pp || !card) return false
+    if (!/export function coverUid/.test(cov) || !/export function coverUrl/.test(cov)) return false
+    // 历史形态兼容：解析器必须认 `/api/attachments/` 这个前缀
+    if (!cov.includes("const ATTACHMENT_PREFIX = '/api/attachments/'")) return false
+    // 两侧都用同一口径
+    if (!/import \{ coverUid, coverUrl \} from '\.\.\/metadata\/cover'/.test(pp)) return false
+    if (!/coverUrl\(coverRaw\.value\)/.test(pp)) return false
+    if (!/from '\.\.\/metadata\/cover'/.test(card)) return false
+    if (!/coverUrl\(props\.note\.cover\)/.test(card)) return false
+    // 写入侧存 uid（存路径就是本轮的 bug 源头）
+    if (!/next\['cover'\] = json\.data\.uid/.test(pp)) return false
+    // 反向：卡片里不许再有手拼 URL
+    const cardCode = card.replace(/\/\*[\s\S]*?\*\//g, '').replace(/<!--[\s\S]*?-->/g, '')
+    return !/`\/api\/attachments\/\$\{/.test(cardCode)
+  })()],
+
+  /*
+   * 用户原话："点移除后属性和列表都移除了，但附件没移除、依然占用。"
+   *
+   * 必须做成**一个端点**：判"正文里是否还引用这张图"只有服务端能判（前端拿到
+   * 的是可能未保存的正文）。两件事分头请求会停在"封面没了附件还在"或更糟的
+   * "附件没了正文 404"。
+   */
+  ['P268 移除封面走 `DELETE /api/notes/:uid/cover`，服务端判正文后才释放附件', (() => {
+    const rt = read('internal/routes/router.go')
+    const h = read('internal/handlers/noteHandler.go')
+    const svc = read('internal/services/coverService.go')
+    if (!rt || !h || !svc) return false
+    if (!rt.includes('notes.DELETE("/:uid/cover", noteH.RemoveCover)')) return false
+    if (!/func \(h \*NoteHandler\) RemoveCover/.test(h)) return false
+    if (!/func RemoveNoteCover/.test(svc)) return false
+    // 释放附件必须挂在"正文不再出现该 uid"这个判定之后
+    if (!/instr\(content, \?\)/.test(svc)) return false
+    if (!/MarkOrphan\(ctx, d, coverUID, now\)/.test(svc)) return false
+    // 幂等：没有 cover 键时直接返回，不报错（连点两次不该看到红字）
+    if (!/if !has \{\s*\n\s*return nil/.test(svc)) return false
+    // 前端移除按钮走这个端点，而不是本地删 metadata
+    const pp = read(PP)
+    return !!pp && /api\.del<\{ metadata\?: Record<string, unknown> \}>\(`\/api\/notes\/\$\{props\.uid\}\/cover`\)/.test(pp)
+  })()],
+
+  /*
+   * 用户原话："重新上传同样的封面图片，附件里会存两次。请问这对吗？"—— 不对。
+   *
+   * 旧的 sha256 去重只复用了**磁盘文件**，数据库照样每次 INSERT 一行。去重范围
+   * 必须限定**同一篇笔记**（全库复用会在删附件时牵动别人的 note_id），且导入
+   * 路径（WantedUID 非空）要跳过。
+   */
+  ['P269 同篇同内容的上传复用同一行（导入路径跳过），磁盘文件共享', (() => {
+    const svc = read('internal/services/attachmentService.go')
+    if (!svc) return false
+    if (!/FROM attachments WHERE note_id = \? AND sha256 = \? ORDER BY id LIMIT 1/.test(svc)) return false
+    // 导入路径必须跳过（否则正文里的 attachments/<uid> 会指向另一条记录）
+    if (!/if p\.WantedUID == "" \{/.test(svc)) return false
+    return /noteUID := p\.NoteUID/.test(svc)
+  })()],
+
+  /*
+   * 用户原话："这个图片上传没有尺寸要求吗？"
+   *
+   * 50 MB 以内的 PNG 可以声明 30000×30000，解码要 3.6 GB ⇒ 服务端 OOM、
+   * 浏览器静默不显示。`image.DecodeConfig` 只解析头部（512 字节足够）。
+   *
+   * 行业口径一致是"按显示尺寸留余量"（Notion 1500 / Twitter 1200 /
+   * WordPress 2560），本项目取 1600 压缩、12000 硬上限；前半段在浏览器做
+   * （canvas 能解 WebP/AVIF，服务端标准库不能）。
+   */
+  ['P270 封面尺寸：前端压到 1600 + 服务端 12000 硬上限（解压炸弹）', (() => {
+    const svc = read('internal/services/attachmentService.go')
+    const pp = read(PP)
+    if (!svc || !pp) return false
+    if (!/const MaxImageSide = 12000/.test(svc)) return false
+    if (!/image\.DecodeConfig\(bytes\.NewReader\(head\)\)/.test(svc)) return false
+    // 三个解码器只为 DecodeConfig 注册（WebP/AVIF 读不出就放行）
+    for (const d of ['image/gif', 'image/jpeg', 'image/png']) {
+      if (!svc.includes(`_ "${d}"`)) return false
+    }
+    if (!/w > MaxImageSide \|\| h > MaxImageSide/.test(svc)) return false
+    // 前端：先压再传 + 提示里写清口径
+    if (!/const COVER_MAX_SIDE = 1600/.test(pp)) return false
+    if (!/const COVER_HARD_SIDE = 12000/.test(pp)) return false
+    if (!/async function shrinkCover\(/.test(pp)) return false
+    return /createImageBitmap\(/.test(pp) && /单边不超过/.test(pp)
+  })()],
+
+  /*
+   * 用户原话：导出的 PDF "没有带书签，效果和商业的文档类软件相差了点"。
+   *
+   * `go-pdf/fpdf` **本身支持**大纲（`Bookmark` + 写文件时自动生成 `/Outlines`
+   * 与 `/PageMode /UseOutlines`），我们此前一次都没调用过 —— 不是库的能力边界，
+   * 是遗漏。层级必须钳住跳级：`putbookmarks` 用 `lru[level-1]` 找父节点。
+   */
+  ['P271 导出 PDF 带大纲（`Bookmark` 逐级下降，产物真有 /Outlines）', (() => {
+    const b = read('internal/services/pdfBuilder.go')
+    const t = read('internal/services/pdf_test.go')
+    if (!b || !t) return false
+    if (!/func \(d \*pdfDoc\) bookmark\(text string, lvl int\)/.test(b)) return false
+    if (!/d\.pdf\.Bookmark\(text, level, d\.pdf\.GetY\(\)\)/.test(b)) return false
+    // 跳级钳制 + 首条强制顶层
+    if (!/if level > d\.bmLevel\+1 \{/.test(b)) return false
+    if (!/if d\.bmCount == 0 \|\| level < 0 \{/.test(b)) return false
+    // 标题与文档标题都要进大纲
+    if (!/d\.bookmark\(text, lvl\)/.test(b)) return false
+    if (!/d\.bookmark\(d\.title, 1\)/.test(b)) return false
+    // 判据要钉产物字节，而不是"我们调用过"
+    return t.includes('/Outlines') && t.includes('/UseOutlines')
+  })()],
+
+  /*
+   * 用户原话："方案书说是 `[笔记标题](/note/<uid>)`，但 uid 怎么获得？"
+   * 以及"打两个 `[[` 什么提示框都没有"。
+   *
+   * 第六十九轮重做：`[[` 与 `[` 合并成**同一个 source**（CM6 只重跑 active 的
+   * source，拆两个 source 会让输入第二个 `[` 时 `[[` 的 source 永远不被问）。
+   * 补全改走服务端 `GET /api/notes/suggest`（不再拉最近 50 篇本地过滤）。
+   * 产物：`[[` 插 `[[标题]]`（wiki 主语），`[` 插 `标题](/note/<uid>)`。
+   */
+  ['P272 `[[`/`[` 共用同一补全源：`[[` 插 wiki 链接、`[` 插 uid 链接、走服务端检索', (() => {
+    const c = read('web/src/editor/completion.ts')
+    if (!c) return false
+    // 同一个 source 内部按方括号个数分支，不再有独立的 wikiSource
+    if (/const wikiSource: CompletionSource/.test(c)) return false
+    if (!/const linkSource: CompletionSource = \(ctx: CompletionContext\) =>/.test(c)) return false
+    // 匹配 `[[` 与 `[`（1~2 个方括号）
+    if (!c.includes('/\\[{1,2}([^\\[\\]|\\n]{0,60})$')) return false
+    if (!/const wiki = m\.text\.startsWith\('\[\['\)/.test(c)) return false
+    // 产物：wiki 插 [[标题]]，显式插 标题](/note/<uid>)
+    if (!c.includes('apply: wiki ? `[[${it.title}]]` : `${it.title}](/note/${it.uid})`')) return false
+    // validFor 必须容得下第二个方括号（否则输入 [[ 时框照样关）：`{0,2}` 是关键
+    if (!c.includes('validFor: /^\\[{0,2}')) return false
+    // 服务端检索（不再拉最近 50 篇本地过滤）
+    if (!/const url = `\/api\/notes\/suggest\?limit=/.test(c)) return false
+    if (!/export function scoreTitle\(title: string, q: string\): number/.test(c)) return false
+    // 顺序：slash、mention、link
+    return /return \[slashSource, mentionSource, linkSource\]/.test(c)
+  })()],
+
+  /*
+   * 双链要能在笔记间"穿行"。站内 `<a href="/note/uid">` 若交给浏览器，就是
+   * **整页刷新**：白屏一闪、阅读位置丢失、面板状态归零 —— 每次穿行都刷页面，
+   * 双链就等于没法用。预览态必须拦下来走路由。
+   */
+  ['P273 预览态站内链接走路由跳转（挂载 / 卸载成对，不整页刷新）', (() => {
+    const a = read('web/src/markdown/anchor.ts')
+    const pv = read('web/src/components/NotePreview.vue')
+    if (!a || !pv) return false
+    if (!/export function attachInternalNoteLinks\(/.test(a)) return false
+    if (!/if \(!href\.startsWith\('\/note\/'\)\) return/.test(a)) return false
+    if (!/e\.preventDefault\(\)/.test(a)) return false
+    if (!pv.includes("import { attachInternalAnchor, attachInternalNoteLinks }")) return false
+    if (!/detachNoteLinks = attachInternalNoteLinks\(root, openNoteByUid, onWikiMissing\)/.test(pv)) return false
+    // 挂载与卸载必须成对（只 add 不 remove 会随组件销毁留下监听器）
+    if (!/detachNoteLinks\?\.\(\)/.test(pv)) return false
+    return /void router\.push\(`\/note\/\$\{uid\}`\)/.test(pv)
+  })()],
+
+  /*
+   * 用户原话："看板只使用了一个窄列，右侧大片区域空白。"
+   *
+   * 根因不是布局算错，是列宽被写死：`flex: 0 0 260px` 让 260px 成为**固定宽度**
+   * 而不是最小舒适宽度，一列时就是一根窄柱贴左。改成 `flex: 1 1 260px` 后
+   * 一列铺满、多列按比例分（Trello / Notion 同款）。
+   *
+   * 另一半是"任务与看板是什么关系"：它们是同一批数据的两种视图，界面上必须
+   * 说出来；而只有「未分类」一列是**分组为空**时的正确行为（Notion board 同样
+   * 只有 "No value"），缺的是一句解释。
+   */
+  ['P274 看板列宽可分配（flex: 1 1 260px）+ 说明「两种视图」+ 单列提示', (() => {
+    const tv = read('web/src/views/TasksView.vue')
+    if (!tv) return false
+    const col = block('web/src/views/TasksView.vue', '.tv-col {')
+    if (!col) return false
+    if (!/flex:\s*1 1 260px/.test(col)) return false
+    if (!/min-width:\s*240px/.test(col)) return false
+    // 反向：固定宽的旧写法不许回来（先剥注释 —— 解释性注释里就写着旧值）
+    const code = tv.replace(/\/\*[\s\S]*?\*\//g, '')
+    if (/flex:\s*0 0 260px/.test(code)) return false
+    // 两种视图的关系要写在界面上
+    if (!/const singleUntagged = computed/.test(code)) return false
+    const tpl = tv.replace(/<!--[\s\S]*?-->/g, '')
+    if (!/class="tv-sub"/.test(tpl)) return false
+    return /v-if="singleUntagged"/.test(tpl) && /tv-banner-soft/.test(tpl)
+  })()],
+
+  /*
+   * 第六十九轮 · 双链对齐行业标准：`[[标题]]` 成为主语（Obsidian / Roam /
+   * Logseq / Bear / Notion / Typora / Joplin 的通行语法）。服务端要能解析、
+   * 按标题/别名解析成 uid、悬空留占位、改名跟随改写引用。
+   */
+  ['P275 服务端 wiki 链接：解析 + 占位 uid 恒存 + 改名跟随 + 按标题回填', (() => {
+    const svc = read('internal/services/linkService.go')
+    if (!svc) return false
+    // 解析 `[[标题]]` / `[[标题|显示]]`
+    if (!/var noteWikiRe = regexp\.MustCompile\(/.test(svc)) return false
+    // 占位 uid：已解析也不覆盖，解析结果只落 target_note_id（改名跟随的前提）
+    if (!/uid := wikiPlaceholderUID\(title\)/.test(svc)) return false
+    if (/uid = targetUID/.test(svc)) return false
+    // 改名跟随 + 按标题回填
+    if (!/func RewriteWikiLinks\(ctx context\.Context, conn \*sql\.Conn, noteID int64, oldTitle, newTitle, now string\) error/.test(svc)) return false
+    if (!/func BackfillByTitle\(ctx context\.Context, conn \*sql\.Conn, noteID int64, title string\) error/.test(svc)) return false
+    if (!/func replaceWikiTitle\(content, oldTitle, newTitle string\) string/.test(svc)) return false
+    // 改名只认 target_uid LIKE 'wiki:%'（显式链接带真 uid，不受牵连）
+    if (!svc.includes('target_uid LIKE ?')) return false
+    return svc.includes('wikiUIDPrefix+"%"')
+  })()],
+
+  /*
+   * 补全必须走服务端（全库检索），预览渲染需要批量把标题解析成 uid。
+   * 两个端点缺一不可：前者修"第 51 篇之后搜不到"，后者是"渲染是同步的、
+   * 标题→uid 只有服务端知道"的解法。
+   */
+  ['P276 `suggest` + `resolve-titles` 端点：补全全库检索、渲染批量解析标题', (() => {
+    const svc = read('internal/services/suggestService.go')
+    const h = read('internal/handlers/noteHandler.go')
+    const rt = read('internal/routes/router.go')
+    if (!svc || !h || !rt) return false
+    if (!/func SuggestNotes\(ctx context\.Context, d \*sql\.DB, q string, limit int\)/.test(svc)) return false
+    if (!/func ResolveTitles\(ctx context\.Context, d \*sql\.DB, titles \[\]string\)/.test(svc)) return false
+    // 别名整词命中（`go` 不得命中 `django`）
+    if (!svc.includes("instr(' ' || lower(aliases) || ' ', ' ' || ? || ' ')")) return false
+    if (!/func \(h \*NoteHandler\) Suggest\(/.test(h)) return false
+    if (!/func \(h \*NoteHandler\) ResolveTitles\(/.test(h)) return false
+    if (!rt.includes('notes.GET("/suggest", noteH.Suggest)')) return false
+    return rt.includes('notes.POST("/resolve-titles", noteH.ResolveTitles)')
+  })()],
+
+  /*
+   * 前端渲染：markdown-it 出占位 `<a data-wiki-title>`，hydrate 批量回填 href；
+   * 编辑器里给 `[[ ]]` 着色（Obsidian / Logseq 实时预览同款）。
+   */
+  ['P277 前端 wiki 渲染：inline 规则 + hydrate 批量回填 + 编辑器着色', (() => {
+    const w = read('web/src/markdown/wiki.ts')
+    const wl = read('web/src/markdown/wikiLink.ts')
+    const pl = read('web/src/markdown/pipeline.ts')
+    const wh = read('web/src/editor/wikiHighlight.ts')
+    const ed = read(ED)
+    if (!w || !wl || !pl || !wh || !ed) return false
+    if (!/export function wikiLinkPlugin\(md: MarkdownInstance\)/.test(w)) return false
+    if (!/md\.inline\.ruler\.before\('link', WIKI_TOKEN, wikiRule\)/.test(w)) return false
+    if (!w.includes('data-wiki-title=')) return false
+    if (!/export async function hydrateWikiLinks\(root: HTMLElement\)/.test(wl)) return false
+    if (!wl.includes("'/api/notes/resolve-titles'")) return false
+    // 渲染管线与编辑器都挂上了
+    if (!pl.includes('wikiLinkPlugin(md)')) return false
+    if (!/export function wikiHighlight\(\): Extension/.test(wh)) return false
+    return /wikiHighlight\(\)/.test(ed)
+  })()],
+
+  /*
+   * 封面删除后本篇附件统计必须即时刷新 —— 用户报的"删除封面后必须刷新网页"。
+   * 移除路径服务端可能**不**释放附件（正文仍引用），前端猜不出，重拉才是真相。
+   */
+  ['P278 移除封面后重拉本篇附件列表（不再靠刷新页面）', (() => {
+    const pp = read(PP)
+    if (!pp) return false
+    const i = pp.indexOf('async function clearCover')
+    if (i < 0) return false
+    const body = pp.slice(i, pp.indexOf('\n  }', i) < 0 ? i + 900 : pp.indexOf('\n}', i))
+    return /void loadRefs\(\)/.test(body) && /api\.del<\{ metadata\?: Record<string, unknown> \}>\(`\/api\/notes\/\$\{props\.uid\}\/cover`\)/.test(body)
+  })()],
+
+  /*
+   * 预览态 `[[标题]]` 解析后要能点（走路由），悬空的要有提示（虚线 + 说明），
+   * 而不是"点了毫无反应"被读成功能坏了。
+   */
+  ['P279 预览态 hydrate 回填 wiki href + 悬空链接可解释', (() => {
+    const pv = read('web/src/components/NotePreview.vue')
+    const a = read('web/src/markdown/anchor.ts')
+    if (!pv || !a) return false
+    if (!pv.includes('void hydrateWikiLinks(root)')) return false
+    if (!/function onWikiMissing\(title: string\)/.test(pv)) return false
+    // 悬空链接：点击被接住，给出说明而不是静默
+    if (!a.includes("closest?.('a.wiki-missing')")) return false
+    if (!/onMissing\?\.\(/.test(a)) return false
+    return pv.includes("detachNoteLinks = attachInternalNoteLinks(root, openNoteByUid, onWikiMissing)")
   })()],
 )
 

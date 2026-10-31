@@ -6,11 +6,11 @@
     <title>Notes</title>
     <link rel="manifest" href="/manifest.json" />
     <link rel="apple-touch-icon" href="/icons/192.png" />
-    <!-- 【第二十八轮】静态默认值改为纸白的 #f7f6f3：无 data-theme 时 CSS 走的
-         就是 paper（:root 默认块），这里写 #fafafa 会让移动端状态栏与界面
+    <!-- 【第二十八轮】静态默认值改为纸白的 #f7f5f0：无 data-theme 时 CSS 走的
+         就是 paper（:root 默认块），这里写别的色会让移动端状态栏与界面
          底色差一档暖度，是"首屏一闪不同色"的来源。运行时由下方脚本按实际
          主题改写，此处只负责脚本执行前那一帧。 -->
-    <meta name="theme-color" content="#f7f6f3" />
+    <meta name="theme-color" content="#f7f5f0" />
     <!--
       第 10 章 CSP（M4.2）：本页两个 <script> 的 nonce 属性是**占位符**
       `__CSP_NONCE__`，由服务端在返回前替换成本次请求的随机值
@@ -43,7 +43,7 @@
           var LIGHT = ['paper', 'graphite', 'sand']
           var DARK = ['graphite-dark', 'midnight', 'espresso']
           var COLORS = {
-            paper: '#f7f6f3',
+            paper: '#f7f5f0',
             graphite: '#ffffff',
             sand: '#f6f1e7',
             'graphite-dark': '#191919',
@@ -104,12 +104,12 @@
     <style>
       :root {
         color-scheme: light;
-        --c-bg: #f7f6f3;
+        --c-bg: #f7f5f0;
         --c-surface: #ffffff;
-        --c-surface-2: #ebeae8;
-        --c-text: #37352f;
-        --c-muted: #65645e;
-        --c-border: #e9e9e7;
+        --c-surface-2: #ece8de;
+        --c-text: #33312c;
+        --c-muted: #676258;
+        --c-border: #ddd8cb;
       }
       :root[data-theme='graphite'] {
         color-scheme: light;
@@ -253,8 +253,8 @@
           d.setAttribute(
             'style',
             'position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;' +
-              'justify-content:center;padding:24px;background:var(--c-bg,#f7f6f3);' +
-              "color:var(--c-text,#37352f);font-family:-apple-system,'Segoe UI','PingFang SC'," +
+              'justify-content:center;padding:24px;background:var(--c-bg,#f7f5f0);' +
+              "color:var(--c-text,#33312c);font-family:-apple-system,'Segoe UI','PingFang SC'," +
               "'Microsoft YaHei',sans-serif;-webkit-text-size-adjust:100%",
           )
           return d
@@ -322,21 +322,21 @@
           wrap.innerHTML =
             '<div style="max-width:520px;width:100%">' +
             '<h1 style="margin:0 0 10px;font-size:19px;font-weight:600">页面没能启动</h1>' +
-            '<p style="margin:0 0 10px;font-size:14px;line-height:1.7;color:var(--c-muted,#65645e)">' +
+            '<p style="margin:0 0 10px;font-size:14px;line-height:1.7;color:var(--c-muted,#676258)">' +
             '服务端已经把页面送到了（这不是网络问题），但浏览器没有执行页面的脚本，' +
             '所以只剩一片空白。</p>' +
             '<p style="margin:0 0 6px;font-size:14px;line-height:1.7">常见原因，按可能性排序：</p>' +
             '<ol style="margin:0 0 14px;padding-left:20px;font-size:14px;line-height:1.8;' +
-            'color:var(--c-muted,#65645e)">' +
+            'color:var(--c-muted,#676258)">' +
             reasonHTML +
             '</ol>' +
             '<details style="margin:0 0 14px;font-size:12px">' +
-            '<summary style="cursor:pointer;color:var(--c-muted,#65645e)">诊断信息</summary>' +
-            '<pre style="margin:8px 0 0;padding:10px;border:1px solid var(--c-border,#e9e9e7);' +
+            '<summary style="cursor:pointer;color:var(--c-muted,#676258)">诊断信息</summary>' +
+            '<pre style="margin:8px 0 0;padding:10px;border:1px solid var(--c-border,#ddd8cb);' +
             'border-radius:6px;white-space:pre-wrap;word-break:break-all;font-size:12px">' +
             esc(info) +
             '</pre></details>' +
-            '<button type="button" style="height:36px;padding:0 16px;border:1px solid var(--c-border,#e9e9e7);' +
+            '<button type="button" style="height:36px;padding:0 16px;border:1px solid var(--c-border,#ddd8cb);' +
             'border-radius:6px;background:var(--c-surface,#fff);color:inherit;font:inherit;cursor:pointer">' +
             '重新加载</button></div>'
           wrap.querySelector('button').addEventListener('click', function () {

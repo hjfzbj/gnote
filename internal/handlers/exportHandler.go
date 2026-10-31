@@ -205,3 +205,70 @@ func (h *ExportHandler) NoteDOCX(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	c.Data(200, docxContentType, data)
 }
+
+// pdfContentType 是 PDF 的 MIME。
+const pdfContentType = "application/pdf"
+
+// NotePDF 是 GET /api/notes/:uid/export/pdf。
+//
+// 【第六十五轮】新增端点。上一版"导出 PDF"是打开打印页再 `window.print()`：
+// 产物由用户在打印对话框里另存，版式取决于他当时的选择，服务端也无法批量导。
+// 现在由服务端排版成真 PDF（矢量文字、可选中、可搜索、带页码与页眉），
+// 前端拿到的就是一个文件 —— 与 Word 导出同一条链路（fetch → Blob → `<a download>`）。
+//
+// 失败分两类，语义不同：
+//   - 宿主没有中文字体 → `pdfFontMissingError`，返回 500 但 message 里带
+//     "怎么办"（放字体到 DATA_DIR/fonts 或用 GNOTE_PDF_FONT 指定）。这不是
+//     "这篇笔记有问题"，而是部署缺一件东西，用户照提示做一次即可；
+//   - 其余 → 普通 500（渲染失败）。
+func (h *ExportHandler) NotePDF(c *gin.Context) {
+	ctx := c.Request.Context()
+	uid := c.Param("uid")
+	n, err := services.GetNote(ctx, h.db, uid)
+	if err != nil {
+		WriteError(c, err)
+		return
+	}
+
+	tags := make([]string, 0, len(n.Tags))
+	for _, t := range n.Tags {
+		tags = append(tags, t.Name)
+	}
+
+	data, err := services.BuildNotePDF(services.DocxNote{
+		Title:     n.Title,
+		Content:   n.Content,
+		CreatedAt: n.CreatedAt,
+		UpdatedAt: n.UpdatedAt,
+		Folder:    services.FolderPathOf(ctx, h.db, n.FolderID),
+		Tags:      tags,
+	}, services.PdfOptions{
+		DataDir: h.dataDir,
+		ResolveImage: func(url string) (string, bool) {
+			aid := services.AttachmentUIDFromURL(url)
+			if aid == "" {
+				return "", false
+			}
+			var path string
+			if err := h.db.QueryRowContext(ctx,
+				`SELECT filepath FROM attachments WHERE uid = ?`, aid).Scan(&path); err != nil {
+				return "", false
+			}
+			if _, statErr := os.Stat(path); statErr != nil {
+				return "", false
+			}
+			return path, true
+		},
+	})
+	if err != nil {
+		// 字体缺失的 message 已经是"给用户看的句子"（含解决步骤），原样透出。
+		WriteError(c, apierr.New(apierr.Internal, err.Error()))
+		return
+	}
+
+	name := services.SafeExportFileName(n.Title) + ".pdf"
+	c.Header("Content-Type", pdfContentType)
+	c.Header("Content-Disposition", util.ContentDisposition("attachment", name))
+	c.Header("Cache-Control", "no-store")
+	c.Data(200, pdfContentType, data)
+}

@@ -1,15 +1,25 @@
 package services
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"fmt"
+	"image"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	// 只为注册解码器：`image.DecodeConfig` 依赖 init 里注册的格式。
+	// 不引入第三方库 —— 这三种覆盖了本站 MIME 白名单里**全部**可解码的位图
+	// （WebP / AVIF 标准库没有解码器，那两个格式跳过尺寸校验，靠字节上限兜底）。
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 
 	"notes/internal/apierr"
 	"notes/internal/db"
@@ -24,6 +34,28 @@ import (
 
 // MaxUploadBytes 是单文件上限（5.10：50 MB）。
 const MaxUploadBytes = 50 << 20
+
+// MaxImageSide 是单边像素上限（第六十八轮）。
+//
+// 为什么字节上限不够：一张 50 MB 以内的 PNG 可以声明 30000×30000，解码后
+// 需要 3.6 GB 内存 —— 浏览器的 <img> 会静默显示不出来，服务端一旦解码就是
+// OOM（这就是 "decompression bomb"）。12000 远超任何真实用途（4K 截图
+// 3840×2160、A3 扫描 3508×4961），拦的是畸形输入，不是正常照片。
+const MaxImageSide = 12000
+
+// imageBounds 从文件头读出宽高。
+//
+// 只喂前 512 字节：PNG / JPEG / GIF 的尺寸都在头部，`DecodeConfig` 只解析头，
+// 不解码像素，因此这一步的内存与 CPU 都可忽略。
+// 返回 ok=false 表示"格式不认识 / 头部不完整"——此时放行，交给流式写入与
+// 字节上限兜底，不能因为读不出尺寸就拒绝上传。
+func imageBounds(head []byte) (w, h int, ok bool) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(head))
+	if err != nil {
+		return 0, 0, false
+	}
+	return cfg.Width, cfg.Height, true
+}
 
 // diskReserveBytes 是磁盘预检给 SQLite 与 WAL 留的余量（5.10.3：256 MB）。
 //
@@ -161,6 +193,16 @@ func Upload(ctx context.Context, d *sql.DB, p UploadParams) (*Attachment, error)
 			"不支持的文件类型 "+mimeType+"：本站只接受图片（PNG/JPEG/GIF/WebP/AVIF）、PDF 与纯文本")
 	}
 
+	// ── 1b) 位图尺寸校验（第六十八轮）───────────────────────────────
+	// 只对能解码的位图生效；读不出尺寸（WebP / AVIF / 头部异常）时放行。
+	if strings.HasPrefix(mimeType, "image/") {
+		if w, h, ok := imageBounds(head[:n]); ok && (w > MaxImageSide || h > MaxImageSide) {
+			_, _ = io.Copy(io.Discard, p.Src)
+			return nil, apierr.New(apierr.InvalidArgument,
+				fmt.Sprintf("图片尺寸过大（%d×%d 像素），单边不得超过 %d 像素", w, h, MaxImageSide))
+		}
+	}
+
 	// ── 2) 磁盘预检（5.10.3）─────────────────────────────────────────
 	// 流式读取拿不到精确文件大小，用请求体大小上界（Content-Length）代替；
 	// 拿不到上界就按 50 MB 硬上限算，两者都是**保守**方向。
@@ -256,6 +298,39 @@ func Upload(ctx context.Context, d *sql.DB, p UploadParams) (*Attachment, error)
 			_ = os.Remove(tmpPath)
 		} else if err := os.Rename(tmpPath, finalPath); err != nil {
 			return err
+		}
+		/*
+		 * 第六十八轮：**同一篇笔记 + 同一份内容 = 同一行**。
+		 *
+		 * 用户实测："移除封面后重新上传同一张图，附件里会存两次。"旧的 sha256
+		 * 去重只去掉了**磁盘文件**（filepath 复用），数据库仍每次 INSERT 一行，
+		 * 于是附件列表里出现两条一模一样的记录，占用统计也算两遍。
+		 *
+		 * 去重范围限定在**同一篇笔记**内，不是全库：
+		 *   · 全库复用在"删除某篇笔记的附件"时会牵动别人的行（note_id 只有一个）；
+		 *   · 同一篇内复用则与"引用计数"天然一致 —— 这行的生命周期就绑在这篇上。
+		 * 导入路径（WantedUID 非空）跳过：导出包回导要求 uid 逐字节保持，
+		 * 合并到已有行会让正文里的 `attachments/<uid>` 指向另一条记录。
+		 */
+		if p.WantedUID == "" {
+			var exUID, exName, exMime, exPath, exCreated string
+			var exSize int64
+			err := conn.QueryRowContext(ctx,
+				`SELECT uid, filename, mime_type, filepath, size, created_at
+				   FROM attachments WHERE note_id = ? AND sha256 = ? ORDER BY id LIMIT 1`,
+				noteID, sum).Scan(&exUID, &exName, &exMime, &exPath, &exSize, &exCreated)
+			if err == nil {
+				// 临时文件已在上面按 sha256 命中删掉；这里只回已有行。
+				noteUID := p.NoteUID
+				out = (&attachRow{
+					UID: exUID, Filename: exName, Filepath: exPath,
+					Mime: exMime, Size: exSize, Sha: sum, CreatedAt: exCreated,
+				}).toDTO(&noteUID)
+				return nil
+			}
+			if err != sql.ErrNoRows {
+				return err
+			}
 		}
 		res, err := conn.ExecContext(ctx,
 			`INSERT INTO attachments(uid, note_id, filename, filepath, mime_type,

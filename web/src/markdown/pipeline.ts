@@ -16,6 +16,7 @@ import { tasklist } from '@mdit/plugin-tasklist'
 import anchor from 'markdown-it-anchor'
 import { lineNumbers } from './lines'
 import { fenceRenderer } from './fence'
+import { wikiLinkPlugin } from './wiki'
 import { getStrictBreaks } from '../state/typography'
 
 export interface PipelineOptions {
@@ -52,6 +53,10 @@ export function createMarkdown(options: PipelineOptions = {}): MarkdownInstance 
 
   // 自研 fence renderer：输出占位，高亮在阶段二（5.3.1 / 5.3.2）。
   fenceRenderer(md)
+
+  // 第六十九轮：`[[标题]]` / `[[标题|显示]]` → 占位 `<a data-wiki-title>`，
+  // href 由 `wikiLink.ts` 异步解析回填（见该文件顶部说明）。
+  wikiLinkPlugin(md)
 
   // 行号插件放在最后：它要给 checkbox_input 打 data-line，而 checkbox 是
   // tasklist 在 core 阶段才插入的 token（见 lines.ts 的顺序说明）。

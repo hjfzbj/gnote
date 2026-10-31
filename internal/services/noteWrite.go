@@ -361,6 +361,20 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 		if err := RebuildLinks(ctx, conn, id, in.Content, now); err != nil {
 			return err
 		}
+		/*
+		 * 【第六十九轮】改名跟随：`[[标题]]` 与标题耦合，标题一改，全库指向它的
+		 * wiki 链接必须同步改写（Obsidian 的 "Automatically update internal
+		 * links"）。缺这一步的话 `[[ ]]` 就不能作为主语法定下来 —— 用户改一次
+		 * 标题，所有引用同时变红。
+		 *
+		 * 必须放在本笔记的 UPDATE **之后**：改写完要重建源笔记的 note_links，
+		 * 而那时按新标题才解析得到本笔记。
+		 */
+		if curTitle != in.Title {
+			if err := RewriteWikiLinks(ctx, conn, id, curTitle, in.Title, now); err != nil {
+				return err
+			}
+		}
 		if err := WriteMentions(ctx, conn, id, hits, now); err != nil {
 			return err
 		}
@@ -644,13 +658,13 @@ func remainingDays(deletedAt string, retain int) int {
 // 语义是"全部"，用 batch 会在超限时静默截断。
 func EmptyTrash(ctx context.Context, d *sql.DB, now string) (int, error) {
 	var deleted int
+	var ids []int64
 	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
 		rows, err := conn.QueryContext(ctx,
 			`SELECT id FROM notes WHERE deleted_at IS NOT NULL`)
 		if err != nil {
 			return err
 		}
-		var ids []int64
 		for rows.Next() {
 			var id int64
 			if err := rows.Scan(&id); err != nil {
@@ -678,7 +692,93 @@ func EmptyTrash(ctx context.Context, d *sql.DB, now string) (int, error) {
 		deleted = int(n)
 		return nil
 	})
-	return deleted, err
+	if err != nil {
+		return 0, err
+	}
+	/*
+	 * 【第六十五轮 · 修】清空回收站必须同时摘掉**内存态**的两个派生产物。
+	 *
+	 * 单篇的 DeletePermanent 与 TrashNote 都做了（`DropMentionIndex` +
+	 * `ClearGraphCache`），这里却只删了行 —— 后果是两个"只有某个视图看得见
+	 * 已删笔记"的老毛病：
+	 *   · 倒排表还留着这批 note_id 的 key ⇒ 别的笔记正文里出现同名文字时，
+	 *     「未链接的提及」会把一篇**已经彻底不存在**的笔记列出来，点进去 404；
+	 *   · 图谱缓存（5.5.4）按"节点集 + 边集"整体缓存，删除后不清 ⇒ 缓存未过期
+	 *     前图谱上仍挂着这些节点，点开同样是 404。
+	 *
+	 * 与 TrashNote / DeletePermanent 走同一组收尾动作，是目前唯一能把
+	 * "库里的行"与"内存里的索引"对齐的时机（事务已提交，中途失败也不会回滚）。
+	 */
+	for _, id := range ids {
+		DropMentionIndex(id)
+	}
+	ClearGraphCache()
+	return deleted, nil
+}
+
+// PruneTrash 清理回收站里**超过保留期**的笔记（5.2.2 的"到期自动清理"）。
+//
+// 【第六十五轮 · 补缺】这个任务此前**根本不存在**：方案书 5.2.2 写了按
+// `trash_retain_days` 自动清理，回收站界面也在每张卡片上显示"剩余 N 天自动
+// 清理"，但 `internal/jobs` 里只注册了孤儿附件、每日统计、自动备份三项。
+// 也就是说那句话是一个**永远不会兑现的承诺** —— 被删的笔记会一直留在回收站里
+// 占着空间，用户以为三十天后会自动消失，实际永远不会。
+//
+// 与 EmptyTrash 的区别只在**范围**：EmptyTrash 清全部（用户主动按"清空"），
+// 本函数只清过了保留期的那部分。两者共用 `markOrphaned`：附件一律先进待清理
+// 队列，再按 `attachment_retain_days` 释放 —— 附件比笔记多留一层缓冲，
+// 这样"删错了一篇又在回收站里找回来"的窗口期是连续可用的。
+func PruneTrash(ctx context.Context, d *sql.DB, now string) (int, error) {
+	retain := prefInt(ctx, d, "trash_retain_days", 30)
+	today := todayDate(ctx, d, now)
+	base, err := time.Parse("2006-01-02", today)
+	if err != nil {
+		return 0, err
+	}
+	// 与 `remainingDays` 的公式严格对齐（日子按用户时区的当天零点切）：
+	// 条件写 `< cutoff` 而不是 `<=`，与"严格超过保留天数才清理"一致。
+	cutoff := base.AddDate(0, 0, -retain).Format("2006-01-02") + "T00:00:00Z"
+
+	var ids []int64
+	err = db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+		rows, err := conn.QueryContext(ctx,
+			`SELECT id FROM notes WHERE deleted_at IS NOT NULL AND deleted_at < ?`, cutoff)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+		if len(ids) == 0 {
+			return nil
+		}
+		if err := markOrphaned(ctx, conn, ids, now); err != nil {
+			return err
+		}
+		_, err = conn.ExecContext(ctx,
+			`DELETE FROM notes WHERE deleted_at IS NOT NULL AND deleted_at < ?`, cutoff)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	for _, id := range ids {
+		DropMentionIndex(id)
+	}
+	if len(ids) > 0 {
+		ClearGraphCache()
+	}
+	return len(ids), nil
 }
 
 // ── 开关（置顶 / 收藏 / 归档）────────────────────────────────────────

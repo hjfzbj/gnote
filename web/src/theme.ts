@@ -72,12 +72,12 @@ export const THEMES: Record<
 > = {
   paper: {
     label: '纸白',
-    themeColor: '#f7f6f3',
+    themeColor: '#f7f5f0',
     dark: false,
-    // 【第二十八轮】accent 随 tokens.css 的 --c-accent 由 #0b6bcb 同步为
-    // #0a65c2 —— 预览卡片的 accent 是**决定性色**之一，不同步会出现
-    // "卡片上是 A 蓝、界面上是 B 蓝"（P95 只盯 CSS 侧，这里靠人工同步）。
-    preview: { bg: '#f7f6f3', dim: '#ebeae8', surface: '#ffffff', text: '#37352f', accent: '#0a65c2' },
+    // 【第六十五轮】随 tokens.css 的纸白重调同步（底色下沉、正变压深、
+    // accent 换 #0f62b0）—— 预览卡片的 accent 是**决定性色**之一，
+    // 不同步会出现"卡片上是 A 蓝、界面上是 B 蓝"。
+    preview: { bg: '#f7f5f0', dim: '#ece8de', surface: '#ffffff', text: '#33312c', accent: '#0f62b0' },
   },
   graphite: {
     label: '石墨',

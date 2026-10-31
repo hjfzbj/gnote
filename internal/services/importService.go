@@ -571,9 +571,7 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 		return
 	}
 
-	// uid 分配：包内 uid 优先，散装则新生成。必须在 wiki 转换**之前**定下来
-	// —— 5.11.6 要求 [[标题]] 命中时直接写成 /note/<uid>，转换期就要知道 uid。
-	uidByTitle := map[string]string{}
+	// uid 分配：包内 uid 优先，散装则新生成。
 	conflicts := 0
 	for _, n := range src.notes {
 		if n.srcUID != "" {
@@ -600,12 +598,6 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 			}
 			n.uid = nu
 		}
-		uidByTitle[n.title] = n.uid
-		for _, a := range n.aliases {
-			if a != "" {
-				uidByTitle[a] = n.uid
-			}
-		}
 	}
 	j.UIDConflicts = conflicts
 
@@ -621,7 +613,7 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 		body := n.body
 		if p.Cleanup {
 			var used int
-			body, used = convertWiki(body, uidByTitle, true)
+			body, used = convertWiki(body, true)
 			wikiUsed += used
 		} else {
 			wikiUsed += countWikiSyntax(body)
@@ -651,9 +643,14 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 		 * `![]()`，资源收集那一步也就看不到它 —— 附件**根本没被本地化**。
 		 * 这不是"样式没对上"，是导入后打开发现图没了。所以单独讲清楚，
 		 * 并给出可操作的下一步。
+		 *
+		 * 【第六十九轮】`[[标题]]` 已是本系统主语（原生 wiki 链接，导入后照常
+		 * 渲染成链接），所以**不再计入**"非 GFM 语法"，也不在告警里提。
+		 * 需要警告的只剩 `![[嵌入]]`：它是非 GFM 的嵌入形态，cleanup=off 时
+		 * 图片/附件不会被本地化。
 		 */
 		j.warn(fmt.Sprintf(
-			"cleanup=off：保留了 %d 处非 GFM 语法。其中 ![[图片/附件]] 不会本地化（打开后显示为源码、图片不显示）；[[笔记名]] 也不会变成可点链接。若来源是 Obsidian，请勾选「第三方语法转换」后重试",
+			"cleanup=off：保留了 %d 处 ![[嵌入]] 语法。这些 ![[图片/附件]] 不会被本地化（打开后显示为源码、图片不显示）；若来源是 Obsidian，请勾选「第三方语法转换」后重试",
 			wikiUsed))
 	}
 
