@@ -407,6 +407,69 @@ func TestImportNormalizeAssetPath(t *testing.T) {
 	}
 }
 
+// ── 编码归一（第七十轮：GBK/UTF-16 的 .md 不能乱码入库）────────────────
+
+func TestImportDecodeText(t *testing.T) {
+	// 合法 UTF-8：一字节不动（含中文）。
+	if got := decodeText([]byte("中文 UTF-8 正文")); got != "中文 UTF-8 正文" {
+		t.Errorf("UTF-8 原样失败：%q", got)
+	}
+	// GBK 编码的「中文」（D6 D0 CE C4）→ UTF-8。
+	gbk := []byte{0xD6, 0xD0, 0xCE, 0xC4}
+	if got := decodeText(gbk); got != "中文" {
+		t.Errorf("GBK 归一失败：%q（% x）", got, got)
+	}
+	// UTF-16 LE 带 BOM：FF FE + 'H' 00 'i' 00。
+	u16 := []byte{0xFF, 0xFE, 'H', 0x00, 'i', 0x00}
+	if got := decodeText(u16); got != "Hi" {
+		t.Errorf("UTF-16LE 归一失败：%q", got)
+	}
+	// UTF-8 BOM 前缀仍是合法 UTF-8 ⇒ 原样返回（剥 BOM 是 stripBOM 的事）。
+	withBOM := append([]byte{0xEF, 0xBB, 0xBF}, []byte("标题")...)
+	if got := decodeText(withBOM); got != "\ufeff标题" {
+		t.Errorf("UTF-8 BOM 应原样交给 stripBOM：%q", got)
+	}
+}
+
+// ── 资源三级回落（第七十轮：Obsidian 的 ![[img.png]] 全库按名解析）──────
+
+func TestImportOpenByBase(t *testing.T) {
+	// ZIP：attachments/ 下唯一 img.png ⇒ 按基名命中。
+	zdata := buildZip(t, map[string]string{
+		"笔记.md":               "x",
+		"attachments/img.png": "PNG",
+	})
+	src := &importSource{zr: zipReader(t, zdata)}
+	rc, _, err := src.openByBase("img.png")
+	if err != nil {
+		t.Fatalf("唯一基名应命中：%v", err)
+	}
+	buf := make([]byte, 3)
+	_, _ = rc.Read(buf)
+	_ = rc.Close()
+	if string(buf) != "PNG" {
+		t.Errorf("打开内容错：%q", buf)
+	}
+
+	// 歧义：两个目录同名 ⇒ 不猜，报"无法确定"。
+	zdata2 := buildZip(t, map[string]string{
+		"a/img.png": "1",
+		"b/img.png": "2",
+	})
+	src2 := &importSource{zr: zipReader(t, zdata2)}
+	if _, _, err := src2.openByBase("img.png"); err == nil ||
+		!strings.Contains(err.Error(), "无法确定") {
+		t.Errorf("同名多义应拒绝并说明：%v", err)
+	}
+
+	// 缺失：报"未找到该资源"（含两种可能的措辞）。
+	src3 := &importSource{zr: zipReader(t, zdata)}
+	if _, _, err := src3.openByBase("nope.png"); err == nil ||
+		!strings.Contains(err.Error(), "未找到该资源") {
+		t.Errorf("缺失应报未找到：%v", err)
+	}
+}
+
 // ── URL 扫描与分类 ───────────────────────────────────────────────────
 
 func TestImportScanMarkdownURLs(t *testing.T) {

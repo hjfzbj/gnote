@@ -846,7 +846,9 @@ onBeforeUnmount(() => {
     }"
   >
     <!-- 4.4.4：抽屉打开时的遮罩（Tablet Portrait / Phone 必带）。 -->
-    <div v-if="drawerOpen" class="shell-mask" @click="closeDrawer" />
+    <Transition name="scrim">
+      <div v-if="drawerOpen" class="shell-mask" @click="closeDrawer" />
+    </Transition>
 
     <!--
       【M3 第 4 批 · UI 修复】沉浸模式的**恢复入口**：屏幕左侧中部一枚贴边把手。
@@ -1093,7 +1095,32 @@ onBeforeUnmount(() => {
    * 抽屉是浮层（不是内容列），宽度由它自己定；再用 86vw 兜住，
    * 否则 280px 的抽屉在 375px 屏上会顶到右边。
    */
-  position: absolute;
+  /*
+   * 【第七十七轮 · 移动端层级修复】`absolute` → `fixed`。
+   *
+   * 用户原话："在移动端，点击底下的菜单，左边弹出来窗体层次不对，它应当是最高，
+   * 结果它在底下一排菜单的下面一层。"
+   *
+   * 两处毛病叠在一起，缺一不可地都要改：
+   *
+   *   ① **几何**：`.shell` 在 `.app-main` 里，而 `.app-main.has-tabbar` 有
+   *      `padding-bottom: 56px`；`height: 100%` 的子节点只能吃到**内容盒**，
+   *      于是抽屉的下缘永远停在底栏上沿 —— 一个像素都伸不到底栏底下。
+   *      底栏因此永远是"最后一条露在外面的东西"，读起来就像抽屉被它压住。
+   *      改 `fixed` 后 `top/bottom: 0` 按**视口**算，抽屉真正覆盖到底栏下方；
+   *      `overflow: hidden` 的祖先**不裁** fixed 后代（它不在包含块链里），
+   *      所以不会被 `.shell` / `.app-main` 剪掉。
+   *
+   *   ② **层级**：`--z-drawer` 是 100，看着够高；但遮罩与底栏当时都写成
+   *      `calc(--z-drawer - 1)` = 99，三者里有两个同值，胜负由 DOM 顺序决定，
+   *      而底栏渲染在 AppShell 之后。已在 tokens.css 拆成三档独立令牌
+   *      （底栏 90 / 遮罩 95 / 抽屉 100）。
+   *
+   * `fixed` 会顺带把"抽屉贴着视口左缘"这件事固定下来：`.shell` 若在页面滚动
+   * 容器里，absolute 的抽屉会跟着滚，fixed 不会。抽屉本来就该像一张从边上
+   * 抽出来的纸，钉在视口。
+   */
+  position: fixed;
   left: 0;
   top: 0;
   bottom: 0;
@@ -1101,10 +1128,18 @@ onBeforeUnmount(() => {
   flex: 0 0 auto;
   min-width: 0;
   display: flex;
+  /*
+   * 【第七十七轮 · 顺带补上的安全区】抽屉改成 fixed 之后下缘到了**视口底部**，
+   * 也就是压在了 iPhone 的 Home 指示条上 —— 而侧栏底部正好是「设置」按钮。
+   * 旧实现（absolute 在 `.shell` 里）因为下缘停在底栏上沿，这件事碰巧没暴露。
+   *
+   * `env()` 在桌面 / 无手势条的安卓上恒为 0，故不需要断点保护。
+   */
+  padding-bottom: env(safe-area-inset-bottom, 0px);
   z-index: var(--z-drawer, 100);
   /* 进出只动 transform：纯合成层，不触发布局（4.14）。 */
   transform: translateX(-100%);
-  transition: transform 0.18s ease;
+  transition: transform var(--dur-base, 180ms) var(--ease-standard, ease);
   contain: layout paint;
 }
 .shell-drawer .shell-side {
@@ -1216,12 +1251,26 @@ onBeforeUnmount(() => {
  *      让遮罩自己吃掉手势，零成本。
  *
  * 也就是说：**当前实现已经是最省的那一档**，需要修的只有第 ④ 条。
+ *
+ * ── 【第七十七轮 · 补两条】────────────────────────────────────────────
+ *
+ * ⑤ **几何：遮罩也必须 fixed。** 用户这轮报"窗体弹出来，底下一排菜单还亮着"。
+ *    遮罩原先是 `absolute; inset: 0`，跟着 `.shell` 走 —— 而 `.shell` 的下缘
+ *    在底栏上沿（`.app-main` 有 56px padding），所以遮罩**从来没有盖住过底栏**，
+ *    底栏那一排图标一直以满亮度留在屏底。改 `fixed` 后它按视口铺满。
+ *
+ * ⑥ **层级：不再用 `calc(--z-drawer - 1)`。** 那个表达式与底栏同值（99），
+ *    同值只按 DOM 顺序决胜负；底栏在 App.vue 里、排在 AppShell 之后，于是
+ *    底栏稳稳压在遮罩上。现在三档各占一个数：底栏 90 < 遮罩 95 < 抽屉 100。
+ *
+ * 颜色改读 `--scrim-soft`：全站遮罩的颜色从此只有 tokens.css 一处定义，
+ * 前几轮"有的 35%、有的 45%、有的写成 rgba()"的离散状态一并收口。
  */
 .shell-mask {
-  position: absolute;
+  position: fixed;
   inset: 0;
-  background: rgb(0 0 0 / 35%);
-  z-index: calc(var(--z-drawer, 100) - 1);
+  background: var(--scrim-soft, rgb(0 0 0 / 35%));
+  z-index: var(--z-scrim, 95);
   /* 手指落在遮罩上时不要穿透到底下的列表（见上面第 ④ 条）。 */
   touch-action: none;
 }
@@ -1502,11 +1551,38 @@ onBeforeUnmount(() => {
     width: 240px;
     flex: 0 0 240px;
     transform: none;
+    /*
+     * 【第八十轮 · 折叠动画的真正修法】**未折叠态也必须显式写 `inset(0 0 0 0)`**。
+     *
+     * 此前这里只有 `clip-path: none`（默认值），折叠态才写 `inset(0 184px 0 0)`。
+     * 而 `none` ↔ `inset()` 之间**不可插值**（css-masking-1 规定一侧为 `none` 时
+     * 取离散值），于是 `transition: clip-path` 形同虚设 —— 实测点下折叠按钮，
+     * 第一帧采到的 clip-path 就已经是终态 `inset(0px 184px 0px 0px)`，整段
+     * 采样里一动不动。用户看到的"瞬间跳变"就是这个，与时长设多少无关。
+     *
+     * 两端都是 `inset()` 才落在可插值区间，240ms 的裁剪收拢才成立。
+     * 同时 `inset(0 0 0 0)` 与 `none` 视觉完全等价，不影响未折叠态。
+     */
+    clip-path: inset(0 0 0 0);
     transition: none;
     box-shadow: none;
   }
   .shell-collapsed .shell-side {
     clip-path: inset(0 184px 0 0);
+  }
+  /*
+   * 【第七十八轮 · 折叠平滑度】`clip-path` 也要跟 `transform` 同一条过渡。
+   *
+   * 此前这一档只有第三栏（`.shell-main`）写了 160ms 的 `transform` 过渡，
+   * 而左栏的裁剪与中栏的平移都是瞬时 —— 折叠一次，三个栏位"一半在滑、一半
+   * 已跳到位"，观感就是用户说的"太生硬"。`clip-path` 的 `inset()` 是可插值
+   * 的，且只在合成阶段生效，不产生逐帧 layout，代价与 transform 同量级。
+   *
+   * 时长 / 曲线与 `.shell-main` 那条**必须一致**（160ms + 同一条 cubic-bezier），
+   * 否则三栏会互相错拍。
+   */
+  .shell-side {
+    transition: clip-path var(--dur-slow, 240ms) var(--ease-standard, ease);
   }
   /*
    * 折叠态可见性修复：clip-path 只裁渲染与命中测试，**不改变布局**，
@@ -1523,7 +1599,8 @@ onBeforeUnmount(() => {
   }
   .shell-zen .shell-side {
     transform: translateX(-100%);
-    clip-path: none;
+    /* 用 `inset(0)` 而不是 `none`：与未折叠态同一形态，进出沉浸模式时仍可插值。 */
+    clip-path: inset(0 0 0 0);
   }
 
   /* ② 中间栏 */
@@ -1543,6 +1620,11 @@ onBeforeUnmount(() => {
     width: 320px;
     flex: 0 0 320px;
     transform: translateX(0);
+    /*
+     * 【第七十八轮】与第三栏同一条过渡：折叠时中栏要"跟着左栏一起滑过去"，
+     * 而不是先瞬移再等左栏的裁剪。参数与 `.shell-main` 那条严格一致。
+     */
+    transition: transform var(--dur-slow, 240ms) var(--ease-standard, ease);
   }
   .shell-collapsed .shell-mid {
     transform: translateX(-184px);
@@ -1584,7 +1666,7 @@ onBeforeUnmount(() => {
      * 不产生逐帧 layout（这与第 22 条砍掉的"150ms 宽度动画"是两回事：
      * 那个每帧都在重排正文，这个一帧都不排）。
      */
-    transition: transform 160ms cubic-bezier(0.4, 0, 0.2, 1);
+    transition: transform var(--dur-slow, 240ms) var(--ease-standard, ease);
   }
 
   /*
@@ -1671,7 +1753,7 @@ onBeforeUnmount(() => {
      * 已知取舍：拖动窗口边缘时可用宽连续变化，左移会带 ≤160ms 的缓动跟随
      * （仅在"左移量 > 0"的宽档可见）—— 折叠是刻意且高频的动作，优先保它。
      */
-    transition: margin-left 160ms cubic-bezier(0.4, 0, 0.2, 1);
+    transition: margin-left var(--dur-slow, 240ms) var(--ease-standard, ease);
   }
   /*
    * 铺满态（用户点了宽度缩放按钮 / 双栏模式）：宽度 = 可见宽，**随折叠重排**。
@@ -1730,10 +1812,21 @@ onBeforeUnmount(() => {
     min-height: 0;
     width: calc(100% - var(--rail-shift, 0px));
   }
+  /*
+   * 【第七十六轮】`.cal-empty` 已从这一组里移除。
+   *
+   * 这条规则的作用是"让空态占满剩余高度，好让 `justify-content: center` 把它
+   * 垂直居中"。对 `.tv-empty` / `.tr-empty` / `.tg-empty` / `.gv-empty` /
+   * `.at-empty` 都成立 —— 它们所在视图的主体就是空态本身。
+   *
+   * 但日历不一样：主体是**月网格**，空态只是网格下方的一句说明 + 一个入口。
+   * 留在这一组里时它 `flex: 1 1 auto` 会与网格抢剩余空间（实测各分 148px，
+   * 网格只有 676px 高、下面白白空一片），而且因为特异性更高，CalendarView
+   * 里写 `flex: 0 0 auto` 根本不生效 —— "本地改了没反应"的坑就在这里。
+   */
   .shell-main :deep(.tv-empty),
   .shell-main :deep(.tr-empty),
   .shell-main :deep(.tg-empty),
-  .shell-main :deep(.cal-empty),
   .shell-main :deep(.gv-empty),
   .shell-main :deep(.at-empty) {
     flex: 1 1 auto;
@@ -1746,7 +1839,7 @@ onBeforeUnmount(() => {
   .shell-main :deep(.panel-zone) {
     transform: translateX(calc(-1 * var(--rail-shift, 0px)));
     /* 与第三栏同一条曲线：面板跟着栏一起移动，不出现"栏先动、面板后追"。 */
-    transition: transform 160ms cubic-bezier(0.4, 0, 0.2, 1);
+    transition: transform var(--dur-slow, 240ms) var(--ease-standard, ease);
   }
 
   /*
@@ -1828,7 +1921,7 @@ onBeforeUnmount(() => {
   .shell-main :deep(.st) {
     transform: translateX(calc(-50% - 0.5 * var(--rail-shift, 0px)));
     /* 与第三栏同一条曲线：标签跟着栏一起移动，不出现"栏先动、标签后追"。 */
-    transition: transform 160ms cubic-bezier(0.4, 0, 0.2, 1);
+    transition: transform var(--dur-slow, 240ms) var(--ease-standard, ease);
   }
   .shell-main :deep(.title-right) {
     position: absolute;
@@ -1991,7 +2084,7 @@ onBeforeUnmount(() => {
   .shell-main > .att,
   .shell-main > .tr {
     width: calc(100% - var(--rail-shift, 0px));
-    transition: width 160ms cubic-bezier(0.4, 0, 0.2, 1);
+    transition: width var(--dur-slow, 240ms) var(--ease-standard, ease);
   }
   /*
    * 标签条（TabBar）同一条理由：它是 `.shell-main` 的第一个子节点，
@@ -2001,7 +2094,7 @@ onBeforeUnmount(() => {
    */
   .shell-main > .tb {
     width: calc(100% - var(--rail-shift, 0px));
-    transition: width 160ms cubic-bezier(0.4, 0, 0.2, 1);
+    transition: width var(--dur-slow, 240ms) var(--ease-standard, ease);
   }
 }
 </style>

@@ -9,6 +9,7 @@ package handlers
 
 import (
 	"database/sql"
+	"log"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -67,6 +68,35 @@ func (h *BackupHandler) List(c *gin.Context) {
 		return
 	}
 	WriteData(c, list)
+}
+
+// Archive 是 GET /api/backups/:name/archive：把整份备份打包下载（第八十轮）。
+//
+// 为什么单独一个端点而不是"让用户自己去 backups 目录拷"：见
+// services.WriteBackupArchive 的注释 —— 本产品的部署形态是双击单个二进制、
+// 用浏览器操作，很多用户没有命令行通道，"有备份"与"能带走"是两件事。
+//
+// 先校验再写响应头：名字不合法 / 目录不存在必须还能返回 400 / 404。
+// 一旦开始写 zip 就不能再改状态码了。
+func (h *BackupHandler) Archive(c *gin.Context) {
+	dir := services.ResolveBackupDir(c.Request.Context(), h.db, h.cfg.DataDir)
+	name := c.Param("name")
+	full, ae := services.ArchivableBackupDir(dir, name)
+	if ae != nil {
+		WriteError(c, ae)
+		return
+	}
+	c.Header("Content-Type", "application/zip")
+	// 名字已过白名单（`backup-[A-Za-z0-9._-]{1,64}`），不含引号与斜杠，
+	// 直接拼进 header 没有注入风险。
+	c.Header("Content-Disposition", `attachment; filename="`+name+`.zip"`)
+	c.Header("Cache-Control", "no-store")
+	if err := services.WriteBackupArchive(full, c.Writer); err != nil {
+		// 响应体已经流出去一部分，改不了状态码；只能把原因留在日志里，
+		// 用户那边会得到一个可打开但可能缺末尾文件的 zip（比静默截断好排查）。
+		log.Printf("WARN: 打包备份 %s 时中断: %v", name, err)
+		return
+	}
 }
 
 // Delete 是 DELETE /api/backups/:name。

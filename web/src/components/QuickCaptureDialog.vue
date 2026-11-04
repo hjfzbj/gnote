@@ -127,7 +127,8 @@ function onKeydown(e: KeyboardEvent): void {
   align-items: flex-start;
   justify-content: center;
   padding-top: 12vh;
-  background: rgba(0, 0, 0, 0.35);
+  /* 全站唯一的模态遮罩色（tokens.css）。纯 alpha，不含模糊。 */
+  background: var(--scrim, rgb(0 0 0 / 45%));
 }
 .qc-dialog {
   width: min(480px, calc(100vw - 48px));

@@ -14,7 +14,7 @@
 //     此时明确提示"任务已丢失（服务可能重启过），请重新导入"。
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { ChevronDown } from '@lucide/vue'
+import { ChevronDown, Download, Upload } from '@lucide/vue'
 import { api, ApiRequestError, downloadFile, exportZipFallbackName } from '../api/client'
 import type { ImportJob } from '@shared/types'
 import { pushToast } from '../ui/toast'
@@ -154,6 +154,41 @@ function onPickDir(ev: Event): void {
   input.value = ''
 }
 
+/*
+ * ──【第七十七轮】拖放接收区 ────────────────────────────────────────────
+ *
+ * 用户要求"按行业标准美化"。文件导入这一步的行业标准形态**就是**一个拖放区：
+ * Obsidian Importer 的第一屏是虚线框「Drop files here」、Joplin 的导入对话框
+ * 同样支持拖入、Notion 的导入面板是「拖入或点击」。只有两个按钮的形态会让
+ * 用户先猜"这软件支不支持拖"，再去找按钮 —— 多一次判断。
+ *
+ * 实现上只做三件事，不做"拖拽预览缩略图"这种花活：
+ *   · `dragenter/dragover` 时 `preventDefault`（不阻止的话浏览器会拒绝投放）；
+ *   · 用 `dragCounter` 而不是布尔量：拖过子元素也会触发 `dragleave`，
+ *     布尔量会在子元素之间闪烁（这是拖放区最常见的 bug）；
+ *   · 投放后复用 `takeFiles()` —— 与两个按钮**同一条入库路径**，
+ *     去重键、上限、体积计算全都不必再写一遍。
+ */
+const dragOver = ref(false)
+/** 进入 / 离开的计数：`dragleave` 会在每个子元素上各触发一次。 */
+let dragDepth = 0
+
+function onDragEnter(): void {
+  dragDepth += 1
+  dragOver.value = true
+}
+
+function onDragLeave(): void {
+  dragDepth = Math.max(0, dragDepth - 1)
+  if (dragDepth === 0) dragOver.value = false
+}
+
+function onDrop(ev: DragEvent): void {
+  dragDepth = 0
+  dragOver.value = false
+  takeFiles(ev.dataTransfer?.files ?? null, false)
+}
+
 function removeAt(i: number): void {
   const next = [...picked.value]
   next.splice(i, 1)
@@ -201,13 +236,15 @@ interface AssetPolicyOption {
 }
 
 /**
- * 来源笔记软件（第四十三轮）。
+ * 来源笔记软件（第四十三轮，第七十轮按 wiki 主语口径更新）。
  *
  * 为什么要这一排：用户手里的笔记不会凭空出现，绝大多数是从别处搬来的。
  * 各家导出的 .md **在正文层面都是 Markdown**，差别只在两处客观事实：
  *   ① 附件链接怎么写（Obsidian 用 `![[img.png]]`、Joplin 用 `:/<id>.png`、
  *      Notion 用 `Untitled%20Page/img.png`）；
- *   ② 缺省该开哪些选项（Obsidian 的 wiki 语法不转换就点不动）。
+ *   ② 缺省该开哪些选项（Obsidian 的 `![[图片]]` 嵌入不转换就不会被本地化）。
+ * `[[笔记名]]` 双链**两种模式都原生支持**（第六十九轮起它是本系统主语法），
+ * 不再是"不转换就点不动"的东西 —— cleanup 只影响 `![[嵌入]]` 这类非 GFM 形态。
  *
  * 所以这里**不是"另一套导入器"**：解析规则全库只有一套，来源只做
  * 「链接归一化（服务端）+ 选项预设（这里）」。行业口径亦然 —— Obsidian
@@ -598,7 +635,10 @@ async function doExport(): Promise<void> {
     <!-- ── 导入 ─────────────────────────────────────────────────────── -->
     <section class="tr-card" aria-labelledby="tr-import-h">
       <div class="tr-card-head">
-        <h2 id="tr-import-h">导入</h2>
+        <div class="tr-card-title">
+          <span class="tr-card-ico" aria-hidden="true"><Upload :size="16" /></span>
+          <h2 id="tr-import-h">导入</h2>
+        </div>
         <span v-if="picked.length > 0" class="tr-chip">已选 {{ picked.length }} 个文件</span>
       </div>
       <p class="tr-desc">
@@ -663,28 +703,51 @@ async function doExport(): Promise<void> {
         网页端同样如此）。给不了路径就给结构 + 体积 + 可移除，
         这比一个计数有用得多。
       -->
-      <div class="tr-row">
-        <button type="button" class="tr-btn" @click="pickFiles">选择文件…</button>
-        <button type="button" class="tr-btn" @click="pickFolder">选择文件夹…</button>
-        <input
-          ref="fileInput"
-          type="file"
-          multiple
-          accept=".zip,.md,.markdown,.mdown,.mkd,.png,.jpg,.jpeg,.gif,.webp,.svg,.avif,.bmp,.pdf,.mp3,.mp4,.webm,.wav,.txt,.json,.csv"
-          class="tr-file-hidden"
-          @change="onPick"
-        />
-        <input
-          ref="dirInput"
-          type="file"
-          multiple
-          webkitdirectory
-          class="tr-file-hidden"
-          @change="onPickDir"
-        />
-        <span v-if="picked.length > 0" class="tr-files">已选 {{ picked.length }} 个文件</span>
-        <span v-else class="tr-files tr-files-none">未选择文件</span>
-        <button v-if="picked.length > 0" type="button" class="tr-btn" @click="clearPicked">清空</button>
+      <!--
+        【第七十七轮 · 拖放接收区】把原来的"两个按钮 + 一行状态"包进一个虚线区，
+        见上面 `onDrop` 处对行业形态的说明。
+
+        结构上刻意**不新增任何控件**：两个 `.tr-btn` 与水印文案原样留在里面
+        （判据按 `.tr-btn` 序号取「选择文件…」），只是外面多了一层框。
+      -->
+      <div
+        class="tr-drop"
+        :class="{ 'is-over': dragOver, 'has-files': picked.length > 0 }"
+        @dragenter.prevent="onDragEnter"
+        @dragover.prevent="dragOver = true"
+        @dragleave="onDragLeave"
+        @drop.prevent="onDrop"
+      >
+        <div class="tr-drop-lead">
+          <span class="tr-drop-ico" aria-hidden="true"><Upload :size="20" /></span>
+          <span class="tr-drop-copy">
+            <span class="tr-drop-title">把 ZIP 包或 .md 文件拖到这里</span>
+            <span class="tr-drop-sub">也可以从本机选择；选文件夹时会保留其中的相对路径</span>
+          </span>
+        </div>
+        <div class="tr-row tr-drop-acts">
+          <button type="button" class="tr-btn" @click="pickFiles">选择文件…</button>
+          <button type="button" class="tr-btn" @click="pickFolder">选择文件夹…</button>
+          <input
+            ref="fileInput"
+            type="file"
+            multiple
+            accept=".zip,.md,.markdown,.mdown,.mkd,.png,.jpg,.jpeg,.gif,.webp,.svg,.avif,.bmp,.pdf,.mp3,.mp4,.webm,.wav,.txt,.json,.csv"
+            class="tr-file-hidden"
+            @change="onPick"
+          />
+          <input
+            ref="dirInput"
+            type="file"
+            multiple
+            webkitdirectory
+            class="tr-file-hidden"
+            @change="onPickDir"
+          />
+          <span v-if="picked.length > 0" class="tr-files">已选 {{ picked.length }} 个文件</span>
+          <span v-else class="tr-files tr-files-none">未选择文件</span>
+          <button v-if="picked.length > 0" type="button" class="tr-btn" @click="clearPicked">清空</button>
+        </div>
       </div>
 
       <ul v-if="picked.length > 0" class="tr-filelist">
@@ -861,7 +924,10 @@ async function doExport(): Promise<void> {
     <!-- ── 导出 ─────────────────────────────────────────────────────── -->
     <section class="tr-card" aria-labelledby="tr-export-h">
       <div class="tr-card-head">
-        <h2 id="tr-export-h">导出</h2>
+        <div class="tr-card-title">
+          <span class="tr-card-ico" aria-hidden="true"><Download :size="16" /></span>
+          <h2 id="tr-export-h">导出</h2>
+        </div>
       </div>
       <p class="tr-desc">
         导出为 ZIP 包（含 <code>notes/</code> + <code>attachments/</code> + <code>metadata.json</code>）。
@@ -1110,6 +1176,32 @@ async function doExport(): Promise<void> {
   font-weight: 600;
   color: var(--c-text);
 }
+/*
+ * 卡头：【第七十七轮】标题前加一枚 24px 的强调色图标。
+ *
+ * 一整页六组"小标题 + 一堆控件"读起来是一条灰色的长表单，用户扫不出
+ * "这页只有两件事"（导入 / 导出）。图标是**分区路标**：不强加信息，
+ * 只让两段各自有一张脸。行业里 GitHub / VS Code / Notion 的设置页都用同一手。
+ *
+ * 24px 方 + 12% 强调色底：与 16px 标题同一视觉重量，不会盖过标题。
+ */
+.tr-card-title {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.tr-card-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  color: var(--c-accent);
+  background: color-mix(in srgb, var(--c-accent) 12%, transparent);
+  border-radius: var(--radius-sm);
+}
 .tr-chip {
   flex: 0 0 auto;
   padding: 2px var(--sp-2);
@@ -1132,6 +1224,71 @@ async function doExport(): Promise<void> {
   background: var(--c-surface-2);
   border-radius: var(--radius-xs);
 }
+/*
+ * 拖放接收区（第七十七轮）。
+ *
+ * 虚线而不是实线：实线框会被读成"又一个卡片"（本页已经有两张），虚线是
+ * 操作系统与网页里"可以往里丢东西"的通用语汇（macOS 的投放目标、GitHub 的
+ * 附件区、Obsidian 的导入页都是虚线）。
+ *
+ * **不铺底色**：本页的卡片本身是 `--c-surface`，再套一层浅底就变成"盒子里的
+ * 盒子"（属性面板第六十七轮踩过的同一个坑）。区域感交给虚线与内边距。
+ *
+ * 拖入时只改边框色与内底色，**不动尺寸**：几何在拖拽过程中变化会让
+ * `dragover` / `dragleave` 在边界上来回触发，投放在手抖时失败。
+ */
+.tr-drop {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  margin-bottom: var(--sp-4);
+  padding: var(--sp-3);
+  border: 1px dashed var(--c-border);
+  border-radius: var(--radius-lg);
+  transition:
+    border-color var(--transition),
+    background-color var(--transition);
+}
+.tr-drop.is-over {
+  border-color: var(--c-accent);
+  background: color-mix(in srgb, var(--c-accent) 6%, transparent);
+}
+.tr-drop-lead {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.tr-drop-ico {
+  display: inline-flex;
+  flex: 0 0 auto;
+  padding-top: 1px;
+  color: var(--c-muted);
+}
+.tr-drop.is-over .tr-drop-ico {
+  color: var(--c-accent);
+}
+.tr-drop-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.tr-drop-title {
+  font-size: var(--fs-14);
+  line-height: 1.5;
+  color: var(--c-text);
+}
+.tr-drop-sub {
+  font-size: var(--fs-12);
+  line-height: 1.5;
+  color: var(--c-muted);
+}
+/* `.tr-row` 自带下边距，嵌进投放区后由投放区统一管间距。 */
+.tr-drop-acts {
+  margin-bottom: 0;
+}
+
 .tr-row {
   display: flex;
   align-items: center;
@@ -1203,6 +1360,26 @@ async function doExport(): Promise<void> {
 .tr-opt:hover {
   background: var(--c-surface-2);
 }
+/*
+ * 单选 / 复选卡被勾上时**整行变强调色边框 + 淡底**（第七十七轮）。
+ *
+ * 这里没有 `.is-on` 类可用（`.tr-opt` 是 `<label>` 包着原生 input），故用
+ * `:has(:checked)`。之所以值得为它加一个 `:has`：这六行是本页最需要"读到
+ * 状态"的控件，而原生 radio 的圆点只有 13px、在 320px 宽的卡片里几乎看不见。
+ *
+ * `:has` 不被支持的浏览器只会少一层底色 —— 圆点与 `accent-color` 仍在，
+ * 状态不会丢失，属于可接受的降级。
+ */
+.tr-opt:has(input:checked) {
+  border-color: color-mix(in srgb, var(--c-accent) 65%, var(--c-border));
+  background: color-mix(in srgb, var(--c-accent) 6%, var(--c-surface));
+}
+/* 键盘焦点必须看得见：勾选框被键盘 Tab 到时给一圈 2px 强调色环。 */
+.tr-opt:has(input:focus-visible),
+.tr-source:has(input:focus-visible) {
+  outline: 2px solid color-mix(in srgb, var(--c-accent) 60%, transparent);
+  outline-offset: 1px;
+}
 
 /*
  * 【第四十三轮】来源卡：与「资源处理」的单选卡同一套视觉语言（`tr-opt` 的
@@ -1232,9 +1409,14 @@ async function doExport(): Promise<void> {
 .tr-source:hover {
   background: var(--c-surface-2);
 }
-/* 选中态用边框色而不是背景色：四张卡同时出现，底色变化在浅色主题下太弱。 */
+/* 选中态：边框转强调色 + 一层 7% 的强调色底。
+ *
+ * 【第七十七轮】原来只有边框色。四张卡并排时，"哪张选上了"全靠一根 1px 的
+ * 蓝边 —— 在浅色主题下细到需要找。加一层极淡的底之后，选中态在余光里就能
+ * 看出来，且不改变文字对比度（7% 混色对正文色的影响 ≈ 0.3 个亮度级）。 */
 .tr-source.is-on {
   border-color: var(--c-accent);
+  background: color-mix(in srgb, var(--c-accent) 7%, var(--c-surface));
 }
 .tr-source-body {
   display: flex;
@@ -1348,7 +1530,10 @@ async function doExport(): Promise<void> {
   padding: 0 36px 0 var(--sp-3);
   font-size: var(--fs-14);
   color: var(--c-text);
-  background: var(--c-surface);
+  /* 【第七十七轮】底色用画布色而不是卡片色：卡片本身已经是 `--c-surface`，
+   * 控件再用同一个值就只剩一圈边框可认（"白底白框"）。画布色让输入框**陷进去**
+   * 一层，这是表单控件在卡片上的通行做法（GitHub / Linear / Notion 设置页）。 */
+  background: var(--c-bg);
   border: 1px solid var(--c-border);
   border-radius: var(--radius-sm);
   appearance: none;
@@ -1386,12 +1571,21 @@ async function doExport(): Promise<void> {
   line-height: 1.5;
   color: var(--c-muted);
 }
+/*
+ * 主操作栏（第七十七轮）：上方一条发丝线把它与表单分开。
+ *
+ * 原来"开始导入"直接跟在最后一张卡片下面，与上一条复选项只差 8px —— 读起来
+ * 像第七个选项。发丝线 + 12px 间距把"填表单"与"提交"分成两段，这是设置类
+ * 页面（GitHub / Linear / Notion）一致的做法。
+ */
 .tr-actions {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: var(--sp-2);
-  margin-top: var(--sp-1);
+  margin-top: var(--sp-3);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--c-border);
 }
 .tr-files {
   font-size: var(--fs-14);

@@ -433,6 +433,48 @@ export interface TrashItem extends NoteListItem {
   deletedAt: string
   remainingDays: number
   trashRetainDays: number
+  /**
+   * 删除前的文件夹路径（第八十轮），形如 `["工作","项目A"]`。
+   *
+   * 由"删除文件夹"连带产生的回收站笔记才有值；用户直接删的笔记是空数组
+   * （它的归属仍在 `folderId` 上）。恢复时后端按这条路径把笔记挂回原位，
+   * 所以界面必须显示出来 —— 用户有权在点"恢复"之前知道它回哪儿。
+   */
+  folderPath: string[]
+}
+
+/**
+ * 5.12 一份备份（对应 services.BackupInfo，第八十轮补）。
+ *
+ * 界面此前从未展示过备份列表 —— 前端一次都没调过 `/api/backup*`，
+ * 于是"自动备份已开启"对用户是不可见的：不知道最后一次备份是什么时候、
+ * 有没有校验通过、怎么把它带走。这三个字段就是为回答这三件事而生。
+ */
+export interface BackupInfo {
+  /** 目录名，形如 `backup-20261103-030000`。下载地址也用它。 */
+  name: string
+  createdAt: string
+  noteCount: number
+  attachmentCount: number
+  /** 该备份产出后是否通过 quick_check + foreign_key_check。 */
+  verified: boolean
+  dbSize: number
+}
+
+/**
+ * 删除文件夹的影响范围预检（第八十轮，`GET /api/folders/:id/delete-info`）。
+ *
+ * 两个数字前端算不出来：`folders` 要递归整棵子树，`notes` 是懒加载的。
+ * 没有它，确认框只能写"还有 N 个子文件夹与其中的笔记"—— 用户无法判断
+ * 这次删除到底动多少东西，而"可恢复"的承诺又不覆盖文件夹本身。
+ */
+export interface FolderDeleteInfo {
+  /** 含自身在内的整棵子树节点数（1 = 没有子文件夹）。 */
+  folders: number
+  /** 子树里未在回收站的笔记数。 */
+  notes: number
+  /** 被连带删除的子文件夹名（最多 3 个，供文案举例）。 */
+  folderNames: string[]
 }
 
 /** 5.10 待清理队列（对应 services.OrphanQueue）。count / totalBytes 是全量聚合。 */
@@ -441,6 +483,21 @@ export interface OrphanQueue {
   totalBytes: number
   truncated: boolean
   items: Attachment[]
+}
+
+/**
+ * 6.5 附件全量统计（对应 services.AttachmentStats，第七十三轮）。
+ *
+ * `GET /api/attachments` 是**游标分页**的，客户端手里只有已加载的几页，
+ * 算不出"全库多少、一共多大"；头部那两个数字必须由服务端一次聚合给出，
+ * 否则只要附件多于 200 个，界面就是在说谎。
+ */
+export interface AttachmentStats {
+  count: number
+  totalBytes: number
+  /** 其中已进待清理队列的个数 / 体积（与 `GET /orphans` 同一时刻同一口径）。 */
+  orphanCount: number
+  orphanBytes: number
 }
 
 /** 5.11.3.5 导入进度（对应 services.ImportProgress）。 */

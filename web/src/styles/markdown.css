@@ -521,7 +521,8 @@
   align-items: center;
   justify-content: center;
   padding: 24px;
-  background: rgba(0, 0, 0, 0.85);
+  /* 图像灯箱：比模态遮罩更黑，底下全是需要辨认的图。 */
+  background: var(--scrim-strong, rgb(0 0 0 / 85%));
   cursor: zoom-out;
 }
 

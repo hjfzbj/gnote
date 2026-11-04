@@ -554,6 +554,71 @@ func ListAttachments(ctx context.Context, d *sql.DB, p ListAttachmentsParams) ([
 
 // ── 删除 / 恢复 / 清理 ────────────────────────────────────────────────
 
+// AttachmentStats 是 GET /api/attachments/stats 的响应（第七十三轮）。
+//
+// 为什么必须由服务端给：列表端点是**游标分页**的，前端手里只有已加载的那几页。
+// 附件页头部原来写"共 N 个附件，总占用 X"，两个数字都是"已加载页的求和" ——
+// 有 300 个附件时它显示"共 200 个"，用户据此判断"要不要清理"是被误导的。
+// 与孤儿队列的 `count` / `totalBytes` 同一条理由（M2.8-R2）：**计数与体积必须
+// 全量聚合，不能随分页变小**。
+type AttachmentStats struct {
+	Count      int   `json:"count"`
+	TotalBytes int64 `json:"totalBytes"`
+	// 其中待清理的部分单列：头部同时要说"待清理 M 个"，两个数字来自同一时刻。
+	OrphanCount int   `json:"orphanCount"`
+	OrphanBytes int64 `json:"orphanBytes"`
+}
+
+// GetAttachmentStats 全量统计附件数量与占用（一次扫描，两处聚合）。
+func GetAttachmentStats(ctx context.Context, d *sql.DB) (*AttachmentStats, error) {
+	var out AttachmentStats
+	err := d.QueryRowContext(ctx,
+		`SELECT COUNT(*), COALESCE(SUM(size), 0),
+		        COALESCE(SUM(CASE WHEN orphaned_at IS NOT NULL THEN 1 ELSE 0 END), 0),
+		        COALESCE(SUM(CASE WHEN orphaned_at IS NOT NULL THEN size ELSE 0 END), 0)
+		   FROM attachments`).
+		Scan(&out.Count, &out.TotalBytes, &out.OrphanCount, &out.OrphanBytes)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// AttachmentRefs 是"这个附件还被哪些地方引用"的只读统计（第七十三轮）。
+//
+// 两处引用形态不同，必须分开数：
+//   - **正文**：内容里出现 `/api/attachments/<uid>/content`（`instr` 命中 uid 即算，
+//     uid 是随机串，误命中概率可忽略）；
+//   - **封面**：`metadata.cover` 存的是附件 uid（见 AttachmentUIDFromCover），
+//     所以 `instr(metadata, uid)` 即可。
+//
+// 统计**包含回收站里的笔记**：回收站里的笔记随时可能被恢复，此时它的图片必须
+// 还在（5.2.2 的"回收站笔记的附件保持可用"）。只数未删除的笔记会给出一个
+// "看起来没被引用"的假结论。
+type AttachmentRefs struct {
+	Notes  int `json:"notes"`
+	Covers int `json:"covers"`
+}
+
+// Total 是总引用处数（0 表示可以安全地移入待清理队列）。
+func (r AttachmentRefs) Total() int { return r.Notes + r.Covers }
+
+// CountAttachmentRefs 统计某个附件仍被多少篇笔记引用（正文 / 封面分开）。
+func CountAttachmentRefs(ctx context.Context, d *sql.DB, uid string) (AttachmentRefs, error) {
+	var r AttachmentRefs
+	if uid == "" {
+		return r, nil
+	}
+	err := d.QueryRowContext(ctx,
+		`SELECT (SELECT COUNT(*) FROM notes WHERE instr(content, ?) > 0),
+		        (SELECT COUNT(*) FROM notes WHERE metadata IS NOT NULL AND instr(metadata, ?) > 0)`,
+		uid, uid).Scan(&r.Notes, &r.Covers)
+	if err != nil {
+		return r, err
+	}
+	return r, nil
+}
+
 // MarkOrphan 删除附件 = 标记待清理（6.5 / 5.2.2）。
 //
 // 不立即删物理文件：附件可能只是误删，30 天宽限期内可从"待清理队列"一键恢复。

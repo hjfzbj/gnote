@@ -280,8 +280,18 @@ const GEO = `JSON.stringify((() => {
 for (const [label, w, h] of [['375', 375, 812], ['820', 820, 900], ['1440', 1440, 900]]) {
   await cdp.setViewport(w, h)
   await cdp.send('Page.navigate', { url: NOTE_URL })
-  await waitFor('.np-body .mermaid[data-processed="true"]')
+  /*
+   * 【第八十一轮】等的是 `... svg`，不是 `... [data-processed="true"]`。
+   *
+   * `data-processed` 是**我们**在替换 innerHTML 前后自己打的标记，标记置上
+   * 与 `<svg>` 真正入树之间有一帧级窗口。全量回归跑到这一条时机器正忙，
+   * 恰好采在窗口里 ⇒ `svgParts: null` ⇒ 「流程图宽度不变」报 FAIL，而 375
+   * 与 1440 两档同一次运行里都是 PASS —— 典型的"判据等待对象选错"，
+   * 不是渲染坏了。等 svg 才等于等它真的画出来。
+   */
+  const ready = await waitFor('.np-body .mermaid[data-processed="true"] svg')
   await sleep(600)
+  if (!ready) console.log(`  WAIT-TIMEOUT ${label}: .mermaid 标了 processed 但内部没有 svg`)
   const g = JSON.parse(await cdp.evalJs(GEO))
   console.log(`C 段 ${label} 实测：` + JSON.stringify(g))
 

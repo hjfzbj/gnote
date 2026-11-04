@@ -72,12 +72,12 @@ export const THEMES: Record<
 > = {
   paper: {
     label: '纸白',
-    themeColor: '#f7f5f0',
+    themeColor: '#f7f6f3',
     dark: false,
     // 【第六十五轮】随 tokens.css 的纸白重调同步（底色下沉、正变压深、
     // accent 换 #0f62b0）—— 预览卡片的 accent 是**决定性色**之一，
     // 不同步会出现"卡片上是 A 蓝、界面上是 B 蓝"。
-    preview: { bg: '#f7f5f0', dim: '#ece8de', surface: '#ffffff', text: '#33312c', accent: '#0f62b0' },
+    preview: { bg: '#f7f6f3', dim: '#ebebea', surface: '#ffffff', text: '#37352f', accent: '#0b6e99' },
   },
   graphite: {
     label: '石墨',
@@ -89,7 +89,7 @@ export const THEMES: Record<
     label: '暖沙',
     themeColor: '#f6f1e7',
     dark: false,
-    preview: { bg: '#f6f1e7', dim: '#ede5d3', surface: '#fffdf6', text: '#38352d', accent: '#c0392b' },
+    preview: { bg: '#f6f1e7', dim: '#ede5d3', surface: '#fffdf6', text: '#38352d', accent: '#b0342a' },
   },
   'graphite-dark': {
     label: '石墨黑',

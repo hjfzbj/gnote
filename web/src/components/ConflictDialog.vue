@@ -305,7 +305,8 @@ onBeforeUnmount(() => {
 .mask {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.45);
+  /* 全站唯一的模态遮罩色（tokens.css）。纯 alpha，不含模糊。 */
+  background: var(--scrim, rgb(0 0 0 / 45%));
   display: flex;
   align-items: center;
   justify-content: center;

@@ -645,7 +645,8 @@ const searchBusy = computed(() => searching.value)
   align-items: flex-start;
   justify-content: center;
   padding: 10vh 16px 16px;
-  background: rgba(0, 0, 0, 0.45);
+  /* 全站唯一的模态遮罩色（tokens.css）。纯 alpha，不含模糊。 */
+  background: var(--scrim, rgb(0 0 0 / 45%));
 }
 .cp-box {
   display: flex;

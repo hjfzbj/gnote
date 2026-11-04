@@ -119,6 +119,24 @@ func (h *FolderHandler) Delete(c *gin.Context) {
 	WriteNoContent(c)
 }
 
+// DeleteInfo 是 GET /api/folders/:id/delete-info：删除前的影响范围预检。
+//
+// 存在的理由见 services.FolderDeleteInfoOf 的注释：4.12 要求删除类确认
+// "写明实际后果"，而"后果"包含两个数字（子文件夹数、笔记数），前端算不出来 ——
+// 它只有当前这一层的 children，且笔记数是懒加载的。
+func (h *FolderHandler) DeleteInfo(c *gin.Context) {
+	id, ok := ParseID(c, "id")
+	if !ok {
+		return
+	}
+	info, err := services.FolderDeleteInfoOf(c.Request.Context(), h.db, id)
+	if err != nil {
+		WriteError(c, err)
+		return
+	}
+	WriteData(c, info)
+}
+
 // Path 是 GET /api/folders/:id/path：递归 CTE 一次查询返回根到当前的路径。
 func (h *FolderHandler) Path(c *gin.Context) {
 	id, ok := ParseID(c, "id")

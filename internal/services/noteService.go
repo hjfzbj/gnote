@@ -104,6 +104,15 @@ type TrashItem struct {
 	DeletedAt       string `json:"deletedAt"`
 	RemainingDays   int    `json:"remainingDays"`
 	TrashRetainDays int    `json:"trashRetainDays"`
+	// FolderPath 是**删除前的文件夹路径**（形如 `["工作","项目A"]`）。
+	//
+	// 只有"删除文件夹"连带产生的回收站笔记才有值（见 011 迁移）；
+	// 用户直接删除的笔记是空数组，它的归属还在 `folderID` 上。
+	//
+	// 必须在界面上显示：恢复时笔记会被挂回这条路径，用户有权在点"恢复"之前
+	// 知道"它回去哪儿"。这也是"承诺与后果一致"的一部分 —— 确认删除时说了
+	// "可恢复"，恢复的去处就不能靠猜。
+	FolderPath []string `json:"folderPath"`
 }
 
 // ListParams 是 GET /api/notes 的查询参数（6.2）。

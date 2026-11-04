@@ -2229,6 +2229,79 @@ func partG(f *fixture) {
 			fmt.Sprintf("fromPackage=%d", j3.Assets.FromPackage))
 	}
 
+	// ── G6 Notion 的 %20 编码路径 → 解码后命中包内文件（第七十轮）──────
+	//
+	// Notion 导出把图片放在「Untitled Page/」这类带空格的目录下，正文引用写成
+	// `Untitled%20Page/img.png`（URL 编码）。不解码就**每一个附件都找不到**。
+	notionZip := buildZip(map[string][]byte{
+		"notion.md":             []byte("Notion 测试\n\n![图](Untitled%20Page/img.png)\n"),
+		"Untitled Page/img.png": pngStub,
+	})
+	j6, ok := importZip(f, notionZip, "source=notion")
+	if !ok {
+		return
+	}
+	if j6.Assets == nil || j6.Assets.FromPackage != 1 {
+		check(false, "G6 Notion 的 %20 路径解码后命中包内文件并落盘",
+			fmt.Sprintf("assets=%+v", j6.Assets))
+	} else {
+		check(true, "G6 Notion 的 %20 路径解码后命中包内文件并落盘",
+			fmt.Sprintf("fromPackage=%d", j6.Assets.FromPackage))
+	}
+
+	// ── G7 Obsidian 的 ![[img.png]] 全库按基名解析（第七十轮）──────────
+	//
+	// Obsidian 的附件通常集中在 attachments/ 子目录，正文写 `![[img.png]]`
+	// （不带路径，全库按文件名解析）。原实现只按"笔记目录 + 相对路径"精确
+	// 匹配 ⇒ 图片全部落空、正文链接一个都改写不了。断言三件事：
+	//   ① 图片被收录（三级回落的唯一基名命中）；
+	//   ② 正文 `![[img.png]]` 已被转成 `![]()` 并改写为本系统附件地址；
+	//   ③ 同名多义时**不猜**（回落后仍找不到 ⇒ 失败清单，不张冠李戴）。
+	obsZip := buildZip(map[string][]byte{
+		"obs.md":              []byte("Obsidian 测试\n\n![[img.png]]\n"),
+		"attachments/img.png": pngStub,
+		"obs2.md":             []byte("Obsidian 歧义\n\n![[dup.png]]\n"),
+		"otherA/dup.png":      pngStub,
+		"otherB/dup.png":      pngStub,
+	})
+	// 前端 Obsidian 预设 = { cleanup: true, assetPolicy: 'local' }，
+	// 这里按真实用户流传 `cleanup=on`（off 时 `![[img.png]]` 不转、不本地化，
+	// 是 C6 钉住的降级模式，不在本判据范围）。
+	j7, ok := importZip(f, obsZip, "source=obsidian&cleanup=on")
+	if !ok {
+		return
+	}
+	if j7.Assets == nil {
+		check(false, "G7 报告含 assets 统计", "assets 为 null")
+	} else {
+		check(j7.Assets.FromPackage >= 1,
+			"G7 Obsidian 的 ![[img.png]] 按基名命中 attachments/ 下的文件",
+			fmt.Sprintf("fromPackage=%d failed=%v", j7.Assets.FromPackage, j7.Assets.Failed))
+		ambig := false
+		for _, fl := range j7.Assets.Failed {
+			if strings.Contains(fl.URL, "dup.png") && strings.Contains(fl.Reason, "无法确定") {
+				ambig = true
+			}
+		}
+		check(ambig, "G7 同名多义不猜：失败清单写明「无法确定」",
+			fmt.Sprintf("failed=%v", j7.Assets.Failed))
+	}
+	var obsUID string
+	for _, uid := range listNotesAll(f) {
+		if n := getNote(f, uid); n != nil {
+			if c, _ := n["content"].(string); strings.Contains(c, "Obsidian 测试") {
+				obsUID = uid
+			}
+		}
+	}
+	if obsUID == "" {
+		check(false, "G7 找到 Obsidian 测试笔记", fmt.Sprintf("notes=%+v", j7.Notes))
+	} else {
+		c7, _ := getNote(f, obsUID)["content"].(string)
+		check(strings.Contains(c7, "/api/attachments/") && !strings.Contains(c7, "img.png]]"),
+			"G7 正文 ![[img.png]] 被转换并改写为本系统附件地址", trim(c7))
+	}
+
 	// ── G4 frontmatter：剥离但原文留档；keep 时正文不动 ────────────────
 	//
 	// 键名用 ASCII：`looksLikeYAML` 只认 `[A-Za-z0-9_\-.]` 开头的键（中文键

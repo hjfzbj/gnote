@@ -395,6 +395,12 @@ func BatchNotes(ctx context.Context, d *sql.DB, in BatchInput, now string) (*Bat
 	}
 	res := &BatchResult{Failed: []BatchFailure{}}
 	var affected int64
+	/*
+	 * `purge`（回收站批量彻底删除）要拿**实际被删掉的那批 id**：事务提交后
+	 * 得逐条摘掉倒排表索引（与 DeletePermanent 同一收尾），而 `RowsAffected`
+	 * 只给数量。所以在事务里先查出"传入 uid ∩ 确实在回收站"的交集。
+	 */
+	var purgedIDs []int64
 	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
 		ids := make([]int64, 0, len(in.UIDs))
 		for _, u := range in.UIDs {
@@ -464,6 +470,54 @@ func BatchNotes(ctx context.Context, d *sql.DB, in BatchInput, now string) (*Bat
 			if err != nil {
 				return err
 			}
+		case "purge":
+			/*
+			 * 回收站的**批量彻底删除**（第七十五轮）。
+			 *
+			 * 为什么要有它：回收站是"批量处置"的典型场景（清掉一周里删错的一批），
+			 * 而此前只有 `DELETE /api/notes/:uid/permanent` 一条一条删，以及
+			 * `DELETE /api/notes/trash` 全清 —— 用户要么点 N 次、要么把不想删的
+			 * 也一起清掉。行业口径（Google Drive 回收站、Apple 照片「最近删除」、
+			 * Notion 垃圾箱）都支持"选中若干 → 永久删除"。
+			 *
+			 * 三条约束与单篇 `DeletePermanent` 严格一致（少一条就是两套语义）：
+			 *   ① 只删**在回收站里的**（`deleted_at IS NOT NULL`）—— 传入一个
+			 *      活动笔记的 uid 必须是无操作，绝不能借这个端点绕过回收站；
+			 *   ② 被删笔记的附件先 `markOrphaned` 进待清理队列（不是立刻物理删）；
+			 *   ③ 提交后逐条 `DropMentionIndex` + 一次 `ClearGraphCache`。
+			 */
+			rows, err := conn.QueryContext(ctx, fmt.Sprintf(
+				`SELECT id FROM notes WHERE id IN (%s) AND deleted_at IS NOT NULL`,
+				placeholders(len(ids))), toArgs(ids)...)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var id int64
+				if err := rows.Scan(&id); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				purgedIDs = append(purgedIDs, id)
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			_ = rows.Close()
+			if len(purgedIDs) == 0 {
+				// 一条都不在回收站：不是错误，就是空操作（幂等重试会走到这里）。
+				break
+			}
+			if err := markOrphaned(ctx, conn, purgedIDs, now); err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(ctx, fmt.Sprintf(
+				`DELETE FROM notes WHERE id IN (%s) AND deleted_at IS NOT NULL`,
+				placeholders(len(purgedIDs))), toArgs(purgedIDs)...); err != nil {
+				return err
+			}
+			affected = int64(len(purgedIDs))
 		case "move":
 			if in.FolderID == nil {
 				return apierr.New(apierr.InvalidArgument, "move 必须提供 folderId")
@@ -549,6 +603,17 @@ func BatchNotes(ctx context.Context, d *sql.DB, in BatchInput, now string) (*Bat
 	// 只在**确实影响到了行**时清，空操作不清（缓存重建有成本）。
 	if res.Succeeded > 0 && (in.Action == "trash" || in.Action == "restore" ||
 		in.Action == "archive" || in.Action == "unarchive") {
+		ClearGraphCache()
+	}
+	/*
+	 * `purge` 的收尾与单篇 `DeletePermanent` 逐条对齐：行已经没了，但内存里的
+	 * 两个派生产物还留着 key —— 不清的话，「未链接的提及」会继续列出这些已经
+	 * 彻底不存在的笔记（点进去 404），图谱节点也会挂到缓存过期为止。
+	 */
+	if len(purgedIDs) > 0 {
+		for _, id := range purgedIDs {
+			DropMentionIndex(id)
+		}
 		ClearGraphCache()
 	}
 	return res, nil

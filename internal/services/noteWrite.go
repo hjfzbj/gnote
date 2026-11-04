@@ -454,16 +454,62 @@ func TrashNote(ctx context.Context, d *sql.DB, uid, now string) error {
 }
 
 // RestoreNote 从回收站恢复。
+//
+// 【第八十轮】**按原路径把笔记挂回它原来所在的文件夹**。
+//
+// 删除文件夹时（见 DeleteFolder / 011 迁移）每篇受影响笔记的 `trashed_folder_path`
+// 被记成 `["工作","项目A"]`；恢复时逐级查找，缺哪级补哪级。这样"删错了文件夹"
+// 才是真的可挽回 —— 以前恢复出来的笔记全落在"未归类"，用户要手工重建整条层级。
+//
+// 补建是**幂等**的：同名同级文件夹已存在就复用它（按 `parent_id + name` 查），
+// 不会因为反复恢复同一批笔记而堆出一排同名文件夹。
+//
+// 用户直接删除的笔记（不经文件夹）这一列为 NULL，行为与从前完全一致。
 func RestoreNote(ctx context.Context, d *sql.DB, uid string) error {
 	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
-		res, err := conn.ExecContext(ctx,
-			`UPDATE notes SET deleted_at = NULL WHERE uid = ? AND deleted_at IS NOT NULL`, uid)
+		var folderID sql.NullInt64
+		var pathJSON sql.NullString
+		qerr := conn.QueryRowContext(ctx,
+			`SELECT folder_id, trashed_folder_path FROM notes
+			 WHERE uid = ? AND deleted_at IS NOT NULL`, uid).Scan(&folderID, &pathJSON)
+		if qerr == sql.ErrNoRows {
+			return apierr.New(apierr.NotFound, "笔记不在回收站")
+		}
+		if qerr != nil {
+			return qerr
+		}
+
+		// 只有当笔记当前没有归属、且确实记了原路径时，才需要重建。
+		var restoreTo sql.NullInt64
+		if !folderID.Valid && pathJSON.Valid && pathJSON.String != "" {
+			var segs []string
+			if err := json.Unmarshal([]byte(pathJSON.String), &segs); err == nil && len(segs) > 0 {
+				id, err := restoreFolderPath(ctx, conn, segs, NowISO())
+				if err != nil {
+					return err
+				}
+				restoreTo = sql.NullInt64{Int64: id, Valid: true}
+			}
+		}
+
+		var res sql.Result
+		var err error
+		if restoreTo.Valid {
+			res, err = conn.ExecContext(ctx,
+				`UPDATE notes SET deleted_at = NULL, folder_id = ?, trashed_folder_path = NULL
+				 WHERE uid = ? AND deleted_at IS NOT NULL`, restoreTo.Int64, uid)
+		} else {
+			// 路径缺失（或文件夹还在）：清掉残留标记，行为同旧版。
+			res, err = conn.ExecContext(ctx,
+				`UPDATE notes SET deleted_at = NULL, trashed_folder_path = NULL
+				 WHERE uid = ? AND deleted_at IS NOT NULL`, uid)
+		}
 		if err != nil {
 			return err
 		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return err
+		n, rerr := res.RowsAffected()
+		if rerr != nil {
+			return rerr
 		}
 		if n == 0 {
 			return apierr.New(apierr.NotFound, "笔记不在回收站")
@@ -483,6 +529,54 @@ func RestoreNote(ctx context.Context, d *sql.DB, uid string) error {
 	}
 	ClearGraphCache()
 	return nil
+}
+
+// restoreFolderPath 按路径逐级查找文件夹，缺哪级补哪级，返回最后一级的 id。
+//
+// 名字带 `restore` 前缀而不是 `ensureFolderPath`：importService 里已有一个
+// 同名的、语义完全不同的函数（它按导入包里的层级建树），重名会让两者的调用点
+// 相互误读，编译也直接失败。
+//
+// `parent_id IS ?` 而不是 `= ?`：根级文件夹的 parent_id 是 NULL，`= NULL`
+// 永远不成立（SQL 三值逻辑），那样每一级都会新建一个重复的根文件夹。
+func restoreFolderPath(ctx context.Context, conn *sql.Conn, segs []string, now string) (int64, error) {
+	var parent sql.NullInt64
+	for _, name := range segs {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		var id int64
+		err := conn.QueryRowContext(ctx,
+			`SELECT id FROM folders WHERE parent_id IS ? AND name = ? ORDER BY id ASC LIMIT 1`,
+			parent, name).Scan(&id)
+		if err == sql.ErrNoRows {
+			// 排在同级末尾：`sort_order` 取同级最大值 + 1，保证用户看到的顺序
+			// 与删除前一致（同级其它文件夹的相对次序不变）。
+			var next int
+			_ = conn.QueryRowContext(ctx,
+				`SELECT COALESCE(MAX(sort_order), -1) + 1 FROM folders WHERE parent_id IS ?`,
+				parent).Scan(&next)
+			res, ierr := conn.ExecContext(ctx,
+				`INSERT INTO folders(name, parent_id, is_system, sort_order, created_at)
+				 VALUES(?, ?, 0, ?, ?)`, name, parent, next, now)
+			if ierr != nil {
+				return 0, ierr
+			}
+			nid, ierr := res.LastInsertId()
+			if ierr != nil {
+				return 0, ierr
+			}
+			id = nid
+		} else if err != nil {
+			return 0, err
+		}
+		parent = sql.NullInt64{Int64: id, Valid: true}
+	}
+	if !parent.Valid {
+		return 0, apierr.New(apierr.InvalidArgument, "原文件夹路径为空")
+	}
+	return parent.Int64, nil
 }
 
 // DeletePermanent 彻底删除，并把该笔记的附件标记待清理（5.2.2）。
@@ -549,7 +643,8 @@ func ListTrash(ctx context.Context, d *sql.DB, limit int, cursor string) ([]Tras
        is_pinned, is_favorite, is_archived,
        json_extract(metadata, '$.icon')  AS icon,
        json_extract(metadata, '$.cover') AS cover,
-       folder_id, created_at, updated_at, version, deleted_at
+       folder_id, created_at, updated_at, version, deleted_at,
+       trashed_folder_path
 FROM notes
 WHERE deleted_at IS NOT NULL`
 	args := []interface{}{}
@@ -568,14 +663,16 @@ WHERE deleted_at IS NOT NULL`
 
 	base := []NoteListItem{}
 	deleted := []string{}
+	paths := []sql.NullString{}
 	for rows.Next() {
 		var it NoteListItem
 		var icon, cover sql.NullString
 		var folderID sql.NullInt64
 		var pinned, fav, arch int
 		var del string
+		var tpath sql.NullString
 		if err := rows.Scan(&it.ID, &it.UID, &it.Title, &it.Excerpt, &pinned, &fav, &arch,
-			&icon, &cover, &folderID, &it.CreatedAt, &it.UpdatedAt, &it.Version, &del); err != nil {
+			&icon, &cover, &folderID, &it.CreatedAt, &it.UpdatedAt, &it.Version, &del, &tpath); err != nil {
 			return nil, nil, err
 		}
 		it.IsPinned, it.IsFavorite, it.IsArchived = pinned != 0, fav != 0, arch != 0
@@ -595,6 +692,7 @@ WHERE deleted_at IS NOT NULL`
 		it.Tags = []TagRef{}
 		base = append(base, it)
 		deleted = append(deleted, del)
+		paths = append(paths, tpath)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, nil, err
@@ -604,6 +702,7 @@ WHERE deleted_at IS NOT NULL`
 	if len(base) > limit {
 		base = base[:limit]
 		deleted = deleted[:limit]
+		paths = paths[:limit]
 		last := base[len(base)-1]
 		c, err := EncodeCursor([]interface{}{deleted[len(deleted)-1], last.ID})
 		if err != nil {
@@ -619,11 +718,19 @@ WHERE deleted_at IS NOT NULL`
 	retain := prefInt(ctx, d, "trash_retain_days", 30)
 	items := make([]TrashItem, 0, len(base))
 	for i, b := range base {
+		segs := []string{}
+		if paths[i].Valid && paths[i].String != "" {
+			_ = json.Unmarshal([]byte(paths[i].String), &segs)
+		}
+		if segs == nil {
+			segs = []string{}
+		}
 		items = append(items, TrashItem{
 			NoteListItem:    b,
 			DeletedAt:       deleted[i],
 			RemainingDays:   remainingDays(deleted[i], retain),
 			TrashRetainDays: retain,
+			FolderPath:      segs,
 		})
 	}
 	return items, next, nil

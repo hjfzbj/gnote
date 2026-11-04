@@ -52,6 +52,15 @@ const (
 	// 409 码：VERSION_CONFLICT 是乐观锁、ALREADY_EXISTS 是资源重复，借用它们会把
 	// "任务已结束"误报成完全不同的故障。
 	JobNotCancellable = "JOB_NOT_CANCELLABLE"
+	// AttachmentInUse 是【第七十三轮】补录的 409 码：附件仍被笔记正文或封面引用。
+	//
+	// 为什么不沿用 ALREADY_EXISTS / VERSION_CONFLICT：这条错误的含义是"目标正被
+	// 别处使用，需要你明确知情后再执行"，前端据此弹的是**二次确认**而不是"重名了"
+	// 或"数据过期了" —— 三种引导完全不同，共用一个码只能靠端点去猜。
+	//
+	// 为什么是 409 而不是 400：请求本身合法（附件存在、uid 合法），冲突来自**当前
+	// 资源状态**（还有笔记在引用它）。这与 3.2 表里 409 的定义一致。
+	AttachmentInUse = "ATTACHMENT_IN_USE"
 	// Internal 是 3.2 表最后一行 `INTERNAL` / 500 的常量。
 	//
 	// **【审查修正 M2.12-E3】** 该码此前只有字符串字面量，全项目（response.go、
@@ -71,7 +80,7 @@ func status(code string) int {
 	case Forbidden:
 		return http.StatusForbidden
 	case VersionConflict, TaskLineMoved, UIDExists, BackupInProgress, AlreadyExists,
-		JobNotCancellable:
+		JobNotCancellable, AttachmentInUse:
 		return http.StatusConflict
 	case RateLimited:
 		return http.StatusTooManyRequests

@@ -127,6 +127,9 @@ func New(d Deps) *gin.Engine {
 			folders.PUT("/:id/reorder", folderH.Reorder)
 			folders.DELETE("/:id", folderH.Delete)
 			folders.GET("/:id/path", folderH.Path)
+			// 删除前的影响范围预检（第八十轮）。与 `/:id/path` 同为只读，
+			// 放在同一组；`:id/delete-info` 里带连字符，不会与其它 `:id/*` 冲突。
+			folders.GET("/:id/delete-info", folderH.DeleteInfo)
 		}
 
 		templates := api.Group("/templates")
@@ -162,6 +165,10 @@ func New(d Deps) *gin.Engine {
 			// **必须排在 `/:uid` 之前**（静态段先于通配段注册，否则 gin 直接 panic）。
 			notes.GET("/suggest", noteH.Suggest)
 			notes.POST("/resolve-titles", noteH.ResolveTitles)
+			// 第七十二轮：全库出现过的自定义属性键（看板"分组依据"下拉的候选）。
+			// 与 /suggest 同一条纪律 —— 静态段必须排在 `notes.GET("/:uid", ...)`
+			// 之前，否则 gin 会把它当成 uid="property-keys" 的 GET。
+			notes.GET("/property-keys", noteH.PropertyKeys)
 
 			notes.GET("", noteH.List)
 			notes.POST("", noteH.Create)
@@ -249,6 +256,9 @@ func New(d Deps) *gin.Engine {
 			atts.POST("", attachH.Upload)
 			atts.GET("/orphans", attachH.ListOrphans)
 			atts.DELETE("/orphans", attachH.PurgeOrphans)
+			// 第七十三轮：全量计数与占用（列表是游标分页的，前端算不出来）。
+			// 与 /orphans 同为静态段，**必须排在 /:uid 之前**。
+			atts.GET("/stats", attachH.Stats)
 			atts.GET("", attachH.List)
 			atts.GET("/:uid/content", attachH.Content)
 			atts.DELETE("/:uid", attachH.Delete)
@@ -279,6 +289,9 @@ func New(d Deps) *gin.Engine {
 		api.GET("/backup/:jobId", backupH.Status)
 		api.GET("/backups", backupH.List)
 		api.DELETE("/backups/:name", backupH.Delete)
+		// 整份备份打包下载（第八十轮 · 迁移能力）。与 `DELETE /backups/:name`
+		// 共用前缀但多一段路径，gin 的路由树可以把它们区分开。
+		api.GET("/backups/:name/archive", backupH.Archive)
 
 		// ── 5.11 导入导出（6.5）──────────────────────────────────────
 		//

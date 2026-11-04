@@ -166,14 +166,21 @@ const trashed = await api('PUT', `/api/notes/${trashUid}/trash`)
 step('回收站：API 移入回收站', trashed.status === 200 || trashed.status === 204, 'HTTP ' + trashed.status)
 
 await go('/trash', 2200)
+// 卡片脚部现在是两个 span（`.tr-date` 删除日期 + `.tr-days` 剩余天数），
+// 旧的 `.tr-meta` 是网格化之前的类名，已不存在 —— 判据当时没跟着改，
+// 于是"实现正确、判据红"（读到的 textContent 恒为空串）。
+// 断言只钉"这张卡同时给出删除时间与还能放几天"，不钉逐字文案。
 const trashCard = await evalJs(`(function(){
   var c = Array.from(document.querySelectorAll('.tr-card')).filter(function(x){return x.textContent.indexOf('[UI21]')>=0})[0];
   if (!c) return { found:false };
-  return { found:true, meta: (c.querySelector('.tr-meta')||{}).textContent || '',
+  return { found:true, meta: (c.querySelector('.tr-foot')||{}).textContent || '',
+           date: (c.querySelector('.tr-date')||{}).textContent || '',
+           days: (c.querySelector('.tr-days')||{}).textContent || '',
            restore: !!c.querySelector('[aria-label^="恢复"]'),
            purge: !!c.querySelector('[aria-label^="彻底删除"]') };
 })()`)
-step('回收站卡片显示剩余天数', trashCard.found === true && /剩余\s*\d+\s*天/.test(trashCard.meta ?? ''), trashCard.meta ?? '')
+step('回收站卡片显示剩余天数', trashCard.found === true && /\d+\s*天后清理/.test(trashCard.days ?? ''), `date=${trashCard.date} days=${trashCard.days}`)
+step('回收站卡片同时给出删除时间', trashCard.found === true && /\d/.test(trashCard.date ?? '') && /删除/.test(trashCard.date ?? ''), trashCard.date)
 step('回收站主操作是恢复+彻底删除', trashCard.restore === true && trashCard.purge === true)
 
 // 打开回收站里的笔记 → 只读

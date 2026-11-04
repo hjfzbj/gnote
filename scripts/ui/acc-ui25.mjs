@@ -93,8 +93,34 @@ async function clickOutline(line) {
   return clickPlain(sel)
 }
 
-await clickPlain('[aria-label="编辑"]')
-await sleep(700)
+/*
+ * 打开笔记默认进**预览**（第六十九轮的决策），要先切编辑态才有 `.cm-scroller`。
+ * `Input.dispatchMouseEvent` 打在按钮中心，工具栏若滚出可视区就落空 —— 于是
+ * 编辑器从未挂上，HOOK 返回 0，`__lab` 不存在，后面的 `lines()` 直接抛
+ * "Cannot read properties of undefined" 把整份脚本打断。补一次 DOM 点击兜底，
+ * 并把"有没有进编辑态"写成判据，失败时看得见原因。
+ */
+async function ensureEditMode() {
+  if (await ev("!!document.querySelector('.cm-scroller')")) return 'already'
+  await clickPlain('[aria-label="编辑"]')
+  for (let i = 0; i < 12; i += 1) {
+    await sleep(250)
+    if (await ev("!!document.querySelector('.cm-scroller')")) return 'input-click'
+  }
+  await ev(`(function(){var b=document.querySelector('[aria-label="编辑"]'); if(b) b.click(); return 1})()`)
+  for (let i = 0; i < 12; i += 1) {
+    await sleep(250)
+    if (await ev("!!document.querySelector('.cm-scroller')")) return 'dom-click'
+  }
+  return 'failed'
+}
+const editMode = await ensureEditMode()
+step('前置：切到编辑态（.cm-scroller 挂载）', editMode !== 'failed', editMode)
+if (editMode === 'failed') {
+  console.log('诊断：' + JSON.stringify(await ev(`(function(){
+    return { cmHost:!!document.querySelector('.cm-host'), np:!!document.querySelector('.np-body'),
+             editBtn:!!document.querySelector('[aria-label="编辑"]'), url:location.pathname } })()`)))
+}
 
 // 仪器：scrollTop 写入钩子（原型级，必须 defineProperty）+ 目标行偏移
 const HOOK = `(function(){

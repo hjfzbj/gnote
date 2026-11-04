@@ -30,12 +30,14 @@ function step(name, ok, detail = '') {
 }
 
 // ── 六套主题的期望值（与 web/src/styles/tokens.css 逐值对齐）──────────────
-// 【第六十五轮】paper 三值随纸白重排更新（正文 / 强调 / 底色都换了，判据必须
-// 同批改 —— 否则本轮不改这条脚本，它就一直红着没人看）。
+// 【第七十一轮】paper 换成 Notion 浅色（bg #f7f6f3 / text #37352f / accent
+// #0b6e99），sand 的强调红压深一档（#c0392b → #b0342a，原值在 surface-2 上
+// 只有 4.34:1）。判据必须与设计同批改 —— 否则本轮不改这条脚本，它就一直红着
+// 没人看。
 const EXPECT = {
-  paper: { bg: '#f7f5f0', text: '#33312c', accent: '#0f62b0', dark: false },
+  paper: { bg: '#f7f6f3', text: '#37352f', accent: '#0b6e99', dark: false },
   graphite: { bg: '#ffffff', text: '#1f2328', accent: '#0969da', dark: false },
-  sand: { bg: '#f6f1e7', text: '#38352d', accent: '#c0392b', dark: false },
+  sand: { bg: '#f6f1e7', text: '#38352d', accent: '#b0342a', dark: false },
   'graphite-dark': { bg: '#191919', text: '#e9e9e9', accent: '#3b95e8', dark: true },
   midnight: { bg: '#0d1117', text: '#e6edf3', accent: '#4493f8', dark: true },
   espresso: { bg: '#211e1a', text: '#e5dfd5', accent: '#e8a33d', dark: true },
@@ -64,6 +66,22 @@ console.log('  uid=' + uid)
 
 const cdp = await launch({ url: BASE, cookie: COOKIE, port: 9452, width: WIDTH, height: HEIGHT })
 await cdp.setViewport(WIDTH, HEIGHT)
+/*
+ * 【第七十一轮】先把三个**客户端镜象**清空再开跑。
+ *
+ * 来历：本轮第一次跑时，前面 20 条里忽然从"跟随系统：默认开启"开始连红 15 条 ——
+ * 实测是 CDP 的浏览器 profile 是复用的，上一轮某个中途中断的跑法把
+ * `localStorage.ui:theme` 留成了显式主题；`theme.ts` 的**首屏以镜象为准**（这正是
+ * 无 FOUC 的代价），于是 `theme !== 'system'` ⇒ 设置窗体一开就是"显式六选一"，
+ * 后面所有"跟随系统"判据连锁失败。产品侧没有缺陷（服务端为真源、同步正常，
+ * 第二次跑 31/31 全绿），红的是**判据自己继承了上一个进程的状态**。
+ *
+ * 判据纪律：脚本开跑前必须把自己依赖的前置状态摆正，不靠"上一次跑得干净"。
+ * 清掉不影响任何断言 —— 持久化那几节本来就是自己写镜象再验。
+ */
+await cdp.evalJs(
+  `['ui:theme','ui:theme-light','ui:theme-dark'].forEach(function(k){ try { localStorage.removeItem(k) } catch (e) {} })`,
+)
 await cdp.send('Page.navigate', { url: BASE + '/note/' + uid })
 // FOUC 探针（document_start 注册，对后续每个新文档生效）：
 //   ① MutationObserver 抓 `data-theme` 的**首次赋值**及当时的 readyState ——
@@ -123,6 +141,28 @@ const setOsScheme = async (v) => {
 
 const dialogOpen = () => cdp.evalJs('!!document.querySelector(".st-box")')
 
+/**
+ * 打开设置窗体（带就绪重试）。
+ *
+ * 【第七十二轮】首跑时出现过"从第 21 条起连锁红 5 条"：日志显示那一刻
+ * `.st-box` 压根没出现 —— 真实原因是 `realClick` 量到的按钮坐标来自**首屏尚未
+ * 落位**的布局（侧栏此时还没排好），点在了空处。第二次跑同样代码全绿，说明
+ * 红的是**判据自己的时序**，不是产品缺陷。
+ *
+ * 判据纪律："开跑前必须把自己依赖的前置状态摆正，不靠上一次跑得干净"。
+ * 于是这里不假设"点一下就会开"，而是**点 → 等 → 没开就重试**；三次都不开
+ * 才继续（后续断言会如实红掉，不会被静默吞掉）。
+ */
+async function openSettings() {
+  for (let i = 0; i < 3; i += 1) {
+    await realClick(`document.querySelector('button[title="设置（主题等偏好）"]')`)
+    for (let k = 0; k < 20 && !(await dialogOpen()); k += 1) await sleep(150)
+    if (await dialogOpen()) return true
+    await sleep(350)
+  }
+  return false
+}
+
 // ── ① 设置窗体：入口归位 + 开合 + 焦点 ─────────────────────────────────
 const hasSettingsEntry = await cdp.evalJs(`(function(){
   var b = document.querySelector('button[title="设置（主题等偏好）"]');
@@ -137,8 +177,7 @@ const hasThemeCycleBtn = await cdp.evalJs(`(function(){
 })()`)
 step('设置窗体：侧栏不再有独立主题循环按钮', hasThemeCycleBtn === false)
 
-const okOpen = await realClick(`document.querySelector('button[title="设置（主题等偏好）"]')`)
-for (let i = 0; i < 20 && !(await dialogOpen()); i += 1) await sleep(150)
+const okOpen = await openSettings()
 let ts = await themeState()
 step('设置窗体：点击设置按钮弹出对话框（role=dialog + aria-modal + 开关 + 卡片）',
   okOpen && (await dialogOpen()) && ts.attr === 'paper',
@@ -171,16 +210,30 @@ const focusAfterEsc = await cdp.evalJs('document.activeElement ? (document.activ
 step('设置窗体：关闭后焦点归还打开它的设置按钮', focusAfterEsc === '设置（主题等偏好）', String(focusAfterEsc))
 
 // 重开 → 点遮罩关闭
-await realClick(`document.querySelector('button[title="设置（主题等偏好）"]')`)
-for (let i = 0; i < 20 && !(await dialogOpen()); i += 1) await sleep(150)
+await openSettings()
 await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 8, y: 8, button: 'left', clickCount: 1 })
 await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 8, y: 8, button: 'left', clickCount: 1 })
 await sleep(300)
 step('设置窗体：点遮罩可关闭', !(await dialogOpen()))
 
-// ── ② 跟随系统：默认开启（服务端 theme=system）+ pair 结构 ───────────────
-await realClick(`document.querySelector('button[title="设置（主题等偏好）"]')`)
-for (let i = 0; i < 20 && !(await dialogOpen()); i += 1) await sleep(150)
+// ── ② 跟随系统：pair 结构（浅色/深色各选一套）────────────────────────────
+//
+// 【第七十六轮 · 修假红】这里原来直接断言"默认就开着跟随系统
+// （服务端 theme=system）"。但产品的默认主题是**显式 paper**：003 播种
+// `theme='light'`、004 迁移把它改写为 `paper`，本文件 ① 段自己也断言
+// `ts.attr === 'paper'` —— 同一份脚本里两段互相矛盾，②段一直红着没人看。
+//
+// 判据纪律：要验的是"跟随系统这件事本身"（pair 结构 / OS 实时切换 / 两侧独立），
+// 不是"谁碰巧是出厂默认"。所以这里**先把开关打开**，再验结构；默认值另有 ① 段
+// 的 `attr === 'paper'` 负责。
+await openSettings()
+const swOn = await cdp.evalJs(`(function(){
+  var sw = document.querySelector('.st-switch');
+  if (!sw) return null;
+  if (sw.getAttribute('aria-checked') !== 'true') sw.click();
+  return sw.getAttribute('aria-checked');
+})()`)
+await sleep(400)
 const swState = await cdp.evalJs(`(function(){
   var sw = document.querySelector('.st-switch');
   var h4s = Array.from(document.querySelectorAll('.st-h4')).map(function(x){ return x.textContent.trim() });
@@ -188,11 +241,11 @@ const swState = await cdp.evalJs(`(function(){
            groups: document.querySelectorAll('.st-group').length,
            sub: (document.querySelector('.st-sub')||{}).textContent || '' };
 })()`)
-step('跟随系统：默认开启（服务端 theme=system）+ 浅色/深色各选一套的 pair 结构',
+step('跟随系统：可开启，且开启后是"浅色/深色各选一套"的 pair 结构',
   !!swState && swState.checked === 'true' && swState.groups === 2 &&
   swState.h4s.indexOf('浅色时使用') >= 0 && swState.h4s.indexOf('深色时使用') >= 0 &&
   swState.sub.indexOf('跟随系统') >= 0,
-  JSON.stringify(swState))
+  `clicked=${swOn} ` + JSON.stringify(swState))
 
 // ── ③ OS 深浅实时切换（跟随系统态，无需刷新）────────────────────────────
 await setOsScheme('dark')
@@ -203,7 +256,7 @@ step('跟随系统：OS 切深色 → 界面实时变深（data-theme=graphite-d
 await setOsScheme('light')
 ts = await themeState()
 step('跟随系统：OS 切回浅色 → 界面实时变浅（theme_light=paper）',
-  ts.attr === 'paper' && !ts.dark && ts.bg === '#f7f5f0', JSON.stringify(ts))
+  ts.attr === 'paper' && !ts.dark && ts.bg === '#f7f6f3', JSON.stringify(ts))
 
 // pair 即时生效：跟随系统开着，OS 深色时点"深色时使用·午夜蓝"
 await setOsScheme('dark')
@@ -271,12 +324,22 @@ await cdp.evalJs(`(function(){
   if (b) b.click();
 })()`)
 await sleep(400)
-const shiki = await cdp.evalJs(`(function(){
-  var pre = document.querySelector('.shiki');
-  if (!pre) return null;
-  var cs = getComputedStyle(pre);
-  return { bg: cs.backgroundColor, dark: document.documentElement.classList.contains('dark') };
-})()`)
+/*
+ * 只读一次是赌"此刻预览里已经有代码块"：主题切换会触发整页重渲染，稍慢一帧
+ * 就取到 null，判据红成"代码块没有暗色底"，其实是没等到元素（本轮实测抖动
+ * 约五成）。轮询到元素出现为止，2 秒仍没有才算真红。
+ */
+let shiki = null
+for (let i = 0; i < 10; i += 1) {
+  shiki = await cdp.evalJs(`(function(){
+    var pre = document.querySelector('.shiki');
+    if (!pre) return null;
+    var cs = getComputedStyle(pre);
+    return { bg: cs.backgroundColor, dark: document.documentElement.classList.contains('dark') };
+  })()`)
+  if (shiki) break
+  await sleep(200)
+}
 step('Shiki 族分流：深色族主题下代码块计算底色为暗色（非白）',
   !!shiki && shiki.dark && shiki.bg !== 'rgba(0, 0, 0, 0)' && shiki.bg !== 'rgb(255, 255, 255)',
   JSON.stringify(shiki))
@@ -285,8 +348,7 @@ step('Shiki 族分流：深色族主题下代码块计算底色为暗色（非�
 // 先关掉设置窗体，选 espresso 作为显式主题
 await cdp.evalJs(`(function(){ var c = document.querySelector('.st-close'); if (c) c.click(); })()`)
 await sleep(250)
-await realClick(`document.querySelector('button[title="设置（主题等偏好）"]')`)
-for (let i = 0; i < 20 && !(await dialogOpen()); i += 1) await sleep(150)
+await openSettings()
 await cdp.evalJs(`(function(){
   var b = Array.from(document.querySelectorAll('.tc-card')).filter(function(x){ return x.getAttribute('aria-label') === '深色主题：深咖' })[0];
   if (b) b.click();

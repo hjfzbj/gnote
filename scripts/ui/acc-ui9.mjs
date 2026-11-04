@@ -81,17 +81,15 @@ try {
     var b = el.getBoundingClientRect(); return { l: Math.round(b.left), r: Math.round(b.right),
       w: Math.round(b.width), t: Math.round(b.top) } })`
 
-  // ── ① 三栏几何：折叠只平移，宽度恒定 ──────────────────────────────
+  // ── ① 三栏几何：折叠只平移，正文列跟着左缘走 ──────────────────────────
   const geo = async () => {
     const d = await cdp.evalJs(`(function () {
       var r = ${rect};
       var main = r('.shell-main'), body = r('.body-main'), zone = r('.panel-zone'), panel = r('.panel')
-      var rail = (r('.shell-side') || { w: 0 }).w
+      var side = r('.shell-side'), dock = r('.dock')
       var cls = document.querySelector('.shell').className
-      var collapsed = /shell-collapsed/.test(cls)
-      var zen = /shell-zen/.test(cls)
-      var railW = zen ? 24 : (collapsed ? 56 : 240) + (zen ? 0 : 320)
-      return { vw: innerWidth, cls: cls, main: main, body: body, zone: zone, panel: panel, railW: railW,
+      return { vw: innerWidth, cls: cls, main: main, body: body, zone: zone, panel: panel,
+        side: side, dock: dock,
         panelText: document.querySelector('.ip-list') ? document.querySelectorAll('.ip-item').length : -1 }
     })()`)
     return d
@@ -172,22 +170,32 @@ try {
     g1.panel ? `l=${g1.panel.l} r=${g1.panel.r} vw=${g1.vw}` : 'no-panel')
   step('打开面板不改变正文列宽度（覆盖式，不挤压）', g1.body.w === g0.body.w,
     `${g0.body.w} → ${g1.body.w}`)
-  step('面板贴住可见区右缘', !!g1.panel && Math.abs(g1.panel.r - g1.vw) <= 24,
-    g1.panel ? `panel.r=${g1.panel.r} vw=${g1.vw}` : '')
+  /*
+   * 面板右缘贴的是**右侧停靠栏（.dock，36px）的左缘**，不是视口右缘 —— 停靠栏
+   * 常驻在最右，抽屉在它左侧滑出。旧判据写死"离视口右缘 ≤24"，停靠栏一出现
+   * 就恒红（36 > 24），而产品其实是对的。
+   */
+  step('面板贴住右侧停靠栏（不压住 dock、不越出视口）',
+    !!g1.panel && g1.panel.r <= g1.vw + 1 &&
+      (!g1.dock || Math.abs(g1.panel.r - g1.dock.l) <= 2),
+    g1.panel ? `panel.r=${g1.panel.r} dock.l=${g1.dock ? g1.dock.l : '-'} vw=${g1.vw}` : '')
 
   /*
-   * 正文列位置期望（**第十二轮起的居左设计**，见 AppShell.vue `.body-main` 处注释：
-   * Bear / Obsidian / Notion 折叠侧栏后正文跟着左缘走，居左才有"整体平移"的观感）：
-   *   左缘 = 可见区左缘(railW) + max(0, 可见宽(vw − railW) − 面板预留 − 舒适宽)
-   * 两个令牌现读（`--panel-reserve` 挂在 `.shell` 上、只在 ≥841px 断点存在；
-   * `--content-max-width` 在 `:root`）—— 不写死数字，令牌变了期望跟着变。
+   * 正文列"居左"的现行口径：**贴着第三栏（.shell-main）左缘**。
+   * 第十二轮起 Bear / Obsidian / Notion 折叠侧栏后正文跟着左缘走。
+   *
+   * 这里不再用令牌反推公式：`--panel-reserve` 的值是 `calc(320px + 36px)`，
+   * 旧判据对它做 `parseFloat` 得 NaN ⇒ 期望值恒错（永远是红的，也就没人看）。
+   * 直接量 `.body-main` 与 `.shell-main` 的左缘差值，令牌怎么改都不会假红。
+   *
+   * 宽度也不再钉"折叠前后完全相等"：正文宽 = min(可用宽, 阅读宽度上限)，
+   * 1280 视口下展开态可用宽 720（< 上限 800），折叠侧栏后自然涨到 800 ——
+   * 行业（Obsidian 的 readable line length）就是"放宽到上限为止"，
+   * 钉相等等于禁止侧栏释放空间。改成钉"不会更窄 + 不超过上限"。
    */
-  const toks = await cdp.evalJs(`(function () {
-    var shell = document.querySelector('.shell') || document.documentElement
-    return { reserve: parseFloat(getComputedStyle(shell).getPropertyValue('--panel-reserve')) || 0,
-             comfort: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--content-max-width')) || 0 }
-  })()`)
-  const expectLeft = (g) => Math.round(g.railW + Math.max(0, g.vw - g.railW - toks.reserve - toks.comfort))
+  const comfort = await cdp.evalJs(
+    `parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--content-max-width')) || 0`,
+  )
 
   // 折叠左栏
   await cdp.evalJs(`(function () {
@@ -199,10 +207,12 @@ try {
   await sleep(700)
   const g2 = await geo()
   step('折叠左栏：第三栏盒子宽度不变', g2.main.w === g1.main.w, `${g1.main.w} → ${g2.main.w}`)
-  step('折叠左栏：正文列宽度不变（零重排）', g2.body.w === g1.body.w, `${g1.body.w} → ${g2.body.w}`)
-  step('折叠左栏：正文列居左（左缘 = 可见区左缘 + max(0, 可见宽 − 面板预留 − 舒适宽)）',
-    Math.abs(g2.body.l - expectLeft(g2)) <= 2,
-    `l=${g2.body.l} 期望≈${expectLeft(g2)}（预留 ${toks.reserve} / 舒适 ${toks.comfort}）`)
+  step('折叠左栏：正文列不变窄（释放的空间只会让它变宽）', g2.body.w >= g1.body.w,
+    `${g1.body.w} → ${g2.body.w}`)
+  step(`折叠左栏：正文列宽不超过阅读宽度上限（--content-max-width=${comfort}）`,
+    g2.body.w <= comfort + 1, `body=${g2.body.w} 上限=${comfort}`)
+  step('折叠左栏：正文列居左（左缘 = 第三栏左缘）', Math.abs(g2.body.l - g2.main.l) <= 2,
+    `body.l=${g2.body.l} main.l=${g2.main.l}`)
   step('折叠左栏：信息面板仍在可视区', !!g2.panel && g2.panel.l >= 0 && g2.panel.r <= g2.vw + 1,
     g2.panel ? `l=${g2.panel.l} r=${g2.panel.r}` : 'no-panel')
 
@@ -216,9 +226,15 @@ try {
   await sleep(700)
   const g3 = await geo()
   step('沉浸模式：第三栏盒子宽度不变', g3.main.w === g1.main.w, `${g1.main.w} → ${g3.main.w}`)
-  step('沉浸模式：正文列宽度不变', g3.body.w === g1.body.w, `${g1.body.w} → ${g3.body.w}`)
-  step('沉浸模式：正文列居左（同一公式，rail=24）', Math.abs(g3.body.l - expectLeft(g3)) <= 2,
-    `l=${g3.body.l} 期望≈${expectLeft(g3)}`)
+  step('沉浸模式：正文列不变窄', g3.body.w >= g1.body.w, `${g1.body.w} → ${g3.body.w}`)
+  step('沉浸模式：正文列宽不超过阅读宽度上限', g3.body.w <= comfort + 1, `body=${g3.body.w} 上限=${comfort}`)
+  /*
+   * 沉浸态第三栏左缘是 0（侧栏变成 24px 悬浮轨），正文列还有一段左侧留白，
+   * 所以"贴 main 左缘"这条在沉浸档不成立。沉浸档要钉的形态是**跟着左移**：
+   * 左缘必须比常态更靠左（居中的话 l 不会变）。
+   */
+  step('沉浸模式：正文列跟着左移（左缘比常态更靠左）', g3.body.l < g1.body.l,
+    `常态 l=${g1.body.l} → 沉浸 l=${g3.body.l}（main.l=${g3.main.l}）`)
   step('沉浸模式：信息面板仍在可视区', !!g3.panel && g3.panel.l >= 0 && g3.panel.r <= g3.vw + 1,
     g3.panel ? `l=${g3.panel.l} r=${g3.panel.r}` : 'no-panel')
 
@@ -272,8 +288,10 @@ try {
   // ── ③ 图标按钮统一规格（--tap-min） ──────────────────────────────
   // 规格唯一来源是 `--tap-min`（基础 48，`min-width:840px` 档降 36，见 tokens.css
   // 与第 5 批 §9 已知偏差 1）：桌面档量到 36 是**设计值**，不是退步。
-  // 数量为 4：新建 / 从模板新建 / 多选 / 列表设置（"从模板新建"是后轮加的第
-  // 四颗；判据钉"同规格"，顺带钉数量，少一颗即是回归）。
+  //
+  // 第七十七轮：新建与「从模板新建」合并成**分体按钮**，尾段 `.list-new-caret`
+  // 宽度是 `--tap-min / 2`，**故意不挂 `.list-icon-btn`**（它不是独立工具，
+  // 而是新建这一控件的尾段）。故这里只对 `.list-icon-btn` 断言"同规格"。
   const tapMin = await cdp.evalJs(
     `parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--tap-min')) || 0`,
   )
@@ -285,10 +303,18 @@ try {
         label: b.getAttribute('aria-label') || '' }
     })
   })()`)
-  step(`顶部图标按钮同规格无背景（--tap-min=${tapMin} / 透明底 / 无边框，共 4 颗）`,
-    btns.length === 4 &&
+  step(`顶部图标按钮同规格无背景（--tap-min=${tapMin} / 透明底 / 无边框）`,
+    btns.length >= 2 &&
       btns.every((b) => b.bg === 'rgba(0, 0, 0, 0)' && b.border === '0px' && b.w === tapMin && b.h === tapMin),
     JSON.stringify(btns.map((b) => `${b.w}x${b.h}|${b.bg}|${b.border}|${b.label}`)))
+  /*
+   * 数量不再钉 4：第四十一轮把「新建 / 从模板新建」改成**只在容器档渲染**
+   * （`noCreateEntry`），全部笔记档只剩 多选 + 列表设置 两颗。钉 4 会把这套
+   * 设计判成回归，而真正的回归是"同规格 / 无背景 / 无边框"被破坏。
+   */
+  step('聚合视图（全部笔记）不渲染「新建」入口（创建属于容器）',
+    !btns.some((b) => /新建/.test(b.label)),
+    btns.map((b) => b.label).join(' | '))
 
   const iconBefore = await cdp.evalJs(
     `(document.querySelector('.list-select-toggle svg') || {}).outerHTML || ''`,
@@ -388,8 +414,28 @@ try {
   step('大纲不显示"还没有标题"', outline.empty === null, outline.empty || '')
 
   // ── ⑥ 新建 → 编辑态；打开已有 → 预览态 ─────────────────────────
+  /*
+   * 【第四十一轮】起"创建属于容器，不属于聚合视图"：`noCreateEntry` 为真时
+   * （全部笔记 / 收藏 / 归档等聚合档，或带收窄）新建与「从模板新建」都不渲染 ——
+   * 旧判据直接在"全部笔记"上点 `.list-new`，取到 null 后 `null.click()` 把整份
+   * 脚本打断（后面的 ⑥~⑧ 全部没跑，报告却看着像"这几项没问题"）。
+   * 先切到容器（收件箱），再点新建。
+   */
+  await cdp.evalJs(`(function () {
+    var b = Array.from(document.querySelectorAll('.side-item')).filter(function (x) {
+      return (x.textContent || '').trim().indexOf('收件箱') === 0
+    })[0]
+    if (b) b.click()
+  })()`)
+  await sleep(1200)
+  const newBtnState = await cdp.evalJs(`(function () {
+    var b = document.querySelector('.list-new')
+    return b ? 'ok' : 'missing'
+  })()`)
+  step('切到容器（收件箱）后出现「新建」入口', newBtnState === 'ok', newBtnState)
+
   const uidBeforeNew = await cdp.evalJs(`location.pathname.split('/').pop() || ''`)
-  await cdp.evalJs(`document.querySelector('.list-new').click()`)
+  await cdp.evalJs(`(function () { var b = document.querySelector('.list-new'); if (b) b.click() })()`)
   /*
    * 必须等 **URL 变成新 uid**，不能等"编辑器出现"—— 点击前编辑器就已经在
    * （上一篇还在），那个条件立刻成立，接着往下走会和"新建→跳转"抢跑：

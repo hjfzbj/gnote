@@ -2,6 +2,8 @@ import { createApp } from 'vue'
 import App from './App.vue'
 import { router } from './router'
 import './styles/tokens.css'
+// 浮层进出场（遮罩淡入 / 抽屉滑入）—— 跨组件共用一组类，避免三份漂移。
+import './styles/motion.css'
 // 5.3 渲染产物的排版（代码块 / 行号 / 复制按钮）。缺它时 Shiki 的 .line 会首尾相接。
 import './styles/markdown.css'
 // 5.11：导出 PDF 依赖的打印样式（window.print + @media print）。

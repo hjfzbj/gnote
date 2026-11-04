@@ -254,24 +254,30 @@ step(
 
 // 抽屉：手机档唯一的导航入口，必须在视图页也能打开
 await go('/tags', 2600)
-await evalJs(`(function(){
+/*
+ * 底栏按钮的无障碍名后来补了目的地说明（"菜单" → "菜单（侧边栏）"）——
+ * 精确等值匹配就此点空，抽屉永远不开，判据却只报"抽屉打不开"，
+ * 看起来像产品坏了。按前缀匹配，名字再补充说明也不受影响。
+ */
+const menuHit = await evalJs(`(function(){
   var bs = document.querySelectorAll('.mtb-btn')
   for (var i = 0; i < bs.length; i++) {
-    if ((bs[i].getAttribute('aria-label') || '') === '菜单') { bs[i].click(); return true }
+    if (/^菜单/.test(bs[i].getAttribute('aria-label') || '')) { bs[i].click(); return bs[i].getAttribute('aria-label') }
   }
-  return false
+  return ''
 })()`)
 await sleep(900)
 const drawer = await evalJs(`(function(){
   var sh = document.querySelector('.shell'); var side = document.querySelector('.shell-side')
   if (!side) return null
   var r = side.getBoundingClientRect()
-  return { cls: sh ? sh.className : '', left: Math.round(r.left), w: Math.round(r.width), mask: !!document.querySelector('.shell-mask') }
+  return { cls: sh ? sh.className : '', left: Math.round(r.left), w: Math.round(r.width),
+           mask: !!document.querySelector('.shell-mask, [class*=shell-mask]') }
 })()`)
 step(
   'B 手机 /tags：底栏「菜单」能打开抽屉（含遮罩）',
   drawer !== null && drawer.cls.indexOf('shell-drawer') >= 0 && drawer.left >= -1 && drawer.mask,
-  JSON.stringify(drawer),
+  `btn=${menuHit} ` + JSON.stringify(drawer),
 )
 
 // ═══ C. 桌面档：布局与底栏回归 ═════════════════════════════════════════

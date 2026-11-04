@@ -19,6 +19,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
+
+	"golang.org/x/text/encoding"
+	"golang.org/x/text/encoding/simplifiedchinese"
+	xunicode "golang.org/x/text/encoding/unicode"
 
 	"notes/internal/apierr"
 	"notes/internal/db"
@@ -974,6 +979,67 @@ func (s *importSource) openLoose(name string) (io.ReadCloser, int64, error) {
 	return f, st.Size(), nil
 }
 
+// openByBase 按**基名**在全包（含散装）里找资源（第七十轮，Obsidian 语义）。
+//
+// Obsidian 的 `![[img.png]]` 是全库按文件名解析的 —— 正文里不写路径，附件
+// 常集中在 attachments/ 子目录。只按"笔记目录 + 路径"精确匹配会让这类导入
+// 的图片**全部落空**（正文链接一个都改写不了，报告一屏"未找到"）。
+//
+// 歧义处理与 openLoose 的基名登记口径一致：**唯一命中才用**。同名多义
+// （两个目录下各有一个 a.png）时宁可报"无法确定"，也绝不猜错资源 ——
+// 猜错比缺失更糟：正文会指向另一张图，且毫无提示。
+func (s *importSource) openByBase(base string) (io.ReadCloser, int64, error) {
+	if base == "" || base == "." || base == "/" {
+		return nil, 0, fmt.Errorf("未找到该资源（ZIP 包内与同时上传的文件中都没有）")
+	}
+	// 候选：ZIP 条目按 safeZipName 归一后比基名；散装索引同名回落已在
+	// appendLooseFiles 按"无冲突"登记，这里只认精确基名键。
+	var zf *zip.File
+	nHit := 0
+	if s.zr != nil {
+		for _, f := range s.zr.File {
+			if f.FileInfo().IsDir() {
+				continue
+			}
+			got, err := safeZipName(f.Name)
+			if err != nil {
+				continue
+			}
+			if path.Base(got) == base {
+				zf = f
+				nHit++
+			}
+		}
+	}
+	var loosePath string
+	if p, ok := s.loose[base]; ok {
+		loosePath = p
+		nHit++
+	}
+	if nHit == 0 {
+		// 文案要点出**两种可能**：ZIP 里没有 / 散装导入时没一起选上。
+		// 只写"包内未找到"会让散装用户以为程序把文件弄丢了。
+		return nil, 0, fmt.Errorf("未找到该资源（ZIP 包内与同时上传的文件中都没有）")
+	}
+	if nHit > 1 {
+		return nil, 0, fmt.Errorf("找到多个同名资源 %q，无法确定引用的是哪一个（请改用带目录的相对路径）", base)
+	}
+	if zf != nil {
+		rc, err := zf.Open()
+		return rc, int64(zf.UncompressedSize64), err
+	}
+	f, err := os.Open(loosePath)
+	if err != nil {
+		return nil, 0, fmt.Errorf("读取附带资源失败")
+	}
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("读取附带资源失败")
+	}
+	return f, st.Size(), nil
+}
+
 func (s *importSource) Close() {
 	if s.zf != nil {
 		_ = s.zf.Close()
@@ -1150,7 +1216,8 @@ func appendLooseFiles(src *importSource, loose []ImportFileRef, keepFM bool) {
 			src.unreadable = append(src.unreadable, f.Name)
 			continue
 		}
-		pn := buildPendingLoose(f.Name, string(raw), f.ModTime, keepFM)
+		// decodeText：GBK/UTF-16 的 .md 归一成 UTF-8（第七十轮，与 ZIP 分支同源）。
+		pn := buildPendingLoose(f.Name, decodeText(raw), f.ModTime, keepFM)
 		src.notes = append(src.notes, pn)
 	}
 	for _, f := range loose {
@@ -1206,7 +1273,8 @@ func buildPendingFromZip(zr *zip.Reader, name string, metaByUID map[string]Expor
 	// 包内 uid = notes/<uid>.md 的文件名主干
 	base := trimMarkdownExt(path.Base(name))
 	n := &pendingNote{path: name, uidMap: map[string]string{}, meta: map[string]interface{}{}}
-	body := stripBOM(string(raw))
+	// decodeText：GBK/UTF-16 的 .md 归一成 UTF-8，避免整篇乱码入库（第七十轮）。
+	body := stripBOM(decodeText(raw))
 	fm, rest := splitFrontmatter(body)
 	if fm != nil {
 		n.title = fm.Title
@@ -1357,6 +1425,45 @@ const titleScanLines = 30
 // 解析入口剥一次，正文内部不动。
 func stripBOM(s string) string {
 	return strings.TrimPrefix(s, "\ufeff")
+}
+
+// decodeText 把 .md 原始字节归一成 UTF-8 字符串（第七十轮）。
+//
+// 用户口径："导入必须可靠且正确，稳定……不能乱码"。而 `string(raw)` 是按
+// UTF-8 解读的：GBK/GB18030 编码的 .md（中文 Windows 记事本/老编辑器的
+// 默认落盘编码）导入后**整篇乱码** —— 不是"个别字不对"，是全文不可读。
+//
+// 归一顺序（判定保守，绝不把正确 UTF-8 改坏）：
+//   - 合法 UTF-8 → 原样返回（BOM 交给 stripBOM，不做二次处理）；
+//   - UTF-16 LE/BE（带 BOM）→ 按 BOM 解码（Windows"Unicode"保存的文档）；
+//   - 其余（非法 UTF-8）→ 按 GB18030（GBK/GB2312 的超集）转 UTF-8；
+//     仍失败则按原始字节返回 —— 宁可留乱码也不丢字节，且报告不报"成功转换"。
+//
+// 只作用于**正文文件**（.md）；附件是二进制，不经这里。
+func decodeText(raw []byte) string {
+	if utf8.Valid(raw) {
+		return string(raw)
+	}
+	// UTF-16 带 BOM：FF FE / FE FF 开头，且整体多半不是合法 UTF-8。
+	if len(raw) >= 2 {
+		var enc encoding.Encoding
+		switch {
+		case raw[0] == 0xFF && raw[1] == 0xFE:
+			enc = xunicode.UTF16(xunicode.LittleEndian, xunicode.UseBOM)
+		case raw[0] == 0xFE && raw[1] == 0xFF:
+			enc = xunicode.UTF16(xunicode.BigEndian, xunicode.UseBOM)
+		}
+		if enc != nil {
+			if out, err := enc.NewDecoder().Bytes(raw); err == nil {
+				return string(out)
+			}
+		}
+	}
+	// GB18030 是 GBK/GB2312 的超集：中文 Windows 的"ANSI"文档基本都在其内。
+	if out, err := simplifiedchinese.GB18030.NewDecoder().Bytes(raw); err == nil {
+		return string(out)
+	}
+	return string(raw)
 }
 
 // compactSpace 把连续空白压成一个空格并去掉首尾空白。
@@ -1836,12 +1943,34 @@ func rewriteNoteAssets(ctx context.Context, d *sql.DB, p ImportParams, n *pendin
 				failed[r.url] = err.Error()
 				continue
 			}
+			/*
+			 * 【第七十轮】相对引用的解析是**三级回落**，而不是只认"笔记目录 + 路径"。
+			 *
+			 * 原实现只做 `resolveRelative(笔记目录, 路径)` 一次精确匹配。对 GFM
+			 * （Typora / 本系统导出）够用，但两家行业来源的语义不是这样：
+			 *   · Obsidian 的 `![[img.png]]` 是**全库按文件名**解析（附件通常集中在
+			 *     attachments/ 子目录，正文里不写路径）—— 只按笔记目录找，图片
+			 *     全部"未找到"，正文链接一个都改写不了；
+			 *   · Obsidian 的 `![[folder/img.png]]` 又是**库根相对**，不是笔记相对。
+			 * Joplin 的 `:/id` 与 Notion 的 `%20` 路径已在 normalizeAssetPath 映射好，
+			 * 不受影响。
+			 *
+			 * 回落顺序（前一级命中即停，绝不越过"精确"去猜）：
+			 *   ① 笔记目录相对（GFM 标准语义）；
+			 *   ② 包根相对（Obsidian 带目录的写法）；
+			 *   ③ 唯一基名全包查找（Obsidian 只写文件名的写法；同名多义**不猜**，
+			 *      报"无法确定"，与 openLoose 的基名无歧义口径一致）。
+			 */
 			rc, size, err := src.Open(rel)
+			if err != nil && r.openPath != rel {
+				rc, size, err = src.Open(r.openPath)
+			}
+			if err != nil {
+				rc, size, err = src.openByBase(path.Base(r.openPath))
+			}
 			if err != nil {
 				st.KeptOriginal++
-				// 文案要点出**两种可能**：ZIP 里没有 / 散装导入时没一起选上。
-				// 只写"包内未找到"会让散装用户以为程序把文件弄丢了。
-				failed[r.url] = "未找到该资源（ZIP 包内与同时上传的文件中都没有）"
+				failed[r.url] = err.Error()
 				continue
 			}
 			a, err := saveImportAsset(ctx, d, p.DataDir, p.TempDir, rc, size,

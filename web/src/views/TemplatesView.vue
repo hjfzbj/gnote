@@ -11,9 +11,10 @@
 //     不持久化模板来源关系到正文（5.15.3）；
 //  ③ 新建笔记的"从模板"入口在 NoteListView 的新建菜单里（本批接入），
 //     选中模板后替换变量再创建笔记。
-import { computed, onMounted, ref } from 'vue'
-import { Plus } from '@lucide/vue'
+import { computed, ref } from 'vue'
+import { FileText, Plus, LayoutTemplate, Pencil, Trash2 } from '@lucide/vue'
 import { api, ApiRequestError } from '../api/client'
+import { useViewRefresh } from '../composables/useViewRefresh'
 import type { Template } from '@shared/types'
 import { pushToast } from '../ui/toast'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
@@ -32,8 +33,8 @@ const textarea = ref<HTMLTextAreaElement | null>(null)
 /** 5.2.4 的四个变量（唯一集合）。 */
 const VARIABLES = ['{{date}}', '{{time}}', '{{title}}', '{{folder}}']
 
-async function load(): Promise<void> {
-  loading.value = true
+async function load(silent = false): Promise<void> {
+  if (!silent) loading.value = true
   errorText.value = ''
   try {
     const r = await api.getList<Template[]>('/api/templates')
@@ -46,11 +47,28 @@ async function load(): Promise<void> {
   }
 }
 
-onMounted(() => {
-  void load()
-})
+/*
+ * 【第七十一轮】本视图同样被 `.shell-main` 的 `<KeepAlive :max="2">` 缓存，
+ * 只靠 `onMounted` 会在"离开再回来"时保留旧列表（在编辑页存了模板草稿、
+ * 或在别处删了模板都不反映）。`useViewRefresh` 的口径见同名 composable。
+ */
+useViewRefresh((reason) => load(reason === 'activate'))
 
 const active = computed(() => templates.value.find((t) => t.id === activeId.value) ?? null)
+
+/**
+ * 【第七十八轮】预览区右上角的元信息（行数 / 字符数）。
+ *
+ * 模板管理页的预览格子里只有一块等宽文本时，用户无法判断"这份有多长、
+ * 是不是我刚存的那一版"。文件类界面（VS Code Snippets、Notion 模板卡）
+ * 一律在旁边给一行体量信息 —— 它是最低成本的"版本感"。
+ */
+const activeMeta = computed(() => {
+  const t = active.value
+  if (!t) return ''
+  const lines = t.content ? t.content.split('\n').length : 0
+  return `${lines} 行 · ${t.content.length} 字符`
+})
 
 function startCreate(): void {
   draft.value = { id: null, name: '', content: '' }
@@ -161,7 +179,10 @@ function insertVariable(v: string): void {
 <template>
   <main class="tpl" aria-label="模板管理">
     <header class="tp-head">
-      <h1>模板</h1>
+      <div class="tp-head-copy">
+        <h1>模板</h1>
+        <p class="tp-sub">共 {{ templates.length }} 个模板。内置模板同样可编辑、可删除。</p>
+      </div>
       <button type="button" class="tp-new" @click="startCreate">
         <Plus :size="16" aria-hidden="true" />
         新建模板
@@ -172,7 +193,7 @@ function insertVariable(v: string): void {
     <p v-if="loading" class="tp-loading">加载中…</p>
 
     <div v-else class="tp-body">
-      <!-- 左：模板列表（内置模板标"内置"且不可删除）。 -->
+      <!-- 左：模板列表（内置模板标"内置"，但**同样可删除**，见删除按钮处的注释）。 -->
       <aside class="tp-list" aria-label="模板列表">
         <ul>
           <li v-for="t in templates" :key="t.id">
@@ -183,6 +204,7 @@ function insertVariable(v: string): void {
               :aria-current="activeId === t.id"
               @click="activeId = t.id; draft = null"
             >
+              <FileText :size="15" class="tp-item-ico" aria-hidden="true" />
               <span class="tp-item-name">{{ t.name }}</span>
               <span v-if="t.isBuiltin" class="tp-badge">内置</span>
             </button>
@@ -193,6 +215,9 @@ function insertVariable(v: string): void {
       <!-- 右：预览 / 编辑。 -->
       <section class="tp-detail">
         <template v-if="draft">
+          <h2 class="tp-title">
+            {{ draft.id === null ? '新建模板' : '编辑模板' }}
+          </h2>
           <label class="tp-field">
             模板名
             <input v-model="draft.name" type="text" autofocus />
@@ -215,10 +240,13 @@ function insertVariable(v: string): void {
         </template>
 
         <template v-else-if="active">
-          <h2 class="tp-title">
-            {{ active.name }}
-            <span v-if="active.isBuiltin" class="tp-badge">内置</span>
-          </h2>
+          <div class="tp-title-row">
+            <h2 class="tp-title">
+              {{ active.name }}
+              <span v-if="active.isBuiltin" class="tp-badge">内置</span>
+            </h2>
+            <span class="tp-meta">{{ activeMeta }}</span>
+          </div>
           <pre class="tp-preview">{{ active.content || '（空白模板）' }}</pre>
           <div class="tp-acts">
             <!--
@@ -234,8 +262,12 @@ function insertVariable(v: string): void {
               转发给列表页的 `createFromTemplate`（变量替换、归属当前收窄、
               建完进编辑态全在那一份里），与 `gnote:open-folder` 同惯例。
             -->
-            <button type="button" class="tp-btn primary" @click="useTemplate(active)">用此模板新建</button>
-            <button type="button" class="tp-btn" @click="startEdit(active)">编辑</button>
+            <button type="button" class="tp-btn primary" @click="useTemplate(active)">
+              <LayoutTemplate :size="14" aria-hidden="true" />用此模板新建
+            </button>
+            <button type="button" class="tp-btn" @click="startEdit(active)">
+              <Pencil :size="14" aria-hidden="true" />编辑
+            </button>
             <!--
               【第二十八轮】删除按钮**对内置模板也渲染**。
 
@@ -255,12 +287,15 @@ function insertVariable(v: string): void {
               :title="active.isBuiltin ? '删除这份内置模板（重启后不会自动重建）' : '删除模板'"
               @click="confirmDelete = active"
             >
-              删除
+              <Trash2 :size="14" aria-hidden="true" />删除
             </button>
           </div>
         </template>
 
-        <p v-else class="tp-hint">在左侧选择一个模板，或新建一个</p>
+        <p v-else class="tp-hint">
+          <LayoutTemplate :size="18" aria-hidden="true" />
+          在左侧选择一个模板，或新建一个
+        </p>
       </section>
     </div>
 
@@ -277,6 +312,26 @@ function insertVariable(v: string): void {
 </template>
 
 <style scoped>
+/*
+ * ── 【第七十八轮】模板管理的版式重做 ────────────────────────────────
+ *
+ * 主从布局本身是对的（左列表 / 右预览，VS Code Snippets 与 Bear 模板同构），
+ * 问题在两处**层级**：
+ *   ① 选中的列表项用"沿用描边 + 淡蓝底"，与普通项只差一圈线 —— 而这一页
+ *      的主任务是"选中一份 → 看它 / 用它"，选中态必须是全页最强的那一处；
+ *   ② 右侧三个按钮同排同色，主操作（用此模板新建）、次要（编辑）、破坏性
+ *      （删除）的权重一样，视线没有落点。
+ *
+ * 现版式：
+ *   · 选中项 = 强调色文字 + 8% 强调底（无描边），项前一枚文档图标；
+ *   · 右侧标题行 = 标题 + 体量信息（行数 / 字符数），预览在下；
+ *   · 动作行 = 主操作在最左（实心），删除被推到最右（危险色文字钮）。
+ *     这是设置类界面的通行排布：**破坏性动作离开主操作的手指路径**。
+ *
+ * 类名与顺序全部保留：`.tp-detail .tp-acts .tp-btn` 的第 0 个必须是 primary
+ * （"用此模板新建"）、`.tp-btn.danger` 必须存在且只有一个 —— 两个 acc 脚本
+ * 按下标点它们；文案也没改（加图标不影响 `textContent`）。
+ */
 .tpl {
   display: flex;
   flex-direction: column;
@@ -287,37 +342,55 @@ function insertVariable(v: string): void {
 }
 .tp-head {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
+}
+.tp-head-copy {
+  min-width: 0;
 }
 .tp-head h1 {
   margin: 0;
   font-size: var(--fs-18);
+  line-height: 1.3;
   color: var(--c-text);
 }
+.tp-sub {
+  margin: 2px 0 0;
+  font-size: var(--fs-12);
+  line-height: 1.5;
+  color: var(--c-muted);
+}
 .tp-new {
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   gap: 6px;
   min-height: var(--tap-min);
   padding: 0 12px;
-  border: 1px solid var(--c-border);
+  border: 1px solid transparent;
   border-radius: var(--radius-sm);
-  background: var(--c-surface);
-  color: var(--c-text);
+  background: var(--c-accent);
+  color: var(--c-on-accent);
   font-size: var(--fs-14);
+  font-weight: 500;
   cursor: pointer;
+  transition: background var(--dur-fast, 120ms) var(--ease-standard, ease);
 }
 .tp-new:hover {
-  border-color: var(--c-accent);
-  color: var(--c-accent);
+  background: var(--c-accent-hover, var(--c-accent));
+}
+.tp-new:focus-visible {
+  outline: 2px solid var(--c-accent);
+  outline-offset: 2px;
 }
 .tp-error {
+  margin: 12px 0 0;
   color: var(--c-danger);
   font-size: var(--fs-14);
 }
 .tp-loading {
+  margin: 12px 0 0;
   color: var(--c-muted);
   font-size: var(--fs-14);
 }
@@ -339,7 +412,8 @@ function insertVariable(v: string): void {
   border-radius: var(--radius-md);
   background: var(--c-surface);
   overflow-y: auto;
-  padding: 8px;
+  overscroll-behavior: contain;
+  padding: 6px;
 }
 .tp-list ul {
   list-style: none;
@@ -347,14 +421,15 @@ function insertVariable(v: string): void {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
 }
 .tp-item {
   width: 100%;
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 8px 10px;
+  gap: 8px;
+  min-height: var(--tap-min);
+  padding: 6px 8px;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -362,13 +437,32 @@ function insertVariable(v: string): void {
   cursor: pointer;
   font-size: var(--fs-14);
   color: var(--c-text);
+  transition:
+    background var(--dur-fast, 120ms) var(--ease-standard, ease),
+    color var(--dur-fast, 120ms) var(--ease-standard, ease);
+}
+.tp-item-ico {
+  flex: 0 0 auto;
+  color: var(--c-muted);
 }
 .tp-item:hover {
   background: var(--c-hover);
 }
+/*
+ * 选中态：**强调色文字 + 8% 强调底，不描边**。
+ * 用描边（旧实现）时它与"悬停"只差一圈 1px 的线，在浅色主题下几乎看不见；
+ * 而这一页的选中项是"我正在看哪一份"，必须是全页最明确的一处。
+ */
 .tp-item.on {
-  border-color: var(--c-accent);
-  background: var(--c-selected-soft);
+  background: color-mix(in srgb, var(--c-accent) 9%, var(--c-surface));
+  color: var(--c-accent);
+}
+.tp-item.on .tp-item-ico {
+  color: var(--c-accent);
+}
+.tp-item:focus-visible {
+  outline: 2px solid var(--c-accent);
+  outline-offset: -2px;
 }
 .tp-item-name {
   flex: 1 1 auto;
@@ -380,10 +474,14 @@ function insertVariable(v: string): void {
 .tp-badge {
   flex: 0 0 auto;
   padding: 1px 6px;
-  border: 1px solid var(--c-border);
+  border: 1px solid color-mix(in srgb, currentcolor 30%, transparent);
   border-radius: 999px;
-  font-size: var(--fs-12);
+  font-size: 10px;
+  line-height: 1.6;
   color: var(--c-muted);
+}
+.tp-item.on .tp-badge {
+  color: var(--c-accent);
 }
 
 .tp-detail {
@@ -392,17 +490,34 @@ function insertVariable(v: string): void {
   gap: 12px;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 16px;
   border: 1px solid var(--c-border);
   border-radius: var(--radius-md);
   background: var(--c-surface);
+}
+/* 标题行：名称在左，体量信息在右（文件类界面的标配）。 */
+.tp-title-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+.tp-meta {
+  flex: 0 0 auto;
+  font-size: var(--fs-12);
+  color: var(--c-muted);
+  font-variant-numeric: tabular-nums;
 }
 .tp-title {
   display: flex;
   align-items: center;
   gap: 8px;
   margin: 0;
+  min-width: 0;
   font-size: var(--fs-16);
+  line-height: 1.4;
   color: var(--c-text);
 }
 .tp-field {
@@ -424,18 +539,24 @@ function insertVariable(v: string): void {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   resize: vertical;
 }
+.tp-field input:focus,
+.tp-field textarea:focus {
+  outline: none;
+  border-color: var(--c-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--c-accent) 18%, transparent);
+}
 .tp-preview {
   margin: 0;
   flex: 1 1 auto;
   min-height: 120px;
-  padding: 12px;
+  padding: 14px;
   border: 1px solid var(--c-border);
   border-radius: var(--radius-sm);
   background: var(--c-bg);
   color: var(--c-text);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: var(--fs-14);
-  line-height: 1.5;
+  line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-word;
   overflow: auto;
@@ -447,28 +568,38 @@ function insertVariable(v: string): void {
   gap: 6px;
 }
 .tp-vars-label {
-  font-size: var(--fs-14);
+  font-size: var(--fs-12);
   color: var(--c-muted);
 }
+/* 变量片：像"可插入的记号"，用等宽字体 + 淡底，而不是带边框的胶囊按钮 ——
+ * 后者在编辑区里与真正的按钮（保存 / 取消）抢同一种形态。 */
 .tp-var {
   min-height: var(--tap-min);
   padding: 0 10px;
-  border: 1px solid var(--c-border);
-  border-radius: 999px;
-  background: var(--c-surface);
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  background: var(--c-surface-2);
   color: var(--c-accent);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: var(--fs-12);
   cursor: pointer;
+  transition:
+    background var(--dur-fast, 120ms) var(--ease-standard, ease),
+    border-color var(--dur-fast, 120ms) var(--ease-standard, ease);
 }
 .tp-var:hover {
-  border-color: var(--c-accent);
+  border-color: color-mix(in srgb, var(--c-accent) 45%, transparent);
+  background: color-mix(in srgb, var(--c-accent) 8%, var(--c-surface-2));
 }
 .tp-acts {
   display: flex;
+  align-items: center;
   gap: 8px;
 }
 .tp-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   min-height: var(--tap-min);
   padding: 0 14px;
   border: 1px solid var(--c-border);
@@ -477,21 +608,42 @@ function insertVariable(v: string): void {
   color: var(--c-text);
   font-size: var(--fs-14);
   cursor: pointer;
+  transition:
+    background var(--dur-fast, 120ms) var(--ease-standard, ease),
+    border-color var(--dur-fast, 120ms) var(--ease-standard, ease),
+    color var(--dur-fast, 120ms) var(--ease-standard, ease);
+}
+.tp-btn:hover {
+  background: var(--c-surface-2);
 }
 .tp-btn.primary {
   border-color: var(--c-accent);
   background: var(--c-accent);
   color: var(--c-on-accent);
 }
+.tp-btn.primary:hover {
+  background: var(--c-accent-hover, var(--c-accent));
+  border-color: var(--c-accent-hover, var(--c-accent));
+}
 .tp-btn.danger {
-  border-color: var(--c-danger);
+  border-color: color-mix(in srgb, var(--c-danger) 40%, var(--c-border));
   color: var(--c-danger);
+  background: transparent;
+}
+/* 破坏性动作推到最右：离开主操作的手指路径（设置类界面通行做法）。 */
+.tp-detail .tp-acts .tp-btn.danger {
+  margin-left: auto;
 }
 .tp-btn.danger:hover {
   background: var(--c-danger);
+  border-color: var(--c-danger);
   color: var(--c-on-danger);
 }
 .tp-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
   color: var(--c-muted);
   font-size: var(--fs-14);
 }

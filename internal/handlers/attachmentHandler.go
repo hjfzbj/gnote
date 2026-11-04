@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"database/sql"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -176,17 +177,70 @@ func (h *AttachmentHandler) Content(c *gin.Context) {
 	http.ServeContent(w, c.Request, a.Filename, st.ModTime(), f)
 }
 
+// Stats 是 GET /api/attachments/stats（第七十三轮）。
+//
+// 列表端点是游标分页的，前端拿不到"全库一共多少附件、一共多大"；附件页头部
+// 原来用已加载页求和，数字**必然偏小**（300 个附件显示成"共 200 个"）。这个
+// 端点把计数与体积做成全量聚合，与孤儿队列的 count/totalBytes 同一口径。
+func (h *AttachmentHandler) Stats(c *gin.Context) {
+	st, err := services.GetAttachmentStats(c.Request.Context(), h.db)
+	if err != nil {
+		WriteError(c, err)
+		return
+	}
+	WriteData(c, st)
+}
+
 // Delete 是 DELETE /api/attachments/:uid → 标记待清理（不删物理文件）。
 //
-// 仍绑定笔记的附件**不禁止删除**（5.10：用户可能确实要回收空间），是否二次确认
-// 由前端判断（响应里的 noteUid 非 null 即"仍被引用"）。
+// 仍绑定笔记的附件**不禁止删除**（5.10：用户可能确实要回收空间），但必须让用户
+// **知情**。第七十三轮补上服务端判定：
+//
+//	默认：附件仍被 N 篇笔记的正文 / 封面引用 → 409 ATTACHMENT_IN_USE，
+//	      前端据此弹二次确认（"这些位置会显示不出来"）；
+//	?force=1：确认过了，照旧标记待清理。
+//
+// 为什么判定放在服务端而不是前端：前端只知道"noteUid 非空"（= 上传时绑定过），
+// 并不知道**正文里是否还写着这段 URL**、也不知道有没有别的笔记拿它当封面。
+// 只看 noteUid 会把"上传了但没插进正文"的图也拦下来（误报），而漏掉"正文还在
+// 引用、但 note_id 已被标为空"的真冲突。与 RemoveNoteCover 用的是同一个谓词
+// （`instr(content, uid)`），两处不能各写一套。
 func (h *AttachmentHandler) Delete(c *gin.Context) {
+	uid := c.Param("uid")
+	force := c.Query("force") == "1" || c.Query("force") == "true"
+	if !force {
+		refs, err := services.CountAttachmentRefs(c.Request.Context(), h.db, uid)
+		if err != nil {
+			WriteError(c, err)
+			return
+		}
+		if refs.Total() > 0 {
+			WriteError(c, apierr.New(apierr.AttachmentInUse, inUseMessage(refs)))
+			return
+		}
+	}
 	if err := services.MarkOrphan(c.Request.Context(), h.db,
-		c.Param("uid"), services.NowISO()); err != nil {
+		uid, services.NowISO()); err != nil {
 		WriteError(c, err)
 		return
 	}
 	WriteNoContent(c)
+}
+
+// inUseMessage 把引用处数写成**用户能判断后果**的一句话。
+//
+// 分两种说法而不是合并成"被引用 N 处"：正文引用意味着"打开笔记会看到裂图"，
+// 封面引用意味着"卡片封面变成空白"，用户要据此决定删不删。两个数字都为 0 时
+// 不会走到这里（调用方已判 `Total() > 0`）。
+func inUseMessage(r services.AttachmentRefs) string {
+	switch {
+	case r.Notes > 0 && r.Covers > 0:
+		return fmt.Sprintf("该附件仍被 %d 篇笔记的正文引用、%d 处用作封面；删除后这些位置将显示不出来（30 天内可从待清理队列恢复）", r.Notes, r.Covers)
+	case r.Notes > 0:
+		return fmt.Sprintf("该附件仍被 %d 篇笔记的正文引用；删除后这些位置将显示不出来（30 天内可从待清理队列恢复）", r.Notes)
+	default:
+		return fmt.Sprintf("该附件仍被 %d 篇笔记用作封面；删除后封面将显示不出来（30 天内可从待清理队列恢复）", r.Covers)
+	}
 }
 
 // Restore 是 POST /api/attachments/:uid/restore（5.2.2 一键恢复关联）。

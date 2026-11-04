@@ -313,9 +313,25 @@ type KanbanParams struct {
 // GroupByMax 是 6.5 的分组上限（**除"未分类"外**最多渲染的列数）。
 const GroupByMax = 50
 
-// metaNameRe 是 5.7.1 的属性名白名单：拼进 json_extract 路径前**必须**校验
-// （禁止拼接未校验串）。
-var metaNameRe = regexp.MustCompile(`^[A-Za-z0-9_]{1,32}$`)
+// groupableKeyRe 是**可分组属性名**的白名单（第七十二轮从 ASCII 放宽到 Unicode）。
+//
+// 属性名会被**拼进** `json_extract(n.metadata, '$.<名>')` 的路径字面量（见
+// `grpExpr` 的说明：改成绑定参数会让 ncruces 的参数计数错位），所以它必须：
+//
+//  1. **不含 SQL 字符串元字符** —— 单引号会闭合字面量（注入）；
+//  2. **不含 JSON path 的元字符** —— `.` 是层级分隔（`$.a.b` 会去找 a 下的 b，
+//     而不是键 `a.b`），`[` `]` 是下标，`\` 是转义。这些字符不会报错，只会
+//     **静默分组为空**，属于最难归因的一类缺陷；
+//  3. **不含空白与控制字符** —— SQLite 的 path 解析器不接受裸空格。
+//
+// 【为什么原来是 ASCII，现在放宽】
+// 旧值是 `^[A-Za-z0-9_]{1,32}$`，而属性面板的键输入**没有任何校验**：用户写
+// `评分` 也能保存。于是"面板能存、看板 400"成为一条真实的断层 —— 第七十二轮
+// 补的"自定义属性分组"入口会把这个断层直接暴露成"列出来了却选不动"。
+// 行业口径（Notion 的 database 属性名、Obsidian Bases 的 frontmatter 键）都
+// 允许非 ASCII，故改成 Unicode 字母 / 数字 / 下划线 / 连字符。
+// Go 正则的 `{1,32}` 按 **rune** 计数，不是字节 —— 32 个汉字也是 32。
+var groupableKeyRe = regexp.MustCompile(`^[\p{L}\p{N}_-]{1,32}$`)
 
 // ParseGroupBy 校验 groupBy 参数（6.5 / 5.16）。
 func ParseGroupBy(raw string) (string, *apierr.Error) {
@@ -324,9 +340,9 @@ func ParseGroupBy(raw string) (string, *apierr.Error) {
 	}
 	if strings.HasPrefix(raw, "meta:") {
 		name := strings.TrimPrefix(raw, "meta:")
-		if !metaNameRe.MatchString(name) {
+		if !groupableKeyRe.MatchString(name) {
 			return "", apierr.New(apierr.InvalidArgument,
-				"属性名只能由字母、数字、下划线组成，长度 1–32")
+				"属性名只能由字母、数字、下划线、连字符组成，长度 1–32")
 		}
 		return raw, nil
 	}
@@ -561,8 +577,9 @@ func nonNilTasks(in []TaskItem) []TaskItem {
 //
 // 5.7.1 原文给的是 `'$.' || ?` 的绑定写法，这里改为**校验后把属性名拼进路径字面量**：
 //
-//	属性名已由 ParseGroupBy 用 ^[A-Za-z0-9_]{1,32}$ 校验，拼进 `'$.<name>'` 不可能
-//	引入 SQL 元字符 —— 这正是 5.7.1"服务端校验**后再拼进** json_extract 路径，
+//	属性名已由 ParseGroupBy 用 groupableKeyRe 校验（Unicode 字母 / 数字 / 下划线 /
+//	连字符，见该变量的说明），拼进 `'$.<name>'` 不可能引入 SQL 元字符或 JSON path
+//	元字符 —— 这正是 5.7.1"服务端校验**后再拼进** json_extract 路径，
 //	禁止拼接未校验串"的原意。
 //
 // 改的实际原因：ncruces（WASM 版 SQLite）在 `'$.' || ?` 形态下**参数计数与驱动预期

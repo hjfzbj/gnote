@@ -17,13 +17,18 @@
 //     【第六十六轮】拖拽因此**只在本列内成立**：跨列拖放不接受（不亮高亮、松手
 //     不动作），否则是"拖进别的列 → 实际改了状态 → 卡片跳回原列"的假动作。
 //     同一轮还修掉一个真 bug：拖拽发出的 status 被取反过（拖到已完成发的是 0）；
+//     【第七十二轮】`meta:` 的候选**不再写死两项**：除内置的 status / priority
+//     之外，还列出全库 metadata 里真实出现过的键（`GET /api/notes/property-keys`），
+//     理由见 `extraPropKeys` 的注释 —— 属性面板允许任意键，写死清单等于让它们
+//     填了没用；
 //  ⑥ **拖拽用 Pointer Events 自研**（4.3.6：不引入手势库），**只由把手发起**
 //     （把手 `touch-action: none`，卡片本体 `touch-action: auto`）—— HTML5
 //     Drag and Drop 在触屏上根本不派发事件，用它等于移动端没有拖拽。
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Check, Circle, GripVertical } from '@lucide/vue'
+import { ArrowUpRight, Check, Circle, GripVertical } from '@lucide/vue'
 import { api, ApiRequestError } from '../api/client'
+import { useViewRefresh } from '../composables/useViewRefresh'
 import type { KanbanResult, TaskItem } from '@shared/types'
 import { pushToast } from '../ui/toast'
 import { status as syncStatus, subscribe as subscribeSync, type SyncStatus } from '../sync/connection'
@@ -70,9 +75,9 @@ onBeforeUnmount(() => {
 /** 5.17 表格第 3 行：暂缓态（离线）禁用任务状态交互。 */
 const interactive = computed(() => sync.value.state !== 'deferred')
 
-async function loadList(reset: boolean): Promise<void> {
+async function loadList(reset: boolean, silent = false): Promise<void> {
   if (reset) {
-    loading.value = true
+    if (!silent) loading.value = true
     cursor.value = null
   } else {
     if (cursor.value === null || loadingMore.value) return
@@ -266,6 +271,64 @@ async function loadGroupByPref(): Promise<void> {
   }
 }
 
+/**
+ * 看板"分组依据"里的**内置**属性（其余都来自 `metadata` 里真实出现过的键）。
+ *
+ * 这两项仍然单列，不是因为"只有它们能用"（服务端 `meta:<任意名>` 早就支持），
+ * 而是因为它们有**专属契约**：看板拖拽改状态（5.7.2）与任务列表的优先级分组
+ * 都直接按这两个键读写，属于产品概念而不是用户自定义数据。
+ */
+const BUILTIN_META_KEYS = ['status', 'priority'] as const
+
+/**
+ * 全库出现过的自定义属性（第七十二轮）。
+ *
+ * 【为什么必须问服务端】属性名是任意字符串，且只存在于各篇笔记的 `metadata`
+ * JSON 里 —— 浏览器手里的列表只有当前这一页的 50 条，据此推出"有哪些属性"
+ * 会在第 51 篇之后静默漏掉（与 `[[` 补全同一个教训：候选范围是全库，不是
+ * 已加载的窗口）。
+ */
+const propKeys = ref<{ name: string; noteCount: number }[]>([])
+
+async function loadPropKeys(): Promise<void> {
+  try {
+    const r = await api.get<{ keys?: { name: string; noteCount: number }[] }>(
+      '/api/notes/property-keys',
+    )
+    propKeys.value = Array.isArray(r?.keys) ? r.keys : []
+  } catch {
+    // 取不到就只显示内置两项：下拉降级，不影响看板本身。
+    propKeys.value = []
+  }
+}
+
+/**
+ * 下拉里「自定义属性」那一组。
+ *
+ * 三件事：
+ *  ① 去掉两个内置键（它们在上面的固定组里，重复出现会让人以为有两个同名项）；
+ *  ② **把当前偏好指向的键补进来** —— 如果用户刚把那篇笔记的最后一个 `rating`
+ *     属性删掉，服务端清单里就没有它了，而 `kanban_group_by` 仍是 `meta:rating`。
+ *     不补的话 `<select>` 的 value 匹配不到任何 option，浏览器会显示**空白**，
+ *     看起来像"分组依据丢了"；
+ *  ③ 顺序沿用服务端（篇数降序），用得多的排在前面。
+ */
+const extraPropKeys = computed<{ name: string; noteCount: number }[]>(() => {
+  const list = propKeys.value.filter(
+    (k) => !(BUILTIN_META_KEYS as readonly string[]).includes(k.name),
+  )
+  const cur = groupBy.value.startsWith('meta:') ? groupBy.value.slice('meta:'.length) : ''
+  if (cur && !(BUILTIN_META_KEYS as readonly string[]).includes(cur) && !list.some((k) => k.name === cur)) {
+    return [{ name: cur, noteCount: 0 }, ...list]
+  }
+  return list
+})
+
+/** 选项文案：篇数是"这个分组值不值得选"的判断依据（0 = 已被删光，补位项）。 */
+function propKeyLabel(k: { name: string; noteCount: number }): string {
+  return k.noteCount > 0 ? `${k.name}（${k.noteCount} 篇）` : k.name
+}
+
 async function changeGroupBy(v: string): Promise<void> {
   groupBy.value = v
   try {
@@ -349,7 +412,25 @@ function doneOf(col: { tasks: TaskItem[] }): TaskItem[] {
 
 onMounted(() => {
   void loadGroupByPref()
+  void loadPropKeys()
   applyViewQuery()
+})
+
+/*
+ * 【第七十一轮】任务 / 看板与其它管理页一样在 `<KeepAlive :max="2">` 里缓存。
+ * 在笔记正文里勾掉几个待办、或在别处改了标签（看板按标签分组）之后再回来，
+ * 只靠 `onMounted` 会停在旧数据上。激活即重取（静默，不闪"加载中"）。
+ * 首次挂载仍由上面的 `onMounted` 与 `applyViewQuery` 负责，故这里只处理 activate。
+ */
+useViewRefresh((reason) => {
+  if (reason !== 'activate') return
+  /*
+   * 属性清单与看板数据一起重取：用户可能刚在编辑器里给某篇笔记加了一个新属性，
+   * 切回来时"分组依据"下拉必须立刻能选到它（否则又是一个"必须刷新网页"）。
+   */
+  void loadPropKeys()
+  if (mode.value === 'kanban') return loadKanban()
+  if (mode.value === 'list') return loadList(true, true)
 })
 
 // ── 看板拖拽（4.3.6：Pointer Events 自研 + 把手方案）──────────────────────
@@ -479,6 +560,32 @@ async function onCardToggle(t: TaskItem): Promise<void> {
           </template>
         </p>
       </div>
+      <!--
+        状态筛选（第七十五轮：由独立一行挪进标题行右侧，并改为**连体分段控件**）。
+
+        两条理由：
+          ① 它是**视图的过滤条件**，不是内容 —— 单独占一整行（旧实现）等于让
+             一个三选一的开关吃掉 44px 的纵向空间，而在窄屏上这一行还不能折行，
+             否则三个胶囊会挤成两行；
+          ② 三个胶囊（各自描边、各自圆角）读起来是**三个动作**，而它们实际是
+             "同一个过滤器的三种取值"。行业口径（Linear / Things / GitHub 的
+             filter tabs、iOS 的 segmented control）统一是**一个容器 + 内分隔线**，
+             选中项只换底色。
+
+        与版本历史的单栏/双栏切换用同一套控件语言（`.dt-modes`）：同一个 App 里
+        同一种"互斥取值"必须长得一样。
+      -->
+      <div v-if="mode === 'list'" class="tv-filter" role="group" aria-label="状态筛选">
+        <button type="button" :class="{ on: statusFilter === 'open' }" :aria-pressed="statusFilter === 'open'" @click="statusFilter = 'open'; onFilterChange()">
+          未完成
+        </button>
+        <button type="button" :class="{ on: statusFilter === 'done' }" :aria-pressed="statusFilter === 'done'" @click="statusFilter = 'done'; onFilterChange()">
+          已完成
+        </button>
+        <button type="button" :class="{ on: statusFilter === 'all' }" :aria-pressed="statusFilter === 'all'" @click="statusFilter = 'all'; onFilterChange()">
+          全部
+        </button>
+      </div>
       <!-- 看板：顶部下拉切分组依据（4.10 桌面布局；移动端同样保留）。 -->
       <div v-if="mode === 'kanban'" class="tv-groupby">
         <label for="kanban-groupby">分组依据</label>
@@ -489,92 +596,116 @@ async function onCardToggle(t: TaskItem): Promise<void> {
           @change="changeGroupBy(($event.target as HTMLSelectElement).value)"
         >
           <option value="tag">标签</option>
-          <option value="meta:status">metadata.status</option>
-          <option value="meta:priority">metadata.priority</option>
+          <!--
+            内置两项与自定义属性**分组显示**（`<optgroup>`）：前者是产品概念
+            （拖拽改状态、优先级分组都按它们读写），后者来自用户数据。混在一列
+            里会让人以为 `status` 也是自己加的属性，删不掉就会去属性面板找它。
+          -->
+          <optgroup label="看板属性">
+            <option value="meta:status">metadata.status</option>
+            <option value="meta:priority">metadata.priority</option>
+          </optgroup>
+          <!--
+            【第七十二轮】用户自定义属性 —— 候选来自服务端扫描全库 metadata
+            （`GET /api/notes/property-keys`），不是一张写死的清单。
+            在这一条之前，属性面板能加任意键、服务端也支持 `meta:<任意名>`，
+            但只有 `status` / `priority` 有入口 ⇒ 第三个键填了等于没填。
+          -->
+          <optgroup v-if="extraPropKeys.length > 0" label="自定义属性">
+            <option v-for="k in extraPropKeys" :key="k.name" :value="`meta:${k.name}`">
+              {{ propKeyLabel(k) }}
+            </option>
+          </optgroup>
         </select>
       </div>
     </header>
 
     <!-- ── 列表模式 ─────────────────────────────────────────────────── -->
     <template v-if="mode === 'list'">
-      <div class="tv-filter" role="group" aria-label="状态筛选">
-        <button type="button" :class="{ on: statusFilter === 'open' }" @click="statusFilter = 'open'; onFilterChange()">
-          未完成
-        </button>
-        <button type="button" :class="{ on: statusFilter === 'done' }" @click="statusFilter = 'done'; onFilterChange()">
-          已完成
-        </button>
-        <button type="button" :class="{ on: statusFilter === 'all' }" @click="statusFilter = 'all'; onFilterChange()">
-          全部
-        </button>
-      </div>
-
       <p v-if="errorText" class="tv-error" role="alert">{{ errorText }}</p>
       <p v-if="loading" class="tv-loading">加载中…</p>
 
-      <template v-else-if="items.length > 0">
-        <section v-if="openItems.length > 0" class="tv-group" aria-label="未完成">
-          <h2>未完成（{{ openItems.length }}）</h2>
-          <ul class="tv-list">
-            <li v-for="t in openItems" :key="`${t.noteUid}:${t.lineNo}:${t.anchorHash}`">
-              <button
-                type="button"
-                class="tv-check"
-                :aria-label="`标记完成：${t.text}`"
-                :disabled="pendingKey === `${t.noteUid}:${t.lineNo}`"
-                @click="onListToggle(t)"
-              >
-                <Circle :size="18" aria-hidden="true" />
-              </button>
-              <button type="button" class="tv-text" @click="openNote(t)">
-                <span class="tv-task-text">{{ t.text }}</span>
-                <span class="tv-note">{{ t.noteTitle || '（无标题）' }}</span>
-              </button>
-            </li>
-          </ul>
-        </section>
-        <section v-if="doneItems.length > 0" class="tv-group" aria-label="已完成">
-          <h2>已完成（{{ doneItems.length }}）</h2>
-          <ul class="tv-list">
-            <li v-for="t in doneItems" :key="`${t.noteUid}:${t.lineNo}:${t.anchorHash}`">
-              <button
-                type="button"
-                class="tv-check done"
-                :aria-label="`标记未完成：${t.text}`"
-                :disabled="pendingKey === `${t.noteUid}:${t.lineNo}`"
-                @click="onListToggle(t)"
-              >
-                <Check :size="18" aria-hidden="true" />
-              </button>
-              <button type="button" class="tv-text done" @click="openNote(t)">
-                <span class="tv-task-text">{{ t.text }}</span>
-                <span class="tv-note">{{ t.noteTitle || '（无标题）' }}</span>
-              </button>
-            </li>
-          </ul>
-        </section>
-        <div class="tv-more">
-          <button v-if="cursor !== null" type="button" :disabled="loadingMore" @click="loadList(false)">
-            {{ loadingMore ? '加载中…' : '加载更多' }}
-          </button>
-        </div>
-      </template>
-
       <!--
-        4.10 空状态：**只要一句说明**。
-
-        【第二十三轮】此处原有的蓝色「去写笔记」按钮已删除，理由两条：
-          ① 主操作在一个视图里只应有一处（4.1 第 5 条）—— 新建笔记的常驻
-             入口是**中间栏顶部那枚「+」**，这里再放一枚就是同一个动作的
-             第二处，且它只在"一篇任务都没有"时出现，用户会以为那是
-             "任务视图专属的新建"（建出来才知道不是）；
-          ② 它把空态从"一句提示"变成"一个表单页的入口"，视觉重心被按钮
-             抢走，提示本身反而没人看。
-        行业口径（Notion / Linear / Todoist 的空列表）：只给一句"这里会显示
-        什么 + 怎么产生第一条"，不放主操作按钮。
+        列表要能滚动，否则 200 条任务会把整个视图撑出屏幕（第三栏是
+        `overflow: hidden` 的 flex 列，子项不加 `min-height: 0` 不会收缩）。
       -->
-      <div v-else class="tv-empty">
-        <p>还没有在笔记中创建任务，在笔记里写 <code>- [ ]</code> 即可创建</p>
+      <div v-else class="tv-scroll">
+        <template v-if="items.length > 0">
+          <section v-if="openItems.length > 0" class="tv-group" aria-label="未完成">
+            <h2 class="tv-gh">
+              <span>未完成</span>
+              <span class="tv-gcount">{{ openItems.length }}</span>
+            </h2>
+            <ul class="tv-list">
+              <li v-for="t in openItems" :key="`${t.noteUid}:${t.lineNo}:${t.anchorHash}`" class="tv-row">
+                <button
+                  type="button"
+                  class="tv-check"
+                  :aria-label="`标记完成：${t.text}`"
+                  :disabled="pendingKey === `${t.noteUid}:${t.lineNo}`"
+                  @click="onListToggle(t)"
+                >
+                  <Circle :size="18" aria-hidden="true" />
+                </button>
+                <button type="button" class="tv-text" @click="openNote(t)">
+                  <span class="tv-task-text">{{ t.text }}</span>
+                  <span class="tv-note">{{ t.noteTitle || '（无标题）' }}</span>
+                  <ArrowUpRight class="tv-go" :size="14" aria-hidden="true" />
+                </button>
+              </li>
+            </ul>
+          </section>
+          <section v-if="doneItems.length > 0" class="tv-group" aria-label="已完成">
+            <h2 class="tv-gh">
+              <span>已完成</span>
+              <span class="tv-gcount">{{ doneItems.length }}</span>
+            </h2>
+            <ul class="tv-list">
+              <li v-for="t in doneItems" :key="`${t.noteUid}:${t.lineNo}:${t.anchorHash}`" class="tv-row">
+                <button
+                  type="button"
+                  class="tv-check done"
+                  :aria-label="`标记未完成：${t.text}`"
+                  :disabled="pendingKey === `${t.noteUid}:${t.lineNo}`"
+                  @click="onListToggle(t)"
+                >
+                  <Check :size="18" aria-hidden="true" />
+                </button>
+                <button type="button" class="tv-text done" @click="openNote(t)">
+                  <span class="tv-task-text">{{ t.text }}</span>
+                  <span class="tv-note">{{ t.noteTitle || '（无标题）' }}</span>
+                  <ArrowUpRight class="tv-go" :size="14" aria-hidden="true" />
+                </button>
+              </li>
+            </ul>
+          </section>
+          <div class="tv-more">
+            <button v-if="cursor !== null" type="button" :disabled="loadingMore" @click="loadList(false)">
+              {{ loadingMore ? '加载中…' : '加载更多' }}
+            </button>
+          </div>
+        </template>
+
+        <!--
+          4.10 空状态：**只要一句说明**。
+
+          【第二十三轮】此处原有的蓝色「去写笔记」按钮已删除，理由两条：
+            ① 主操作在一个视图里只应有一处（4.1 第 5 条）—— 新建笔记的常驻
+               入口是**中间栏顶部那枚「+」**，这里再放一枚就是同一个动作的
+               第二处，且它只在"一篇任务都没有"时出现，用户会以为那是
+               "任务视图专属的新建"（建出来才知道不是）；
+            ② 它把空态从"一句提示"变成"一个表单页的入口"，视觉重心被按钮
+               抢走，提示本身反而没人看。
+          行业口径（Notion / Linear / Todoist 的空列表）：只给一句"这里会显示
+          什么 + 怎么产生第一条"，不放主操作按钮。
+          （第七十五轮补了图标与副标题，但**仍然不放按钮** —— acc-ui17 的
+          "空态无主操作"判据盯的正是这一条。）
+        -->
+        <div v-else class="tv-empty">
+          <span class="tv-empty-ico"><Circle :size="20" aria-hidden="true" /></span>
+          <p class="tv-empty-t">还没有任务</p>
+          <p class="tv-empty-sub">在任意笔记的正文里写 <code>- [ ]</code> 就会出现在这里。</p>
+        </div>
       </div>
     </template>
 
@@ -596,7 +727,9 @@ async function onCardToggle(t: TaskItem): Promise<void> {
         </p>
         <!-- 与列表档同一条口径：只给说明，不放主操作按钮（见上方注释）。 -->
         <div v-if="columns.length === 0" class="tv-empty">
-          <p>还没有在笔记中创建任务，在笔记里写 <code>- [ ]</code> 即可创建</p>
+          <span class="tv-empty-ico"><Circle :size="20" aria-hidden="true" /></span>
+          <p class="tv-empty-t">还没有任务</p>
+          <p class="tv-empty-sub">在任意笔记的正文里写 <code>- [ ]</code> 就会出现在这里。</p>
         </div>
         <!--
           【第六十八轮】只有一列且那列是「未分类」时，说明**为什么**只有一列。
@@ -628,13 +761,35 @@ async function onCardToggle(t: TaskItem): Promise<void> {
               role="region"
               aria-label="未完成"
             >
-              <p v-if="openOf(col).length === 0" class="tv-zone-hint">未完成</p>
+              <p class="tv-zone-label">
+                未完成<span class="tv-zone-n">{{ openOf(col).length }}</span>
+              </p>
+              <p v-if="openOf(col).length === 0" class="tv-zone-hint">暂无未完成任务</p>
               <ul v-else class="tv-col-list">
                 <li
                   v-for="t in openOf(col)"
                   :key="`${t.noteUid}:${t.lineNo}:${t.anchorHash}`"
                   class="tv-card"
                 >
+                  <!--
+                    卡片内顺序（第七十五轮）：**勾选 → 文字 → 拖拽把手**。
+                    旧顺序是"把手 → 文字 → 勾选"，两端各占 48px，260px 宽的列里
+                    文字只剩约 110px，一个中文任务名要折三行。
+                    行业口径（Trello / Linear / Apple 提醒事项）：完成动作在最左
+                    （与任务的"列表"形态一致），拖拽把手最右（它是低频动作，
+                    悬停才显形，不该占常驻宽度）。
+                  -->
+                  <button
+                    type="button"
+                    class="tv-card-act"
+                    title="标记为完成"
+                    :aria-label="`标记为完成：${t.text}`"
+                    @click="onCardToggle(t)"
+                  >
+                    <Circle :size="15" aria-hidden="true" />
+                  </button>
+                  <button type="button" class="tv-card-text" @click="openNote(t)">{{ t.text }}</button>
+                  <span class="tv-card-note">{{ t.noteTitle || '（无标题）' }}</span>
                   <button
                     type="button"
                     class="tv-grip"
@@ -643,17 +798,6 @@ async function onCardToggle(t: TaskItem): Promise<void> {
                     @pointerdown="onHandleDown($event, t)"
                   >
                     <GripVertical :size="14" aria-hidden="true" />
-                  </button>
-                  <button type="button" class="tv-card-text" @click="openNote(t)">{{ t.text }}</button>
-                  <span class="tv-card-note">{{ t.noteTitle || '（无标题）' }}</span>
-                  <button
-                    type="button"
-                    class="tv-card-act"
-                    title="标记为完成"
-                    :aria-label="`标记为完成：${t.text}`"
-                    @click="onCardToggle(t)"
-                  >
-                    <Circle :size="14" aria-hidden="true" />
                   </button>
                 </li>
               </ul>
@@ -666,7 +810,10 @@ async function onCardToggle(t: TaskItem): Promise<void> {
               role="region"
               aria-label="已完成"
             >
-              <p v-if="doneOf(col).length === 0" class="tv-zone-hint">已完成</p>
+              <p class="tv-zone-label">
+                已完成<span class="tv-zone-n">{{ doneOf(col).length }}</span>
+              </p>
+              <p v-if="doneOf(col).length === 0" class="tv-zone-hint">拖到这里即完成</p>
               <ul v-else class="tv-col-list">
                 <li
                   v-for="t in doneOf(col)"
@@ -675,23 +822,23 @@ async function onCardToggle(t: TaskItem): Promise<void> {
                 >
                   <button
                     type="button"
+                    class="tv-card-act"
+                    title="标记为未完成"
+                    :aria-label="`标记为未完成：${t.text}`"
+                    @click="onCardToggle(t)"
+                  >
+                    <Check :size="15" aria-hidden="true" />
+                  </button>
+                  <button type="button" class="tv-card-text" @click="openNote(t)">{{ t.text }}</button>
+                  <span class="tv-card-note">{{ t.noteTitle || '（无标题）' }}</span>
+                  <button
+                    type="button"
                     class="tv-grip"
                     title="拖动以切换完成状态"
                     aria-label="拖动把手"
                     @pointerdown="onHandleDown($event, t)"
                   >
                     <GripVertical :size="14" aria-hidden="true" />
-                  </button>
-                  <button type="button" class="tv-card-text" @click="openNote(t)">{{ t.text }}</button>
-                  <span class="tv-card-note">{{ t.noteTitle || '（无标题）' }}</span>
-                  <button
-                    type="button"
-                    class="tv-card-act"
-                    title="标记为未完成"
-                    :aria-label="`标记为未完成：${t.text}`"
-                    @click="onCardToggle(t)"
-                  >
-                    <Check :size="14" aria-hidden="true" />
                   </button>
                 </li>
               </ul>
@@ -789,26 +936,53 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   width: auto;
 }
 
+/*
+ * 状态筛选（第七十五轮：连体分段控件）。
+ *
+ * 三枚按钮共享一个容器与一条内分隔线，选中项**只换底色**（`--c-selected-soft`
+ * + 强调色文字），不给每枚按钮单独描边 —— 单独描边的三枚按钮读起来是"三个
+ * 动作"。与版本历史的单栏/双栏（`.dt-modes`）同一套语言。
+ *
+ * 高度 30px：这是**标题行里的过滤器**，不是主操作；触摸目标下限由
+ * `@media (pointer: coarse)` 单独抬到 44（4.5），桌面不为此付纵向空间。
+ */
 .tv-filter {
-  display: flex;
-  gap: 4px;
-  padding: 8px 16px;
-  border-bottom: 1px solid var(--c-border);
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: stretch;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-xs);
+  overflow: hidden;
+  background: var(--c-surface);
 }
 .tv-filter button {
-  min-height: var(--tap-min);
+  min-height: 30px;
   padding: 0 10px;
-  border: 1px solid var(--c-border);
-  border-radius: 999px;
-  background: var(--c-surface);
+  border: 0;
+  background: transparent;
   color: var(--c-muted);
-  font-size: var(--fs-14);
+  font-size: var(--fs-12);
   cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.tv-filter button + button {
+  border-left: 1px solid var(--c-border);
+}
+.tv-filter button:hover {
+  background: var(--c-hover);
+  color: var(--c-text);
 }
 .tv-filter button.on {
-  color: var(--c-accent);
-  border-color: var(--c-accent);
   background: var(--c-selected-soft);
+  color: var(--c-accent);
+  font-weight: 600;
+}
+@media (pointer: coarse) {
+  .tv-filter button {
+    min-height: 44px;
+    padding: 0 14px;
+    font-size: var(--fs-14);
+  }
 }
 
 .tv-error {
@@ -842,14 +1016,54 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   color: var(--c-muted);
 }
 
-.tv-group {
-  padding: 8px 16px 0;
+/* 列表模式的可滚动区：`min-height: 0` 是 flex 子项能收缩的前提。 */
+.tv-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: var(--sp-4);
+  /* 让空态能吃掉剩余高度并居中（acc-ui17 量的是"空态中心是否在可见区中心"）。 */
+  display: flex;
+  flex-direction: column;
 }
-.tv-group h2 {
-  margin: 8px 0;
-  font-size: var(--fs-14);
+
+.tv-group {
+  padding: 0 var(--sp-4);
+}
+/*
+ * 分组头（第七十五轮）：由「未完成（12）」改为 **标签 + 计数徽标**，并吸顶。
+ *
+ * 计数写成正文里的括号会被读成标题的一部分；而在长列表里滚动时，用户随时要
+ * 知道"我现在看的是哪一组" —— 行业口径（Things / Todoist / Linear）都是
+ * **分组头吸顶**。吸顶时必须自带不透明底色，否则下面的行会从字缝里穿过去。
+ */
+.tv-gh {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin: 0;
+  padding: var(--sp-3) 0 var(--sp-1);
+  background: var(--c-bg);
+  font-size: var(--fs-12);
   font-weight: 600;
+  letter-spacing: 0.02em;
   color: var(--c-muted);
+}
+.tv-gcount {
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: var(--c-surface-2);
+  color: var(--c-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 .tv-list {
   list-style: none;
@@ -859,13 +1073,21 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   flex-direction: column;
   gap: 2px;
 }
-.tv-list li {
+/*
+ * 任务行：左勾选 / 中内容 / 右"打开"箭头。
+ *
+ * 整行可点（4.5 的目标尺寸与"别让用户对着文字瞄准"），但**勾选与打开是两个
+ * 动作**：点左边的圈 = 改状态（不跳走），点其余部分 = 打开这篇笔记。
+ * 行业口径（Things / Todoist / Apple 提醒事项）逐条如此。
+ */
+.tv-row {
   display: flex;
   align-items: flex-start;
-  gap: 8px;
-  border-radius: var(--radius-sm);
+  gap: var(--sp-1);
+  border-radius: var(--radius-md);
+  padding-right: var(--sp-2);
 }
-.tv-list li:hover {
+.tv-row:hover {
   background: var(--c-hover);
 }
 .tv-check {
@@ -891,14 +1113,22 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   opacity: 0.5;
   cursor: default;
 }
+/*
+ * 内容区：标题一行 + 来源笔记一行，右侧一枚"打开"箭头。
+ *
+ * 箭头**常驻**而不是只在悬停时出现：它是"点了会离开当前视图"的唯一预告，
+ * 而离开是一个需要事先知道后果的动作（悬停才出现的提示在触屏上等于不存在）。
+ * 它用 30% 不透明度常驻，悬停整行才转强调色 —— 存在感够，又不抢标题。
+ */
 .tv-text {
   flex: 1 1 auto;
   min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  align-items: flex-start;
-  padding: 6px 8px 6px 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: var(--sp-2);
+  row-gap: 2px;
+  padding: var(--sp-2) 0;
   border: 0;
   background: transparent;
   text-align: left;
@@ -906,15 +1136,40 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   font-size: var(--fs-14);
   color: var(--c-text);
 }
-.tv-text.done .tv-task-text {
-  text-decoration: line-through;
-  color: var(--c-muted);
-}
 .tv-task-text {
+  grid-column: 1;
   word-break: break-word;
+  line-height: 1.45;
 }
 .tv-note {
+  grid-column: 1;
   font-size: var(--fs-12);
+  color: var(--c-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/*
+ * 箭头平时**不显形**，悬停整行才出现。
+ *
+ * 常驻的 30% 不透明度看似"低调"，但一屏 13 行就是 13 个右边缘的小记号 ——
+ * 在宽屏上它们离文字有几百像素，读起来是一列杂点而不是一个提示。
+ * 悬停出现既保留了"点了会离开本页"的预告，又不给静息态添噪。
+ */
+.tv-go {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  color: var(--c-muted);
+  opacity: 0;
+  transition: opacity 120ms ease, color 120ms ease;
+}
+.tv-row:hover .tv-go,
+.tv-row:focus-within .tv-go {
+  opacity: 1;
+  color: var(--c-accent);
+}
+.tv-text.done .tv-task-text {
+  text-decoration: line-through;
   color: var(--c-muted);
 }
 
@@ -931,16 +1186,45 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   cursor: pointer;
 }
 
+/*
+ * 空态（第七十五轮）：图标 + 一句结论 + 一句"怎么产生第一条"。
+ *
+ * 仍然**不放任何按钮**（见模板处注释与 acc-ui17 的判据）—— 图标只是给这片
+ * 空白一个视觉锚点，不承担入口。
+ */
 .tv-empty {
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 12px;
+  gap: var(--sp-2);
   flex: 1 1 auto;
-  padding: 48px 16px;
+  padding: var(--sp-8) var(--sp-4);
+  text-align: center;
   color: var(--c-muted);
+}
+.tv-empty-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  margin-bottom: var(--sp-1);
+  border-radius: 50%;
+  background: var(--c-surface-2);
+  color: var(--c-muted);
+}
+.tv-empty-t {
+  margin: 0;
   font-size: var(--fs-14);
+  font-weight: 600;
+  color: var(--c-text);
+}
+.tv-empty-sub {
+  margin: 0;
+  max-width: 34em;
+  font-size: var(--fs-12);
+  line-height: 1.6;
 }
 .tv-empty code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -954,46 +1238,80 @@ async function onCardToggle(t: TaskItem): Promise<void> {
  */
 
 /* ── 看板 ─────────────────────────────────────────────────────────── */
+/*
+ * 看板容器（第七十六轮：`align-items: stretch` → `flex-start`）。
+ *
+ * 原来四列一律被拉到**整屏高度**：只有 3 张卡的列也是 700px 高的灰柱子，
+ * 4 列就是 4 根等长灰柱，屏幕下半截全是空面板。行业口径（Trello / Notion /
+ * Linear）一致是**列高 = 内容高度**：空列就是一个小面板，最长的那列决定板的
+ * 高度，整板纵向滚动。
+ *
+ * 纵向滚动因此从"每个分区各自滚"上移到整板一层 —— 一列里出现两个独立滚动条
+ * 本身就是错的（同一列的上下两段会各自跑偏）。
+ *
+ * 试过两条"让列齐平"的路，都不可行，记在这里免得下次再试：
+ *   · `stretch` + 容器 `flex: 1` ⇒ 列 = 视口高，回到原缺陷；
+ *   · `stretch` + 容器 `flex: 0 1 auto` ⇒ basis 与列高互为依赖，浏览器按
+ *     "撑满"解析（实测视口 1400 时列跟着长到 1298），等于第一条。
+ * 参差本身不是缺陷（Trello 的列背景就是各自高度）；让参差不刺眼的是**更淡的
+ * 列底色**（见 `.tv-col`），而不是把列拉齐。
+ */
 .tv-board {
   flex: 1 1 auto;
   min-height: 0;
   display: flex;
-  gap: 12px;
-  overflow-x: auto;
-  padding: 12px 16px;
+  gap: var(--sp-3);
+  overflow: auto;
+  padding: var(--sp-3) var(--sp-4) var(--sp-4);
   align-items: flex-start;
 }
 /*
- * 【第六十八轮 · 布局真缺陷】列宽原来是 `flex: 0 0 260px`（**固定 260px、不参与
- * 分配**）。只有一组（绝大多数库都没给笔记打标签 ⇒ 全部落在「未分类」）时，
- * 屏幕上就是一根 260px 的窄柱贴着左边，右侧一片空白 —— 用户原话："只使用了一个
- * 窄列，右侧大片区域空白"。
+ * 列面板（第七十六轮：底色大幅减淡 + 去掉描边）。
  *
- * 改成 `flex: 1 1 260px`：260 变成**最小舒适宽度**而不是固定宽度。一列时铺满、
- * 两列时各占一半、四列以上仍从 260 起按比例分，超宽再横向滚动（Trello / Notion
- * 看板同款行为）。`min-width` 守住 240：再窄卡片里的标题会一行只剩两三个字。
+ * 三件事一起做，目标是"有分组暗示，但不构成一块灰板"：
+ *  ① **无描边**：四列各一圈边框，加上卡片自身的边框，屏幕上全是同级的矩形，
+ *     读者分不清哪个是"容器"、哪个是"内容"。分组靠底色与间距即可。
+ *  ② **底色 32%**：`--c-surface-2` 全值铺满时四列是四块实心灰板，白卡浮在上面
+ *     像贴纸。32% 时它只是一层"这里属于同一组"的暗示。
+ *  ③ 参差的底边（列高随内容）在 32% 下几乎看不出来 —— 这正是"不拉齐也整齐"的
+ *     做法，比强行 `stretch` 到视口高（空列变灰柱）诚实得多。
  */
 .tv-col {
-  flex: 1 1 260px;
+  flex: 1 1 0;
   min-width: 240px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  max-height: 100%;
+  gap: var(--sp-2);
+  padding: var(--sp-2);
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--c-surface-2) 32%, transparent);
 }
 .tv-col h2 {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--sp-2);
   margin: 0;
+  padding: var(--sp-1);
   font-size: var(--fs-14);
   font-weight: 600;
   color: var(--c-text);
 }
+/* 计数做成徽标：它是"这一列有多少"的唯一数字，读成正文会被当成标题的一部分。 */
 .tv-count {
   margin-left: auto;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
   color: var(--c-muted);
-  font-weight: 400;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 .tv-dot {
   width: 10px;
@@ -1002,30 +1320,64 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   flex: 0 0 auto;
 }
 
-/* 放置区：列内的状态分区（5.7.2 拖拽的目标）。 */
+/*
+ * 放置区：列内的状态分区（5.7.2 拖拽的目标）。
+ * 透明底 + 一条虚线**只在高亮时**出现：常态画虚线框会让一列变成两个框。
+ *
+ * 【第七十六轮】去掉 `overflow-y: auto` 与 `min-height: 0`：
+ * 列高改为跟随内容后，纵向滚动由**整板**一层承担。分区各自滚动会让同一列的
+ * 「未完成」与「已完成」两段拥有独立滚动位置 —— 滚上面时下面不动，一列读起来
+ * 像两个互不相干的框，而这只是同一列的两段。
+ */
 .tv-zone {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  min-height: 48px;
-  padding: 8px;
+  gap: var(--sp-2);
+  flex: 0 1 auto;
+  min-height: 36px;
+  padding: 2px;
   border: 1px dashed transparent;
   border-radius: var(--radius-md);
-  background: var(--c-surface-2);
-  overflow-y: auto;
-  min-height: 0;
+  transition: background-color 120ms ease, border-color 120ms ease;
 }
 .tv-zone.over {
   border-color: var(--c-accent);
   background: var(--c-selected-soft);
 }
 .tv-zone-done {
-  background: var(--c-bg);
+  background: transparent;
 }
+/* 分区标签：11px 半粗 + 计数，比卡片标题弱一档。 */
+.tv-zone-label {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  margin: 0;
+  padding: 0 2px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--c-muted);
+}
+.tv-zone-n {
+  color: var(--c-muted);
+  font-variant-numeric: tabular-nums;
+  opacity: 0.75;
+}
+/*
+ * 空分区提示（第七十六轮：去掉虚线框）。
+ *
+ * 原来是一个虚线框 + 一行字。一列有两个分区，四列就是**八个虚线框**常驻在屏上
+ * —— 虚线在 UI 里是"可以放东西"的邀请语义，八个邀请同时在喊，反而是噪音。
+ * 现在只在**拖拽经过时**（`.tv-zone.over`）才画出可放置的框，静息态只有一行
+ * 淡字，说明这一段的计数为 0。
+ */
 .tv-zone-hint {
   margin: 0;
-  padding: 4px 2px;
-  font-size: var(--fs-12);
+  padding: var(--sp-2);
+  border-radius: var(--radius-sm);
+  text-align: center;
+  font-size: 11px;
   color: var(--c-muted);
 }
 .tv-col-list {
@@ -1034,68 +1386,119 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--sp-2);
 }
+/*
+ * 看板卡片：白底 + 阴影浮在面板上（Linear / Trello 的卡片层次）。
+ *
+ * 悬停只抬一档阴影 + 描边转强调，不做位移 —— 看板上十几张卡同时因鼠标划过
+ * 而跳动，观感是"整块板在抖"，不是"这张能拖"。
+ */
 .tv-card {
   position: relative;
   display: grid;
-  grid-template-columns: 20px 1fr auto;
+  /*
+   * 三列 = 勾选 / 文字 / 把手。中间列用 `minmax(0, 1fr)`：
+   * 少写这个 `0` 下限时，`1fr` 的最小尺寸是内容的 min-content，长任务名会把
+   * 卡片撑宽、把把手挤出卡外（grid 里最常见的溢出源）。
+   */
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto auto;
   align-items: center;
-  gap: 4px;
-  padding: 8px 8px 8px 4px;
+  column-gap: var(--sp-2);
+  row-gap: 2px;
+  padding: var(--sp-2) var(--sp-1) var(--sp-2) var(--sp-2);
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
   background: var(--c-surface);
+  box-shadow: var(--shadow-1);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
   /* 4.3.6：卡片本体允许浏览器正常横向滚动看板；拖拽只由把手发起。 */
   touch-action: auto;
+}
+.tv-card:hover {
+  border-color: color-mix(in srgb, var(--c-accent) 40%, var(--c-border));
+  box-shadow: var(--shadow-2);
 }
 .tv-card.done .tv-card-text {
   text-decoration: line-through;
   color: var(--c-muted);
 }
 .tv-card-text {
+  grid-column: 2;
+  grid-row: 1;
   border: 0;
   background: transparent;
   padding: 0;
   text-align: left;
   font-size: var(--fs-14);
+  line-height: 1.45;
   color: var(--c-text);
   cursor: pointer;
-  word-break: break-word;
+  /* `anywhere` 而不是 `break-word`：任务名里常有长串英文 / uid（`mvxusprc`），
+     `break-word` 只在不折行会溢出时才断，而这里需要"随时可断"以保住窄卡。 */
+  overflow-wrap: anywhere;
 }
 .tv-card-note {
   grid-column: 2;
+  grid-row: 2;
   font-size: var(--fs-12);
   color: var(--c-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
+/*
+ * 拖拽把手（第七十五轮：默认半透明，悬停整张卡才显形）。
+ *
+ * 每张卡常驻一枚抓手图标，一列十张就是十个"可以拖"的视觉噪音，而拖拽其实是
+ * **低频**动作。行业口径（Trello / Notion 看板 / Linear）都是悬停才露出手柄。
+ * 触屏没有 hover ⇒ `@media (hover: none)` 常驻显形，否则移动端无从下手。
+ * `opacity` 不影响命中测试，键盘 Tab 也能聚焦（`:focus-visible` 时同样显形）。
+ */
 .tv-grip {
+  grid-column: 3;
   grid-row: 1 / span 2;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: var(--tap-min);
-  height: var(--tap-min);
+  width: 24px;
+  height: 24px;
   border: 0;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-xs);
   background: transparent;
   color: var(--c-muted);
+  opacity: 0;
   cursor: grab;
   /* 4.3.6：拖拽把手必须 touch-action: none，否则触屏会被滚动手势抢走。 */
   touch-action: none;
+  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
 }
-.tv-grip:hover {
+.tv-card:hover .tv-grip,
+.tv-card:focus-within .tv-grip {
+  opacity: 1;
+}
+@media (hover: none) {
+  .tv-grip {
+    opacity: 1;
+  }
+}
+.tv-grip:hover,
+.tv-grip:focus-visible {
+  opacity: 1;
   color: var(--c-accent);
   background: var(--c-hover);
 }
 .tv-card-act {
+  grid-column: 1;
   grid-row: 1 / span 2;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: var(--tap-min);
-  height: var(--tap-min);
+  width: 26px;
+  height: 26px;
   border: 0;
-  border-radius: var(--radius-sm);
+  border-radius: 50%;
   background: transparent;
   color: var(--c-muted);
   cursor: pointer;
@@ -1103,6 +1506,10 @@ async function onCardToggle(t: TaskItem): Promise<void> {
 .tv-card-act:hover {
   color: var(--c-accent);
   background: var(--c-hover);
+}
+/* 已完成：勾号用成功色，文字走删除线（与列表态同一套表达）。 */
+.tv-card.done .tv-card-act {
+  color: var(--c-success);
 }
 
 .tv-drag-ghost {

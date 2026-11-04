@@ -23,7 +23,9 @@
 // 保存链路统一提交。这是"面板改属性、编辑器正好有未保存正文"时不产生假冲突的
 // 唯一办法。
 
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { Paperclip, Plus, X } from '@lucide/vue'
+import PanelPopover from './PanelPopover.vue'
 import { api, ApiRequestError } from '../api/client'
 import type { Attachment, NoteTagRef, TagItem } from '@shared/types'
 import { coverUid, coverUrl } from '../metadata/cover'
@@ -53,14 +55,12 @@ const props = defineProps<{
   updatedAt: string
   charCount: number
   readOnly: boolean
-  /**
-   * 只读的原因，用于面板顶部那一行提示（第六十八轮）。
-   *
-   * 只读现在有**两种**来源：笔记在回收站（`readOnly`）与**预览态**（编辑器把
-   * `mode === 'preview'` 也算进只读）。原来那句文案写死了"此笔记在回收站中"，
-   * 预览态下会误导用户去回收站找这篇笔记。文案由持有上下文的一方给。
+  /*
+   * 只读只有一个来源：笔记在回收站（`readOnly` = `deletedAt` 非空）。
+   * 第六十八轮曾把预览态也算进只读，第六十九轮回退（行业口径：预览只改变
+   * 正文形态，属性照常可编辑）。来源唯一 ⇒ 文案也就唯一，曾经的 `readOnlyHint`
+   * prop（双来源时期"文案由持有上下文的一方给"）已在第七十轮审计中删除。
    */
-  readOnlyHint?: string
 }>()
 
 const emit = defineEmits<{
@@ -142,7 +142,111 @@ watch(() => props.uid, loadRefs)
 
 const selectedTagIds = computed(() => props.tags.map((t) => t.id))
 const tagBusy = ref(false)
-const newTagName = ref('')
+
+/**
+ * 标签选择器（第七十四轮）。
+ *
+ * ── 为什么不再是"把所有标签平铺成一面墙" ──────────────────────────────
+ *
+ * 旧实现把**全库所有标签**渲染成一排 `aria-pressed` 按钮。库里有 12 个标签时，
+ * 光是标签就吃掉面板 3 行；有 60 个时，用户要滚动两屏才能看到"笔记本"。
+ * 更糟的是它有**两个语义**挤在同一个控件里：既是"这篇有哪些标签"（现状），
+ * 又是"能给它加什么"（候选），而这两件事的选项集合完全不同 —— 已选中的
+ * 混在候选里、未选中的混在现状里，读过一遍才知道哪几个是自己的。
+ *
+ * 行业口径（Notion 的 multi-select 属性、Obsidian 的属性面板、Bear 的标签
+ * 输入框）一致分成两层：
+ *   · **上层**只画"这篇的标签"（chips + ×）；
+ *   · **下层**按需展开一个可搜索的候选列表（搜索是必须的：标签一多，翻找
+ *     比打字慢一个数量级）。
+ * 这样"现状"与"候选"不再同屏，面板高度只随**这篇的标签数**增长，而不是
+ * 全库标签数。属性面板是检查器，不是标签管理页 —— 管理在「标签管理」。
+ */
+const tagPicker = ref(false)
+const tagQuery = ref('')
+const tagInput = ref<HTMLInputElement | null>(null)
+/** 触发按钮（浮层锚点）：浮层定位要用它的 rect，故它必须**常驻 DOM**。 */
+const tagBtn = ref<HTMLButtonElement | null>(null)
+const tagAnchor = ref<HTMLElement | null>(null)
+
+/**
+ * 候选上限。
+ *
+ * 上限本身不是"省性能"，而是**语义**：候选超过三屏之后，继续渲染 500 行既没人
+ * 会滚动着找，也让浮层第一次展开就要做 500 次组件创建。行业口径（Notion 的
+ * select 候选、Obsidian 的标签建议）都是"给最近/最相关的一批 + 输入即筛选"。
+ */
+const TAG_CANDIDATE_LIMIT = 60
+
+/**
+ * 名称的小写索引（第七十六轮）。
+ *
+ * 旧写法在 `computed` 里对**全部标签**做 `t.name.toLowerCase()`。标签 2000 个时，
+ * 每敲一个字符就是 2000 次字符串分配 —— 这正是"标签很多以后会不会卡"的真实
+ * 来源（不是"循环次数"，而是每次输入都重新分配）。
+ *
+ * 索引只随 `allTags` 变化重建一次，按键只做 `includes` 比较（无分配）。
+ */
+const tagIndex = computed(() => allTags.value.map((t) => ({ t, k: t.name.toLowerCase() })))
+
+/** 已选集合：`includes` 在 `filter` 里是 O(n·m)，换成 Set 是一次哈希。 */
+const selectedTagSet = computed(() => new Set(selectedTagIds.value))
+
+/** 未选中的标签总数（不受搜索词影响，用来判断"是否被上限截断"）。 */
+const tagAvailableCount = computed(
+  () => allTags.value.filter((t) => !selectedTagSet.value.has(t.id)).length,
+)
+
+/** 候选 = 未选中 ∩ 搜索词，取前 60。 */
+const tagCandidates = computed(() => {
+  const q = tagQuery.value.trim().toLowerCase()
+  const out: TagItem[] = []
+  for (const { t, k } of tagIndex.value) {
+    if (selectedTagSet.value.has(t.id)) continue
+    if (q !== '' && !k.includes(q)) continue
+    out.push(t)
+    if (out.length >= TAG_CANDIDATE_LIMIT) break
+  }
+  return out
+})
+
+/** 输入的名字与现有标签**逐字相同**时不给"新建"（否则会造出一条同名标签）。 */
+const canCreateTag = computed(() => {
+  const q = tagQuery.value.trim()
+  if (!q) return false
+  return !allTags.value.some((t) => t.name.trim() === q)
+})
+
+async function openTagPicker(): Promise<void> {
+  if (props.readOnly) return
+  if (tagPicker.value) {
+    // 再点一次 = 收起（与所有"点按钮开浮层"的控件一致）。
+    closeTagPicker()
+    return
+  }
+  tagAnchor.value = tagBtn.value
+  tagPicker.value = true
+  tagQuery.value = ''
+  await nextTick()
+  tagInput.value?.focus()
+}
+
+function closeTagPicker(): void {
+  tagPicker.value = false
+  tagQuery.value = ''
+}
+
+/**
+ * 回车：有候选就选第一个，没有候选才当作"新建"。
+ *
+ * 与命令面板、搜索面板同一条语义（见 `SearchPanel` 的 `onEnter`）：输入时
+ * 候选已经算好摆在眼前，回车若还去"再搜一次"，用户就会怀疑候选是装饰。
+ */
+function onTagEnter(): void {
+  const first = tagCandidates.value[0]
+  if (first) void toggleTag(first.id)
+  else if (canCreateTag.value) void createTag()
+}
 
 async function toggleTag(id: number): Promise<void> {
   if (props.readOnly || tagBusy.value) return
@@ -150,17 +254,21 @@ async function toggleTag(id: number): Promise<void> {
   if (set.has(id)) set.delete(id)
   else set.add(id)
   await writeTags([...set])
+  // 选完把搜索词清掉：下一次展开时不该还带着上次的过滤条件。
+  tagQuery.value = ''
 }
 
 async function createTag(): Promise<void> {
-  const name = newTagName.value.trim()
+  const name = tagQuery.value.trim()
   if (!name || props.readOnly) return
   tagBusy.value = true
   try {
     const t = await api.post<TagItem>('/api/tags', { name })
-    newTagName.value = ''
+    tagQuery.value = ''
     allTags.value.push(t)
     await writeTags([...selectedTagIds.value, t.id])
+    await nextTick()
+    tagInput.value?.focus()
   } catch (e) {
     emit('error', e instanceof ApiRequestError ? e.message : '创建标签失败')
   } finally {
@@ -249,6 +357,31 @@ const EMOJI_PRESETS = [
   '🧠', '💬', '📚', '🗓️', '✅', '❗',
 ]
 
+/**
+ * 图标选择器是否展开（第七十四轮）。
+ *
+ * 24 枚 emoji 常驻时是 4 行、约 160px 的"贴纸墙"，而图标是**设一次就不再动**的
+ * 属性 —— 它凭什么常驻占掉面板 1/4 的高度？行业口径（Notion 的图标按钮、
+ * Obsidian 的 `icon` 属性）都是"先显示当前图标，点开才给候选"。
+ *
+ * 【第七十六轮】候选从**面板内的网格**改成**浮层**：网格展开同样会把下面
+ * 「封面 / 别名 / 自定义属性」推下去（实测 +158px）。图标是单选题，本就不该
+ * 在面板里占位。
+ */
+const iconPicker = ref(false)
+const iconBtn = ref<HTMLButtonElement | null>(null)
+const iconAnchor = ref<HTMLElement | null>(null)
+
+function toggleIconPicker(): void {
+  if (props.readOnly) return
+  if (iconPicker.value) {
+    iconPicker.value = false
+    return
+  }
+  iconAnchor.value = iconBtn.value
+  iconPicker.value = true
+}
+
 const icon = computed(() => metaString(props.metadata, 'icon'))
 /** cover 的**原始取值**（新数据是附件 uid，历史数据是整条路径）。 */
 const coverRaw = computed(() => metaString(props.metadata, 'cover'))
@@ -256,11 +389,26 @@ const coverRaw = computed(() => metaString(props.metadata, 'cover'))
 const coverSrc = computed(() => coverUrl(coverRaw.value))
 const coverAttachmentUID = computed(() => coverUid(coverRaw.value))
 
+/**
+ * 写图标（`''` = 清除）。
+ *
+ * 【第七十六轮 · 修交互 bug】这里必须**关闭选择器**，而且只能在这里关。
+ *
+ * 用户报的现象：点「清除」→ 图标位变回 `+`，但 emoji 网格**没收起**；再点 `+`
+ * 反而把网格收掉了（因为开关被按了一次）。根因是"选中"与"清除"两条路径各自
+ * 决定要不要收浮层 —— 当时谁都没决定，于是浮层状态与图标状态脱钩。
+ *
+ * 行业口径（Notion / Obsidian / Craft）一致：图标是**单选**，选完即收；
+ * 「清除」是另一种"选中"（选中"无"），同样收。把关闭写在这个唯一出口上，
+ * 三条路径（选一枚 / 选同一枚 / 清除）就不会再漏。
+ */
 function setIcon(v: string): void {
+  if (props.readOnly) return
   const next = { ...(props.metadata ?? {}) }
   if (v) next['icon'] = v
   else delete next['icon']
   commitMetadata(next)
+  iconPicker.value = false
 }
 
 /**
@@ -320,21 +468,45 @@ function adoptFromServer(m: Record<string, unknown>): void {
   emit('metadata-adopted', m)
 }
 
-// 别名：多行输入（一行一个），参与 FTS 的 aliases 列与提及匹配。
-const aliasText = ref('')
+// 别名：chips + 输入框（第七十四轮），参与 FTS 的 aliases 列与提及匹配。
+//
+// 旧实现是一个 `rows="3"` 的 textarea、一行一个。问题不在"能不能存"，而在
+// **它长得像正文**：面板里唯一一块多行文本区，用户会以为那是"备注"而不是
+// "一组标识符"。别名与标签在语义上同族（都是这篇笔记的短标识），行业口径
+// （Obsidian 的 aliases、Notion 的 multi-select）也都是 chips。
+//
+// 回车追加、× 删除，每次变更立即 commit —— 与自定义属性的"失焦提交"不同：
+// chips 没有半成品状态，+1 之后就该落库。
+const aliasList = ref<string[]>([])
+const aliasInput = ref('')
 watch(
   () => props.metadata,
   (m) => {
-    // 自己 emit 的不重建（见 lastEmittedMeta 的说明）：否则每次失焦都会把
-    // 文本区按"一行一个"规范化一遍，正在编辑的中间态被抹掉。
+    // 自己 emit 的不重建（见 lastEmittedMeta 的说明）。
     if (m === lastEmittedMeta) return
-    aliasText.value = aliasesOf(m).join('\n')
+    aliasList.value = aliasesOf(m)
   },
   { immediate: true, deep: true },
 )
 
 function commitAliases(): void {
-  commitMetadata(withAliases(props.metadata, aliasText.value.split('\n')))
+  commitMetadata(withAliases(props.metadata, aliasList.value))
+}
+
+function addAlias(): void {
+  const v = aliasInput.value.trim()
+  if (props.readOnly) return
+  if (!v) return
+  aliasInput.value = ''
+  if (aliasList.value.includes(v)) return
+  aliasList.value = [...aliasList.value, v]
+  commitAliases()
+}
+
+function removeAlias(i: number): void {
+  if (props.readOnly) return
+  aliasList.value = aliasList.value.filter((_, k) => k !== i)
+  commitAliases()
 }
 
 // 自定义属性：key-value 列表（`metadata` 的 additionalProperties: true）。
@@ -365,6 +537,20 @@ function commitProps(): void {
 
 const uploadBusy = ref(false)
 const fileInput = ref<HTMLInputElement | null>(null)
+
+/**
+ * 触发封面文件选择（第七十四轮）。
+ *
+ * 原生 `<input type="file">` 露在面板里时，会自带一句 UA 文案「未选择任何文件」，
+ * 那行字既不可控也不跟随主题 —— 是整块面板里最"没做完"的一处。行业口径
+ * （Notion / Craft / Obsidian）一致是**一个按钮触发、选完立刻看到预览**。
+ *
+ * 键盘可达性由这个按钮承担（`<input>` 被移出 tab 序列），不靠隐藏控件本身。
+ */
+function pickCover(): void {
+  if (props.readOnly || uploadBusy.value) return
+  fileInput.value?.click()
+}
 
 /**
  * 封面的尺寸口径（第六十八轮）。
@@ -520,49 +706,121 @@ function fmtSize(n: number): string {
 
 <template>
   <div class="pp">
-    <h2 class="pp-title">属性</h2>
+    <header class="pp-head">
+      <h2 class="pp-title">属性</h2>
+      <span class="pp-ver" :title="`当前版本 v${props.version}`">v{{ props.version }}</span>
+    </header>
 
     <p v-if="props.readOnly" class="pp-ro" role="status">
-      {{ props.readOnlyHint || '此笔记在回收站中，属性只读' }}
+      此笔记在回收站中，属性只读
     </p>
 
     <!-- ① 标签 -->
     <section class="pp-sec">
       <h3 class="pp-h">标签</h3>
       <div class="pp-tags">
-        <button
-          v-for="t in allTags"
+        <!--
+          只画**这篇的**标签（第七十四轮）。旧实现把全库标签平铺成一面墙，
+          于是"这篇有什么"与"能加什么"同屏，两个语义互相污染。
+        -->
+        <span
+          v-for="t in props.tags"
           :key="t.id"
-          type="button"
           class="pp-tag"
-          :class="{ 'pp-tag-on': selectedTagIds.includes(t.id) }"
-          :aria-pressed="selectedTagIds.includes(t.id)"
-          :disabled="props.readOnly || tagBusy"
-          @click="toggleTag(t.id)"
+          :style="{ '--tag-c': t.color || 'var(--c-muted)' }"
         >
-          {{ t.name }}
-        </button>
-        <span v-if="allTags.length === 0 && !loadingRefs" class="pp-empty">还没有标签</span>
-      </div>
-      <div class="pp-row">
-        <input
-          v-model="newTagName"
-          class="pp-input"
-          type="text"
-          placeholder="新建标签"
-          aria-label="新建标签名"
-          :disabled="props.readOnly"
-          @keydown.enter.prevent="createTag"
-        />
+          <i class="pp-tag-dot" aria-hidden="true" />
+          <span class="pp-tag-name">{{ t.name }}</span>
+          <button
+            class="pp-tag-x"
+            type="button"
+            :aria-label="`移除标签 ${t.name}`"
+            :disabled="props.readOnly || tagBusy"
+            @click="toggleTag(t.id)"
+          >
+            <X :size="11" />
+          </button>
+        </span>
+
+        <!--
+          触发按钮**常驻**（不再 `v-if="!tagPicker"`）。
+          它同时是浮层的定位锚点：一旦随展开而消失，`tagAnchor` 就成了被卸载的
+          节点，浮层会停在最后一次算出的坐标上（面板滚动后完全不跟随）。
+          展开态改用描边强调色表达，与「图标」一格同一套语言。
+        -->
         <button
-          class="pp-btn"
+          ref="tagBtn"
+          class="pp-add"
+          :class="{ 'is-open': tagPicker }"
           type="button"
-          :disabled="props.readOnly || !newTagName.trim() || tagBusy"
-          @click="createTag"
+          :aria-expanded="tagPicker"
+          :aria-haspopup="'dialog'"
+          :disabled="props.readOnly"
+          @click="openTagPicker"
         >
-          新建
+          <Plus :size="12" />
+          添加标签
         </button>
       </div>
+
+      <!--
+        候选层（第七十六轮：由**内联块**改为**浮层**）。
+
+        内联时展开会把 `.pp` 的 scrollHeight 从 877 抬到 1146（+269px），下面五节
+        整体位移 270px 以上 —— 面板"伸缩"的观感与重排成本都来自这里。
+        浮层是 fixed，不参与面板布局：面板高度、滚动位置、下方各节坐标一律不动。
+
+        浮层内部自己滚动（`max-height` 由锚点上下可用空间实算），所以
+        "标签很多"时被撑开的是浮层，不是面板。
+      -->
+      <PanelPopover
+        :open="tagPicker"
+        :anchor="tagAnchor"
+        :min-width="272"
+        :max-width="320"
+        label="选择标签"
+        @close="closeTagPicker"
+      >
+        <div class="pp-picker">
+          <input
+            ref="tagInput"
+            v-model="tagQuery"
+            class="pp-input pp-picker-input"
+            type="text"
+            placeholder="搜索或新建标签"
+            aria-label="搜索或新建标签"
+            @keydown.enter.prevent="onTagEnter"
+          />
+          <ul v-if="tagCandidates.length" class="pp-picker-list">
+            <li v-for="t in tagCandidates" :key="t.id">
+              <button class="pp-opt" type="button" :disabled="tagBusy" @click="toggleTag(t.id)">
+                <i class="pp-tag-dot" :style="{ background: t.color || 'var(--c-muted)' }" />
+                <span class="pp-opt-name">{{ t.name }}</span>
+              </button>
+            </li>
+          </ul>
+          <p v-else class="pp-empty">
+            {{ tagQuery.trim() ? '没有匹配的标签' : '没有其它标签了' }}
+          </p>
+          <button v-if="canCreateTag" class="pp-opt pp-opt-new" type="button" @click="createTag">
+            <Plus :size="12" />
+            新建「{{ tagQuery.trim() }}」
+          </button>
+          <!--
+            底栏回答两件用户会问的事："一共多少个"（会不会有我没看到的）与
+            "怎么退出"（浮层没有边框可点，需要一个明确的出口）。
+          -->
+          <div class="pp-picker-foot">
+            <span class="pp-picker-count">
+              <template v-if="tagCandidates.length < tagAvailableCount">
+                显示 {{ tagCandidates.length }} / {{ tagAvailableCount }} 个，输入可筛选
+              </template>
+              <template v-else>{{ tagAvailableCount }} 个可选</template>
+            </span>
+            <button class="pp-picker-done" type="button" @click="closeTagPicker">完成</button>
+          </div>
+        </div>
+      </PanelPopover>
     </section>
 
     <!-- ② 笔记本 / 文件夹 -->
@@ -582,84 +840,147 @@ function fmtSize(n: number): string {
       </select>
     </section>
 
-    <!-- ③ 图标 -->
+    <!-- ③ 图标：当前图标一行，点开才给候选（浮层，不占面板高度）。 -->
     <section class="pp-sec">
       <h3 class="pp-h">图标</h3>
-      <div class="pp-emoji">
+      <div class="pp-row">
         <button
-          v-for="e in EMOJI_PRESETS"
-          :key="e"
+          ref="iconBtn"
+          class="pp-icon-cur"
+          :class="{ 'is-empty': !icon, 'is-open': iconPicker }"
           type="button"
-          class="pp-emoji-btn"
-          :class="{ 'pp-emoji-on': icon === e }"
-          :aria-label="`图标 ${e}`"
-          :aria-pressed="icon === e"
+          :aria-expanded="iconPicker"
+          :aria-haspopup="'dialog'"
+          :aria-label="icon ? `当前图标 ${icon}，点击更换` : '选择图标'"
           :disabled="props.readOnly"
-          @click="setIcon(e)"
+          @click="toggleIconPicker"
         >
-          {{ e }}
+          <span v-if="icon" class="pp-icon-glyph">{{ icon }}</span>
+          <Plus v-else :size="14" />
+        </button>
+        <span class="pp-hint-inline">{{ icon ? '' : '未设置' }}</span>
+        <button
+          v-if="icon"
+          class="pp-link pp-link-end"
+          type="button"
+          :disabled="props.readOnly"
+          @click="setIcon('')"
+        >
+          清除
         </button>
       </div>
-      <button
-        v-if="icon"
-        class="pp-btn pp-btn-ghost"
-        type="button"
-        :disabled="props.readOnly"
-        @click="setIcon('')"
+      <!--
+        图标候选（第七十六轮：由面板内网格改为浮层）。
+        单选题 ⇒ 选完即收（关闭逻辑在 `setIcon` 唯一出口上，见那里的注释）。
+      -->
+      <PanelPopover
+        :open="iconPicker"
+        :anchor="iconAnchor"
+        :min-width="252"
+        :max-width="264"
+        label="选择图标"
+        @close="iconPicker = false"
       >
-        清除图标
-      </button>
+        <div class="pp-emoji">
+          <button
+            v-for="e in EMOJI_PRESETS"
+            :key="e"
+            type="button"
+            class="pp-emoji-btn"
+            :class="{ 'pp-emoji-on': icon === e }"
+            :aria-label="`图标 ${e}`"
+            :aria-pressed="icon === e"
+            :disabled="props.readOnly"
+            @click="setIcon(e)"
+          >
+            {{ e }}
+          </button>
+        </div>
+      </PanelPopover>
     </section>
 
     <!-- ④ 封面 -->
     <section class="pp-sec">
       <h3 class="pp-h">封面</h3>
-      <!--
-        预览地址一律经 `coverUrl()`：`metadata.cover` 存的是附件 uid，
-        直接当 src 用会 404（这正是"列表卡片不显示封面"的同源缺陷）。
-      -->
-      <img v-if="coverSrc" class="pp-cover" :src="coverSrc" alt="封面预览" />
-      <p v-else class="pp-empty">未设置封面</p>
-      <div class="pp-row">
-        <input
-          ref="fileInput"
-          class="pp-file"
-          type="file"
-          accept="image/*"
-          aria-label="上传封面图片"
-          :disabled="props.readOnly || uploadBusy"
-          @change="onPickFile"
-        />
-        <button
-          v-if="coverRaw"
-          class="pp-btn pp-btn-ghost"
-          type="button"
-          :disabled="props.readOnly || clearBusy"
-          @click="clearCover"
-        >
-          移除
-        </button>
+      <div class="pp-cover-row">
+        <!--
+          预览地址一律经 `coverUrl()`：`metadata.cover` 存的是附件 uid，
+          直接当 src 用会 404（这正是"列表卡片不显示封面"的同源缺陷）。
+        -->
+        <img v-if="coverSrc" class="pp-cover" :src="coverSrc" alt="封面预览" :title="coverAttachmentUID ? `附件 ${coverAttachmentUID}` : ''" />
+        <div v-else class="pp-cover-ph" aria-hidden="true">
+          <span>16:9</span>
+        </div>
+        <div class="pp-cover-acts">
+          <!--
+            原生文件控件藏在按钮后面：它自带的「未选择任何文件」是不可控、
+            不跟主题的 UA 文案。键盘可达性由 `.pp-btn` 承担。
+          -->
+          <input
+            ref="fileInput"
+            class="pp-file"
+            type="file"
+            accept="image/*"
+            aria-label="上传封面图片"
+            tabindex="-1"
+            :disabled="props.readOnly || uploadBusy"
+            @change="onPickFile"
+          />
+          <button
+            class="pp-btn"
+            type="button"
+            :disabled="props.readOnly || uploadBusy"
+            @click="pickCover"
+          >
+            {{ uploadBusy ? '上传中…' : coverRaw ? '更换封面' : '上传封面' }}
+          </button>
+          <button
+            v-if="coverRaw"
+            class="pp-link"
+            type="button"
+            :disabled="props.readOnly || clearBusy"
+            @click="clearCover"
+          >
+            移除
+          </button>
+        </div>
       </div>
-      <!-- 尺寸口径必须写给用户看：不给数字，"没有尺寸要求吗"就只能靠猜。 -->
+      <!-- 尺寸口径必须写给用户看：不给数字，"没有尺寸要求吗"就只能靠猜。
+           附件 uid 不上正文（那是排障信息），放在缩略图的 title 里。 -->
       <p class="pp-hint">
         建议 16:9 横图，单边不超过 {{ COVER_MAX_SIDE }} px（更大的会自动等比缩小）；
         单边硬上限 {{ COVER_HARD_SIDE }} px。
-        <template v-if="coverAttachmentUID">已存为附件 {{ coverAttachmentUID }}。</template>
       </p>
     </section>
 
     <!-- ⑤ 别名（参与搜索与提及匹配） -->
     <section class="pp-sec">
       <h3 class="pp-h">别名</h3>
-      <textarea
-        v-model="aliasText"
-        class="pp-textarea"
-        rows="3"
-        placeholder="一行一个，例如：周报"
-        aria-label="别名，一行一个"
-        :readonly="props.readOnly"
-        @blur="commitAliases"
-      />
+      <div class="pp-tags">
+        <span v-for="(a, i) in aliasList" :key="`${a}-${i}`" class="pp-chip">
+          <span class="pp-chip-name">{{ a }}</span>
+          <button
+            class="pp-tag-x"
+            type="button"
+            :aria-label="`移除别名 ${a}`"
+            :disabled="props.readOnly"
+            @click="removeAlias(i)"
+          >
+            <X :size="11" />
+          </button>
+        </span>
+        <input
+          v-model="aliasInput"
+          class="pp-input pp-chip-input"
+          type="text"
+          placeholder="添加别名"
+          aria-label="添加别名，回车确认"
+          :disabled="props.readOnly"
+          @keydown.enter.prevent="addAlias"
+          @blur="addAlias"
+        />
+      </div>
+      <p class="pp-hint">别名参与全文搜索，也可被 `[[别名]]` 直接引用。</p>
     </section>
 
     <!-- ⑥ 自定义属性（看板 `meta:<属性名>` 分组依赖它） -->
@@ -691,11 +1012,12 @@ function fmtSize(n: number): string {
           :disabled="props.readOnly"
           @click="removeProp(i)"
         >
-          ×
+          <X :size="12" />
         </button>
       </div>
-      <button class="pp-btn pp-btn-ghost" type="button" :disabled="props.readOnly" @click="addProp">
-        + 添加属性
+      <button class="pp-add" type="button" :disabled="props.readOnly" @click="addProp">
+        <Plus :size="12" />
+        添加属性
       </button>
     </section>
 
@@ -716,6 +1038,7 @@ function fmtSize(n: number): string {
       <h4 class="pp-h2">本篇附件（{{ attachments.length }}）</h4>
       <ul v-if="attachments.length" class="pp-att">
         <li v-for="a in attachments" :key="a.uid" class="pp-att-item">
+          <Paperclip :size="12" class="pp-att-ico" />
           <span class="pp-att-name" :title="a.filename">{{ a.filename }}</span>
           <span class="pp-att-size">{{ fmtSize(a.size) }}</span>
         </li>
@@ -726,224 +1049,536 @@ function fmtSize(n: number): string {
 </template>
 
 <style scoped>
+/*
+ * 属性面板（第七十四轮重做）。
+ *
+ * ── 为什么重做 ────────────────────────────────────────────────────────
+ *
+ * 旧版是一串"标签 + 控件"的竖排表单：每节 14px 小标题、每节一条分隔线、
+ * 24 枚 emoji 常驻 4 行、全库标签平铺成一面墙、文件控件的 UA 文案裸露。
+ * 用户原话："太丑"。把它对着 Notion 的属性面板 / Obsidian 的属性区 / Craft
+ * 的检查器看，缺的不是"美化"，是三件事：
+ *
+ *   ① **层级**：标题、字段名、值全在 14px 上下，读者只能靠分隔线断句。这里
+ *      统一成"12px 半粗 muted 小标题 + 14px 正文值"两档，分组只留**一条**
+ *      发丝线（在节与节之间），节内不再画线。
+ *   ② **密度**：属性是一种"看一眼就走"的信息，不是需要逐行填写的表单。
+ *      常驻内容只保留当前值，候选一律按需展开（图标、标签）。
+ *   ③ **一致性**：输入框、按钮、chips 用同一套高度与圆角；不再出现"有的
+ *      控件是盒子、有的是一行文字"。
+ *
+ * 结构上仍然是「一节一属性」，`<h3 class="pp-h">` 必须保持为 `.pp-sec` 的
+ * **直接子元素**（判据按 `.pp-sec > .pp-h` 取六组标题）。
+ */
 .pp {
   display: flex;
   flex-direction: column;
-  gap: var(--sp-4);
+  gap: 0;
   padding: var(--sp-4);
   overflow-y: auto;
   height: 100%;
+  background: var(--c-surface);
+}
+
+/* 面板头：标题 + 版本号。版本号在这里而不是底部"信息"里 —— 它是这一屏的
+ * 上下文（"我在看第几版"），贴着标题才有人读。 */
+.pp-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding-bottom: var(--sp-1);
 }
 .pp-title {
   margin: 0;
-  font-size: var(--fs-18);
+  font-size: var(--fs-16);
+  font-weight: 600;
   line-height: var(--lh-heading);
 }
-.pp-ro {
-  margin: 0;
+.pp-ver {
+  flex: none;
   font-size: var(--fs-12);
-  color: var(--c-warning);
+  color: var(--c-muted);
+  font-variant-numeric: tabular-nums;
 }
+
+/* 只读提示：一条真正的提示条（旧版是一行橙字，与正文同权重，容易被当成字段）。 */
+.pp-ro {
+  margin: var(--sp-2) 0 0;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--c-warning) 12%, transparent);
+  color: var(--c-warning);
+  font-size: var(--fs-12);
+}
+
+/* 节：节间一条发丝线，节内不再画线。 */
 .pp-sec {
   display: flex;
   flex-direction: column;
   gap: var(--sp-2);
-  padding-bottom: var(--sp-4);
-  border-bottom: 1px solid var(--c-border);
+  padding: var(--sp-3) 0;
+}
+.pp-sec + .pp-sec {
+  border-top: 1px solid var(--c-border);
 }
 .pp-sec:last-child {
-  border-bottom: none;
+  padding-bottom: 0;
 }
+
+/* 字段名：比正文小一档、半粗、静音色 —— 它回答"这是什么"，不参与阅读。 */
 .pp-h {
   margin: 0;
-  font-size: var(--fs-14);
-  color: var(--c-muted);
+  font-size: var(--fs-12);
   font-weight: 600;
+  color: var(--c-muted);
+  letter-spacing: 0.03em;
 }
 .pp-h2 {
   margin: var(--sp-2) 0 0;
   font-size: var(--fs-12);
+  font-weight: 600;
   color: var(--c-muted);
+  letter-spacing: 0.03em;
 }
+
+/* ── chips（标签 / 别名共用一套外形）───────────────────────────────── */
 .pp-tags {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--sp-1);
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
-.pp-tag {
-  padding: 2px var(--sp-2);
-  font-size: var(--fs-12);
-  color: var(--c-muted);
-  background: var(--c-surface);
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-lg);
-}
-.pp-tag-on {
+.pp-tag,
+.pp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  height: 26px;
+  padding: 0 3px 0 8px;
+  border-radius: 999px;
+  background: var(--c-bg);
   color: var(--c-text);
-  border-color: var(--c-accent);
+  font-size: var(--fs-12);
+  line-height: 1;
 }
+.pp-chip {
+  padding-right: 3px;
+}
+/*
+ * 色点：用标签**自己的颜色**。
+ *
+ * 标签色是用户数据（`tags.color`），不能直接当文字色（对比度不可控），
+ * 但当 6px 的色点没有这个问题：色点只承担"区分"，不承担"可读"。
+ */
+.pp-tag-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tag-c, var(--c-muted));
+}
+.pp-tag-name,
+.pp-chip-name {
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 移除按钮：16px 的圆点热区，hover 才显形（常显会让每个 chip 都像带个叉的按钮）。 */
+.pp-tag-x {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--c-muted);
+}
+.pp-tag-x:hover:not(:disabled) {
+  background: var(--c-hover);
+  color: var(--c-text);
+}
+.pp-tag-x:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* 「＋ 添加」：虚线胶囊，视觉上明确是"空位"而不是"一个按钮"。 */
+.pp-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px dashed var(--c-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--c-muted);
+  font-size: var(--fs-12);
+}
+.pp-add:hover:not(:disabled) {
+  border-color: var(--c-accent);
+  color: var(--c-accent);
+}
+/* 展开态：告诉用户"这张浮层是从这里出来的"。
+ * 浮层是 fixed 且可能覆盖锚点，没有这个指示就只能靠猜。 */
+.pp-add.is-open {
+  border-style: solid;
+  border-color: var(--c-accent);
+  background: var(--c-selected-soft);
+  color: var(--c-accent);
+}
+.pp-add:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* 文字按钮（清除 / 移除）：无框，靠颜色表达可点。 */
+.pp-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--c-muted);
+  font-size: var(--fs-12);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.pp-link:hover:not(:disabled) {
+  color: var(--c-accent);
+}
+.pp-link:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* ── 标签选择器（浮层内容，第七十六轮）───────────────────────────────
+ *
+ * 容器不再自带边框与底色：浮层（`PanelPopover`）已经是一张卡片，
+ * 里面再画一个框就是"盒子里的盒子"。
+ *
+ * 纵向结构：输入框（固定）→ 候选列表（唯一滚动区）→ 新建（固定）→ 底栏（固定）。
+ * 只有列表滚 —— 搜索框与「完成」永远在手边，这是长候选列表能用的前提。
+ */
+.pp-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+}
+.pp-picker-input {
+  flex: 0 0 auto;
+  background: var(--c-surface);
+}
+.pp-picker-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 208px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.pp-opt {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 6px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--c-text);
+  font-size: var(--fs-12);
+  text-align: left;
+}
+.pp-opt:hover:not(:disabled) {
+  background: var(--c-hover);
+}
+.pp-opt:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.pp-opt-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pp-opt-new {
+  flex: 0 0 auto;
+  color: var(--c-accent);
+}
+/* 底栏：左侧是"一共多少个"（会不会有没显示出来的），右侧是明确出口。 */
+.pp-picker-foot {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--c-border) 60%, transparent);
+}
+.pp-picker-count {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--c-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pp-picker-done {
+  flex: 0 0 auto;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--c-accent);
+  font-size: var(--fs-12);
+  font-weight: 600;
+}
+.pp-picker-done:hover {
+  background: var(--c-hover);
+}
+
+/* ── 表单控件（图标 / 封面 / 自定义属性共用）────────────────────────── */
 .pp-row {
   display: flex;
   gap: var(--sp-2);
   align-items: center;
 }
-/*
- * 【第三十六轮】`.pp-select` 复用全局 `.field-select`（外观接管见 tokens.css），
- * 这里只保留两条本容器差异：底色内凹一层、宽度占满。
- * 去掉原来那份重复的 border / radius / focus 声明 —— 它与 `.st-select` 是
- * 同一件事的两份实现，"下拉框点击后里面有个内框线"正是两份实现里只有一份
- * 做了 `appearance: none` 造成的。
- */
-.pp-input,
-.pp-textarea {
-  padding: var(--sp-1) var(--sp-2);
+.pp-input {
+  min-height: var(--tap-min);
+  padding: 0 var(--sp-2);
   font-size: var(--fs-14);
   color: var(--c-text);
   background: var(--c-bg);
   border: 1px solid var(--c-border);
   border-radius: var(--radius-sm);
-  min-height: var(--tap-min); /* 4.5 桌面端输入框最小高度 */
+  min-width: 0;
+}
+.pp-input:focus {
+  border-color: var(--c-accent);
+}
+/* 行内的 chip 输入框：与 chip 同高、同圆角，否则它在 chips 里像个异物。 */
+.pp-chip-input {
+  flex: 1 1 90px;
+  min-height: 26px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: var(--fs-12);
+  background: transparent;
+  border-style: dashed;
+}
+.pp-chip-input:focus {
+  border-style: solid;
 }
 .pp-select {
   background-color: var(--c-bg);
-}
-.pp-input:focus,
-.pp-textarea:focus {
-  border-color: var(--c-accent);
-}
-.pp-input {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-.pp-textarea {
   width: 100%;
 }
-.pp-textarea {
-  resize: vertical;
-  line-height: var(--lh-body);
-}
 .pp-btn {
-  padding: var(--sp-1) var(--sp-3);
-  font-size: var(--fs-14);
+  min-height: var(--tap-min);
+  padding: 0 var(--sp-3);
+  font-size: var(--fs-12);
   color: var(--c-text);
   background: var(--c-surface);
   border: 1px solid var(--c-border);
   border-radius: var(--radius-sm);
-  min-height: var(--tap-min);
 }
-.pp-btn-ghost {
-  align-self: flex-start;
-  color: var(--c-muted);
+.pp-btn:hover:not(:disabled) {
+  border-color: var(--c-accent);
+  color: var(--c-accent);
 }
 .pp-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
-.pp-emoji {
-  display: grid;
-  grid-template-columns: repeat(6, 1fr);
-  gap: var(--sp-1);
-}
-.pp-emoji-btn {
-  font-size: var(--fs-18);
+
+/* 图标：当前值一个方块，点开才展开网格。 */
+.pp-icon-cur {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  font-size: 20px;
   line-height: 1;
-  padding: var(--sp-1);
-  background: transparent;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  min-height: var(--tap-min);
-}
-.pp-emoji-on {
-  border-color: var(--c-accent);
-  background: var(--c-bg);
-}
-.pp-cover {
-  width: 100%;
-  aspect-ratio: 16 / 9; /* 4.4.4：卡片封面 16:9，面板预览同比例 */
-  object-fit: cover;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--c-border);
-}
-/*
- * 【第六十七轮】**原生 `<input type="file">` 的按钮也是要画样式的**。
- *
- * 用户原话："封面的选择文件按钮没有样式，请美化。"
- *
- * 根因是浏览器给 `::file-selector-button` 的**默认 UA 样式**：灰色凸起的
- * 3D 按钮 + 系统字体，与本站的自绘控件（`.pp-btn` / `.pp-input`，圆角 8、
- * 发丝描边、`--tap-min` 高度）完全不是一个世界的。只给外层 input 设宽高是
- * 没用的 —— 那个灰块是伪元素画的。
- *
- * 行业口径（Notion / Craft / Obsidian 的封面上传）：**不把原生控件当成
- * "系统的选择文件"露出一半**，而是让"选择文件"这一个按钮与页面其它按钮同款，
- * 文件名作为正文一并显示。做法就是给 `::file-selector-button` 上同一套令牌。
- *
- * 不用"隐藏 input + 自绘 label"那套：那会让键盘可达性与 `aria-label` 都要
- * 重做一遍，而这里只是外观问题，用伪元素刚好。
- */
-.pp-file {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-size: var(--fs-12);
-  color: var(--c-muted);
-  /* 与 `.pp-input` 同一个盒子：文件区也是"一格表单"。 */
-  padding: var(--sp-1);
-  background: var(--c-bg);
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm);
-  min-height: var(--tap-min);
-  cursor: pointer;
-}
-.pp-file::file-selector-button {
-  /* 与 `.pp-btn` 逐项对齐（尺寸 / 圆角 / 描边 / 字色），改一处要同改另一处。 */
-  margin-right: var(--sp-2);
-  padding: var(--sp-1) var(--sp-3);
-  font-family: inherit;
-  font-size: var(--fs-14);
-  line-height: 20px;
-  color: var(--c-text);
   background: var(--c-surface);
   border: 1px solid var(--c-border);
   border-radius: var(--radius-sm);
-  min-height: calc(var(--tap-min) - 10px);
-  cursor: pointer;
 }
-.pp-file:hover::file-selector-button {
+.pp-icon-cur:hover:not(:disabled) {
   border-color: var(--c-accent);
-  color: var(--c-accent);
 }
-.pp-file:focus-visible {
-  outline: 2px solid var(--c-accent);
-  outline-offset: 1px;
+.pp-icon-cur.is-empty {
+  color: var(--c-muted);
+  border-style: dashed;
+  background: transparent;
 }
-.pp-file:disabled {
+/* 展开态（与 `.pp-add.is-open` 同一套语言）。 */
+.pp-icon-cur.is-open {
+  border-style: solid;
+  border-color: var(--c-accent);
+  background: var(--c-selected-soft);
+}
+.pp-icon-cur:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
-.pp-kv {
+.pp-hint-inline {
+  font-size: var(--fs-12);
+  color: var(--c-muted);
+}
+/* 行尾动作（清除 / 移除）顶到右缘：与左侧"当前值"拉开，避免读成
+ * "点击更换 清除" 这样一串同色小字。 */
+.pp-link-end {
+  margin-left: auto;
+}
+/* 候选网格（第七十六轮：浮层内，6 列铺满浮层宽度）。
+ *
+ * 旧版是面板内的淡底方块，24 个格子各带一圈描边，整块看起来像表格。
+ * 现在浮层自己是一张卡片，网格不再需要底色与内边距。
+ */
+.pp-emoji {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 2px;
+}
+.pp-emoji-btn {
+  height: 32px;
+  padding: 0;
+  font-size: 18px;
+  line-height: 1;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-xs);
+}
+.pp-emoji-btn:hover:not(:disabled) {
+  background: var(--c-hover);
+}
+.pp-emoji-on {
+  background: var(--c-selected-soft);
+  box-shadow: inset 0 0 0 1px var(--c-accent);
+}
+.pp-emoji-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* 封面：缩略图 + 两个动作，横排一行。旧版是 16:9 大图加一个原生文件控件。 */
+.pp-cover-row {
   display: flex;
-  gap: var(--sp-1);
+  gap: var(--sp-3);
   align-items: center;
 }
+.pp-cover {
+  flex: none;
+  width: 96px;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--c-border);
+}
+.pp-cover-ph {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 96px;
+  aspect-ratio: 16 / 9;
+  border: 1px dashed var(--c-border);
+  border-radius: var(--radius-xs);
+  color: var(--c-muted);
+  font-size: var(--fs-12);
+}
+.pp-cover-acts {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+/*
+ * 原生文件控件**移出视觉与键盘序列**。
+ *
+ * 它自带的「未选择任何文件」是 UA 文案：不跟主题、不能本地化、和旁边的自绘
+ * 按钮不是一个世界的。行业口径（Notion / Craft / Obsidian）都是一个按钮
+ * 触发、选完立刻看到预览 —— 反馈由缩略图承担，比一行文件名更好。
+ * 键盘可达性交给触发按钮（`.pp-btn`），故这里 `tabindex="-1"` + 1px 隐藏。
+ */
+.pp-file {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+/* ── 自定义属性：无框行式输入（Notion / Obsidian 的属性行）──────────── */
+.pp-kv {
+  display: grid;
+  grid-template-columns: minmax(0, 38%) minmax(0, 1fr) auto;
+  gap: 2px;
+  align-items: center;
+  border-bottom: 1px solid color-mix(in srgb, var(--c-border) 55%, transparent);
+}
+.pp-kv .pp-input {
+  min-height: 30px;
+  padding: 0 var(--sp-1);
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+}
+.pp-kv .pp-input:focus {
+  box-shadow: inset 0 -1px 0 var(--c-accent);
+}
 .pp-k {
-  flex: 0 0 40%;
+  font-size: var(--fs-12);
+  color: var(--c-muted);
 }
 .pp-v {
-  flex: 1 1 auto;
+  font-size: var(--fs-14);
 }
 .pp-x {
-  flex: 0 0 auto;
-  width: var(--tap-min);
-  min-height: var(--tap-min);
-  color: var(--c-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
   background: transparent;
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm);
+  color: var(--c-muted);
 }
+.pp-x:hover:not(:disabled) {
+  background: var(--c-hover);
+  color: var(--c-text);
+}
+.pp-x:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* ── 只读信息 ───────────────────────────────────────────────────────── */
 .pp-dl {
   display: grid;
-  grid-template-columns: auto 1fr;
-  gap: var(--sp-1) var(--sp-3);
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px var(--sp-3);
   margin: 0;
   font-size: var(--fs-12);
 }
@@ -952,6 +1587,10 @@ function fmtSize(n: number): string {
 }
 .pp-dl dd {
   margin: 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .pp-att {
   list-style: none;
@@ -959,22 +1598,30 @@ function fmtSize(n: number): string {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: var(--sp-1);
+  gap: 4px;
 }
 .pp-att-item {
   display: flex;
-  justify-content: space-between;
-  gap: var(--sp-2);
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
   font-size: var(--fs-12);
 }
+.pp-att-ico {
+  flex: none;
+  color: var(--c-muted);
+}
 .pp-att-name {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .pp-att-size {
+  flex: none;
   color: var(--c-muted);
-  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
 }
 .pp-empty {
   margin: 0;
@@ -982,15 +1629,9 @@ function fmtSize(n: number): string {
   color: var(--c-muted);
 }
 
-/*
- * 说明文字（封面尺寸口径，第六十八轮）。
- *
- * 比 `.pp-empty` 更淡、更小：它解释的是"这个控件怎么用"，不是内容本身。
- * 换行按容器宽自动折（`line-height` 1.5），不用 `nowrap` —— 322px 的面板里
- * 一行放不下二十来个汉字。
- */
+/* 说明文字：解释"这个控件怎么用"，比内容更淡更小。 */
 .pp-hint {
-  margin: var(--sp-1) 0 0;
+  margin: 0;
   font-size: var(--fs-12);
   line-height: 1.5;
   color: var(--c-muted);

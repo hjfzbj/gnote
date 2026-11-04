@@ -9,14 +9,19 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
+  Archive,
   Check,
+  ChevronDown,
   ChevronRight,
   Ellipsis,
+  FolderInput,
   LayoutTemplate,
   ListChecks,
   PanelLeft,
   Plus,
   SquareCheckBig,
+  Tag,
+  Trash2,
   X,
 } from '@lucide/vue'
 import { api, ApiRequestError, downloadFile, exportZipFallbackName } from '../api/client'
@@ -35,6 +40,7 @@ import { onThisDayRows, type DailyRow } from '../state/daily'
 import { closeTab, closeTabAndNext } from '../state/tabs'
 import { generateUid as uidGenerate } from '../state/uid'
 import TemplatePickerDialog from '../components/TemplatePickerDialog.vue'
+import PanelPopover from '../components/PanelPopover.vue'
 import VersionHistoryDialog from '../components/VersionHistoryDialog.vue'
 import type { Template } from '@shared/types'
 // 【M3 第 6 批 · 4.3.2 / 4.3.6】卡片的三类移动端手势（归属 M3.9）。
@@ -78,6 +84,26 @@ const items = ref<NoteListItem[]>([])
 const cursor = ref<string | null>(null)
 const loading = ref(false)
 const errorText = ref('')
+
+/**
+ * 【第七十三轮】选择态专用的提示（"请先勾选笔记" / "最多选择 200 篇"）。
+ *
+ * 与 `errorText` **分开**是因为两者生命周期完全不同：列表加载失败要一直留到
+ * 下一次加载（它是页面级状态），而"请先勾选笔记再执行批量操作"属于**这一次
+ * 选择态** —— 用户点「完成」退出多选后就该消失。
+ *
+ * 用户实测：没勾选就点「移动」→ 顶部出现该提示 → 点「完成」退出多选，提示
+ * 仍挂在列表顶部。共用一个变量时，`exitSelectMode` 只清了 `selected` 与
+ * `selectMode`，提示留在原地，看起来像"连退出都没成功"。
+ *
+ * 行业口径（Gmail / Apple Photos / 访达一致）：**提示隶属于触发它的那块 UI**，
+ * 那块 UI 消失，提示就该跟着消失；同时选中集一变化（用户把该勾的勾上了），
+ * 旧提示也立刻作废，否则会一直否定用户已经做对的动作。
+ */
+const selectError = ref('')
+
+/** 两个提示共用同一条展示位（`list-error`），后者只在没有前者时显示。 */
+const inlineError = computed(() => errorText.value || selectError.value)
 /** 没有下一页了：不再发请求，避免"到底了还在转圈"。 */
 const reachedEnd = ref(false)
 /**
@@ -297,7 +323,7 @@ async function batch(action: string, extra?: Record<string, unknown>): Promise<v
   if (uids.length === 0) {
     // 明确指向"先勾选"，而不是笼统的失败 —— 用户实测点了"移动"没反应，
     // 很可能就是没勾选，而错误提示离按钮较远容易被忽略。
-    errorText.value = '请先勾选笔记，再执行批量操作'
+    selectError.value = '请先勾选笔记，再执行批量操作'
     return
   }
   // 批量删除影响面大且可撤销（进回收站），但仍需一次确认 —— 4.12 的确认规范。
@@ -316,6 +342,7 @@ async function batch(action: string, extra?: Record<string, unknown>): Promise<v
   skipConfirm.value = false
   acting.value = true
   errorText.value = ''
+  selectError.value = ''
   try {
     await api.post('/api/notes/batch', { uids, action, ...extra })
     // 必须显式告知结果：移动在"全部"筛选下不改变可见条目，光靠界面变化
@@ -323,6 +350,17 @@ async function batch(action: string, extra?: Record<string, unknown>): Promise<v
     notify(resultText(action, uids.length))
     // 【第二十三轮】删除类动作要把编辑区一起收走（见 leaveDeleted 的说明）。
     if (action === 'trash' || action === 'delete') leaveDeleted(uids)
+    /*
+     * 【第七十二轮】移动：**每一篇**都要单独告诉编辑器"它现在在哪个文件夹"。
+     *
+     * 批量端点不返回逐篇结果，而接收方（编辑器）一次只显示一篇，所以按 uid
+     * 逐条广播 —— 只有命中的那一条会真的触发面包屑重拉，其余零代价。
+     * 放在 `reload()` **之前**：先让界面变（即时反馈），再让服务端对齐。
+     */
+    if (action === 'move' && typeof extra?.['folderId'] === 'number') {
+      const folderId = extra['folderId'] as number
+      for (const u of uids) notifyNoteProps({ uid: u, kind: 'folder', folderId })
+    }
     // 操作后列表内容已变（归档 / 删除都会让条目离开当前筛选），必须重新拉取。
     reload()
   } catch (e) {
@@ -613,6 +651,23 @@ function notifyNotesChanged(): void {
   window.dispatchEvent(new CustomEvent('gnote:notes-changed'))
 }
 
+/**
+ * 广播"**这一篇的属性变了**"（第七十二轮：本页也是发送方，不只接收方）。
+ *
+ * 上一版本页只**听**这条事件（编辑器发的），自己移动笔记时什么都不发 ——
+ * 于是"在第二栏勾选后批量移动 / 右键移动"，第三栏（编辑器）不更新面包屑，
+ * 标题左边的归属停在旧文件夹上，必须刷新网页。用户实测原话："如果通过第二栏
+ * 顶部的选择按钮，然后移动……当前打开的笔记标题左边的归属也是没同步。"
+ *
+ * 为什么不让编辑器去"猜"：它没有理由轮询，也不知道是哪一篇被移动。
+ * 同一条事件由**任何一个改动方**发出，才是"同一件事只有一个名字"。
+ * 本页自己也在监听它（`onNoteProps`），所以移动后列表会就地摘卡片 / 改字段；
+ * 随后的 `reload()` 再从服务端对齐，两者不冲突（前者是即时反馈，后者是真相）。
+ */
+function notifyNoteProps(d: NotePropsDetail): void {
+  window.dispatchEvent(new CustomEvent('gnote:note-props', { detail: d }))
+}
+
 /* ── 【第六十七轮】属性面板 → 第二栏的**就地更新** ────────────────────────
  *
  * 用户报的是三件事，其实是一个：在属性面板里改笔记本 / 标签 / 图标，第二栏
@@ -649,7 +704,25 @@ function notifyNotesChanged(): void {
 
 interface NotePropsDetail {
   uid: string
-  kind: 'meta' | 'folder' | 'tags'
+  /**
+   * `trash` 是第七十五轮补的第四种。
+   *
+   * 前三者（meta / folder / tags）回答"这一篇的**某一面**变了"，
+   * `trash` 回答的是"这一篇**从活动列表里出去了**"。
+   * 它的判据与视图无关：回收站在本产品里是**独立视图**（TrashView），
+   * 不在本组件的筛选上下文里 —— 所以收到即摘，不需要 `stillInScope` 那套
+   * 三态判定（那里判的是"还在不在**这个**列表里"）。
+   *
+   * 为什么必须单独一个 kind，而不是复用 `folder` 或干脆让列表 reload：
+   *   · 复用 `folder` 语义不通（回收站不是文件夹），且"全部笔记"视图下
+   *     `stillInScope` 对 folder 恒返回 true ⇒ 卡片不会被摘掉，正是本轮的缺陷；
+   *   · 整页 reload 会把滚动位置与多选态一起清掉，而用户只是删了一篇。
+   *
+   * `restore` 是反方向（从回收站恢复）：**不能**据此把卡片加回列表 ——
+   * 它可能属于别的文件夹 / 标签，是否命中当前收窄只有服务端知道，
+   * 故只触发一次"原地重拉"。
+   */
+  kind: 'meta' | 'folder' | 'tags' | 'trash' | 'restore'
   metadata?: Record<string, unknown>
   folderId?: number | null
   tags?: { id: number; name: string }[]
@@ -765,6 +838,43 @@ function onNoteProps(e: Event): void {
      */
     item.icon = typeof m['icon'] === 'string' && m['icon'] !== '' ? m['icon'] : null
     item.cover = typeof m['cover'] === 'string' && m['cover'] !== '' ? m['cover'] : null
+    return
+  }
+
+  /*
+   * 【第七十五轮 · 真缺陷】移入回收站 → 卡片必须立刻消失。
+   *
+   * 用户实测原话："打开一篇笔记，在第三栏顶部的...菜单中将其移入回收站，
+   * 第二栏的笔记列表中仍然有这篇笔记，必须刷新页面才没有。"
+   *
+   * 根因不是列表不会更新，而是**没有人告诉它**：编辑器的 `case 'trash'`
+   * 只打了请求、弹了 toast、跳了路由，一条事件都没广播 —— 它之前只补过
+   * "文件夹 / 标签变了"的两个出口（见 onFolderChanged / onTagsChanged），
+   * 删除这条路是**第三个出口**，当初就漏了。同类的第二个漏点是"合并"
+   * （源笔记被软删），一并走 `afterTrash`。
+   *
+   * 这里刻意**不判视图**：回收站不是本组件的上下文（独立视图），任何活动列表
+   * 都不该再有这一篇。摘卡片的同时把可能存在的勾选一起清掉，否则"已选 N 篇"
+   * 会包含一条已经不在列表里的记录，之后的批量操作会打到一个已删的 uid 上。
+   */
+  if (d.kind === 'trash') {
+    if (!item) return
+    items.value = items.value.filter((n) => n.uid !== d.uid)
+    if (selected.value.has(d.uid)) {
+      const s = new Set(selected.value)
+      s.delete(d.uid)
+      selected.value = s
+    }
+    return
+  }
+
+  /*
+   * 从回收站恢复：方向相反，语义也不同 —— 这一篇**可能**要回到当前列表，
+   * 但"它属于哪个文件夹 / 打了什么标签"只有服务端知道（载荷里没有）。
+   * 判不准就问一次（保持滚动位置），不猜。
+   */
+  if (d.kind === 'restore') {
+    if (!item) schedulePropsRefresh()
     return
   }
 
@@ -921,26 +1031,29 @@ watch(dailyMode, (v) => {
   void loadOnThisDay()
 })
 
-// ── 【第四十一轮】每日笔记的回顾结构：按月分组 + 往年今天 ─────────────────
+// ── 每日笔记的回顾结构：平铺时间线 + 往年今天（第七十一轮定稿）──────────
 //
-// 用户口径（原话）：「第二栏显示所有今日笔记……起到回顾的作用，看看行业标准
-// 对今日笔记的定义……是否要按月、按周、按年等的视图来列出」。
+// 用户口径（原话，第七十一轮）：「每日笔记对应的第二栏笔记列表，当前的组织
+// 形式仍不合理，我觉得还不如同全部笔记那样全部列出来，现在这个折叠按钮体验
+// 不好，不合理的……实在不行就同其它的如全部笔记也好，收件箱也好，做的一样。」
 //
-// 先说"每日笔记"在行业里到底是什么：
-//   · 它不是"今天写的笔记"，而是**一天一篇、以日期为身份的笔记**
-//     （Obsidian Daily Notes / Logseq Journal / Day One / Apple 日记同此）；
-//   · 它的列表因此天然是**时间线**，不是"最近编辑"列表 —— 后端 `?daily=1`
-//     强制按 `daily_notes.date` 排序就是这个口径；
-//   · 时间线的回顾价值有两层：「这个月我写了什么」（分组）与「去年今天的
-//     我在想什么」（往年今天）。Day One 的 On This Day 就是第二层的标准答案，
-//     Obsidian 的 Calendar + 每日页则是第一层的标准答案。
+// 行业口径（本轮重新核对，**推翻**第四十一轮的"按月分组 + 折叠"判断）：
+//   · Obsidian：每日笔记就是**普通笔记文件**，列表就是文件列表 / 日历插件，
+//     没有"按月折叠"这一层；
+//   · Logseq / Roam：Journal 是**一条连续时间线**，日期即条目、向下无限滚，
+//     同样不折叠 —— 时间线的语义是"往下翻我写过什么"，折叠与它相反；
+//   · Day One（最贴近"日记回顾"的产品）：日历 + 时间线，**没有月折叠**，
+//     但它有 "On This Day"（往年今天）—— 那才是每日笔记真正的回顾能力，
+//     因此本轮**保留**它；
+//   · Apple Notes / Bear / Notion：列表平铺，最多做"不可点"的日期分段标题。
+// 结论：**折叠是这一层里唯一没有行业对应的交互**，而它恰好让每次回顾都多付
+// 一次点击。故删除"月标题 + 折叠"，改为与「全部笔记 / 收件箱」**同构**的平铺
+// 列表（卡片自带映射日期，见 NoteCard 的 `daily-date`），只保留往年今天。
 //
-// 故这里做两件事，都**只是展示层**（不新增笔记类型、不做 Period Notes 那套
-// 周记/月记/年记的复杂度 —— 那是插件生态的玩法，内置进来会造出第二种"日记"）：
-//   1. 平铺改成**按月分组 + 可折叠**：月份是日记时间线的自然分段，折叠让
-//      "三年的日记"一眼可见分布，而不是一条无尽的流水账；
-//   2. 顶部一条**往年今天**：同月同日、往年的日记（数据走新增的窄查询端点，
-//      理由见 state/daily.ts 的 onThisDayRows）。
+// 为什么不做成"分组但不可折叠"（Apple Notes 那种分段标题）：标题要占一整行，
+// 而它提供的信息（"这是哪个月"）卡片上的日期已经给了；更关键的是它会破坏
+// **同构** —— 同一份列表在两种上下文里长得不一样，是这一栏反复出问题的根源
+// （样式规则、骨架屏、空态、选中态全部要各写一套）。
 
 /** 本地今天（`YYYY-MM-DD`）。只用"月-日"，不参与服务端的日期归属判定。 */
 function localToday(): string {
@@ -977,150 +1090,16 @@ async function loadOnThisDay(): Promise<void> {
 }
 
 /**
- * 已折叠的月份（`YYYY-MM`）。默认全展开：折叠是用户主动收窄，不是默认隐藏。
+ * 【第七十一轮】**删除了"按月分组 + 折叠"这一层**（理由见文件上方的行业口径）。
  *
- * **时间分组只有这一层**（第六十五轮定稿）。第六十四轮曾做成"年 → 月"两级
- * 折叠，用户实测后否掉了它，理由很具体：
+ * 模板因此直接 `v-for="n in items"` 渲染卡片 —— 与「全部笔记 / 收件箱」**同一段
+ * 渲染代码、同一套样式规则**。这正是本轮的目的：同一份列表在两种上下文里长得
+ * 不一样时，样式 / 骨架屏 / 空态 / 选中态都得各写一套，而那份差异没有用户价值。
  *
- *   · 两级折叠意味着**两个可点区域管同一片内容**（点"2026 年"收起 12 个月，
- *     其中每个月又能各自收起），用户在"我该点哪一个"上要停一下；
- *   · 单一年份的库里那一行更是纯噪音 —— 它折叠的就是整张列表。
- *
- * 那"跨年时月份标题会重复"怎么解？行业给出的答案是**让标题自解释**，
- * 而不是**加一层父级**：Apple Notes 的分组标题是「2026年10月」、
- * Google Photos 是「October 2026」、Day One 的月份锚点同样带年份。
- * 一份列表可能从中间被滚到，任何一个标题都必须能独立回答"这是哪个月"。
- *
- * 所以本实现的口径是：
- *   · 折叠粒度 = 月（一个标题一次收起一个月的卡片）——只有一个折叠维度；
- *   · 标题 = 「年份（次要色）+ 月份（强调色）」，**是否带年份由整份列表决定**：
- *     库里的日记全在同一年时不带（年份零信息量，全列表一样），跨年时全带
- *     （否则「10 月」会出现 N 次，这才是用户担心的"月份重复"）。
- *     整份列表统一，不做"今年省略、往年保留"的相对写法 —— 那种写法在滚到
- *     中间时反而分不清边界。
+ * 日期没有丢：卡片通过 `daily-date` 拿到映射日期，这正是 Logseq / Roam 的
+ * Journal 列表给日期的方式（条目自带日期，而不是靠分组带）。
  */
-const collapsedMonths = ref<string[]>([])
 
-function toggleMonth(key: string): void {
-  const i = collapsedMonths.value.indexOf(key)
-  if (i >= 0) collapsedMonths.value.splice(i, 1)
-  else collapsedMonths.value.push(key)
-}
-
-type DailyListRow =
-  | {
-      kind: 'month'
-      key: string
-      monthKey: string
-      /**
-       * 年份前缀（`2026 年`）。**恒定非空**（除日期缺失的兜底组）——
-       * 见 `listRows` 里"标题恒定带年份"的说明：跨年判定依赖分页窗口，
-       * 会在滚动加载时把已渲染的标题改写。
-       */
-      yearLabel: string
-      label: string
-      count: number
-      collapsed: boolean
-    }
-  | { kind: 'note'; key: string; note: NoteListItem; hidden: boolean }
-
-const MONTH_RE = /^(\d{4})-(\d{2})$/
-
-/**
- * 渲染行：非每日笔记 = 纯卡片；每日笔记 = 月标题 + 卡片**打平成一个数组**。
- *
- * 为什么打平而不是用 `<section>` 把每个月的卡片包起来 —— `.list-body` 是
- * flex column 容器，`.list-body > *`（`flex: 0 0 auto`）、`.list-body > .card`
- * （`contain: layout paint`）、`.list-body-list { gap: 0 }` 这些布局规则**全部
- * 依赖直接子节点**。包一层 wrapper 会让卡片不再命中这些选择器，表现为
- * "列表态的分隔线消失、卡片被压缩"。打平则完全不动这套规则。
- *
- * 【第四十四轮 · 折叠不再删行】折叠某个月**保留该月卡片的行**，只打 `hidden`
- * 标记（模板上落一个 `display: none` 的类），不再把它们从数组里剔掉。
- *
- * 为什么要改（用户问"这个折叠会不会引起大量重排重绘，有没有性能更好的实现"）：
- *   · 旧实现是 `if (collapsed) continue` —— 折叠 = **销毁该月全部卡片的 DOM**，
- *     展开 = **重新创建**。三年的日记（1000+ 篇）折叠/展开一次就要 element
- *     create + mount + 布局全走一遍，是这一屏唯一的重活；连续点几个月份标题
- *     会明显卡顿。
- *   · 现在数组是**稳定**的（长度与顺序都不随折叠变化），Vue 只对该月卡片做一次
- *     `class` patch；DOM 节点不增不减，卡片组件不重建、不重新挂载、图片不重新
- *     解码。代价只有一次样式重算 + 一次布局（高度确实变了，这一步不可避免 ——
- *     任何"收起"都必须让下面的内容上移）。
- *   · 为什么不保留 DOM 反而更差：`display: none` 的子树不参与布局，只占一点
- *     内存；而已展开态本来就要渲染这些卡片，折叠时省下的那点内存换不来一次
- *     全量重建的开销。
- *   · 顺带修掉一个体验问题：旧实现折叠后卡片被销毁，**滚动位置与多选状态**
- *     会跟着漂；现在卡片还在，被选中项的状态不受折叠影响。
- */
-const listRows = computed<DailyListRow[]>(() => {
-  if (!dailyMode.value) {
-    return items.value.map((n) => ({ kind: 'note' as const, key: n.uid, note: n, hidden: false }))
-  }
-  // 单层分组：`items` 已按日期倒序，故"和上一条同月"就归到当前组，不必先排序。
-  const months: {
-    key: string
-    year: string
-    label: string
-    notes: NoteListItem[]
-  }[] = []
-  for (const n of items.value) {
-    const month = (n.dailyDate ?? '').slice(0, 7)
-    let m = months[months.length - 1]
-    if (!m || m.key !== month) {
-      const mm = MONTH_RE.exec(month)
-      m = {
-        key: month,
-        year: month.slice(0, 4),
-        // 日期缺失（`dailyDate` 为空）时归到一个兜底组，不能渲染成" 月"这种空标题。
-        label: mm ? `${Number(mm[2])} 月` : '其他',
-        notes: [],
-      }
-      months.push(m)
-    }
-    m.notes.push(n)
-  }
-  /*
-   * 【第六十五轮 / 第六十六轮】**月份标题恒定带年份。**
-   *
-   * 用户的原话："现在回退到只有一个折叠按钮，那后期笔记多了、写了好几年，
-   * 这个不会有月份重复问题吗？"
-   *
-   * 会 —— 如果标题只写「10 月」，三年就是三个「10 月」，且**折叠按钮本身**就是
-   * 唯一能区分它们的地方（卡片上虽有日期，但收起后只剩标题）。所以标题必须写全
-   * 「2026 年 10 月」。行业同款：Apple Notes「2026年10月」、Google Photos
-   * 「October 2026」、Day One / Bear 的月份分组，年份一律在标题里，不做第二层。
-   *
-   * 【第六十六轮 · 修】上一轮的做法是"只在列表跨年时加年份"（`multiYear`），
-   * 这是**错的**，因为它有两个真缺陷：
-   *   ① 判定基于**当前已加载的窗口**，而第二栏是游标分页的（`PAGE_SIZE` 一页）。
-   *      只有今年的笔记时是「10 月」，滚到底部加载出去年的那一页后，**已经渲染
-   *      在屏上的标题会突然从「10 月」变成「2026 年 10 月」** —— 文字在滚动过程中
-   *      自己改写，比重复更糟；
-   *   ② "同一年时省略"这个省噪优化省掉的信息是**零成本的**：年份占的是一枚
-   *      400 字重、muted 色的限定语，扫视时不抢焦点，但它是唯一能回答"哪一年"的
-   *      线索。
-   * 现在按**恒定口径**渲染：年份永远在，判定不再依赖窗口内容，滚动不会改写历史行。
-   */
-  const out: DailyListRow[] = []
-  for (const m of months) {
-    out.push({
-      kind: 'month',
-      key: `h-${m.key}`,
-      monthKey: m.key,
-      // 日期缺失的兜底组（label 为「其他」）不编年份。
-      yearLabel: m.year ? `${m.year} 年` : '',
-      label: m.label,
-      count: m.notes.length,
-      collapsed: collapsedMonths.value.includes(m.key),
-    })
-    const hidden = collapsedMonths.value.includes(m.key)
-    for (const n of m.notes) {
-      out.push({ kind: 'note', key: n.uid, note: n, hidden })
-    }
-  }
-  return out
-})
 
 /** 打开一篇往年今天的日记（预览态即可：那是"看"，不是"补写"）。 */
 function openOnThisDay(r: DailyRow): void {
@@ -1471,6 +1450,8 @@ function toggleSelectMode(): void {
     selected.value = new Set()
     anchorUid.value = null
   }
+  // 提示同理：它说的是"这一次选择态"的状态，退出即失效（见 selectError）。
+  selectError.value = ''
 }
 
 /**
@@ -1486,6 +1467,10 @@ function toggleSelectMode(): void {
  * 批量操作执行后**不退出**（Gmail 同）：此时用户往往还要接着操作下一批。
  */
 function exitSelectMode(): void {
+  // 提示必须先清：`early return` 的分支（已退出且无选中）同样要清 ——
+  // "没勾选就点移动 → 点完成" 正是这条分支：`selectMode` 本来就是 false
+  // （用户还没进多选？不是），而 selectError 已经写进去了。
+  selectError.value = ''
   if (!selectMode.value && selected.value.size === 0 && anchorUid.value === null) return
   selectMode.value = false
   selected.value = new Set()
@@ -1528,20 +1513,20 @@ async function refreshBatchTargets(): Promise<void> {
 
 async function openBatchPicker(kind: BatchKind): Promise<void> {
   if (selectedCount.value === 0) {
-    errorText.value = '请先勾选笔记，再执行批量操作'
+    selectError.value = '请先勾选笔记，再执行批量操作'
     return
   }
   await refreshBatchTargets()
   if (kind === 'batchMove') {
     if (folders.value.length === 0) {
       // 控件不可用时给出**理由**，而不是让它消失（4.12 同款要求）。
-      errorText.value = '暂无文件夹，请先新建文件夹'
+      selectError.value = '暂无文件夹，请先新建文件夹'
       return
     }
     openPicker(kind, '移动到…', folders.value.map((f) => ({ key: String(f.id), text: f.name })))
   } else {
     if (tags.value.length === 0) {
-      errorText.value = '暂无标签，请先新建标签'
+      selectError.value = '暂无标签，请先新建标签'
       return
     }
     openPicker(kind, '添加标签', tags.value.map((t) => ({ key: String(t.id), text: t.name })))
@@ -1549,11 +1534,13 @@ async function openBatchPicker(kind: BatchKind): Promise<void> {
 }
 
 function toggleSelect(uid: string): void {
+  // 选中集一变化，上一次"请先勾选 / 已达上限"就作废（见 selectError）。
+  selectError.value = ''
   const s = new Set(selected.value)
   if (s.has(uid)) s.delete(uid)
   else if (s.size < MAX_SELECT) s.add(uid)
   // 达上限时静默忽略会让用户以为点击失效，故给出提示。
-  else errorText.value = `最多选择 ${MAX_SELECT} 篇`
+  else selectError.value = `最多选择 ${MAX_SELECT} 篇`
   selected.value = s
 }
 
@@ -1583,13 +1570,14 @@ function onMultiSelect(uid: string, mode: 'toggle' | 'range'): void {
   // 桌面端键鼠多选**隐含进入多选模式**：否则选完了却看不到批量操作条，
   // 用户不知道下一步能干什么（4.12：任何操作都要有可见的下一步）。
   if (!selectMode.value) selectMode.value = true
+  selectError.value = ''
 
   const s = new Set(selected.value)
   if (mode === 'toggle') {
     if (s.has(uid)) s.delete(uid)
     else if (s.size < MAX_SELECT) s.add(uid)
     else {
-      errorText.value = `最多选择 ${MAX_SELECT} 篇`
+      selectError.value = `最多选择 ${MAX_SELECT} 篇`
       return
     }
   } else {
@@ -1597,7 +1585,7 @@ function onMultiSelect(uid: string, mode: 'toggle' | 'range'): void {
     // 区间一次性加入时同样受 200 上限约束；截断要提示，不能静默。
     const room = MAX_SELECT - s.size
     if (picked.length > room) {
-      errorText.value = `最多选择 ${MAX_SELECT} 篇，本次区间已截断`
+      selectError.value = `最多选择 ${MAX_SELECT} 篇，本次区间已截断`
       picked.length = Math.max(0, room)
     }
     for (const u of picked) s.add(u)
@@ -1607,11 +1595,12 @@ function onMultiSelect(uid: string, mode: 'toggle' | 'range'): void {
 }
 
 function selectAll(): void {
+  selectError.value = ''
   // 4.3.2：达到上限时"全选"自动截断并提示。
   const capped = items.value.slice(0, MAX_SELECT)
   selected.value = new Set(capped.map((n) => n.uid))
   if (items.value.length > MAX_SELECT) {
-    errorText.value = `已选至上限 ${MAX_SELECT} 篇（当前筛选结果共 ${items.value.length} 篇）`
+    selectError.value = `已选至上限 ${MAX_SELECT} 篇（当前筛选结果共 ${items.value.length} 篇）`
   }
 }
 
@@ -1850,6 +1839,64 @@ async function createNoteInScope(): Promise<void> {
 // "之后还要填的东西"，留着占位符正好提示用户这里该填什么；文件夹是"建的时候
 // 就定了的"，没有就是没有，留一个 `{{folder}}` 在正文里只会让用户以为渲染坏了。
 const templatePickerOpen = ref(false)
+
+/*
+ * ──【第七十七轮】「新建」与「从模板新建」合并成一枚**分体按钮** ──────────
+ *
+ * 用户原话："第二栏顶部 + 按钮旁边有个从模板创建的按钮，这个排布不合理，
+ * 应当合为一个按钮，然后弹出下拉菜单选择创建空白还是从模板创建，这个请评审下，
+ * 参考专业的笔记软件，看看这一块要如何调整才最优。"
+ *
+ * ── 为什么不是"一个纯菜单按钮" ────────────────────────────────────────
+ *
+ * 纯菜单按钮（点开才出现两个选项）会让**最高频的动作多付一次点击**：新建空白
+ * 笔记是这一栏每天点最多的东西，行业里没有任何一家把它藏进菜单。所以取
+ * Material 3 的 **split button**（分体按钮）：主段直接执行默认动作，尾段
+ * 一枚小三角展开同族的其它动作。M3 对它的定义就是"一个动作 + 一组变体"，
+ * 并明确要求变体不得与主操作同权重。
+ *
+ * 之所以能把原先两枚并列按钮改成它：两者的关系本来就是"同一件事的两种开始
+ * 方式"（建一篇笔记），并列摆着会让用户以为它们是两个不同的功能，而它们共用
+ * 同一个 `creating` 锁、同一个归属规则、同一个建完跳转 —— 本来就是一枚按钮。
+ *
+ * ── 为什么菜单项里还要有一条"新建空白笔记" ────────────────────────────
+ *
+ * 菜单一旦只放"从模板新建…"，它的语义就退化成"模板入口"，用户点开前不知道
+ * 里面有什么。两条并列写全，菜单自己说明"这一族动作有哪两个"，这也正是
+ * M3 split button 菜单的推荐内容（默认动作 + 变体）。
+ *
+ * 分体按钮的层级与定位复用 `PanelPopover`（属性面板那套锚定浮层）：它已经解决
+ * 了"祖先 overflow 裁剪""fixed 在 contain 祖先里失效""下方放不下向上翻"三件事，
+ * 菜单没有理由再造一套。
+ */
+const createMenuOpen = ref(false)
+/** 尾段按钮既是开关也是浮层锚点 —— 它必须常驻（见 PropertyPanel 的同一教训）。 */
+const createCaretBtn = ref<HTMLButtonElement | null>(null)
+const createMenuAnchor = ref<HTMLElement | null>(null)
+
+function toggleCreateMenu(): void {
+  if (creating.value) return
+  if (createMenuOpen.value) {
+    createMenuOpen.value = false
+    return
+  }
+  createMenuAnchor.value = createCaretBtn.value
+  createMenuOpen.value = true
+}
+
+function closeCreateMenu(): void {
+  createMenuOpen.value = false
+}
+
+function onCreateBlank(): void {
+  createMenuOpen.value = false
+  void createNoteInScope()
+}
+
+function onCreateFromTemplate(): void {
+  createMenuOpen.value = false
+  templatePickerOpen.value = true
+}
 
 /** 5.2.4：取文件夹路径的最后一段（`GET /api/folders/:id/path`，root → leaf）。 */
 async function folderNameOf(id: number): Promise<string> {
@@ -2535,6 +2582,12 @@ async function onPick(key: string): Promise<void> {
       const folderId = key === '' ? null : Number(key)
       await api.put(`/api/notes/${uid}/move`, { folderId })
       notify(folderId === null ? '已回到收件箱' : '已移动')
+      /*
+       * 【第七十二轮】单篇右键 / 长按菜单的"移动到…"同样要通知编辑器 ——
+       * 被移动的可能正是第三栏正在显示的那一篇（用户常从列表右键整理）。
+       * 理由与 `batch()` 里那段一致，收口到同一条事件。
+       */
+      notifyNoteProps({ uid, kind: 'folder', folderId })
     } else {
       const src = items.value.find((n) => n.uid === uid)
       const dst = items.value.find((n) => n.uid === key)
@@ -2948,40 +3001,76 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
         用 `v-if` 而不是 `disabled`：置灰的按钮仍在暗示"这里可以新建"，
         而它建出来的东西用户看不见 —— 那比没有按钮更糟。
       -->
-      <button
-        v-if="!noCreateEntry"
-        class="list-icon-btn list-new"
-        type="button"
-        :disabled="creating"
-        :aria-label="newBtnHint"
-        :title="newBtnHint"
-        @click="createNoteInScope"
-      >
-        <Plus :size="18" />
-      </button>
-
       <!--
-        【M3 第 5 批】4.11 模板管理的应用入口：新建笔记 → "从模板"。
+        【第七十七轮】「新建」与「从模板新建」合并为一枚**分体按钮**。
 
-        与"新建"并列成一枚**次级图标按钮**（不拼进 ⋯ 菜单）：模板新建是
-        "新建"的一个变体，行业口径（Notion / VS Code Snippets / Bear）把它
-        放在新建按钮旁边；而 ⋯ 菜单装的是排序与展示方式这类**设置**，
-        把"建一篇笔记"的动作放进去会让菜单同时承担动作与设置两种语义。
+        旧形态是两枚并列的图标按钮（`+` 与 `LayoutTemplate`），用户原话：
+        "这个排布不合理，应当合为一个按钮，然后弹出下拉菜单选择创建空白还是
+        从模板创建"。
 
-        主操作权重不变：新建仍是唯一的强调色图标，这里用常规文字色。
-        【第四十一轮】与「新建」同进退：`noCreateEntry` 为真时都不渲染。
+        ── 为什么是分体按钮而不是纯菜单按钮 ──────────────────────────────
+        "新建空白"是这一栏最高频的动作。行业里没有一家把最高频动作藏进菜单：
+        Notion 的 `+` 直接建页、Bear 的铅笔直接建笔记、Apple Notes 的撰写钮
+        直接建笔记；变体（模板 / 任务 / 列表）都挂在它右边的一枚小三角上。
+        Material 3 把这个控件写成 **split button**：主段执行默认动作，尾段展开
+        同族变体，且变体不得与主操作同权重。
+
+        ── 为什么两段能合成一个控件 ──────────────────────────────────────
+        两者本来就是"同一件事的两种开始方式"：共用 `creating` 锁、共用归属规则
+        （`createFolderTarget`）、共用建完跳转。并列摆成两颗等权重的按钮，会让
+        用户以为它们是两个功能。
+
+        ── 细节 ────────────────────────────────────────────────────────
+        · 主段保留 `.list-new`（判据、FAB、`Alt+N` 都指着它），行为一字未改；
+        · 尾段常驻，因为**它同时是浮层锚点** —— 若点开就隐藏，浮层会停在旧坐标
+          （属性面板标签选择器第六十七轮踩过同一个坑）；
+        · 菜单项写全两条（含"新建空白笔记"）：只写模板，菜单就退化成"模板入口"，
+          用户点开前不知道里面有什么。
       -->
-      <button
-        v-if="!noCreateEntry"
-        class="list-icon-btn list-tpl"
-        type="button"
-        :disabled="creating"
-        aria-label="从模板新建"
-        title="从模板新建（选择模板后立即替换变量）"
-        @click="templatePickerOpen = true"
+      <div v-if="!noCreateEntry" class="list-new-split" :class="{ 'is-open': createMenuOpen }">
+        <button
+          class="list-icon-btn list-new"
+          type="button"
+          :disabled="creating"
+          :aria-label="newBtnHint"
+          :title="newBtnHint"
+          @click="createNoteInScope"
+        >
+          <Plus :size="18" />
+        </button>
+        <button
+          ref="createCaretBtn"
+          class="list-new-caret"
+          type="button"
+          :disabled="creating"
+          aria-label="新建笔记的其它方式"
+          aria-haspopup="menu"
+          :aria-expanded="createMenuOpen"
+          title="新建：空白 / 从模板"
+          @click="toggleCreateMenu"
+        >
+          <ChevronDown :size="12" />
+        </button>
+      </div>
+      <PanelPopover
+        :open="createMenuOpen"
+        :anchor="createMenuAnchor"
+        :min-width="212"
+        :max-width="260"
+        align="end"
+        role="menu"
+        label="新建笔记"
+        @close="closeCreateMenu"
       >
-        <LayoutTemplate :size="18" />
-      </button>
+        <button class="list-menu-item" type="button" role="menuitem" @click="onCreateBlank">
+          <Plus :size="16" aria-hidden="true" />
+          新建空白笔记
+        </button>
+        <button class="list-menu-item" type="button" role="menuitem" @click="onCreateFromTemplate">
+          <LayoutTemplate :size="16" aria-hidden="true" />
+          从模板新建…
+        </button>
+      </PanelPopover>
 
       <!--
         4.3.2 多选入口：必须常驻可见（原实现把它放进默认 `display:none` 的
@@ -3223,7 +3312,15 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
           />
           <span>全选</span>
         </label>
-        <span class="list-count">已选 {{ selectedCount }} 篇</span>
+        <span class="list-count">已选 <b>{{ selectedCount }}</b> 篇</span>
+        <!--
+          多选态的**文字型出口**（第七十五轮）。
+          右上角那枚图标按钮会从 `ListChecks` 变成 `SquareCheckBig`，
+          但"图标换了形状"不足以让人确信"点它就能退出"—— 用户在多选态里
+          想的第一件事就是"怎么结束"。行业口径（Apple Notes / Gmail / 照片）：
+          多选态永远给一个写着「完成」的文字出口，位置固定在选择条右端。
+        -->
+        <button class="sel-done" type="button" @click="toggleSelectMode">完成</button>
       </div>
     </header>
 
@@ -3253,72 +3350,24 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
       进入多选**之后**才需要的操作项。
     -->
     <!--
-      多选态的**第二行（吸底操作条）**：只管"做什么"。
-
-      【M3 第 4 批 · UI 修复】四个批量操作 + 两个目标下拉原先挤在同一行，
-      是"点击选择后布局撑破"的直接来源。现在：
-        · 操作条**吸在列表底部**（`position: sticky` 于滚动容器末尾），不占
-          标题栏的横向空间 —— 这与 Apple Notes / Gmail 的批量操作条同形态；
-        · 移动 / 加标签的**目标不再用行内下拉**，改为点击后弹模态选择
-          （PickerDialog）：下拉是最占宽度的控件，把它移出这一行，四个按钮
-          就稳稳放得下，且与右键菜单里"移动到…"的交互保持一致。
-
-      按钮常驻、不可用时给理由（置灰 + title）而不是消失（M3.2-R32 的既有口径）。
+      批量操作条**在列表底部**（见 `.list-body` 之后的同名块）。
+      位置挪下去的理由：多选态里"选什么"在顶、而"做什么"是这一屏的主操作，
+      Apple Notes / Gmail / 照片的批量条都在**底**（拇指区），且底条不会把列表
+      往下推 —— 顶条会，用户勾选时选中的那行会跟着下移，勾选动作本身在跳动。
     -->
-    <div v-if="selectMode" class="list-actbar" role="toolbar" aria-label="批量操作">
-      <button
-        class="act-btn"
-        type="button"
-        :disabled="acting || folders.length === 0"
-        :title="folders.length === 0 ? '暂无文件夹' : '批量移动到…'"
-        @click="openBatchPicker('batchMove')"
-      >
-        移动
-      </button>
-      <button
-        class="act-btn"
-        type="button"
-        :disabled="acting || tags.length === 0"
-        :title="tags.length === 0 ? '暂无标签' : '批量添加标签…'"
-        @click="openBatchPicker('batchTag')"
-      >
-        加标签
-      </button>
-      <button class="act-btn" type="button" :disabled="acting" @click="batch('archive')">
-        归档
-      </button>
-      <button
-        class="act-btn act-btn-danger"
-        type="button"
-        :disabled="acting"
-        @click="batch('trash')"
-      >
-        删除
-      </button>
-      <!--
-        M3.2-R32：目标为空时控件**常驻 + 置灰 + 说明原因**，三件套缺一不可。
-
-        置灰用 `:disabled`，理由不能只挂 `:title` —— disabled 按钮在 Chrome 等
-        浏览器不弹原生 tooltip（鼠标事件被抑制），用户只看到一片灰却不知道
-        为什么。故这里补一条**常驻可见**的说明行：左栏建第一个文件夹 / 标签
-        后它自动消失，不占常驻空间。
-
-        `flex-wrap` + `flex-basis:100%`：四个按钮仍在一行（等分不变），
-        说明行自己换行到下一行 —— 没有理由行时布局与此前完全一致。
-      -->
-      <p v-if="folders.length === 0 || tags.length === 0" class="act-hint">
-        {{ batchHint }}
-      </p>
-    </div>
 
     <p v-if="noticeText" class="list-notice" role="status" aria-live="polite">{{ noticeText }}</p>
-    <p v-if="errorText" class="list-error" role="status" aria-live="polite">{{ errorText }}</p>
+    <!--
+      【第七十三轮】展示位只有一处，内容来自两个来源：列表加载错误（长期）
+      与选择态提示（随退出多选 / 选中集变化即失效）。理由见 `selectError`。
+    -->
+    <p v-if="inlineError" class="list-error" role="status" aria-live="polite">{{ inlineError }}</p>
 
     <!-- overscroll-behavior-y: contain —— 4.3.2：否则下拉会触发浏览器原生刷新。 -->
     <div
       ref="listEl"
       class="list-body"
-      :class="[`list-body-${effectiveMode}`, { 'list-body-daily': dailyMode }]"
+      :class="`list-body-${effectiveMode}`"
       :aria-busy="refreshing ? 'true' : 'false'"
     >
       <!--
@@ -3349,8 +3398,9 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
         【第四十一轮】「往年今天」（Day One 的 On This Day）。
 
         只在**每日笔记**上下文出现，且只在这一天往年确实写过日记时才出现
-        （没写过就整块消失，不留一条空标题）。它和下面的月分组是**两种回顾**：
-        这块回答"去年/前年的今天我在想什么"，月分组回答"这个月我写了多少"。
+        （没写过就整块消失，不留一条空标题）。它回答的是"去年 / 前年的今天我在
+        想什么"—— 每日笔记列表里**唯一**的回顾形式（月份分组那一层已在第七十一轮
+        删除，见文件上方的行业口径）。
 
         用按钮而不是卡片：它是一条**跳转**（去看那一篇），不是列表里的条目 ——
         做成卡片会让它混进可多选 / 可右键的卡片流里，而多选与右键对"回顾条"
@@ -3373,41 +3423,25 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
       </div>
 
       <!--
-        【第四十一轮】`listRows` 把"分组标题"与"卡片"打平成一个数组渲染，
-        而不是用 `<section>` 分组 —— 理由写在 listRows 处（直接子节点依赖）。
-        【第六十五轮】分组是**单层月份带**：一个可点标题 = 一个月的卡片。
-        年份不是第二层折叠，而是标题的前缀（跨年时才出现），理由见
-        `collapsedMonths` 上方那段注释。
+        【第七十一轮】卡片**平铺**，与「全部笔记 / 收件箱」同一段渲染代码：
+        没有月分组标题，也没有折叠（理由见文件上方的行业口径）。
+        每日笔记的差别只剩一个 `daily-date`（卡片右侧显示映射日期）。
       -->
-      <template v-for="row in listRows" :key="row.key">
-        <button
-          v-if="row.kind === 'month'"
-          class="daily-month"
-          type="button"
-          :aria-expanded="!row.collapsed"
-          @click="toggleMonth(row.monthKey)"
-        >
-          <ChevronRight :size="12" class="daily-month-chev" :class="{ open: !row.collapsed }" />
-          <span v-if="row.yearLabel" class="daily-month-year">{{ row.yearLabel }}</span>
-          <span class="daily-month-label">{{ row.label }}</span>
-          <span class="daily-month-count">{{ row.count }} 篇</span>
-        </button>
-        <NoteCard
-          v-else
-          :note="row.note"
-          :mode="effectiveMode"
-          :class="{ 'list-card-hidden': row.hidden }"
-          :selectable="selectMode"
-          :selected="selected.has(row.note.uid)"
-          :current="row.note.uid === currentUid"
-          :daily-date="dailyMode ? row.note.dailyDate ?? '' : ''"
-          @toggle-select="toggleSelect"
-          @multi-select="onMultiSelect"
-          @contextmenu="onCardContextMenu($event, row.note)"
-          :swipe="row.note.uid === swipeUid ? swipeSide : null"
-          @swipe-action="onSwipeAction"
-        />
-      </template>
+      <NoteCard
+        v-for="n in items"
+        :key="n.uid"
+        :note="n"
+        :mode="effectiveMode"
+        :selectable="selectMode"
+        :selected="selected.has(n.uid)"
+        :current="n.uid === currentUid"
+        :daily-date="dailyMode ? n.dailyDate ?? '' : ''"
+        @toggle-select="toggleSelect"
+        @multi-select="onMultiSelect"
+        @contextmenu="onCardContextMenu($event, n)"
+        :swipe="n.uid === swipeUid ? swipeSide : null"
+        @swipe-action="onSwipeAction"
+      />
 
       <WelcomeGuide v-if="showWelcome" />
       <!--
@@ -3446,6 +3480,81 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
       <!-- 4.10：只有**真的撞上 2000 上限**才提示用搜索。 -->
       <!-- 仅"到底了"时不提示——否则笔记不足 2000 条也会看到指向不存在结果的文案。 -->
       <p v-if="atCap" class="list-cap">已加载 {{ items.length }} 条，更多结果请使用搜索</p>
+    </div>
+
+    <!--
+      多选态的**底部操作条**（第七十五轮从顶部挪到这里）：只管"做什么"。
+
+      位置的两条理由：
+        · 顶条会把列表整体下推 —— 用户点勾选时，那一行正跟着往下跳，勾选动作
+          本身在动；底条不占列表的竖向空间（它是 flex 列的最后一项）。
+        · 底部是拇指区（Apple Notes / Gmail / 照片的批量条都在底），
+          而"移动 / 加标签 / 归档 / 删除"正是选完之后立刻要做的事。
+
+      形态：**图标在上、文字在下**的工具条，不是四枚并排的描边按钮。
+      四个同尺寸、同描边、同字号的文字按钮并排，读起来是"一张表格的四格"，
+      没有任何一处提示这四个动作分别属于什么类别。行业口径（Apple Notes 批量条、
+      Gmail 选择态底栏、Google Drive 工具栏）统一是图标承担"扫一眼识别"、
+      文字承担"确认"；图标还给"删除"提供了唯一可靠的**危险色**通道 ——
+      纯文字按钮只能把描边和文字都染红，四个按钮里会有一个像被按下过。
+
+      按钮常驻、不可用时给理由（置灰 + 说明行）而不是消失（M3.2-R32 的既有口径）。
+      `aria-label` / `title` 逐条保留：图标不是可读名称（4.13）。
+    -->
+    <div v-if="selectMode" class="list-actbar" role="toolbar" aria-label="批量操作">
+      <button
+        class="act-btn"
+        type="button"
+        :disabled="acting || folders.length === 0"
+        :title="folders.length === 0 ? '暂无文件夹' : '批量移动到…'"
+        aria-label="批量移动到…"
+        @click="openBatchPicker('batchMove')"
+      >
+        <FolderInput :size="18" aria-hidden="true" />
+        <span>移动</span>
+      </button>
+      <button
+        class="act-btn"
+        type="button"
+        :disabled="acting || tags.length === 0"
+        :title="tags.length === 0 ? '暂无标签' : '批量添加标签…'"
+        aria-label="批量添加标签…"
+        @click="openBatchPicker('batchTag')"
+      >
+        <Tag :size="18" aria-hidden="true" />
+        <span>加标签</span>
+      </button>
+      <button
+        class="act-btn"
+        type="button"
+        :disabled="acting"
+        title="批量归档"
+        aria-label="批量归档"
+        @click="batch('archive')"
+      >
+        <Archive :size="18" aria-hidden="true" />
+        <span>归档</span>
+      </button>
+      <button
+        class="act-btn act-btn-danger"
+        type="button"
+        :disabled="acting"
+        title="批量删除（移入回收站）"
+        aria-label="批量删除（移入回收站）"
+        @click="batch('trash')"
+      >
+        <Trash2 :size="18" aria-hidden="true" />
+        <span>删除</span>
+      </button>
+      <!--
+        M3.2-R32：目标为空时控件**常驻 + 置灰 + 说明原因**，三件套缺一不可。
+        置灰用 `:disabled`，理由不能只挂 `:title` —— disabled 按钮在 Chrome 等
+        浏览器不弹原生 tooltip（用户只看到一片灰却不知道为什么）。故补一条
+        **常驻可见**的说明行，建好第一个文件夹 / 标签后它自动消失。
+      -->
+      <p v-if="folders.length === 0 || tags.length === 0" class="act-hint">
+        {{ batchHint }}
+      </p>
     </div>
 
     <!--
@@ -3502,6 +3611,14 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
  * 用半透明底 + 居中文字，不做旋转指示器 —— 批量操作通常在 1 s 内完成，
  * 转圈还没转满一圈就消失了，反而像闪了一下。
  */
+/*
+ * 【第七十七轮 · 性能】删掉 `backdrop-filter: blur(1px)`。
+ *
+ * 1px 的模糊在这块浅底上**肉眼看不见**，但它会强制浏览器为整个列表栏开一个
+ * backdrop root：底图每帧要被读回、重采样、再合成，而收益是 0。批量操作通常
+ * 1s 内结束，遮罩存在的 1s 里每帧都在付这笔钱。底色已经是 60% 的 `--c-bg`
+ * 半透明，够"蒙一层"了；让文字自己发光反而更清楚。
+ */
 .list-mask {
   position: absolute;
   inset: 0;
@@ -3510,7 +3627,6 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
   align-items: center;
   justify-content: center;
   background: color-mix(in srgb, var(--c-bg) 60%, transparent);
-  backdrop-filter: blur(1px);
 }
 .list-mask-text {
   padding: 8px 16px;
@@ -3700,6 +3816,61 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
 .list-new {
   color: var(--c-accent);
 }
+
+/* ── 新建：分体按钮（主段 + 尾段 ▾），第七十七轮 ──────────────────────
+ *
+ * 两段**共用一条外轮廓**：段间只有一道发丝线（`inset box-shadow`），没有外边距。
+ * 间距会让它重新读成两颗按钮 —— 那正是这次要修的问题。分隔靠"线的重量"表达
+ * 归属，不靠留白。
+ *
+ * 尾段宽度取 `--tap-min` 的一半（移动 24 / 桌面 18）：它必须够手指按（M3 的
+ * split button 尾段图标区 24dp），又不能与主段争夺视觉权重。
+ *
+ * 圆角只在外侧：`6px 0 0 6px` / `0 6px 6px 0`。内侧留圆角会在接缝处露出两个
+ * 半圆缺口，读起来像"两颗按钮挨得很近"。
+ */
+.list-new-split {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  border-radius: var(--radius-sm);
+}
+.list-new-split .list-new {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.list-new-caret {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: calc(var(--tap-min) / 2);
+  height: var(--tap-min);
+  padding: 0;
+  color: var(--c-muted);
+  background: transparent;
+  border: 0;
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  cursor: pointer;
+  /* 发丝线用 inset 阴影而不是 border-left：border 会把盒子撑宽 1px，
+   * 两段的 `height: --tap-min` 就不等高了（错位 1px 肉眼可见）。 */
+  box-shadow: inset 1px 0 0 var(--c-border);
+  transition:
+    background var(--transition),
+    color var(--transition);
+}
+.list-new-caret:hover:not(:disabled) {
+  background: var(--c-hover);
+  color: var(--c-text);
+}
+.list-new-split.is-open .list-new-caret {
+  background: var(--c-hover);
+  color: var(--c-text);
+}
+.list-new-caret:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
 /* 多选已开启：图标换成"已勾选"并转强调色（颜色是第二条状态通道）。 */
 .list-icon-btn-on {
   color: var(--c-accent);
@@ -3862,7 +4033,7 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
 }
 
 /*
- * 多选态顶行：全选 / 已选计数。
+ * 多选态顶行：全选 / 已选计数 / 完成。
  * 与 .list-bar 同一梯度（字号 12–14），不抢标题的位置。
  */
 .list-selrow {
@@ -3882,23 +4053,51 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
   margin: 0;
   cursor: pointer;
 }
+/* 计数里的数字用正文色 + 等宽数字：它是这一行唯一的"实时值"。 */
+.list-count b {
+  color: var(--c-text);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+/* 「完成」：多选态唯一的文字型出口，靠右固定（见模板处注释）。 */
+.sel-done {
+  margin-left: auto;
+  min-height: 28px;
+  padding: 0 var(--sp-2);
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--c-accent);
+  font-size: var(--fs-12);
+  font-weight: 600;
+  cursor: pointer;
+}
+.sel-done:hover {
+  background: var(--c-hover);
+}
 
 /*
  * 多选态的**吸底操作条**。
  *
- * 【M3 第 4 批 · UI 修复】四个按钮 + 一条上边框，横向排满中间栏。
+ * 【M3 第 4 批】四个按钮 + 一条上边框，横向排满中间栏。
  * 它不进标题栏（那里已经没有横向空间了），也不随列表滚动 —— 批量操作
  * 是"对整屏内容生效"的动作，操作条必须始终可见，否则勾选完还得滚回去找按钮。
  *
- * 四个按钮等分（`flex: 1`）：中间栏宽度会变（280–420px，4.4.1 可调），
- * 固定宽度在 280px 下必然溢出，等分则永远放得下。
+ * 【第七十五轮】形态由"四个描边按钮"改为**图标在上的工具条**：
+ *   · `border: 0` + 透明底：四个并排的描边框在 280px 栏里会挤成一条锯齿轮廓，
+ *     去掉描边后靠**图标本身**区分，hover 才给一块圆角底（Apple Notes 底栏、
+ *     Google Drive 工具栏同款）；
+ *   · 等分（`flex: 1`）不变：中间栏 280–420px 可调，固定宽度必然溢出；
+ *   · `min-height: 48px` 守住 4.5 的触摸目标下限；
+ *   · 危险动作只染**图标颜色**（`.act-btn-danger`），不整块变红 ——
+ *     底条上同时有"删除"的红色和"完成"的强调色才不会打架。
  */
 .list-actbar {
   flex: 0 0 auto;
   display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  padding: var(--sp-2) var(--sp-4);
+  align-items: stretch;
+  gap: var(--sp-1);
+  padding: var(--sp-2) var(--sp-3);
   border-top: 1px solid var(--c-border);
   background: var(--c-surface);
   /* 理由行（.act-hint）独占一行：四个按钮的等分布局不受影响。 */
@@ -3911,43 +4110,63 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
 .act-hint {
   flex: 1 1 100%;
   margin: 0;
+  padding: 0 var(--sp-1) var(--sp-1);
   font-size: var(--fs-12);
   color: var(--c-muted);
 }
 .act-btn {
   flex: 1 1 0;
   min-width: 0;
-  padding: var(--sp-2) var(--sp-1);
-  font-size: var(--fs-14);
+  min-height: 48px;
+  /* 图标在上、文字在下：图标负责"扫一眼识别"，文字负责"确认"。 */
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: var(--sp-1) 2px;
+  font-size: var(--fs-12);
   /*
-   * 【M3 第 4 批 · 响应式审查】`nowrap` 必须配 `overflow:hidden` + `ellipsis`。
-   *
-   * 四个按钮 `flex:1 1 0` 等分：中间栏最窄 280px（4.4.1），扣掉 actbar 左右各
-   * 16px 内边距与 3 × 8px 间距，每格只有约 **56px**。而按钮文案有 3 字的
-   * （"加标签" ≈ 42px + 左右各 4px padding = 50px）—— 余量不足 6px，换了字体
-   * 或加了第五个按钮就会**溢出按钮边界、叠到相邻按钮上**（nowrap 不允许折行，
-   * 又没有 overflow 兜住，文字只能画到框外）。
+   * `nowrap` 必须配 `overflow:hidden` + `ellipsis`：四个按钮等分，
+   * 中间栏最窄 280px 时每格约 62px，换字体或加第五个按钮就会溢出。
    * 加 ellipsis 后最坏情况是截断成"加标…"，而不是破坏布局。
    */
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  /*
+   * 常态用正文色而不是 muted：这一条**只在多选态出现**，四个都是可执行的动作；
+   * 灰一档会让底条读成"四个都不可用"，而它们其实都能点（Apple Notes / Gmail
+   * 的选择态底栏同样用高对比色）。禁用态由 `:disabled` 的透明度表达。
+   */
   color: var(--c-text);
-  background: var(--c-surface);
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+/* 文字自身也要能截断（flex 子项默认 `min-width: auto`，不加这行不生效）。 */
+.act-btn > span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 .act-btn:hover:not(:disabled) {
   background: var(--c-hover);
+  color: var(--c-text);
 }
 .act-btn:disabled {
-  opacity: 0.45;
+  opacity: 0.35;
   cursor: not-allowed;
 }
 .act-btn-danger {
   color: var(--c-danger);
-  border-color: var(--c-danger);
+}
+.act-btn-danger:hover:not(:disabled) {
+  color: var(--c-danger);
+  background: color-mix(in srgb, var(--c-danger) 12%, transparent);
 }
 
 /*
@@ -4028,25 +4247,22 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
   flex-direction: column;
   gap: var(--sp-3);
   /*
-   * 与 .list-bar 同一梯度：侧向 16px（见 .list-bar 处说明）。
+   * 与 .list-bar 同一梯度：侧向 / 纵向均 16px。
    *
-   * **纵向内边距必须为 0**（【第六十四轮】修"吸顶分组标题上方漏出卡片"）。
-   * `position: sticky` 的元素被钳制在**包含块**（这里是 `.list-body` 的 content
-   * box）之内：滚动容器只要带 `padding-top`，吸顶标题就停在 padding 下沿而不是
-   * 容器顶边，标题上方那条 padding 高的缝隙里会持续穿过正在滚动的卡片 —— 用户
-   * 看到的就是"列表从折叠按钮的上边冒出去"。纵向间距改由首尾子元素的 margin 承担
-   * （见下一条），滚动容器本身不留纵向 padding，这是吸顶列表的行业通解。
+   * 【第七十一轮 · 恢复】第六十四轮为了"吸顶月份标题不许漏缝"把纵向 padding
+   * 归零（`position: sticky` 被钳制在包含块 content box 内，容器带 padding 时
+   * 标题会停在 padding 下沿、上方缝隙持续穿过卡片）。第七十一轮删除了月分组与
+   * 折叠，**没有任何吸顶元素**了，故恢复常规纵向内边距 —— 那套"padding 归零 +
+   * 首尾 margin 补位"的写法只在有吸顶元素时才划算（它让 padding 与 margin 两处
+   * 共同承担同一件事，改一处就得同时改另一处）。
    */
-  padding: 0 var(--sp-4);
+  padding: var(--sp-3) var(--sp-4);
 }
 
-/* 上一条的配套：把原先的 padding 换成首尾间距，视觉与改动前一致。 */
-.list-body > :first-child {
-  margin-top: var(--sp-3);
-}
-.list-body > :last-child {
-  margin-bottom: var(--sp-3);
-}
+/*
+ * 【第七十一轮 · 撤销】首尾补位的 margin 已随"纵向 padding 归零"一起删除：
+ * 那是吸顶标题那一轮的配套写法，容器恢复常规 padding 后它只会让首尾各多 12px。
+ */
 
 /*
  * 【第三十六轮 · 撤销】`content-visibility: auto` 已从列表卡片上删除。
@@ -4166,14 +4382,15 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
 }
 
 /*
- * ── 【第四十一轮】每日笔记的两层回顾：往年今天 + 月份分组 ────────────────
+ * ── 每日笔记的回顾：只有「往年今天」这一层 ─────────────────────────────
  *
- * 两者都是 `.list-body` 的**直接子节点**（不打 wrapper，理由见 listRows），
- * 于是自动继承 `.list-body > * { flex: 0 0 auto }`，不需要再声明一遍。
+ * 【第七十一轮】这一层原本是"往年今天 + 月份分组"两件，月份分组（可点、可折叠、
+ * 带篇数徽标）整层删除 —— 理由见文件上方的行业口径。删掉之后这里只剩一条
+ * 回顾带，它与列表的卡片一样是 `.list-body` 的**直接子节点**（不打 wrapper），
+ * 因而自动继承 `.list-body > * { flex: 0 0 auto }`，不需要再声明一遍。
  *
- * 视觉分工：月份标题是**分段线**（弱背景 + 小字 + 计数），卡片仍是主体；
- * 往年今天是一条**带框的窄条**，靠背景色与列表拉开层次 —— 用户一眼要能
- * 分清"这块是回顾、下面才是日记列表"。
+ * 视觉分工：回顾带是一条**带框的窄条**，靠背景色与列表拉开层次 —— 用户一眼
+ * 要能分清"这块是回顾、下面才是日记列表"。卡片仍是主体，不再有分段标题。
  */
 .daily-otd {
   display: flex;
@@ -4246,104 +4463,23 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
 }
 
 /*
- * 【第六十五轮】单层月份带：整行可点（点击折叠该月），`position: sticky`
- * 让滚动时"我在哪个月"始终可见 —— 时间线列表的标准做法（Apple Notes /
- * Day One / Google Photos 同款）。
+ * 【第七十一轮】**删除了"月份带"这一层**：不再有可点的月标题，也就没有吸顶、
+ * 没有折叠、没有"篇数"徽标。每日笔记的列表与「全部笔记 / 收件箱」完全同构，
+ * 唯一的区别是卡片右侧的映射日期（`daily-date`）。理由见文件上方的行业口径。
  *
- * **只有一个折叠维度**：点一次收起一个月。上一轮试过的"年 → 月"两级已删除，
- * 理由写在 `collapsedMonths` 上方 —— 两个可点区域管同一片内容时，用户要在
- * "该点哪一个"上停一下；而重复的月份标题用**标题自带年份**解决，不用加一层。
+ * 行业对照（当时为什么加、现在为什么删）：
+ *   · 当时（第四十一轮）参照的是 Apple Notes / Day One 的**分段标题**；
+ *   · 但它们的分组标题**不可点**、也不折叠，我们把它做成了折叠按钮 ——
+ *     那是本实现多出来的一层交互，也是用户说的"折叠按钮体验不好"；
+ *   · 而 Logseq / Roam 的 Journal 列表干脆没有标题（条目自带日期），
+ *     Obsidian 则把每日笔记当普通笔记列出来 —— 平铺才是主流。
  *
- * 层级留在**标题内部**用颜色表达，而不是用缩进（没有父级了，缩进无所依附）：
- *   · 年份 `--c-muted` / 字重 400 / 字号 11px —— 它是限定语，不是内容；
- *   · 月份 `--c-text` / 字重 600 —— 扫视列表时眼睛抓的是月份。
- * 这也是 Apple Notes 分组标题（"October 2026"，年份轻、月份重）的信息层次。
- *
- * `top: 0`：`.list-body` 的纵向 padding 已归零（见该处说明），吸顶标题直接
- * 贴住容器顶边，上方不会留出能穿过卡片的缝。
+ * 随它一起删掉的样式（不留占位，需要时按上面的口径重新加）：
+ *   · 月标题本体与它的悬停 / 焦点 / 折叠箭头过渡（`.daily-month*`）；
+ *   · 标题内的年份 / 月份 / 篇数三格（`.daily-month-year / -label / -count`）；
+ *   · 折叠态的 `.list-card-hidden { display: none }` —— 折叠没了就没有"被折叠
+ *     月份的卡片"这种状态，模板已改为直接 `v-for="n in items"`。
  */
-.daily-month {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  display: flex;
-  align-items: center;
-  gap: var(--sp-1);
-  width: 100%;
-  padding: var(--sp-2) var(--sp-3);
-  border: 0;
-  border-bottom: 1px solid var(--c-border);
-  background: var(--c-surface-2);
-  color: var(--c-text);
-  font: inherit;
-  font-size: var(--fs-12);
-  font-weight: 600;
-  text-align: left;
-  cursor: pointer;
-}
-
-.daily-month:hover {
-  color: var(--c-accent);
-}
-
-.daily-month:focus-visible {
-  outline: 2px solid var(--c-accent);
-  outline-offset: -2px;
-}
-
-/* 折叠箭头：收起 → 朝右；展开 → 转 90° 朝下（与侧栏文件夹树同一套语义）。 */
-.daily-month-chev {
-  flex: 0 0 auto;
-  transition: transform 120ms ease;
-}
-
-.daily-month-chev.open {
-  transform: rotate(90deg);
-}
-
-/*
- * 标题里的年份（第六十六轮起**恒定存在**）。见 `.daily-month` 处的层级说明。
- *
- * 单独一格 `font-weight: 400` 而不是靠父级 600：它是限定语，与月份的强调
- * 必须在同一行里读得出来（父级字重对它无效，font-weight 是可继承但这里要覆盖）。
- */
-.daily-month-year {
-  flex: 0 0 auto;
-  font-weight: 400;
-  color: var(--c-muted);
-}
-
-.daily-month-label {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.daily-month-count {
-  flex: 0 0 auto;
-  font-weight: 400;
-  color: var(--c-muted);
-}
-
-/*
- * 被折叠月份的卡片：**保留 DOM，只隐藏**（第四十四轮）。
- *
- * 用 `display: none` 而不是 `visibility` / `max-height: 0`：
- *   · `visibility: hidden` 仍然占位，折叠等于没折；
- *   · `max-height` 过渡要逐帧布局 1000+ 张卡片，比直接重排更慢，且封顶值一旦
- *     小于真实高度会**裁掉内容**。
- * `display: none` 的子树不参与布局与绘制，命中测试也一并失效 —— 这正是"收起"
- * 该有的语义，而 DOM 还在，展开时不需要重建任何组件（见 listRows 的注释）。
- */
-.list-card-hidden {
-  display: none;
-}
-
-/* 6.2 / 4.13：减少动效偏好下取消箭头过渡（几何跳变可接受，动画不可）。 */
-@media (prefers-reduced-motion: reduce) {
-  .daily-month-chev {
-    transition: none;
-  }
-}
 
 /*
  * 4.12 骨架屏：复用卡片轮廓，禁止首屏空白。

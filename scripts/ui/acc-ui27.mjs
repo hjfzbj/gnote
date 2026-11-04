@@ -7,14 +7,15 @@
 //   ② "全部笔记点击后，第二栏不要有创建按钮" → 聚合视图不给新建 / 从模板；
 //   ③ "排序是不是基于视图？不同视图各不冲突" → 排序键**按视图记忆**
 //      （「工作」里选手动、切「全部」再切回，「工作」仍是手动）；
-//   ④ "每日笔记第二栏平铺全部合理吗" → 按月分组（可折叠）+ 顶部「往年今天」。
+//   ④ "每日笔记第二栏平铺全部合理吗" → 【第七十一轮已反转】改为平铺 +「往年今天」。
 //
 // 判据（全部 DOM / 接口实测，不读源码）：
-//   1. 进入每日笔记：出现月分组标题，且分组数 = 不同月份数
-//   2. 点月标题 → 该月卡片收起；再点 → 恢复（折叠是可见的、可逆的）
+//   1. 进入每日笔记：卡片平铺渲染；**没有**月/年分组标题；列表容器内没有
+//      吸顶子元素（这两条是折叠层被整体删除的结构性证据）
+//   2. 日期身份未丢：卡片自带 `.card-daily` 映射日期角标
 //   3. 顶部出现「往年今天」，含**往年**那一条（同年那条不重复出现）
 //   4. 点往年今天的一条 → 真的跳到那篇笔记
-//   5. 全部笔记：没有「新建」「从模板」（`.list-new` / `.list-tpl` 均为 0）
+//   5. 全部笔记：没有「新建」分体按钮（`.list-new` / `.list-new-caret` 均为 0）
 //   6. 文件夹视图：这两枚按钮**都在**（创建属于容器）
 //   7. 排序记忆：文件夹里选「手动排序」→ 切「全部笔记」（仍是默认）→ 切回
 //      文件夹（**还是手动排序**）
@@ -54,7 +55,7 @@ const H = { 'Content-Type': 'application/json', 'X-Notes-Client': '1', Cookie: '
 const un = (r) => r?.data ?? r
 
 // ── 造数据 ────────────────────────────────────────────────────────────
-// ① 每日笔记：今天 / 去年同一天 / 两个更早的月份 —— 覆盖"月分组"与"往年今天"。
+// ① 每日笔记：今天 / 去年同一天 / 两个更早的月份 —— 覆盖跨年的平铺排序与「往年今天」。
 const todayNote = un(
   await fetch(BASE + '/api/daily-notes/today', { method: 'POST', headers: H }).then((r) => r.json()),
 )
@@ -85,13 +86,14 @@ const p2 = (n) => String(n).padStart(2, '0')
 for (const d of [mPrev1, mPrev2]) {
   await makeDaily(
     `${d.getUTCFullYear()}-${p2(d.getUTCMonth() + 1)}-${p2(d.getUTCDate())}`,
-    '更早月份的日记，用于月分组',
+    '更早月份的日记，跨月排序用',
   )
 }
 
-// 【第六十四轮】再铺 20 篇本月日记：光靠上面 4 篇，第二栏根本撑不出滚动条，
-// 而本轮要钉的正是**滚动时吸顶标题有没有漏缝**（见下面 2b 节）。
-// 只造**本年**的：`onThisDayRows()` 本来就剔除本年，不会污染"往年今天"那两条断言。
+// 【第六十四轮留】再铺 20 篇本月日记 —— 第六十四轮是为了撑出滚动条验吸顶漏缝，
+// 那条判据已在第七十一轮随折叠层一起删除；这批数据仍留着：它让第二栏有**足够多**
+// 的条目（≥5 张可见卡片、且跨年那篇排得进列表），平铺判据才不是"只有两张卡"的空验。
+// 只造**本年**的：`onThisDayRows()` 本来就剔除本年，不会污染"往年今天"那几条断言。
 for (let day = 1; day <= 20; day += 1) {
   await makeDaily(`${YY}-${MM}-${p2(day)}`, `本月的日记 ${day} 号，用于把列表撑出滚动条`)
 }
@@ -145,36 +147,22 @@ async function clickSideLink(text) {
   return ok === true
 }
 
-// 【第四十四轮】数**可见**卡片，不是数 DOM 里的卡片。
+// 【第七十一轮】数**可见**卡片（骨架屏不算）。
 //
-// 该轮把月分组的折叠从"从数组里剔掉这些行"改成"保留 DOM、加一个 display:none 的
-// 类"（理由：旧实现折叠一次要销毁/重建该月全部卡片，三年的日记连续点几个月份
-// 标题会明显卡）。于是 `querySelectorAll('.card').length` 折叠前后**不变** ——
-// 旧断言会假红，而"收起"真正该验的是**看不见了**（`offsetParent === null` 即
-// 自身或祖先 display:none），这比数节点更贴近用户看到的东西。
+// 判据纪律：`querySelectorAll('.card').length` 数的是节点，不是"用户看得见几张"。
+// 只要有任何一层加了 `display:none`（历史上的月折叠就走过这条路：折叠改成
+// "保留 DOM、加 display:none 的类"而不是从数组里剔掉，理由是销毁/重建三年的
+// 日记卡会卡），节点数就不反映屏幕。`offsetParent === null` 即"自身或祖先
+// display:none / 不在渲染树里"，比数节点更贴近用户看到的东西。
 const cardCount = () =>
   ev(
     "Array.prototype.filter.call(document.querySelectorAll('.card:not(.card-skeleton)')," +
       'function(e){return e.offsetParent !== null}).length',
   )
 
-const monthLabels = () =>
-  ev(
-    "Array.prototype.map.call(document.querySelectorAll('.daily-month .daily-month-label'),function(e){return (e.textContent||'').trim()})",
-  )
-
-/**
- * 月份标题里的**年份前缀**（跨年时才有，第六十五轮）。
- *
- * 第六十四轮曾把年份做成**第二层折叠标题**（`.daily-year`），用户实测后否掉：
- * 两个可点区域管同一片内容，用户要在"该点哪一个"上停一下。现行口径是
- * **标题自带年份** —— Apple Notes「2026年10月」/ Google Photos「October 2026」
- * 同款，重复的"10 月"靠前缀消歧，而不是靠一层父级。
- */
-const yearPrefixes = () =>
-  ev(
-    "Array.prototype.map.call(document.querySelectorAll('.daily-month .daily-month-year'),function(e){return (e.textContent||'').trim()})",
-  )
+// 月分组标题 / 年份前缀这两族选择器（`.daily-month*` / `.daily-year`）的
+// 读取函数已在第七十一轮**删除** —— 它们要读的 DOM 已经不存在了。
+// 现在这一层的判据是"不许再出现"，见下面的 1–2 节。
 
 /**
  * 读当前排序菜单里**打勾**的那一项。
@@ -239,118 +227,70 @@ async function pickSort(text) {
   return true
 }
 
-// ── 1–2 每日笔记：月分组 + 折叠 ───────────────────────────────────────
+// ── 1–2 每日笔记：平铺时间线（与「全部笔记」同构）+ 日期角标 ──────────
+//
+// 【第七十一轮】月分组 + 折叠**整体删除**。
+// 第四十一轮曾按月分组（可折叠）；第七十一轮用户实测："现在这个折叠按钮体验
+// 不好，不合理的"。回头核行业口径：
+//   · Obsidian 的 Daily notes 只是"一键建/打开今天的日记"，列表里就是**普通笔记**
+//   · Logseq / Roam 的 Journal = 连续时间线条目，日期写在条目上、**从不折叠**
+//   · Day One 没有月折叠（它做的是 On This Day，也就是这里的「往年今天」）
+//   · Apple Notes / Bear 的列表一律平铺
+// ⇒ 折叠是这一层**唯一没有行业对应**的交互（它想回答的"这个月写了多少"本该由
+//   日历 / 统计回答，而不是靠一层可点标题）。删掉它之后，第二栏与「全部笔记 /
+//   收件箱」走同一段渲染代码；日期身份不丢 —— 卡片右侧 `.card-daily` 自带映射
+//   日期（Logseq 同口径）。
+//
+// 判据随之**同批反转**：不再找 `.daily-month*`，改为钉三条结构性事实。
 step('进入每日笔记上下文', await clickSideLink('每日笔记'))
 await sleep(1400)
 
-const labels = (await monthLabels()) ?? []
-const yprefix = (await yearPrefixes()) ?? []
-// 判据需要的月份：今年本月 / 去年同月 / 前两个更早的月 —— 至少 3 个不同月份
-step('月分组标题已渲染（≥3 个月）', labels.length >= 3, `labels=${JSON.stringify(labels)}`)
-// 【第六十五轮】回顾只有**一层折叠**（月）。跨年时的"月份重复"由标题里的
-// 年份前缀解决 —— 种子数据跨了年（今年本月 + 去年同月），故每个月份标题都
-// 必须带前缀，且**每一条都带**（列表随时可能从中间被滚到，只在换年时写一次
-// 会让中途滚入的视口读不出年份）。
-step(
-  '只有一层折叠：DOM 里不存在独立的年标题',
-  (await ev("document.querySelectorAll('.daily-year').length")) === 0,
-)
-step(
-  '跨年时每个月份标题都自带「YYYY 年」前缀',
-  yprefix.length === labels.length && yprefix.every((t) => /^\d{4} 年$/.test(t)),
-  `prefix=${JSON.stringify(yprefix)} labels=${JSON.stringify(labels)}`,
-)
-// 前缀是"限定语"、月份是"内容"：靠字重差建立层次，行内读得出来。
-const prefixWeight = await ev(
-  "(function(){var e=document.querySelector('.daily-month-year');if(!e)return null;" +
-    "var m=document.querySelector('.daily-month-label');if(!m)return null;" +
-    'return {y:getComputedStyle(e).fontWeight, m:getComputedStyle(m).fontWeight}})()',
-)
-step(
-  '年份前缀与月份标题有字重差（层次在标题内部表达）',
-  prefixWeight !== null && Number(prefixWeight.y) < Number(prefixWeight.m),
-  JSON.stringify(prefixWeight),
-)
-step(
-  '月份标题文案为「M 月」（年份在前缀里，不混进月份文案）',
-  labels.length > 0 && labels.every((t) => /^\d{1,2} 月$/.test(t)),
-  `labels=${JSON.stringify(labels)}`,
-)
+const dailyCards = await cardCount()
+step('每日笔记第二栏平铺渲染卡片（≥5 篇）', dailyCards >= 5, `cards=${dailyCards}`)
 
-const before = await cardCount()
-const firstMonthCount = await ev(
-  "parseInt((document.querySelector('.daily-month .daily-month-count')||{}).textContent||'0',10)",
+// ① 分组层不存在：类名 + **结构**双钉。
+//    只查类名太弱（下次换个类名回潮就漏），所以再查"`.list-body` 的直接子元素
+//    里有没有 position:sticky"—— 折叠标题当年正是这一层唯一的吸顶元素，
+//    吸顶带没了等价于折叠层没了。
+const groupNodes = await ev(
+  "document.querySelectorAll('.daily-month, .daily-month-label, .daily-month-count, .daily-month-year, .daily-year').length",
 )
-const clicked = await ev(
-  "(function(){var b=document.querySelector('.daily-month');if(!b)return false;b.click();return true})()",
-)
-await sleep(500)
-const afterCollapse = await cardCount()
-step(
-  '点月标题 → 该月卡片收起',
-  clicked === true && afterCollapse === before - firstMonthCount && firstMonthCount > 0,
-  `before=${before} after=${afterCollapse} monthCount=${firstMonthCount}`,
-)
-await ev("(function(){var b=document.querySelector('.daily-month');if(b)b.click()})()")
-await sleep(500)
-const afterExpand = await cardCount()
-step('再点一次 → 展开恢复（折叠可逆）', afterExpand === before, `before=${before} after=${afterExpand}`)
-
-// ── 2b【第六十四轮 / 第六十五轮】吸顶分组标题**上方不许漏出卡片** ─────────
-//
-// 用户报的原话："滚动条向下滚动，列表向上移动会超出折叠按钮的上边"。
-//
-// 根因是 `position: sticky` 的**钳制规则**：吸顶元素被限制在自己的**包含块**
-// （`.list-body` 的 content box）之内，而 `.list-body` 原本带 `padding: 12px 16px`
-// —— 于是标题吸在 padding 下沿而不是容器顶边，标题上方那条 12px 的缝里会持续
-// 穿过正在滚动的卡片。
-//
-// 判据取**几何**而不是截图比对，且只验"吸顶生效后"的位置（scrollTop = 0 时
-// 标题本来就该在 first-child 的 12px margin 之下）。第六十五轮删掉年层后只剩
-// 一条吸顶带：月标题顶边 == 滚动容器顶边（0 缝）。
-const stuck = await ev(`(function(){
+step('DOM 里没有月 / 年分组标题（折叠层已删除）', groupNodes === 0, `groups=${groupNodes}`)
+const stickyKids = await ev(`(function(){
   var body = document.querySelector('.list-body');
   if(!body) return null;
-  body.scrollTop = 240;
-  var b = body.getBoundingClientRect();
-  var months = Array.prototype.map.call(document.querySelectorAll('.daily-month'), function(e){
-    return { top: e.getBoundingClientRect().top };
-  });
-  return { scrollTop: body.scrollTop, bodyTop: b.top, months: months };
+  return Array.prototype.filter.call(body.children, function(e){
+    return getComputedStyle(e).position === 'sticky';
+  }).length;
 })()`)
-const bodyTop = stuck?.bodyTop ?? NaN
-// 吸顶的那一枚 = 顶边最接近容器顶边的那一枚（滚到中途，被顶出去的那些 top 更小）
-const monthGap = Math.min(...(stuck?.months ?? []).map((m) => Math.abs(m.top - bodyTop)))
+step('列表容器没有吸顶子元素（折叠标题带已消失）', stickyKids === 0, `sticky=${stickyKids}`)
+
+// ② 日期身份未丢。`10月21日` / 跨年 `2025年10月21日` 两种格式都由
+//    NoteCard 的 `dailyDateText` 产出；这里只钉"角标在、形状对"。
+const badges =
+  (await ev(
+    "Array.prototype.map.call(document.querySelectorAll('.list-body .card:not(.card-skeleton) .card-daily'),function(e){return (e.textContent||'').trim()})",
+  )) ?? []
 step(
-  '列表确实可滚动（前置条件，否则本节后面两条无意义）',
-  (stuck?.scrollTop ?? 0) > 0,
-  `scrollTop=${stuck?.scrollTop}`,
+  '日期身份未丢：卡片自带映射日期角标',
+  badges.length >= 1 && badges.every((t) => /^(\d{4}年)?\d{1,2}月\d{1,2}日$/.test(t)),
+  JSON.stringify(badges.slice(0, 6)),
 )
-step(
-  '吸顶的月标题顶边与滚动容器顶边**齐平**（标题上方无漏缝）',
-  Number.isFinite(monthGap) && monthGap <= 1,
-  `gap=${monthGap} bodyTop=${bodyTop} monthTops=${JSON.stringify((stuck?.months ?? []).map((m) => m.top))}`,
-)
-// 反向补一条：滚动中不许有卡片画在吸顶带**上方**（漏缝的可见形态）。
-const aboveBand = await ev(`(function(){
-  var body = document.querySelector('.list-body');
-  if(!body) return null;
-  var b = body.getBoundingClientRect();
-  var band = document.querySelector('.daily-month');
-  if(!band) return null;
-  var bandTop = band.getBoundingClientRect().top;
-  var cards = Array.prototype.filter.call(document.querySelectorAll('.card:not(.card-skeleton)'), function(e){
-    if (e.offsetParent === null) return false;
-    var r = e.getBoundingClientRect();
-    // 卡片与滚动容器上沿相交、且顶边高于吸顶带顶边 => 从缝里穿出来了
-    return r.bottom > b.top + 1 && r.top < bandTop - 1;
-  });
-  return cards.length;
+
+// ③ 列表容器恢复常规内边距。第六十四轮为了"吸顶带上方不许漏缝"把纵向 padding
+//    归零（sticky 被钳在包含块 content box 内）；本轮吸顶带不存在，那条补偿
+//    必须一起撤掉 —— 否则名单贴着容器边、首尾还各多出一截空白。
+const bodyPad = await ev(`(function(){
+  var b = document.querySelector('.list-body');
+  if(!b) return null;
+  var cs = getComputedStyle(b);
+  return { top: cs.paddingTop, left: cs.paddingLeft };
 })()`)
-step('滚动中没有卡片穿到吸顶带上方', aboveBand === 0, `count=${aboveBand}`)
-// 反向补一条：把滚动条归零，避免影响后面几节的点击（点击依赖元素在视口内）。
-await ev("(function(){var b=document.querySelector('.list-body');if(b)b.scrollTop=0})()")
-await sleep(300)
+step(
+  '列表容器内边距未被归零（无吸顶带 ⇒ 不必再补偿）',
+  bodyPad !== null && parseFloat(bodyPad.top) > 0 && parseFloat(bodyPad.left) > 0,
+  JSON.stringify(bodyPad),
+)
 
 // ── 3–4 往年今天 ──────────────────────────────────────────────────────
 const otdText = await ev("(document.querySelector('.daily-otd')||{}).textContent||''")
@@ -381,16 +321,18 @@ step(
 step('切到「全部笔记」', await clickSideLink('全部笔记'))
 await sleep(900)
 const allNew = await ev("document.querySelectorAll('.list-new').length")
-const allTpl = await ev("document.querySelectorAll('.list-tpl').length")
+const allTpl = await ev("document.querySelectorAll('.list-new-caret').length")
 step('全部笔记：没有「新建」按钮', allNew === 0, `list-new=${allNew}`)
-step('全部笔记：没有「从模板」按钮', allTpl === 0, `list-tpl=${allTpl}`)
+step('全部笔记：没有「新建其它方式」尾段', allTpl === 0, `list-new-caret=${allTpl}`)
 
 step('切到文件夹视图', await clickSideLink(`${TAG} 判据夹`))
 await sleep(900)
 const dirNew = await ev("document.querySelectorAll('.list-new').length")
-const dirTpl = await ev("document.querySelectorAll('.list-tpl').length")
+const dirTpl = await ev("document.querySelectorAll('.list-new-caret').length")
 step('文件夹视图：「新建」按钮在（创建属于容器）', dirNew === 1, `list-new=${dirNew}`)
-step('文件夹视图：「从模板」按钮在', dirTpl === 1, `list-tpl=${dirTpl}`)
+// 【第七十七轮】「从模板新建」不再是并列按钮，而是新建分体按钮的**尾段**
+// （点开是"新建空白 / 从模板新建…"两条菜单）。判据同批改成钉尾段。
+step('文件夹视图：「从模板新建」作为新建的变体在（分体按钮尾段）', dirTpl === 1, `list-new-caret=${dirTpl}`)
 
 // ── 7 排序键按视图记忆 ────────────────────────────────────────────────
 // 选项文案本身带交互说明（「手动排序（上移 / 下移调整）」），故按**前缀**判，
@@ -581,5 +523,5 @@ step('全程无 console.error', Array.isArray(errs) && errs.length === 0, JSON.s
 await cdp.close()
 
 const fail = results.filter((r) => !r.ok).length
-console.log(`\n导入专项（第 41–42 轮）：${results.length - fail}/${results.length} 通过`)
+console.log(`\n列表 / 导入专项（第 41–42 轮起，第 71 轮每日笔记部分已反转为平铺）：${results.length - fail}/${results.length} 通过`)
 process.exit(fail === 0 ? 0 : 1)

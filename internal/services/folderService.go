@@ -262,11 +262,96 @@ func ReorderFolder(ctx context.Context, d *sql.DB, id int64, beforeID, afterID *
 	})
 }
 
+// ── 删除（第八十轮：不再丢"原位置"）──────────────────────────────────
+
+// FolderDeleteInfo 是"删除这个文件夹会发生什么"的**预检结果**。
+//
+// 存在的理由：原来的确认框只说"《X》下还有 N 个子文件夹与其中的笔记"——
+// 只有子文件夹数、没有笔记数，用户无从判断影响范围；而文案里的"笔记移入
+// 回收站（可恢复）"又让人以为整棵树都能回来（子文件夹其实是被物理删掉的）。
+// 4.12 要求删除类确认"写明实际后果"，那就得先能算出后果。
+//
+// 预检只读，不改任何状态，故可随菜单展开时随时调用。
+type FolderDeleteInfo struct {
+	// Folders 含**自身**在内的整棵子树节点数（1 表示没有子文件夹）。
+	Folders int `json:"folders"`
+	// Notes 是这棵子树里**未在回收站**的笔记数（已在回收站的不会被二次影响）。
+	Notes int `json:"notes"`
+	// FolderNames 是被连带删除的子文件夹名（最多 3 个，供文案举例）。
+	FolderNames []string `json:"folderNames"`
+}
+
+// FolderDeleteInfoOf 统计删除该文件夹的影响范围。
+func FolderDeleteInfoOf(ctx context.Context, d *sql.DB, id int64) (FolderDeleteInfo, error) {
+	var out FolderDeleteInfo
+	// 只读路径：直接查 is_system，不复用 `loadFolder`（它要的是 *sql.Conn，
+	// 为一次两列查询去开一个独占连接不值得）。
+	var isSystem int
+	switch err := d.QueryRowContext(ctx,
+		`SELECT is_system FROM folders WHERE id = ?`, id).Scan(&isSystem); {
+	case err == sql.ErrNoRows:
+		return out, apierr.New(apierr.NotFound, "文件夹不存在")
+	case err != nil:
+		return out, err
+	}
+	if isSystem != 0 {
+		return out, apierr.New(apierr.InvalidArgument, "系统文件夹不可删除")
+	}
+	cntErr := d.QueryRowContext(ctx, `
+WITH RECURSIVE down(id) AS (
+    SELECT id FROM folders WHERE id = ?
+    UNION ALL
+    SELECT f.id FROM folders f JOIN down ON f.parent_id = down.id
+)
+SELECT (SELECT count(*) FROM down),
+       (SELECT count(*) FROM notes n WHERE n.folder_id IN (SELECT id FROM down)
+          AND n.deleted_at IS NULL)`, id).Scan(&out.Folders, &out.Notes)
+	if cntErr != nil {
+		return out, fmt.Errorf("统计删除范围失败: %w", cntErr)
+	}
+	// 子文件夹名（不含自身）：让确认文案能说"《工作》《项目A》等 3 个"，
+	// 而不是只给一个数字。
+	rows, qerr := d.QueryContext(ctx, `
+WITH RECURSIVE down(id) AS (
+    SELECT id FROM folders WHERE id = ?
+    UNION ALL
+    SELECT f.id FROM folders f JOIN down ON f.parent_id = down.id
+)
+SELECT name FROM folders WHERE id IN (SELECT id FROM down) AND id <> ?
+ORDER BY sort_order ASC, id ASC LIMIT 3`, id, id)
+	if qerr == nil {
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var n string
+			if rows.Scan(&n) == nil {
+				out.FolderNames = append(out.FolderNames, n)
+			}
+		}
+		_ = rows.Err()
+	}
+	if out.FolderNames == nil {
+		out.FolderNames = []string{}
+	}
+	return out, nil
+}
+
 // DeleteFolder 删除文件夹。
 //
-// 子文件夹递归删除由 parent_id 的 ON DELETE CASCADE 完成；其中的笔记**移入回收站**：
-// 应用层先 UPDATE notes SET deleted_at=now(), folder_id=NULL WHERE folder_id IN (本文件夹及全部子孙 id)，
-// 再删除文件夹。回收站内的笔记不保留文件夹归属（数据模型不设"原文件夹"字段）。
+// 子文件夹递归删除由 parent_id 的 ON DELETE CASCADE 完成；其中的笔记**移入回收站**。
+//
+// 【第八十轮 · 修正】**删除前把笔记原来的位置记进 `trashed_folder_path`**。
+//
+// 此前的做法是 `SET folder_id = NULL`，恢复后笔记落在"未归类"—— 而文件夹与
+// 它的层级已经被物理删掉了，用户要找回一篇笔记得手工重建整条路径。
+// 确认框却写着"可恢复"，承诺与后果不一致（详见 011 迁移的注释）。
+//
+// 现在：用一次递归 CTE 算出**全表路径**（`json_array` 逐级追加），把每篇受影响
+// 笔记所属文件夹的路径写进 `trashed_folder_path`（形如 `["工作","项目A"]`）。
+// 恢复时由 `RestoreNote` 逐级查找 / 补建，把笔记挂回原位。
+//
+// 空文件夹仍然不可恢复 —— 这是刻意的取舍：重建一个空文件夹的成本近乎为零，
+// 不值得为它把 folders 整棵树改成软删除（那要动 tree / path / 搜索 / 统计
+// 全部查询的过滤条件）。
 func DeleteFolder(ctx context.Context, d *sql.DB, id int64, now string) error {
 	return db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
 		f, err := loadFolder(ctx, conn, id)
@@ -303,6 +388,10 @@ SELECT id FROM down`, id)
 		_ = rows.Close()
 
 		// 批量 UPDATE：占位符个数 = 子孙数（≤ 1000），不是 N 次单条更新（避免 N+1）。
+		//
+		// `tree` 是全表路径（从根逐级 `json_insert(..., '$[#]', name)` 追加）。
+		// 只把 **folder_id 仍指向本子树** 的笔记收进回收站：已经在回收站里的
+		// 笔记 folder_id 为 NULL，本来就不受影响，也不该覆盖它自己的原路径。
 		if len(ids) > 0 {
 			ph := make([]string, 0, len(ids))
 			args := make([]interface{}, 0, len(ids)+1)
@@ -311,8 +400,18 @@ SELECT id FROM down`, id)
 				ph = append(ph, "?")
 				args = append(args, cid)
 			}
-			q := `UPDATE notes SET deleted_at = ?, folder_id = NULL WHERE folder_id IN (` +
-				joinPlaceholders(ph) + `) AND deleted_at IS NULL`
+			q := `
+WITH RECURSIVE tree(id, path) AS (
+    SELECT id, json_array(name) FROM folders WHERE parent_id IS NULL
+    UNION ALL
+    SELECT f.id, json_insert(tree.path, '$[#]', f.name)
+    FROM folders f JOIN tree ON f.parent_id = tree.id
+)
+UPDATE notes
+SET deleted_at          = ?,
+    trashed_folder_path = (SELECT path FROM tree WHERE tree.id = notes.folder_id),
+    folder_id           = NULL
+WHERE folder_id IN (` + joinPlaceholders(ph) + `) AND deleted_at IS NULL`
 			if _, err := conn.ExecContext(ctx, q, args...); err != nil {
 				return err
 			}

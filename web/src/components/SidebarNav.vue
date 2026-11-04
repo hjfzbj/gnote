@@ -75,6 +75,7 @@ import ContextMenu from './ContextMenu.vue'
 import PickerDialog from './PickerDialog.vue'
 import WritingStatsPanel from './WritingStatsPanel.vue'
 import { recentNotes } from '../state/recents'
+import { DEFAULT_TAG_COLOR } from '../tags/palette'
 import { pushToast } from '../ui/toast'
 
 /** 4.4.1：快速访问六项，顺序固定。 */
@@ -540,12 +541,16 @@ async function createFolder(): Promise<void> {
 /**
  * 新建标签。名字里写 `/` 即建出层级（如 `工作/会议`）—— 这是"按标签归类"
  * 的入口，故提示语里就要把这件事说清，否则用户只会建出一堆平级标签。
+ *
+ * 【第七十三轮】默认色改为与管理页**同一个常量**（`tags/palette.ts`）。
+ * 此前这里写死 `#8a8a8a`、管理页取色板第一格（蓝）—— 同一个动作在两个入口
+ * 产出两种颜色的标签，"侧栏建的和页面建的看起来不像一种东西"。
  */
 async function createTag(): Promise<void> {
   const name = window.prompt('新建标签的名称（用 / 表示层级，如 工作/会议）', '')
   if (!name || !name.trim()) return
   try {
-    await api.post('/api/tags', { name: name.trim(), color: '#8a8a8a' })
+    await api.post('/api/tags', { name: name.trim(), color: DEFAULT_TAG_COLOR })
     await loadTags()
     pushToast('已新建标签', 'info')
   } catch (e) {
@@ -875,14 +880,51 @@ async function onMenuSelect(key: string): Promise<void> {
             pushToast('系统文件夹不可删除（5.15.1）', 'error')
             return
           }
-          const kids = flatten(f.children ?? []).length
-          // 4.12：删除类确认必须写明实际后果，且走**全局唯一**的确认对话框
-          // （原生 confirm 的文案 / 默认焦点 / 危险色都不可控）。
+          /*
+           * 【第八十轮】确认框必须说清**实际后果**，而后果里有两个前端算不出来的
+           * 数字：子树节点数（要递归）和笔记数（列表是懒加载的）。
+           * 于是先向服务端要一次预检；失败时回落到"只数当前层的子文件夹"，
+           * 宁可能少说一个数字，也不能因为预检挂了就删不了。
+           *
+           * 文案的底线是**不和用户玩文字游戏**：
+           *   · 文件夹结构确实是删掉的（不是软删），只有"含笔记"的那条路径会在
+           *     恢复笔记时被重建 —— 空文件夹删了就没了，必须直说；
+           *   · 以前写"笔记移入回收站（可恢复）"，用户会以为整棵树都能回来。
+           */
+          let info: { folders: number; notes: number; folderNames: string[] } | null = null
+          try {
+            info = await api.get<{ folders: number; notes: number; folderNames: string[] }>(
+              `/api/folders/${f.id}/delete-info`,
+            )
+          } catch {
+            /* 预检失败就按本地已知信息降级 */
+          }
+          const subFolders = info ? Math.max(0, info.folders - 1) : flatten(f.children ?? []).length
+          const names = info?.folderNames ?? []
+          const nameHint = names.length
+            ? `（${names.map((n) => `《${n}》`).join('')}${subFolders > names.length ? ' 等' : ''}）`
+            : ''
+          const notes = info?.notes ?? null
+          let detail: string
+          if (notes !== null && notes > 0) {
+            detail =
+              subFolders > 0
+                ? `《${f.name}》下还有 ${subFolders} 个子文件夹${nameHint}与 ${notes} 篇笔记。\n` +
+                  `删除后：文件夹结构删除；这 ${notes} 篇笔记移入回收站，` +
+                  `保留期内可恢复，恢复时会按原路径自动重建文件夹。`
+                : `《${f.name}》中有 ${notes} 篇笔记。\n` +
+                  `删除后：文件夹删除；笔记移入回收站，保留期内可恢复，` +
+                  `恢复时会自动重建这个文件夹。`
+          } else if (subFolders > 0) {
+            detail =
+              `《${f.name}》下还有 ${subFolders} 个子文件夹${nameHint}，其中没有笔记。\n` +
+              `删除后：整棵子树一并删除，不可恢复（空文件夹不会进回收站）。`
+          } else {
+            detail = `《${f.name}》是空文件夹，删除后不可恢复。`
+          }
           confirmPayload.value = {
             title: '删除文件夹',
-            detail: kids > 0
-              ? `《${f.name}》下还有 ${kids} 个子文件夹与其中的笔记。\n删除后：子文件夹一并删除，其中笔记移入回收站（可恢复）。`
-              : `将删除《${f.name}》，其中笔记移入回收站（可恢复）。`,
+            detail,
             confirmText: '删除',
           }
           pendingAction.value = async () => {
@@ -1783,13 +1825,29 @@ watch(tree, (t) => {
  * 在哪一项。这不是调色深浅的问题 —— hover 是瞬时的指针反馈，active 是持久的
  * 位置状态，两者共用一个令牌属于建模错误。
  *
- * 现用 `--c-active`（新增槽位，六套主题各一档，比 hover 深约 4–6% 明度），
- * 并保留加粗：色差给出"位置"，字重给出"当前"。行业口径（Notion / Bear /
- * Apple Notes / VS Code 侧栏）一致。
+ * 现用 `--c-active`（新增槽位，六套主题各一档，比 hover 深约 4–6% 明度）。
+ *
+ * 【第七十八轮】**去掉 `font-weight: 600`，改用前景色**。
+ *
+ * 用户原话："既加了背景又把字体加粗，字体加粗的性能不如前景色，会重排重绘。"
+ * 这条判断是对的，代价可以精确描述：
+ *   · 字重改变**字形步进**（advance width）⇒ 这一行的每个 flex 子项都要重新
+ *     量宽度 ⇒ 触发**重排**；而文字变宽会推动右侧的计数与省略号，于是不只是
+ *     重绘，是"整条侧栏行 + 收缩成省略号的文字"一起跳一下；
+ *   · 前景色只触发**重绘字形**，不改变任何盒尺寸。
+ * 同项目里已有同一结论的先例（`InfoPanel.vue` 的大纲高亮：那里连底色都因为
+ * "滚动中的高频事件"被去掉，只留前景色）。
+ *
+ * 但**不能**直接把前景色换成 `--c-accent`：激活项还叠着一层 `--c-active`
+ * 半透明底，实测六套里五套不达 4.5（最低 3.23）。故新增 `--c-nav-active-fg`，
+ * 六套各自按实算取值（5.03–5.90）。见 tokens.css 该令牌处的说明。
+ *
+ * 底色保留：它是"持久位置"的主通道，且只在点击时变一次，重绘代价可忽略；
+ * 前景色是第二条通道（色觉障碍可用性），两条都不靠字重。
  */
 .side-active {
   background: var(--c-active, var(--c-hover));
-  font-weight: 600;
+  color: var(--c-nav-active-fg, var(--c-accent));
 }
 .side-active:hover {
   /* 当前项上再悬停不应"变浅"回到 hover 档，否则看起来像失去了选中。 */

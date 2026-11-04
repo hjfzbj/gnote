@@ -128,6 +128,15 @@ func run() error {
 		return resetPassword(os.Args[2:])
 	}
 
+	// 【第八十轮】`restore --from <归档>`：停服状态下从备份归档还原数据目录。
+	//
+	// 同样必须先于 flag.Parse()：`restore --from x.zip` 里的 `--from` 不能
+	// 交给顶层 flag 解析（那里没有这个 flag）。返回错误即代表**没有改动任何数据**
+	// 或以回滚副本的形式留了现场，所以直接退出即可，不启动 HTTP 服务。
+	if len(os.Args) > 1 && os.Args[1] == "restore" {
+		return restoreCommand(os.Args[2:])
+	}
+
 	// 11.4.2：CLI 参数优先级最高（临时调试、一次性覆盖）。
 	cliPort := flag.String("port", "", "监听端口（覆盖配置文件与环境变量）")
 	cliDataDir := flag.String("data-dir", "", "数据目录（覆盖配置文件与环境变量）")

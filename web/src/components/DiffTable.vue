@@ -11,7 +11,19 @@
 //
 // 计算仍在 `markdown/difflines.ts`（懒加载 `diff` 包，不进首屏主包），折叠规则
 // （foldSame / alignSplit / foldSplit）也在那边，都是纯函数、可单测。
+//
+// 【第七十四轮】两处修正，都是用户实测提出的：
+//
+//   ① **视图模式必须能被宿主接管**。`mode` 原来是组件内的 `ref`，而版本历史在
+//      "换一个版本"时会经历 `diffLoading` ⇒ `DiffTable` 被 `v-if` 卸载再挂载，
+//      局部状态随之归零 —— 用户切到双栏、点下一个版本，界面自己跳回单栏。
+//      状态的生命周期必须**长于**渲染它的组件，故改为 `defineModel`（默认单栏，
+//      宿主不绑定时仍是局部状态，冲突弹窗无需改动）。
+//   ② 单栏/双栏原来是两个并排的**文字按钮**，其中一个还带实心强调底色，在
+//      28px 高的工具栏里像两块补丁。改为一个图标分段控件（GitHub 同款）：
+//      一个容器、一条内分隔线、选中项只换底色。
 import { computed, ref, watch } from 'vue'
+import { Columns2, Rows3 } from '@lucide/vue'
 import {
   FOLD_CONTEXT,
   foldSame,
@@ -39,17 +51,33 @@ const props = withDefaults(
      */
     leftLabel?: string
     rightLabel?: string
+    /**
+     * 正在算差异。
+     *
+     * 只影响正文区（显示一行"计算对比中…"），**工具栏照常渲染** —— 正是这一点
+     * 保住了"切换版本不丢视图模式"：旧实现把整个 `DiffTable` 换成一行加载文字，
+     * 组件被卸载，模式跟着归零（见文件头的第七十四轮说明）。
+     */
+    loading?: boolean
   }>(),
   {
     context: FOLD_CONTEXT,
     label: '文本对比',
     leftLabel: '旧版本',
     rightLabel: '新版本',
+    loading: false,
   },
 )
 
 type DiffMode = 'unified' | 'split'
-const mode = ref<DiffMode>('unified')
+/**
+ * 视图模式。
+ *
+ * `defineModel` 而不是 `ref`：宿主（版本历史）要在组件卸载/重挂之间保住它。
+ * 默认值仍是单栏（git 原生 / GitHub 默认），未绑定 v-model 的宿主（冲突弹窗）
+ * 得到的是一个等价的局部状态，行为不变。
+ */
+const mode = defineModel<DiffMode>('mode', { default: 'unified' })
 /** 已展开的折叠条起点（两种视图含义不同，切换时清空）。 */
 const opened = ref<Set<number>>(new Set())
 
@@ -121,25 +149,32 @@ const splitDisplay = computed<SplitDisplayRow[]>(() => {
 <template>
   <div class="dt-wrap">
     <div class="dt-toolbar">
-      <!-- GitHub 齿轮菜单同款：Unified / Split 二选一，默认单栏。 -->
+      <!--
+        图标分段控件（第七十四轮）：一个容器 + 一条内分隔线，选中项只换底色。
+        图标语义：`Rows3` = 单栏（一行一行往下读）、`Columns2` = 双栏（左右并排）。
+      -->
       <div class="dt-modes" role="group" aria-label="对比视图">
         <button
           type="button"
           class="dt-mode-btn"
           :class="{ 'is-on': mode === 'unified' }"
           :aria-pressed="mode === 'unified'"
+          aria-label="单栏对比"
+          title="单栏：改动行交错显示（git diff 原生格式）"
           @click="setMode('unified')"
         >
-          单栏
+          <Rows3 :size="14" />
         </button>
         <button
           type="button"
           class="dt-mode-btn"
           :class="{ 'is-on': mode === 'split' }"
           :aria-pressed="mode === 'split'"
+          aria-label="双栏对比"
+          title="双栏：左右逐行对照（旧在左、新在右）"
           @click="setMode('split')"
         >
-          双栏
+          <Columns2 :size="14" />
         </button>
       </div>
       <button v-if="hasOpened" type="button" class="dt-collapse-all" @click="collapseAll">
@@ -148,8 +183,9 @@ const splitDisplay = computed<SplitDisplayRow[]>(() => {
     </div>
 
     <div class="dt-scroll">
+      <p v-if="loading" class="dt-loading" role="status">计算对比中…</p>
       <!-- ── 单栏（unified）：双行号 + 符号列 + 正文，git diff 原生格式 ── -->
-      <table v-if="mode === 'unified'" class="dt-table" :aria-label="label">
+      <table v-else-if="mode === 'unified'" class="dt-table" :aria-label="label">
         <colgroup>
           <col class="dt-c-no" />
           <col class="dt-c-no" />
@@ -258,36 +294,53 @@ const splitDisplay = computed<SplitDisplayRow[]>(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 4px 16px;
+  padding: 6px 16px;
   border-bottom: 1px solid var(--c-border);
 }
-/* 单栏 / 双栏：互斥分段控件，选中态一眼可见。 */
+/*
+ * 单栏 / 双栏：**一个**分段控件，不是两个并排按钮。
+ *
+ * 两个独立按钮的毛病是它们看起来像"两个动作"，而这里其实是"同一个视图的两种
+ * 取值"——行业里（GitHub 的文件视图切换、VS Code 的 diff 编辑器、Xcode 的
+ * 版本编辑器）一律做成连体的分段控件：共用一圈描边、中间一条内分隔线、
+ * 选中项只换底色。24px 高，与工具栏同高，图标代替文字。
+ */
 .dt-modes {
   display: inline-flex;
-  gap: 2px;
-}
-.dt-mode-btn {
-  min-height: var(--tap-min);
-  padding: 0 10px;
+  align-items: stretch;
   border: 1px solid var(--c-border);
   border-radius: var(--radius-sm);
+  overflow: hidden;
   background: var(--c-surface);
+}
+.dt-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  background: transparent;
   color: var(--c-muted);
-  font-size: var(--fs-12);
   cursor: pointer;
+}
+.dt-mode-btn + .dt-mode-btn {
+  border-left: 1px solid var(--c-border);
 }
 .dt-mode-btn:hover {
   color: var(--c-text);
   background: var(--c-hover);
 }
+/* 选中态用浅底 + 主色图标：与工具栏里其它中性控件同族，
+ * 不用实心强调色铺满（那会让 24px 的小格变成一块色斑）。 */
 .dt-mode-btn.is-on {
-  background: var(--c-accent);
-  border-color: var(--c-accent);
-  color: var(--c-on-accent);
+  background: var(--c-selected-soft);
+  color: var(--c-accent);
 }
 .dt-collapse-all {
-  min-height: var(--tap-min);
-  padding: 0 10px;
+  min-height: 24px;
+  padding: 0 8px;
   border: 1px solid var(--c-border);
   border-radius: var(--radius-sm);
   background: var(--c-surface);
@@ -298,6 +351,14 @@ const splitDisplay = computed<SplitDisplayRow[]>(() => {
 .dt-collapse-all:hover {
   color: var(--c-text);
   background: var(--c-hover);
+}
+/* 计算中：正文区给一行提示，工具栏保持可见可点（用户还能切视图）。 */
+.dt-loading {
+  margin: 0;
+  padding: var(--sp-8) var(--sp-4);
+  text-align: center;
+  font-size: var(--fs-14);
+  color: var(--c-muted);
 }
 .dt-scroll {
   flex: 1 1 auto;

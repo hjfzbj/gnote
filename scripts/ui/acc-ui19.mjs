@@ -207,7 +207,9 @@ await sleep(1400)
 const cardsFav = await count('.card[data-uid]')
 step('C 收藏有内容时显示该笔记', cardsFav === 1, `cards=${cardsFav}`)
 step('C 收藏视图无新建按钮（.list-new）', (await count('.list-new')) === 0)
-step('C 收藏视图无从模板按钮（.list-tpl）', (await count('.list-tpl')) === 0)
+// 【第七十七轮】「从模板新建」已并入新建分体按钮的尾段（.list-new-caret），
+// 与 .list-new 同进退，故这里改钉尾段 —— 否则这条断言会永远为真（选择器消失）。
+step('C 收藏视图无新建的变体尾段（.list-new-caret）', (await count('.list-new-caret')) === 0)
 step('C 收藏视图选择按钮保留', (await count('.list-select-toggle')) === 1)
 
 // ═══ D. 问题 7：空标签空态无按钮 ══════════════════════════════════════
@@ -554,7 +556,15 @@ const PNG = Buffer.from(
   }
   // 断链 → 待清理队列 → 恢复关联模态（fixed 全视口 + Esc 关）。
   if (attUid) {
-    await api('DELETE', `/api/attachments/${attUid}`)
+    /*
+     * 【第七十三轮】必须带 `?force=1`。
+     *
+     * 服务端给 `DELETE /api/attachments/:uid` 加了引用守卫：附件仍被某篇的正文 /
+     * 封面引用时回 409 `ATTACHMENT_IN_USE`（那条守卫由 acc-ui37 专门验）。
+     * 这里的目的只是**造一个孤儿**去验界面的待清理队列与恢复模态，不需要被拦，
+     * 故显式确认后果后放行。
+     */
+    await api('DELETE', `/api/attachments/${attUid}?force=1`)
     await go('/attachments')
     await sleep(600)
     // 第一个 .at-section 就是待清理队列（不能写 :first-child —— 父元素第一个

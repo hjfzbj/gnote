@@ -4390,6 +4390,9 @@ async function onMoreSelect(key: string): Promise<void> {
       case 'trash':
         await api.post('/api/notes/batch', { uids: [uid], action: 'trash' })
         pushToast('已移入回收站', 'info')
+        // 【第七十五轮】先广播再跳走：不广播的话第二栏的卡片会留在原地，
+        // 用户必须刷新页面才看不到它（这是本轮报的缺陷）。
+        afterTrash(uid)
         void router.push('/')
         return
     }
@@ -4404,10 +4407,27 @@ async function onEdPick(key: string): Promise<void> {
   if (!uid) return
   try {
     if (edPickerKind.value === 'move') {
-      await api.put(`/api/notes/${uid}/move`, { folderId: Number(key) })
+      const folderId = Number(key)
+      await api.put(`/api/notes/${uid}/move`, { folderId })
       pushToast('已移动', 'info')
+      /*
+       * 【第七十二轮 · 真缺陷】⋯ 菜单的"移动到…"此前只做了 `load()` + `loadCrumbs()`
+       * ——**只重拉了这一篇自己**，一个事件都没广播。
+       *
+       * 于是同一次移动，从属性面板做和从 ⋯ 菜单做，界面上是两个结果：
+       *   · 属性面板（走 `onFolderChanged`）：左栏计数、第二栏列表都跟着变；
+       *   · ⋯ 菜单（这里）：左栏文件夹的篇数停在旧值、第二栏卡片也不动，用户
+       *     原话"必须刷新网页"。
+       *
+       * 修法不是在这里再补两行 dispatch —— 那样"同一件事、两条实现"会一直存在
+       * （这次就是漏了一条）。收口到 `onFolderChanged`：它已经是"归属变了"的
+       * 唯一出口（面包屑 + 左栏 + 第二栏三件事），这里只负责发请求。
+       *
+       * `load()` 仍保留：PUT 会更新 `updated_at`，不重拉的话 `baseVersion` 落后，
+       * 下一次保存会凭空 409。
+       */
       await load()
-      await loadCrumbs()
+      onFolderChanged(folderId)
       return
     }
     // 5.2：合并必须**校验两侧乐观锁**，缺 targetVersion 会被服务端拒绝。
@@ -4419,6 +4439,9 @@ async function onEdPick(key: string): Promise<void> {
       targetVersion: t?.version ?? 0,
     })
     pushToast('已合并，本篇已进入回收站', 'info')
+    // 合并同样让源笔记进了回收站 —— 与 ⋯ 菜单的「移入回收站」同一个后果，
+    // 走同一个出口（见 afterTrash 注释）。
+    afterTrash(uid)
     void router.push({ path: `/note/${key}` })
   } catch (e) {
     pushToast(e instanceof Error ? e.message : '操作失败', 'error')
@@ -4581,6 +4604,59 @@ const peekPanel = ref<PanelKind | null>(null)
 const activePanel = computed<PanelKind | null>(() => panel.value ?? peekPanel.value)
 
 /**
+ * 【第七十八轮 · 真缺陷】**在悬停预览态里做任何交互，先把面板固定下来**。
+ *
+ * 用户报的现象：桌面端悬停「属性」图标 → 面板出现 → 点里面的「添加标签」或
+ * 「添加封面」，**面板立刻收起，什么也没发生**。
+ *
+ * 根因不在点击本身，而在"面板自己派生的界面把焦点带走了"：
+ *   · 「添加标签」的候选层是 `PanelPopover`，按项目不变量它 **Teleport 到 body**
+ *     （`.shell-main` 有 `contain: layout paint`，不 Teleport 会被裁）。浮层一开
+ *     就把焦点收进去，于是 `.panel-zone` 的 `focusout` 触发、`relatedTarget`
+ *     落在 zone 之外 ⇒ `peekPanel = null` ⇒ 整个 `.panel` 卸载；
+ *   · 「添加封面」走的是**原生文件选择框**，同样是一次 focus 外移；面板一卸载，
+ *     挂在 `PropertyPanel` 里的 `change` 监听也跟着没了 —— 选完图片无处落地。
+ *
+ * 这就是"悬停预览"这种容器的固有缺陷：它只有 hover 一条生命线，任何把焦点或
+ * 指针带出容器的交互都会把它吹灭。行业处理一致 —— **预览态一旦被交互，就转成
+ * 固定态**（Notion 的 page peek、Slack 的 hover card 都是"点进去即留住"）。
+ * 反过来"让预览态承受复杂交互"没有任何产品这么做，因为它无法预知子控件会把
+ * 焦点带到哪里。
+ *
+ * 因此这里不修补 focusout 的判据（那会变成给每个浮层加一处白名单），而是把
+ * 语义提前：**pointerdown / focusin 一进面板就固定**。固定后 `activePanel` 由
+ * `panel` 决定，`peekPanel` 的清理不再影响显示。
+ *
+ * 与 `togglePanelOf` 的差别：那个是"再点一次 dock 取消固定"，这个是单向固定。
+ * 固定态要写 storage，与"点击固定"完全同义 —— dock 按钮的 `aria-pressed`
+ * 立刻跟着变，用户不会看到"状态与外观不一致"。
+ */
+function pinPeekedPanel(): void {
+  if (panel.value !== null) return
+  const kind = peekPanel.value
+  if (kind === null) return
+  panel.value = kind
+  peekPanel.value = null
+  if (panelDesktop.value) writePanelState(kind)
+}
+
+/**
+ * 【第七十八轮 · 动效】**面板渲染用"最后一个非空的面板种类"**。
+ *
+ * 出场动画与 `v-if` 天生冲突：`activePanel` 一置 null，`<aside>` 因为
+ * `<Transition>` 会再活 120ms 用来播退场，可它**内部的子面板**是按
+ * `activePanel === 'property'` 判的 —— 那一刻已经是 null，于是用户看到一块
+ * 空白面板往下滑。这个 ref 就是"退场期间继续渲染上一次的内容"。
+ *
+ * 用 `flush: 'pre'`（Vue 默认）：在渲染副作用之前更新，切换面板种类
+ * （property → info）时不会先闪一帧旧面板。
+ */
+const lastPanelKind = ref<PanelKind | null>(panel.value)
+watch(activePanel, (v) => {
+  if (v !== null) lastPanelKind.value = v
+})
+
+/**
  * focusout 的处理：只在**焦点真的离开了整个停靠区**时才收起预览。
  *
  * 直接用 focusout 会在"从停靠按钮移到面板内部"时也触发（焦点在同一区内移动），
@@ -4617,7 +4693,6 @@ function onMetadata(next: Record<string, unknown>): void {
  * 只读提示不得出现。反向断言是必要的 —— 只删标记不改判据，这条会永远绿。
  */
 const panelReadOnly = computed(() => readOnly.value)
-const panelReadOnlyHint = computed(() => '此笔记在回收站中，属性只读')
 
 /**
  * 服务端已落库的 metadata（第六十八轮：移除封面）。
@@ -4704,17 +4779,77 @@ function notifyNotesChanged(): void {
  * 载荷是**判别联合**，接收方按 kind 分支：
  *   · `meta`   —— 图标 / 封面等（不影响归属，列表就地改两个字段即可）；
  *   · `folder` —— 归属变了，可能进入 / 离开当前列表；
- *   · `tags`   —— 标签全集，同上（标签也是左栏的收窄维度）。
+ *   · `tags`   —— 标签全集，同上（标签也是左栏的收窄维度）；
+ *   · `trash`  —— 这篇已离开所有活动列表（删除 / 合并）。
  */
 function notifyNoteProps(d: {
   uid: string
-  kind: 'meta' | 'folder' | 'tags'
+  kind: 'meta' | 'folder' | 'tags' | 'trash' | 'restore'
   metadata?: Record<string, unknown>
   folderId?: number | null
   tags?: { id: number; name: string }[]
 }): void {
   window.dispatchEvent(new CustomEvent('gnote:note-props', { detail: d }))
 }
+
+/**
+ * 「这篇进回收站了」的**唯一出口**（第七十五轮）。
+ *
+ * 与 `onFolderChanged` 同一套分工：调用点只负责打请求，"通知谁"收口在
+ * 一个函数里，否则同一个事实会被写成两处（本轮的缺陷正是少写了一处：
+ * ⋯ 菜单的「移入回收站」只打了请求，什么都没广播，第二栏的卡片要刷新
+ * 页面才消失）。
+ *
+ * 两件事缺一不可：
+ *   · `gnote:notes-changed`：左栏的文件夹 / 标签计数脏了（回收站会把计数减一）；
+ *   · `gnote:note-props { kind:'trash' }`：第二栏就地摘卡片
+ *     （"列表是某个集合的投影"，集合变了投影必须跟着变）。
+ *
+ * 两个入口共用：`case 'trash'` 与「合并」分支（合并会把源笔记软删）。
+ */
+function afterTrash(uid: string): void {
+  notifyNotesChanged()
+  notifyNoteProps({ uid, kind: 'trash' })
+}
+
+/**
+ * **别人改了这一篇** —— 面包屑要跟着走（第七十二轮）。
+ *
+ * 上一版只有"编辑器改 → 通知别人"这一个方向，反方向没有：用户在**第二栏**
+ * （勾选后批量移动 / 右键菜单移动）把当前打开的这篇挪到别的文件夹，编辑器
+ * 毫不知情，标题左边的归属一直停在旧文件夹上，直到整页刷新。用户实测原话：
+ * "如果通过第二栏顶部的选择按钮，然后移动，移动后第一栏文件夹下面对应的
+ * 会有数量同步，但是当前打开的笔记标题左边的归属也是没同步。"
+ *
+ * 行业口径（Notion 数据库视图里改 page 的上级、Obsidian 在文件树里拖动文件）：
+ * 同一篇的元数据在任何一处改动，其余**同屏可见**的视图立刻反映 —— 它们读的
+ * 是同一个东西。
+ *
+ * 三条纪律：
+ *   1. **只认这一篇**（`d.uid !== uid` 直接返回）：编辑器一次只显示一篇。
+ *   2. **只认归属**（`folder`）：标签 / 图标改的是属性面板自己的状态，面板与
+ *      编辑器共享同一个 `note` 引用，不需要这里再动。
+ *   3. **幂等**：值没变就不重拉。`onFolderChanged` 自己也派发同一条事件
+ *      （它先改 `note`、再 `loadCrumbs`），监听器会在派发后立刻收到一次自己
+ *      的广播 —— 靠这条判断把"自己发给自己"变成零代价，而不是多一次往返。
+ */
+function onExternalNoteProps(e: Event): void {
+  const d = (e as CustomEvent<{
+    uid?: string
+    kind?: 'meta' | 'folder' | 'tags' | 'trash' | 'restore'
+    folderId?: number | null
+  }>).detail
+  if (!d?.uid || d.uid !== uid.value) return
+  // 编辑器只关心归属；`trash` 是"这篇被删了"，它由路由跳转处理（不在这里）。
+  if (d.kind !== 'folder') return
+  const next = d.folderId ?? null
+  if (note.value && (note.value.folderId ?? null) === next) return
+  if (note.value) note.value = { ...note.value, folderId: next }
+  void loadCrumbs()
+}
+
+onMounted(() => window.addEventListener('gnote:note-props', onExternalNoteProps))
+onBeforeUnmount(() => window.removeEventListener('gnote:note-props', onExternalNoteProps))
 
 /** 面板内的失败统一走 Toast（4.12：失败反馈全局唯一）。 */
 function onPanelError(msg: string): void {
@@ -5706,7 +5841,12 @@ watch(
         —— 同一信息出现两遍，用户会以为是两个不同的东西（与版本号只显示一处的
         口径一致）。
       -->
-      <span v-if="!readOnly && mode === 'preview'" class="ro">预览中（只读）</span>
+      <!--
+        预览态的属性可改（第七十轮清理：这里曾写"预览中（只读）"，那是第六十八轮
+        「预览=只读」误判留下的残迹 —— 已按行业口径回退，预览只影响正文形态，
+        属性面板照常可编辑，只读只剩回收站一个来源）。只标模式，不标"只读"。
+      -->
+      <span v-if="!readOnly && mode === 'preview'" class="ro">预览中</span>
       <!--
         5.15.4 第 3 条：每日笔记的「昨天 / 明天」。**只在当前这篇是每日笔记时
         出现**（dailyDate 非空 = 它在 daily_notes 里有映射）。
@@ -5742,13 +5882,25 @@ watch(
         纯 transform，不用改 `padding-right`（布局）也就不会抖。
       -->
       <div class="title-right">
-      <!-- 4.4.2.1：收藏 / 置顶两个图标开关，当前态高亮 -->
+      <!--
+        4.4.2.1：收藏 / 置顶两个图标开关，当前态高亮。
+
+        【第七十七轮 · 补 hover 提示】用户原话："标题栏上，置顶，收藏按钮 hover
+        时没有文字提示，请优化。" 同组另外三颗（属性 / 信息 / 更多）都有 `title`，
+        只有这两颗漏了 —— 一排图标按钮里"有的有提示、有的没有"比全都没有更糟：
+        用户会以为没提示那两颗是"坏了的图标"。
+
+        `title` 写**动作**而不是状态（"取消置顶"而非"已置顶"），与 `.flag-mode`
+        的图标口径一致：图标/提示描述"点了会发生什么"。状态本身由
+        `aria-pressed` + `.on` 高亮承担，两者不重复表达同一件事。
+      -->
       <button
         class="flag"
         type="button"
         :class="{ on: isPinned }"
         :aria-pressed="isPinned"
         aria-label="置顶"
+        :title="isPinned ? '取消置顶' : '置顶（固定到列表顶部）'"
         :disabled="readOnly"
         @click="toggleFlag('pin')"
       >
@@ -5760,6 +5912,7 @@ watch(
         :class="{ on: isFavorite }"
         :aria-pressed="isFavorite"
         aria-label="收藏"
+        :title="isFavorite ? '取消收藏' : '收藏'"
         :disabled="readOnly"
         @click="toggleFlag('favorite')"
       >
@@ -5861,7 +6014,8 @@ watch(
       补法不是把桌面元素塞回手机（标题栏已经没有宽度了），而是一条**独立的
       24px 状态行**，行业里就是"标题下方的副标题行"（Apple Notes 的日期行、
       Bear 的字数行、Notion 移动端的 "Saved" 都在这条位置上）：
-        · 左：身份 —— `预览 · 只读` / `编辑中` / `回收站 · 只读`；
+        · 左：身份 —— `预览中` / `编辑中` / `回收站 · 只读`（预览不是只读：
+          属性面板可编辑，"只读"只属于回收站）；
         · 中：保存态 —— 直接复用桌面状态栏的 `statusText()`（同一个真源，
           不另写一套映射，否则"已保存"两处措辞迟早会漂）；
         · 右：字数（4.3.3 原本把它藏在"更多"抽屉里，但它是**持续变化的**
@@ -5871,13 +6025,13 @@ watch(
     <div class="ed-meta">
       <!--
         ⚠️ 类名**不能**写 `ro`：本文件另有一个 `.ro`（桌面标题栏那个居中的
-        "预览中（只读）"chip），它的基础态是 `display: none`（< 900 收起）。
+        "预览中"chip），它的基础态是 `display: none`（< 900 收起）。
         类名撞上之后，scoped 样式里 `.ro { display: none }` 会一并命中这里 ——
         实测该标签宽度 0、`display: none`，而这正是用户抱怨的"没有只读提示"。
         故这里用 `edm-ro` 前缀命名，与状态行其它子项同一族。
       -->
       <span v-if="readOnly" class="edm-tag edm-ro">回收站 · 只读</span>
-      <span v-else-if="mode === 'preview'" class="edm-tag edm-ro">预览 · 只读</span>
+      <span v-else-if="mode === 'preview'" class="edm-tag edm-ro">预览中</span>
       <span v-else class="edm-tag">编辑中</span>
       <!--
         保存态单独挂 `role="status"`：整行挂着会把字数变化也一起播报
@@ -6359,12 +6513,22 @@ watch(
           </div>
         </div>
 
+        <!--
+          【第七十八轮】进出场动画。用户原话："弹出与隐藏能否加个动画……现在太生硬"。
+
+          容器自己**不写起点 / 终点**：几何由 `.panel` 的既有规则决定（移动端
+          `translateY(100%)`、桌面端贴右缘），`motion.css` 的 `.sheet-*` 只提供
+          时长与曲线。这样动画不会与"面板贴可见区右缘"那套 transform 打架。
+        -->
+        <Transition name="sheet">
         <aside
           v-if="activePanel !== null"
           class="panel"
           :class="{ 'panel-pinned': panel !== null, 'is-dragging': panelDragY > 0 }"
           :style="panelDragY > 0 ? { transform: `translateY(${panelDragY}px)` } : undefined"
-          :aria-label="activePanel === 'property' ? '属性面板' : '信息面板'"
+          :aria-label="lastPanelKind === 'property' ? '属性面板' : '信息面板'"
+          @pointerdown="pinPeekedPanel"
+          @focusin="pinPeekedPanel"
         >
           <!--
             抓手（grabber）：移动端抽屉的**下滑关闭**手柄。
@@ -6383,7 +6547,7 @@ watch(
             <span class="panel-grab-bar" aria-hidden="true" />
           </div>
         <PropertyPanel
-          v-if="activePanel === 'property'"
+          v-if="lastPanelKind === 'property'"
           :uid="uid"
           :folder-id="note?.folderId ?? null"
           :tags="note?.tags ?? []"
@@ -6393,7 +6557,6 @@ watch(
           :updated-at="note?.updatedAt ?? ''"
           :char-count="stats.chars"
           :read-only="panelReadOnly"
-          :read-only-hint="panelReadOnlyHint"
           @metadata="onMetadata"
           @metadata-adopted="onMetadataAdopted"
           @tags-changed="onTagsChanged"
@@ -6413,6 +6576,7 @@ watch(
           @error="onPanelError"
         />
         </aside>
+        </Transition>
       </div>
     </div>
 
@@ -6617,7 +6781,9 @@ watch(
       移动端抽屉的遮罩：点空白关闭（iOS sheet / Material bottom sheet 同款）。
       桌面档不渲染 —— 那时面板是右侧停靠区，遮住正文会挡住"边看边改"的用法。
     -->
-    <div v-if="activePanel !== null && !panelDesktop" class="panel-mask" @click="closePanel" />
+    <Transition name="scrim">
+      <div v-if="activePanel !== null && !panelDesktop" class="panel-mask" @click="closePanel" />
+    </Transition>
 
     <!--
       【第五十三轮】沉浸态的**唯一出口**：右上角一枚常驻的悬浮钮。
@@ -7555,14 +7721,19 @@ watch(
   /*
    * 低于 `.panel-zone`（`--z-drawer`）一档：面板必须画在遮罩**之上**，
    * 而同为 drawer 级会互相打架（同 z-index 只看 DOM 顺序，顺序一变就翻车）。
+   *
+   * 【第七十七轮】从 `calc(--z-drawer - 1)` 改成显式的 `--z-scrim`：表达式
+   * 版本的 99 与移动端底栏同值，同值只按 DOM 顺序决胜负 —— 底栏在 App.vue
+   * 里排在 AppShell 之后，于是"编辑器面板的遮罩盖不住底栏"。层级阶梯现在
+   * 是 底栏 90 < 遮罩 95 < 抽屉 100，三档各占一个数，不再有借用。
    */
-  z-index: calc(var(--z-drawer, 100) - 1);
+  z-index: var(--z-scrim, 95);
   /*
    * 纯色 alpha，不叠 `backdrop-filter`：全屏模糊要每帧重采样底图、另开
    * backdrop root，成本与面积成正比（第五十三轮的性能评审结论）。
    * 这里面积是全屏，收益为零。
    */
-  background: rgb(0 0 0 / 35%);
+  background: var(--scrim-soft, rgb(0 0 0 / 35%));
   /*
    * 遮罩出现的常见掉帧源不是遮罩本身，而是"底下列表还在跟着手指滚"
    * —— 关掉遮罩上的触摸手势，让这一层只做"点即关闭"。
@@ -8102,6 +8273,63 @@ watch(
 }
 
 /*
+ * ── 【第七十八轮】面板进出场的**几何** ────────────────────────────────
+ *
+ * 时长与曲线来自 `styles/motion.css` 的 `.sheet-*`（跨组件共用）；这里只补
+ * "从哪儿来、往哪儿去"，因为那由 `.panel` 的两种形态决定：
+ *   · ≤840px 底部抽屉：从下方 100% 处升起（原生 sheet 的语汇）；
+ *   · ≥841px 右侧停靠：只给 28px 的位移 + 淡入。**不是**整块 348px 滑入 ——
+ *     正文在左，一大片面板横向扫过会持续抢视线，而停靠面板是"边看边改"的
+ *     常驻物，行业（VS Code / Obsidian 右栏）用的都是"淡入 + 极小位移"。
+ *     28px 而不是 16px：16px 在 320px 面板上只有 5%，读作"闪了一下"。
+ *
+ * 为什么选择器要带 `.panel-zone` 前缀：`.panel-zone.zone-open .panel` 已经写了
+ * 终态 `translateY(0)`，与 `.panel.sheet-enter-from`（0,2,0）**同特异性**时会
+ * 按源序决胜。带上前缀后（0,3,0）严格更高，不会因为"这条写在文件更前面"而失效。
+ *
+ * `transition` 也必须在本地重写一遍：`.panel` 自己的 `transition: transform
+ * 180ms ease` 带 scoped 属性选择器（0,2,0），会盖住 motion.css 里只有单类的
+ * `.sheet-enter-active`（0,1,0）—— 那样 opacity 根本不过渡，只有位移在动。
+ *
+ * 【第八十轮 · 修正】**起点 / 终点与减动效守卫不能写在这里**。
+ * 下方 `@media (min-width: 841px)` 那块（`.panel { transform: translateX(100%) }` 与
+ * `.panel-zone.zone-open .panel { transform: translateX(0) }`）在本文件**更靠后**，
+ * 与 `.panel-zone .panel.sheet-enter-from` 同特异性、源序后手 ⇒ 进场那 28px 位移被
+ * 清成 `translateX(0)`。实测进场 transform 首帧就是 `matrix(1,0,0,1,0,0)`，
+ * 只剩纯淡入 —— 这正是"还是快入快出"的直接原因。三条规则统一挪到那个断点块之后。
+ */
+.panel.sheet-enter-active {
+  transition:
+    transform var(--dur-slow, 240ms) var(--ease-standard, ease),
+    opacity var(--dur-slow, 240ms) var(--ease-standard, ease);
+}
+.panel.sheet-leave-active {
+  transition:
+    transform var(--dur-base, 180ms) var(--ease-exit, ease),
+    opacity var(--dur-base, 180ms) var(--ease-exit, ease);
+}
+
+/*
+ * 【第八十一轮】动画期间面板**不参与命中测试**。
+ *
+ * 面板贴的是可见区右缘，而停靠条就紧贴它右边（实测面板右缘 1404、按钮
+ * 1404–1432，两者零间隙）—— 进场那 28px 位移会**扫过刚被悬停的那枚图标**。
+ * 而 `transform` 是合成层动画、不触发布局，Chrome 的 `:hover` 只在真实输入
+ * 事件时重算 ⇒ 图标"忘了"自己被悬停，面板落位后高亮再也不回来，直到指针
+ * 动 1px。实测（`tmp/r83-probe-hover.mjs`）：那一刻 `elementFromPoint` 命中的
+ * 确实是按钮、面板右缘也没遮住，但 `background` 仍是 `transparent`；挪 1px
+ * 立刻恢复 —— 所以这不是"被盖住"，是**悬停状态过期**。acc-ui28 本轮因此
+ * 由绿转红（它是真回归，不是误报）。
+ *
+ * 顺带修掉一个更实的坑：那 240ms 里点停靠条会落在移动中的面板上，而不是
+ * 按钮（想"点一下固定"的用户会点空）。
+ */
+.panel.sheet-enter-active,
+.panel.sheet-leave-active {
+  pointer-events: none;
+}
+
+/*
  * ── 固定（点击）态：**仍然是覆盖式** ────────────────────────────────
  *
  * 【第九轮 · 性能】原来的 ≥1440px「挤压式」已删除。
@@ -8197,6 +8425,43 @@ watch(
   .panel-pinned,
   .panel-zone.zone-open .panel {
     transform: translateX(0);
+  }
+}
+
+/*
+ * ── 面板进出场的**起点 / 终点**（第八十轮 · 位置修正）──────────────────
+ *
+ * 这三条**必须留在上面那个断点块之后**，原因见前文"起点 / 终点不能写在这里"：
+ * 上面块里的 `.panel-zone.zone-open .panel { transform: translateX(0) }` 与
+ * `.panel-zone .panel.sheet-enter-from` 特异性相同（0,4,0，含 scoped 属性选择器），
+ * 谁写在后面谁生效。放在前面 = 进场位移被静默清掉，退场却正常（因为退场时
+ * `zone-open` 已随 `activePanel = null` 移除）—— 一种"半边生效"的错，最难发现。
+ *
+ * 位移从 16px 提到 **28px**：16px 在 320px 宽的面板上只有 5%，配 240ms 淡入
+ * 读作"闪了一下"；28px 配 240ms 才有"被推出来"的空间感，又远不到整块 348px
+ * 横扫（那会持续抢正文的视线）。
+ */
+.panel-zone .panel.sheet-enter-from,
+.panel-zone .panel.sheet-leave-to {
+  transform: translateY(100%);
+  opacity: 0.4;
+}
+@media (min-width: 841px) {
+  .panel-zone .panel.sheet-enter-from,
+  .panel-zone .panel.sheet-leave-to {
+    transform: translateX(28px);
+    opacity: 0;
+  }
+}
+/* 减动效守卫也必须在起点规则之后：它要把位移按下去。 */
+@media (prefers-reduced-motion: reduce) {
+  .panel.sheet-enter-active,
+  .panel.sheet-leave-active {
+    transition: opacity 1ms linear;
+  }
+  .panel-zone .panel.sheet-enter-from,
+  .panel-zone .panel.sheet-leave-to {
+    transform: none;
   }
 }
 /*

@@ -139,7 +139,11 @@ try {
 
   await cdp.evalJs(`(function () {
     var ts = Array.from(document.querySelectorAll('.card-title'));
-    ts[5].dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, shiftKey: true }));
+    // 判据不许假设前置数据：库里不足 6 篇时退回最后一篇（干净 seed 只有 5 篇，
+    // 写死 ts[5] 会 TypeError 直接崩，后面的判据全跑不到）
+    var i = Math.min(5, ts.length - 1);
+    if (i < 2 || !ts[i]) return;
+    ts[i].dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, shiftKey: true }));
   })()`)
   await sleep(700)
   const selN = await cdp.evalJs("document.querySelectorAll('.card-selected').length")

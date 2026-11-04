@@ -383,6 +383,23 @@ func (h *NoteHandler) Suggest(c *gin.Context) {
 	WriteData(c, list)
 }
 
+// PropertyKeys 是 GET /api/notes/property-keys（第七十二轮）。
+//
+// 看板"分组依据"下拉的候选来源。之前那一栏只有写死的 `metadata.status` /
+// `metadata.priority` 两项，而属性面板允许加任意键 —— 第三条之后的键在界面上
+// **没有任何消费方**（填进去等于扔进黑洞）。候选必须由数据决定，理由与行业
+// 对照见 `services.ListPropertyKeys` 的文件头注释。
+func (h *NoteHandler) PropertyKeys(c *gin.Context) {
+	keys, err := services.ListPropertyKeys(c.Request.Context(), h.db)
+	if err != nil {
+		WriteError(c, err)
+		return
+	}
+	// 包一层对象而不是直接返回数组：将来若要加 `truncated`（键太多时截断）
+	// 或 `total`，不必改响应形状（数组 → 对象是破坏性变更）。
+	WriteData(c, gin.H{"keys": keys})
+}
+
 // resolveTitlesBody 是 POST /api/notes/resolve-titles 的请求体。
 type resolveTitlesBody struct {
 	Titles []string `json:"titles"`

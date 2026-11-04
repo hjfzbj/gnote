@@ -10,10 +10,19 @@
 //     但它是破坏性操作 → 4.12 二次确认；
 //  ④ 仍绑定笔记的附件**不禁止删除**（5.10：用户可能确实要回收空间），
 //     删除即标记 `orphaned_at` 进待清理队列（统一单一语义）。
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import {
+  CheckCircle2,
+  ExternalLink,
+  Inbox,
+  Paperclip,
+  RotateCcw,
+  Trash2,
+} from '@lucide/vue'
 import { api, ApiRequestError } from '../api/client'
-import type { Attachment, OrphanQueue } from '@shared/types'
+import { useViewRefresh } from '../composables/useViewRefresh'
+import type { Attachment, AttachmentStats, OrphanQueue } from '@shared/types'
 import { pushToast } from '../ui/toast'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 
@@ -21,20 +30,56 @@ const router = useRouter()
 
 const queue = ref<OrphanQueue | null>(null)
 const all = ref<Attachment[]>([])
+/** 全部附件的游标（3.3）：非 null 表示还有下一页。 */
+const allCursor = ref<string | null>(null)
+const moreLoading = ref(false)
+const stats = ref<AttachmentStats | null>(null)
 const loading = ref(false)
 const errorText = ref('')
-const confirmPurge = ref(false)
+
+/**
+ * 【第七十三轮】一次确认对话框，两种破坏性动作（清理队列 / 移入待清理）。
+ *
+ * 与 TagsView 的处理一致：全局只有一个 ConfirmDialog 实例，同页挂两例会双遮罩、
+ * 锁滚动互相覆盖。故用一个小状态机把两类载荷收敛到同一个 `payload` 上。
+ */
+type PendingConfirm =
+  | { kind: 'purge' }
+  | { kind: 'orphan'; att: Attachment; detail: string }
+const pending = ref<PendingConfirm | null>(null)
 
 /** 4.12：喂给全局 ConfirmDialog 的载荷（写明数量与体积 —— 清理前先看见代价）。 */
-const purgePayload = computed(() =>
-  confirmPurge.value
-    ? {
-        title: '立即清理待清理队列？',
-        detail: `将永久删除 ${queue.value?.count ?? 0} 个附件（${fmtSize(queue.value?.totalBytes ?? 0)}），不等 30 天保留期。此操作不可恢复。`,
-        confirmText: '立即清理',
-      }
-    : null,
-)
+const confirmPayload = computed(() => {
+  const p = pending.value
+  if (!p) return null
+  if (p.kind === 'purge') {
+    return {
+      title: '立即清理待清理队列？',
+      detail: `将永久删除 ${queue.value?.count ?? 0} 个附件（${fmtSize(queue.value?.totalBytes ?? 0)}），不等 30 天保留期。此操作不可恢复。`,
+      confirmText: '立即清理',
+    }
+  }
+  return {
+    title: `把「${p.att.filename}」移入待清理？`,
+    detail: p.detail,
+    confirmText: '移入待清理',
+  }
+})
+
+/**
+ * 头部那行总计（`共 N 个附件，总占用 X；待清理 M 个（Y）`）。
+ *
+ * 拼成一整条字符串而不是几个并列 `<template>`：相邻模板之间的换行会被 Vue 的
+ * 空白压缩成一个空格，渲染成 `412 B ；待清理` —— 中文全角标点前多一个西文空格，
+ * 排版上是可见的瑕疵（真机截图核对时发现的）。
+ */
+const headLine = computed(() => {
+  const st = stats.value
+  if (!st) return '正在统计占用…'
+  const base = `共 ${st.count} 个附件，总占用 ${fmtSize(st.totalBytes)}`
+  const q = queue.value
+  return q ? `${base}；待清理 ${q.count} 个（${fmtSize(q.totalBytes)}）` : base
+})
 
 /** 恢复关联：选择目标笔记（5.2.2：需选择目标笔记）。 */
 const restoreTarget = ref<{ attachment: Attachment; noteUid: string } | null>(null)
@@ -42,16 +87,27 @@ const noteQuery = ref('')
 const noteHits = ref<{ uid: string; title: string }[]>([])
 const noteSearching = ref(false)
 
-async function load(): Promise<void> {
-  loading.value = true
+async function load(silent = false): Promise<void> {
+  if (!silent) loading.value = true
   errorText.value = ''
   try {
-    const [q, list] = await Promise.all([
+    /*
+     * 【第七十三轮】三件事一起取：
+     *   ① 待清理队列（count / totalBytes 是**全量**聚合，items 受 limit 截断）；
+     *   ② 全部附件的**第一页**（`getList` 才拿得到 cursor，`get` 会把 cursor 丢掉
+     *      ⇒ 永远只有第一页且不报错）；
+     *   ③ 全库统计（`/stats`）。头部"共 N 个 / 总占用 X"原来是把 ② 这一页求和，
+     *      附件多于 200 个时数字偏小 —— 用户据此判断要不要清理，结论是错的。
+     */
+    const [q, page, st] = await Promise.all([
       api.get<OrphanQueue>('/api/attachments/orphans?limit=200'),
       api.getList<Attachment[]>('/api/attachments?limit=200'),
+      api.get<AttachmentStats>('/api/attachments/stats'),
     ])
     queue.value = q
-    all.value = (list as { data?: Attachment[] }).data ?? []
+    all.value = page?.data ?? []
+    allCursor.value = page?.cursor ?? null
+    stats.value = st
   } catch (e) {
     errorText.value = e instanceof ApiRequestError ? e.message : '加载失败'
   } finally {
@@ -59,9 +115,29 @@ async function load(): Promise<void> {
   }
 }
 
-onMounted(() => {
-  void load()
-})
+/** 全部附件翻页（游标分页，3.3：`cursor` 是 `data` 的兄弟字段）。 */
+async function loadMore(): Promise<void> {
+  const cur = allCursor.value
+  if (!cur || moreLoading.value) return
+  moreLoading.value = true
+  try {
+    const page = await api.getList<Attachment[]>(
+      `/api/attachments?limit=200&cursor=${encodeURIComponent(cur)}`,
+    )
+    all.value = [...all.value, ...(page?.data ?? [])]
+    allCursor.value = page?.cursor ?? null
+  } catch (e) {
+    pushToast(`加载更多失败：${e instanceof Error ? e.message : '未知错误'}`, 'error')
+  } finally {
+    moreLoading.value = false
+  }
+}
+
+/*
+ * 【第七十一轮】同 TagsView / TemplatesView：本视图在 `<KeepAlive :max="2">` 里被
+ * 缓存，只靠 `onMounted` 会在"删掉一篇笔记的附件后再回来"时仍显示旧清单。
+ */
+useViewRefresh((reason) => load(reason === 'activate'))
 
 function fmtSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
@@ -83,10 +159,31 @@ function thumbUrl(a: Attachment): string | null {
   return a.mimeType.startsWith('image/') ? `/api/attachments/${a.uid}/content` : null
 }
 
-const totalBytes = computed(() => all.value.reduce((s, a) => s + a.size, 0))
+/**
+ * 非图片附件的占位标签（缩略图位置上的那三个字母）。
+ *
+ * 【第七十八轮】原来直接取 MIME 子类型：`application/vnd.openxmlformats-
+ * officedocument.wordprocessingml.document` 会渲染成一长串塞满 40px 的方块，
+ * `application/octet-stream` 则显示成无意义的 "OCTET-STREAM"。
+ * 改为**优先取扩展名**（用户认的是 .docx / .pdf，不是 MIME），并限长 4 字符。
+ */
+function extLabel(a: Attachment): string {
+  const dot = a.filename.lastIndexOf('.')
+  const ext = dot > 0 ? a.filename.slice(dot + 1) : ''
+  const label = ext && ext.length <= 5 ? ext : (a.mimeType.split('/')[1] ?? '文件')
+  return label.toUpperCase().slice(0, 4)
+}
+
+/**
+ * 已加载页的条数（**不是**全库条数）。
+ *
+ * 全库条数与总占用一律取 `stats`：把这一页求和当总数，只要有第 201 个附件，
+ * 头部就是在说谎（见 load 的注释）。这里保留它只用于"已加载"这句文案。
+ */
+const loadedCount = computed(() => all.value.length)
 
 async function purge(): Promise<void> {
-  confirmPurge.value = false
+  pending.value = null
   try {
     const r = await api.del<{ deleted: number; freedBytes: number }>('/api/attachments/orphans')
     pushToast(`已清理 ${r.deleted} 个附件，释放 ${fmtSize(r.freedBytes)}`, 'info')
@@ -135,15 +232,50 @@ async function doRestore(): Promise<void> {
   }
 }
 
-/** 手动把某个附件标记为待清理（5.2.2：脱离即标记，由清理任务删除）。 */
+/**
+ * 手动把某个附件标记为待清理（5.2.2：脱离即标记，由清理任务删除）。
+ *
+ * 【第七十三轮】两步走，因为"还在被用"这件事只有服务端算得准：
+ *   ① 先按默认语义发 DELETE —— 仍被正文 / 封面引用时服务端回 409
+ *      `ATTACHMENT_IN_USE`（附一句说明"几篇正文、几处封面"）；
+ *   ② 收到 409 不报错，而是把服务端那句话原样放进**二次确认**，用户确认后带
+ *      `?force=1` 再删一次。
+ *
+ * 为什么不做"客户端先判"：前端只知道 `noteUid`（上传时绑定过），既不知道正文里
+ * 还有没有这段 URL，也不知道有没有别的笔记拿它当封面 —— 只看 `noteUid` 会把
+ * "上传了但没插进正文"的图也拦下来，属于误报。
+ */
 async function markOrphan(a: Attachment): Promise<void> {
   try {
     await api.del(`/api/attachments/${a.uid}`)
     pushToast('已移入待清理队列', 'info')
     await load()
   } catch (e) {
+    if (e instanceof ApiRequestError && e.status === 409) {
+      pending.value = { kind: 'orphan', att: a, detail: e.message }
+      return
+    }
     pushToast(`操作失败：${e instanceof Error ? e.message : '未知错误'}`, 'error')
   }
+}
+
+/** 用户在二次确认里点头后执行：带 `force=1` 越过引用检查。 */
+async function forceMarkOrphan(a: Attachment): Promise<void> {
+  try {
+    await api.del(`/api/attachments/${a.uid}?force=1`)
+    pushToast('已移入待清理队列（30 天内可恢复）', 'info')
+    await load()
+  } catch (e) {
+    pushToast(`操作失败：${e instanceof Error ? e.message : '未知错误'}`, 'error')
+  }
+}
+
+/** 确认框分发：清理队列走 purge，移入待清理走 forceMarkOrphan。 */
+function onConfirm(): void {
+  const p = pending.value
+  if (!p) return
+  if (p.kind === 'purge') void purge()
+  else void forceMarkOrphan(p.att)
 }
 
 /**
@@ -202,13 +334,18 @@ onBeforeUnmount(() => {
 <template>
   <main class="att" aria-label="附件管理">
     <header class="at-head">
-      <h1>附件管理</h1>
-      <p class="at-total">
-        共 {{ all.length }} 个附件，总占用 {{ fmtSize(totalBytes) }}
-        <template v-if="queue">
-          ；待清理 {{ queue.count }} 个（{{ fmtSize(queue.totalBytes) }}）
-        </template>
-      </p>
+      <div class="at-head-copy">
+        <h1>附件管理</h1>
+        <p class="at-total">
+          <!--
+            【第七十三轮】数字改由 `GET /api/attachments/stats` 提供（全量聚合）。
+            原来写 `共 {{ all.length }} 个`，而 `all` 只是**第一页**：300 个附件
+            时头部显示"共 200 个，总占用 …"，其中体积也只是前 200 个的和。
+            文案由 `headLine` 一次拼好（理由见该 computed）。
+          -->
+          {{ headLine }}
+        </p>
+      </div>
     </header>
 
     <p v-if="errorText" class="at-error" role="alert">{{ errorText }}</p>
@@ -216,23 +353,33 @@ onBeforeUnmount(() => {
 
     <template v-else>
       <!-- 待清理队列。 -->
-      <section class="at-section" aria-label="待清理队列">
+      <section class="at-section at-section-warn" aria-label="待清理队列">
         <div class="at-sec-head">
-          <h2>待清理队列</h2>
-          <button v-if="queue && queue.count > 0" type="button" class="at-purge" @click="confirmPurge = true">
+          <h2>
+            <Trash2 :size="16" aria-hidden="true" />
+            待清理队列
+            <span v-if="queue && queue.count > 0" class="at-badge">{{ queue.count }}</span>
+          </h2>
+          <button v-if="queue && queue.count > 0" type="button" class="at-purge" @click="pending = { kind: 'purge' }">
             立即清理（释放 {{ fmtSize(queue.totalBytes) }}）
           </button>
         </div>
+        <p class="at-sec-sub">脱离笔记的附件保留 30 天后自动删除；也可以现在就清出空间。</p>
         <p v-if="queue && queue.truncated" class="at-note">列表仅显示前 200 条，计数与体积为全量。</p>
-        <p v-if="!queue || queue.count === 0" class="at-empty">没有待清理的附件</p>
+        <p v-if="!queue || queue.count === 0" class="at-empty">
+          <CheckCircle2 :size="16" aria-hidden="true" />
+          没有待清理的附件
+        </p>
         <ul v-else class="at-list">
           <li v-for="a in queue.items" :key="a.uid" class="at-row">
             <img v-if="thumbUrl(a)" :src="thumbUrl(a)!" class="at-thumb" alt="" loading="lazy" />
-            <span v-else class="at-thumb ph" aria-hidden="true">{{ a.mimeType.split('/')[1]?.toUpperCase() ?? '文件' }}</span>
-            <span class="at-name" :title="a.filename">{{ a.filename }}</span>
-            <span class="at-meta">{{ fmtSize(a.size) }} · 脱离于 {{ fmtTime(a.orphanedAt) }}</span>
+            <span v-else class="at-thumb ph" aria-hidden="true">{{ extLabel(a) }}</span>
+            <span class="at-info">
+              <span class="at-name" :title="a.filename">{{ a.filename }}</span>
+              <span class="at-meta">{{ fmtSize(a.size) }} · 脱离于 {{ fmtTime(a.orphanedAt) }}</span>
+            </span>
             <button type="button" class="at-act" @click="restoreTarget = { attachment: a, noteUid: '' }">
-              恢复关联
+              <RotateCcw :size="14" aria-hidden="true" />恢复关联
             </button>
           </li>
         </ul>
@@ -240,22 +387,51 @@ onBeforeUnmount(() => {
 
       <!-- 全部附件。 -->
       <section class="at-section" aria-label="全部附件">
-        <h2>全部附件</h2>
+        <div class="at-sec-head">
+          <h2>
+            <Paperclip :size="16" aria-hidden="true" />
+            全部附件
+          </h2>
+        </div>
+        <p v-if="stats && stats.count > loadedCount" class="at-note">
+          已加载 {{ loadedCount }} / {{ stats.count }} 个（按上传时间倒序，可继续加载）。
+        </p>
         <ul class="at-list">
           <li v-for="a in all" :key="a.uid" class="at-row">
             <img v-if="thumbUrl(a)" :src="thumbUrl(a)!" class="at-thumb" alt="" loading="lazy" />
-            <span v-else class="at-thumb ph" aria-hidden="true">{{ a.mimeType.split('/')[1]?.toUpperCase() ?? '文件' }}</span>
-            <span class="at-name" :title="a.filename">{{ a.filename }}</span>
-            <span class="at-meta">
-              {{ fmtSize(a.size) }} · {{ a.noteUid ? '已被笔记引用' : '未关联' }}
-              <span v-if="a.orphanedAt"> · 待清理</span>
+            <span v-else class="at-thumb ph" aria-hidden="true">{{ extLabel(a) }}</span>
+            <span class="at-info">
+              <span class="at-name" :title="a.filename">{{ a.filename }}</span>
+              <span class="at-meta">
+                {{ fmtSize(a.size) }} · {{ a.noteUid ? '已被笔记引用' : '未关联' }}
+                <span v-if="a.orphanedAt"> · 待清理</span>
+              </span>
             </span>
             <!-- 【第二十五轮】定位回引用笔记（附件管理不是孤岛）。 -->
-            <button v-if="a.noteUid" type="button" class="at-act" @click="openNote(a.noteUid!)">打开</button>
-            <button type="button" class="at-act" @click="markOrphan(a)">移入待清理</button>
+            <button v-if="a.noteUid" type="button" class="at-act" @click="openNote(a.noteUid!)">
+              <ExternalLink :size="14" aria-hidden="true" />打开
+            </button>
+            <button type="button" class="at-act danger" @click="markOrphan(a)">
+              <Trash2 :size="14" aria-hidden="true" />移入待清理
+            </button>
           </li>
-          <li v-if="all.length === 0" class="at-empty">还没有附件</li>
+          <li v-if="all.length === 0" class="at-empty">
+            <Inbox :size="16" aria-hidden="true" />还没有附件
+          </li>
         </ul>
+        <!--
+          【第七十三轮】翻页入口。原来固定 `limit=200` 且没有游标，第 201 个之后的
+          附件既看不见也删不掉 —— 而附件管理存在的意义就是"能把空间清出来"。
+        -->
+        <button
+          v-if="allCursor"
+          type="button"
+          class="at-more"
+          :disabled="moreLoading"
+          @click="loadMore"
+        >
+          {{ moreLoading ? '加载中…' : '加载更多' }}
+        </button>
       </section>
     </template>
 
@@ -264,9 +440,9 @@ onBeforeUnmount(() => {
       页面自造的那份没有 Esc、没有焦点陷阱、没有焦点归还、也没有锁滚动。
     -->
     <ConfirmDialog
-      :payload="purgePayload"
-      @confirm="purge"
-      @close="confirmPurge = false"
+      :payload="confirmPayload"
+      @confirm="onConfirm"
+      @close="pending = null"
     />
 
     <!--
@@ -310,6 +486,24 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+/*
+ * ── 【第七十八轮】附件管理的版式重做 ────────────────────────────────
+ *
+ * 与标签管理同一套问题：每行一枚描边卡片 + 一枚描边按钮，行内四样东西
+ * （缩略图 / 文件名 / 一串"大小 · 状态 · 时间" / 按钮）全挤在同一条基线上，
+ * 文件名一长就把元信息挤成半截，而"文件名"和"元信息"其实是**两个层级**。
+ *
+ * 行业口径（Notion 的文件块列表 / macOS 访达列表 / Evernote 附件栏）：
+ *   · 行 = 缩略图 + **两行文本**（名称 / 元信息）+ 次级动作；
+ *   · 列表 = 一张卡片内用发丝线分行，不给每行描边；
+ *   · 分区头 = 图标 + 标题 +（可选的）计数徽标，右端是该区的唯一动作；
+ *   · 破坏性动作（清理 / 移入待清理）用危险色的**文字按钮**，不做实心红块
+ *     —— 实心红在列表里会变成视觉焦点，而这页的主体是文件。
+ *
+ * 类名一个没改：`.at-section` ≥ 2、`.at-section:last-child .at-row`、`.at-act`
+ * 的文案（恢复关联 / 打开 / 移入待清理）、`.at-name`、`.at-total`、`.at-search`
+ * 全被 2 个 acc 脚本按 textContent 精确匹配，加图标不改变 `textContent`。
+ */
 .att {
   display: flex;
   flex-direction: column;
@@ -319,29 +513,45 @@ onBeforeUnmount(() => {
   overflow-y: auto;
   padding: 16px;
 }
+.at-head-copy {
+  min-width: 0;
+}
 .at-head h1 {
   margin: 0;
   font-size: var(--fs-18);
+  line-height: 1.3;
   color: var(--c-text);
 }
 .at-total {
-  margin: 4px 0 0;
-  font-size: var(--fs-14);
+  margin: 2px 0 0;
+  font-size: var(--fs-12);
+  line-height: 1.5;
   color: var(--c-muted);
+  /* 数字等宽：头部这行会随"加载更多"变化，等宽避免数字跳动。 */
+  font-variant-numeric: tabular-nums;
 }
 .at-error {
+  margin: 0;
   color: var(--c-danger);
   font-size: var(--fs-14);
 }
 .at-loading {
+  margin: 0;
   color: var(--c-muted);
   font-size: var(--fs-14);
 }
 .at-section {
-  padding: 16px;
+  flex: 0 0 auto;
+  padding: 12px 14px 14px;
   border: 1px solid var(--c-border);
   border-radius: var(--radius-md);
   background: var(--c-surface);
+}
+/* 待清理队列：给一层极淡的警示底。它是"需要处理"的一区，与下面的资产盘点
+ * 不是同一性质的内容；用底色的差别表达，而不是再加一条粗边框。 */
+.at-section-warn {
+  background: color-mix(in srgb, var(--c-warning) 5%, var(--c-surface));
+  border-color: color-mix(in srgb, var(--c-warning) 28%, var(--c-border));
 }
 .at-sec-head {
   display: flex;
@@ -350,23 +560,58 @@ onBeforeUnmount(() => {
   gap: 12px;
 }
 .at-section h2 {
-  margin: 0 0 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
   font-size: var(--fs-16);
+  line-height: 1.4;
   color: var(--c-text);
 }
+.at-section-warn h2 {
+  color: var(--c-text);
+}
+/* 计数徽标：数字本身就是"还有几件事要做"，做成小胶囊贴在标题后面。 */
+.at-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--c-warning);
+  color: var(--c-on-accent);
+  font-size: var(--fs-12);
+  font-variant-numeric: tabular-nums;
+}
+.at-sec-sub {
+  margin: 2px 0 10px;
+  font-size: var(--fs-12);
+  line-height: 1.6;
+  color: var(--c-muted);
+}
 .at-purge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   min-height: var(--tap-min);
   padding: 0 12px;
-  border: 1px solid var(--c-danger);
+  border: 1px solid color-mix(in srgb, var(--c-danger) 45%, var(--c-border));
   border-radius: var(--radius-sm);
-  background: var(--c-surface);
+  background: transparent;
   color: var(--c-danger);
-  font-size: var(--fs-14);
+  font-size: var(--fs-12);
   cursor: pointer;
+  transition:
+    background var(--dur-fast, 120ms) var(--ease-standard, ease),
+    color var(--dur-fast, 120ms) var(--ease-standard, ease);
 }
 .at-purge:hover {
   background: var(--c-danger);
   color: var(--c-on-danger);
+  border-color: var(--c-danger);
 }
 .at-note {
   margin: 0 0 8px;
@@ -374,7 +619,10 @@ onBeforeUnmount(() => {
   color: var(--c-muted);
 }
 .at-empty {
-  margin: 8px 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 10px 0 2px;
   font-size: var(--fs-14);
   color: var(--c-muted);
 }
@@ -384,58 +632,121 @@ onBeforeUnmount(() => {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 4px;
 }
 .at-row {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 6px 8px;
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm);
+  padding: 6px 4px;
+  min-height: 52px;
+  border-top: 1px solid var(--c-border);
+  transition: background var(--dur-fast, 120ms) var(--ease-standard, ease);
+}
+.at-row:first-child {
+  border-top: 0;
+}
+/* 悬停底色向外扩一点（负 margin + 内边距抵消），让行看起来是"整条可点"，
+ * 而不是中间一块方块。 */
+.at-row:hover {
+  background: var(--c-hover);
+  border-radius: var(--radius-xs);
 }
 .at-thumb {
-  width: 40px;
-  height: 40px;
+  width: 44px;
+  height: 44px;
   flex: 0 0 auto;
   border-radius: var(--radius-sm);
   object-fit: cover;
   background: var(--c-surface-2);
+  /* 图片缩略图加一道发丝描边：浅色图片贴着白卡片会"糊"进背景。 */
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--c-text) 8%, transparent);
 }
 .at-thumb.ph {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: var(--fs-12);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
   color: var(--c-muted);
+  background: var(--c-surface-2);
+  box-shadow: inset 0 0 0 1px var(--c-border);
 }
-.at-name {
+/* 名称 / 元信息 = 上下两层，这是文件列表里"标题 + 副标题"的标准层级。 */
+.at-info {
   flex: 1 1 auto;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.at-name {
+  min-width: 0;
   font-size: var(--fs-14);
+  line-height: 1.4;
   color: var(--c-text);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .at-meta {
-  flex: 0 0 auto;
+  min-width: 0;
   font-size: var(--fs-12);
+  line-height: 1.4;
   color: var(--c-muted);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .at-act {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   min-height: var(--tap-min);
-  padding: 0 10px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--c-muted);
+  font-size: var(--fs-12);
+  cursor: pointer;
+  transition:
+    background var(--dur-fast, 120ms) var(--ease-standard, ease),
+    color var(--dur-fast, 120ms) var(--ease-standard, ease);
+}
+.at-act:hover {
+  background: var(--c-surface-2);
+  color: var(--c-text);
+}
+.at-act:focus-visible {
+  outline: 2px solid var(--c-accent);
+  outline-offset: 1px;
+}
+.at-act.danger:hover {
+  color: var(--c-danger);
+  background: color-mix(in srgb, var(--c-danger) 10%, transparent);
+}
+/* 翻页入口：整行宽、次级按钮（不是主操作，不该抢"立即清理"的视觉权重）。 */
+.at-more {
+  width: 100%;
+  min-height: var(--tap-min);
+  margin-top: 10px;
   border: 1px solid var(--c-border);
   border-radius: var(--radius-sm);
-  background: var(--c-surface);
-  color: var(--c-text);
+  background: transparent;
+  color: var(--c-muted);
   font-size: var(--fs-14);
   cursor: pointer;
 }
-.at-act:hover {
+.at-more:hover:not(:disabled) {
   border-color: var(--c-accent);
   color: var(--c-accent);
+}
+.at-more:disabled {
+  color: var(--c-muted);
+  cursor: default;
 }
 
 .at-mask {
@@ -453,7 +764,8 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   padding: 16px;
-  background: rgba(0, 0, 0, 0.35);
+  /* 全站唯一的模态遮罩色（tokens.css）。纯 alpha，不含模糊。 */
+  background: var(--scrim, rgb(0 0 0 / 45%));
 }
 .at-dialog {
   width: min(440px, 100%);
@@ -478,8 +790,10 @@ onBeforeUnmount(() => {
   color: var(--c-muted);
 }
 .at-dlg-desc {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  /* 文件名不用等宽字体：它不是代码，而等宽字体会让中文文件名排得稀稀拉拉。 */
   font-size: var(--fs-14);
+  color: var(--c-text);
+  overflow-wrap: anywhere;
 }
 .at-dlg-hint {
   font-size: var(--fs-14);
@@ -495,30 +809,35 @@ onBeforeUnmount(() => {
   font-size: var(--fs-14);
   margin-bottom: 8px;
 }
+.at-search:focus {
+  outline: none;
+  border-color: var(--c-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--c-accent) 18%, transparent);
+}
 .at-hits {
   list-style: none;
   margin: 0 0 12px;
   padding: 0;
-  max-height: 200px;
+  max-height: 240px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
-  gap: 2px;
 }
 .at-hit {
   width: 100%;
   min-height: var(--tap-min);
   padding: 0 10px;
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm);
-  background: var(--c-surface);
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
   color: var(--c-text);
   font-size: var(--fs-14);
   text-align: left;
   cursor: pointer;
 }
 .at-hit:hover {
-  border-color: var(--c-accent);
+  background: var(--c-hover);
   color: var(--c-accent);
 }
 .at-dlg-acts {

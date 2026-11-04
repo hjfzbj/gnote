@@ -5,6 +5,7 @@
 // 只切换样式类），避免"三种模式各写一份"导致的字段漂移。
 
 import { computed } from 'vue'
+import { Archive, Pin, Star } from '@lucide/vue'
 import type { NoteListItem } from '@shared/types'
 import { coverUrl } from '../metadata/cover'
 
@@ -146,11 +147,24 @@ const showCover = computed(() => props.mode === 'card' && !!props.note.cover)
  */
 const coverSrc = computed(() => coverUrl(props.note.cover))
 
+/**
+ * 状态徽标。
+ *
+ * 【第七十四轮】从「文字块」改为「图标」。
+ *
+ * 三张卡排在一起时，`置顶`/`收藏`/`已归档` 这类两字徽标与标签共用同一条元信息行，
+ * 读起来是"两组同质的灰色小方块"，用户分不出哪个是状态、哪个是我打的标签。
+ * 行业口径（Notion 页头、Apple Notes、Bear）一致：**状态用图标、分类用文字**——
+ * 图标是有限集、不占阅读时间，也不会被误认成内容。
+ *
+ * `data-kind` 与类名 `.card-badge` 保持原样：状态语义没变，只是呈现方式变了，
+ * 换掉类名会让「置顶段」之类按 `[data-kind="pinned"]` 定位的判据一起失准。
+ */
 const badges = computed(() => {
-  const out: { key: string; text: string }[] = []
-  if (props.note.isPinned) out.push({ key: 'pinned', text: '置顶' })
-  if (props.note.isFavorite) out.push({ key: 'favorite', text: '收藏' })
-  if (props.note.isArchived) out.push({ key: 'archived', text: '已归档' })
+  const out: { key: string; text: string; icon: typeof Pin }[] = []
+  if (props.note.isPinned) out.push({ key: 'pinned', text: '置顶', icon: Pin })
+  if (props.note.isFavorite) out.push({ key: 'favorite', text: '收藏', icon: Star })
+  if (props.note.isArchived) out.push({ key: 'archived', text: '已归档', icon: Archive })
   return out
 })
 
@@ -221,21 +235,57 @@ const dailyDateText = computed(() => {
     @click="onCardClick"
     @contextmenu="$emit('contextmenu', $event)"
   >
-    <img v-if="showCover" class="card-cover" :src="coverSrc" alt="" loading="lazy" />
+    <!--
+      封面（第七十四轮）。
+      图标不再挤在标题行里，而是作为**压在封面下沿的徽章**——这是 Notion 画廊视图、
+      Craft、Anytype 的通行做法：图标是"这篇笔记是谁"的视觉锚点，放在封面左下角
+      既省掉标题行的一格，又让有封面的卡片与无封面的卡片在视觉上同源。
+    -->
+    <div v-if="showCover" class="card-cover-box">
+      <img class="card-cover" :src="coverSrc" alt="" loading="lazy" />
+      <span v-if="note.icon" class="card-cover-icon" aria-hidden="true">{{ note.icon }}</span>
+    </div>
 
     <div class="card-main" @click="onCardClick">
-      <label v-if="selectable" class="card-check">
-        <input
-          type="checkbox"
-          :checked="selected"
-          :aria-label="`选择 ${title}`"
-          @change="$emit('toggle-select', note.uid)"
-        />
-      </label>
-
       <div class="card-head">
-        <span v-if="note.icon" class="card-icon" aria-hidden="true">{{ note.icon }}</span>
+        <!--
+          多选勾选框（第七十五轮：从 `.card-main` 的第一行挪进标题行）。
+
+          原来它是 `.card-main` 的**直接子元素**，而 `.card-main` 是竖排 flex ⇒
+          勾选框独占一行：每张卡顶部先空出一行 13px 的小方块，标题被推下去，
+          勾选态整列看起来像"每张卡都多了一行"。
+          只有 `.card-list .card-check` 写了绝对定位（列表态把它压在最左侧），
+          卡片态**一条样式都没有** —— 这是"两种密度各写一半"留下的洞。
+
+          挪进标题行后：无封面时它排在标题左边，有封面时由
+          `.card-card:has(.card-cover-box) .card-check` 提回卡片左上角（压在封面上，
+          带白底与阴影），两种形态都不占额外一行。
+        -->
+        <label v-if="selectable" class="card-check">
+          <input
+            type="checkbox"
+            :checked="selected"
+            :aria-label="`选择 ${title}`"
+            @change="$emit('toggle-select', note.uid)"
+          />
+        </label>
+
+        <span v-if="note.icon && !showCover" class="card-icon" aria-hidden="true">{{ note.icon }}</span>
         <router-link class="card-title" :to="`/note/${note.uid}`">{{ title }}</router-link>
+        <!-- 状态图标右对齐：它是"这篇的属性"里最不需要读的一项，靠右正好退出扫读路径。 -->
+        <span v-if="badges.length" class="card-flags">
+          <span
+            v-for="b in badges"
+            :key="b.key"
+            class="card-badge"
+            :data-kind="b.key"
+            :title="b.text"
+            :aria-label="b.text"
+            role="img"
+          >
+            <component :is="b.icon" :size="13" />
+          </span>
+        </span>
       </div>
 
       <!-- 4.3.2：摘要由服务端 substr(前 200) + 剥离标记生成，前端原样显示。 -->
@@ -251,11 +301,25 @@ const dailyDateText = computed(() => {
       <div class="card-meta">
         <span v-if="showDailyDate" class="card-daily">{{ dailyDateText }}</span>
         <span class="card-time">{{ timeText }}</span>
-        <span v-for="b in badges" :key="b.key" class="card-badge" :data-kind="b.key">
-          {{ b.text }}
+        <!--
+          标签成组（第七十四轮）：`+N` 必须与它统计的那组标签贴在同一个流里，
+          否则换行时 `+N` 会掉到下一行、与标签隔着时间戳，读作"还有 N 个别的东西"。
+
+          顺序是「日期 → 时间 → 标签」：时间排在标签**之前**，因为它很短（5 个字），
+          放前面可以保证任何宽度下它都不会"孤零零占掉一整行"；标签放最后，
+          放不下时由标签自己折行（一列标签折行是自然的，一列时间折行不是）。
+        -->
+        <span v-if="shownTags.length || extraTagCount > 0" class="card-tags">
+          <span v-for="t in shownTags" :key="t.id" class="card-tag">
+            <i
+              class="card-tag-dot"
+              :style="{ background: t.color || 'var(--c-muted)' }"
+              aria-hidden="true"
+            />
+            <span class="card-tag-name">{{ t.name }}</span>
+          </span>
+          <span v-if="extraTagCount > 0" class="card-tag card-tag-more">+{{ extraTagCount }}</span>
         </span>
-        <span v-for="t in shownTags" :key="t.id" class="card-tag">{{ t.name }}</span>
-        <span v-if="extraTagCount > 0" class="card-tag card-tag-more">+{{ extraTagCount }}</span>
       </div>
 
       <!-- 4.3.2：回收站卡片显示"删除时间 + 剩余 N 天自动清理"。 -->
@@ -323,12 +387,29 @@ const dailyDateText = computed(() => {
 </template>
 
 <style scoped>
+/*
+ * 卡片圆角：**8px**（第七十五轮，原 12px）。
+ *
+ * 为什么不是 12px：圆角在本产品里是一套**层级符号** ——
+ *   浮层/对话框 16（`--radius-lg`）、卡片 8（`--radius-md`）、
+ *   行内控件/菜单项 6（`--radius-xs`）。
+ * 卡片此前借用 12px（`--radius-sm`，那是**输入框与按钮**的档位），于是在
+ * 320px 的中间栏里，一张 300px 宽的卡四角弯得像一块药片，反而比它内部的
+ * 标签胶囊（999px）、按钮（12px）更圆 —— 卡片的圆角比它所装的东西还大，
+ * 层级就反了。行业实值：Notion 卡片 6px、Bear/Things 8px、GitHub 卡片 6px、
+ * Apple Notes 10px、Linear 8px，**没有一家超过 12px**。
+ *
+ * 为什么不是**方角**（0）：0 圆角 + 1px 描边在密集列表里读作"表格单元格"，
+ * 而这一列是**卡片流**（可点的一张卡）；方角会把卡片与列表视图（`.card-list`
+ * 本来就是 0 圆角的分隔行）混成同一种形态 —— 两个视图的差别正是靠"有框的卡"
+ * 与"无框的行"来区分的。折中值 8px 既保留"这是一张卡"，又与内部控件成套。
+ */
 .card {
   display: flex;
   flex-direction: column;
   background: var(--c-surface);
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
   overflow: hidden;
   /*
    * 【M3 第 6 批 · 4.3.2】滑动操作条是 `.card` 内的**绝对定位**兄弟节点，
@@ -434,6 +515,23 @@ const dailyDateText = computed(() => {
  */
 .card-card {
   flex-direction: column;
+  /*
+   * 悬停反馈（第七十四轮）。
+   *
+   * 卡片态是"一张可以点进去的卡"，行业口径（Notion 画廊、Apple Notes、Bear）
+   * 一致是**描边转强调 + 浮起一档阴影**，不做位移：列表里十几张卡同时因鼠标
+   * 划过而上下跳 1px，观感是"列表在抖"，不是"这张能点"。
+   */
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+.card-card:hover {
+  border-color: color-mix(in srgb, var(--c-accent) 40%, var(--c-border));
+  box-shadow: var(--shadow-2);
+}
+@media (prefers-reduced-motion: reduce) {
+  .card-card {
+    transition: none;
+  }
 }
 /* 卡片态的摘要是"预览"，两行；列表态被压成一行（见 .card-list 的覆写）。 */
 .card-card .card-excerpt {
@@ -537,6 +635,17 @@ const dailyDateText = computed(() => {
   display: none;
 }
 
+/*
+ * 标签组的**外壳**同样要撤掉。
+ *
+ * 【第七十四轮】标签被包进 `.card-tags` 之后，只隐藏 `.card-tag` 会留下一个
+ * 空的 flex item —— `.card-list .card-meta` 有 8px 的 `gap`，空壳照样占一份间隙，
+ * 右列的时间与状态图标之间凭空多出 8px，逐行看过去就是"这一列没对齐"。
+ */
+.card-list .card-tags {
+  display: none;
+}
+
 .card-list .card-trash {
   grid-area: trash;
 }
@@ -580,6 +689,17 @@ const dailyDateText = computed(() => {
 }
 
 /*
+ * 「当前篇」与「悬停」同时成立时，两条阴影必须叠加。
+ *
+ * 【第七十四轮】卡片态悬停会写整条 `box-shadow`，同一条属性后写的赢 —— 直接
+ * 写 `box-shadow: var(--shadow-2)` 会把左侧那道「当前篇」竖线一起抹掉：鼠标
+ * 一划过中间栏，用户就分不清"我正在看哪一篇"。故显式列出叠加顺序。
+ */
+.card-card.card-current:hover {
+  box-shadow: var(--shadow-2), inset 2px 0 0 var(--c-accent);
+}
+
+/*
  * 紧凑：单行更密 —— [标题] [元信息]，无摘要、无边框、无背景、小字号。
  *
  * 与列表的**可观察差异**：字号更小、行高更矮、无底部分隔线、无摘要。
@@ -612,13 +732,66 @@ const dailyDateText = computed(() => {
   flex: none;
 }
 
-/* 4.3.2：封面 16:9 居中裁剪，仅卡片视图。 */
+/* 4.3.2：封面居中裁剪，仅卡片视图。 */
+.card-cover-box {
+  position: relative;
+  /* 封面与正文之间的圆角切割交给外层 `.card` 的 `overflow: hidden`。 */
+  line-height: 0;
+}
+/*
+ * 封面尺寸（第七十五轮：由"固定 16:9"改为"保持 16:9、上限 168px"）。
+ *
+ * 纯 `aspect-ratio: 16 / 9` 的问题是**高度跟着栏宽线性长**：中间栏可调
+ * 280–420px（4.4.1），同一张卡在 280px 下封面 157px（还算横幅），在 420px
+ * 下变成 **236px** —— 比标题 + 摘要 + 元信息加起来还高，卡片读起来是
+ * "一张图配几行注释"，重点反了。
+ *
+ * 行业口径（Notion 画廊视图）：封面高度是**常量约 150px**，卡片再宽也不长
+ * —— 因为封面的作用是"给这张卡一个视觉身份"，不是展示图片本身。Notion 直接
+ * 写死高度；这里保留 16:9 作为窄栏下的下限形状，再用 `max-height` 封顶，
+ * 兼顾"窄栏不出现扁长条"与"宽栏不被图吃掉"。
+ *
+ * `object-fit: cover` 保证两种情况都不变形（宽栏下会左右轻微裁切，与 Notion
+ * 的 `object-fit: cover` 一致）。
+ */
 .card-cover {
   width: 100%;
   aspect-ratio: 16 / 9;
+  max-height: 168px;
   object-fit: cover;
   display: block;
   background: var(--c-bg);
+}
+
+/*
+ * 压在封面下沿的图标徽章（第七十四轮）。
+ *
+ * 三条约束，少一条就会露破绽：
+ *   ① 必须**盖住**封面的下边缘（`bottom: -14px`），否则它读作"封面下面的另一行"；
+ *   ② 必须自带表面色 + 描边：封面是任意图片，白底徽章压在深色图上才立得住；
+ *   ③ 宿主 `.card-main` 要相应让出上内边距（见 `.card-cover-box + .card-main`），
+ *      否则标题会从徽章底下穿过去。
+ */
+.card-cover-icon {
+  position: absolute;
+  left: var(--sp-3);
+  bottom: -14px;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  font-size: 18px;
+  line-height: 1;
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  /* 与卡片本体同一个圆角档位（8px）：徽章压在卡片边缘上，四角必须同源。 */
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-1);
+}
+.card-cover-box + .card-main {
+  padding-top: calc(var(--sp-3) + 10px);
 }
 
 .card-main {
@@ -632,17 +805,62 @@ const dailyDateText = computed(() => {
 
 .card-head {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: var(--sp-2);
   min-width: 0;
+}
+
+/*
+ * 勾选框（第七十五轮）：两种密度共用一条"它是个控件"的基础样式。
+ *
+ * 此前只有 `.card-list .card-check` 有规则（绝对定位压在最左侧），卡片态一条
+ * 都没有 ⇒ 勾选框按块级元素铺满一行，把标题顶了下去（见模板处注释）。
+ */
+.card-check {
+  display: flex;
+  align-items: center;
+  flex: none;
+}
+/* 与 16px 标题的首行视觉居中（复选框 13px）。 */
+.card-card .card-check {
+  margin-top: 5px;
+}
+/*
+ * 有封面时：勾选框提回**卡片左上角**，压在封面上并带一块白底。
+ *
+ * 封面是任意图片，裸复选框压上去在深色图上会看不见；白底 + 描边 + 阴影
+ * 是 Notion 画廊、Google Drive 卡片网格、Apple 照片选择态的通行做法。
+ */
+.card-card:has(.card-cover-box) .card-check {
+  position: absolute;
+  top: var(--sp-2);
+  left: var(--sp-2);
+  z-index: 2;
+  padding: 3px;
+  border-radius: var(--radius-xs);
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  box-shadow: var(--shadow-1);
 }
 
 .card-icon {
   flex: none;
   font-size: var(--fs-16);
+  /* 与标题首行基线对齐：图标行高小于标题，靠 `line-height` 把它压回第一行。 */
+  line-height: 24px;
 }
 
+/*
+ * 标题（第七十四轮：卡片态改为两行截断）。
+ *
+ * 原来 `white-space: nowrap` —— 320px 宽的中间栏里，`一个相当长的标题用来验证…`
+ * 这类真标题会被截成"一个相当长的标题用来验证卡片在…"，读者只能看到半句话。
+ * 卡片态是竖排、有整行宽可用，行业口径（Notion 画廊、Apple Notes、Obsidian
+ * 卡片）都是**最多两行**；列表态空间紧，仍保持一行（见 `.card-list .card-title`）。
+ */
 .card-title {
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: var(--fs-16);
   font-weight: 600;
   color: var(--c-text);
@@ -650,6 +868,27 @@ const dailyDateText = computed(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.card-card .card-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.card-title:hover {
+  color: var(--c-accent);
+}
+
+/* 状态图标组：靠右、不换行、不参与收缩。 */
+.card-flags {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  /* 与标题首行视觉居中（标题 16/1.5 = 24px 行高）。 */
+  height: 24px;
 }
 
 .card-excerpt {
@@ -665,11 +904,42 @@ const dailyDateText = computed(() => {
 
 .card-meta {
   display: flex;
+  /*
+   * 元信息行允许换行，但**折的是标签，不是时间**。
+   *
+   * 试过的三条路，只有这条在窄栏里没有副作用：
+   *   ① `nowrap` + 允许收缩 —— flex 的收缩是按比例压每一枚 chip，
+   *      实测变成「2026 年度规…」「前…」「设…」，等于把标签名毁掉；
+   *   ② 时间排最后 + 顶到右缘 —— 三枚长标签差 20px 放不下，时间被挤到
+   *      第二行右端，看起来像"这一行漏了个东西"；
+   *   ③ 时间排前、标签排后允许折行 —— 时间恒在本行首部，放不下时折的是
+   *      标签（一列标签折行是自然的，一列时间折行不是）。
+   */
   flex-wrap: wrap;
   gap: var(--sp-2);
   align-items: center;
   font-size: var(--fs-12);
   color: var(--c-muted);
+}
+
+/*
+ * 时间：等宽数字。
+ *
+ * `tabular-nums` 让 `20:32` / `9:05` 这类时间的冒号对齐，多张卡竖排时这一列不抖。
+ */
+.card-time {
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+
+/* 标签组：整体作为一个 flex item，放不下时内部折行。 */
+.card-tags {
+  display: inline-flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
 }
 
 /*
@@ -684,26 +954,71 @@ const dailyDateText = computed(() => {
   font-variant-numeric: tabular-nums;
 }
 
+/*
+ * 状态徽标（第七十四轮改为图标）。
+ *
+ * 去掉描边框：三个 13px 线性图标套三个圆角方框，在 12px 的元信息行里会变成
+ * 三个"看得见但读不清"的黑点。改为**纯图标 + 语义色**：
+ *   置顶 = 强调色（它是排序状态，与"当前笔记"同一个色系）
+ *   收藏 = 警告色（星形，暖色最容易被认成"收藏"）
+ *   已归档 = 静默灰（归档是"退出视线"，不该有存在感）
+ */
 .card-badge {
-  padding: 0 var(--sp-2);
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--c-border);
+  display: inline-flex;
+  align-items: center;
+  color: var(--c-muted);
 }
-
 .card-badge[data-kind='pinned'] {
   color: var(--c-accent);
-  border-color: var(--c-accent);
 }
-
-.card-badge[data-kind='archived'] {
+.card-badge[data-kind='favorite'] {
   color: var(--c-warning);
-  border-color: var(--c-warning);
+}
+.card-badge[data-kind='archived'] {
+  color: var(--c-muted);
 }
 
+/*
+ * 标签（第七十四轮）：色点 + 文字。
+ *
+ * 原来所有标签都是同一块灰底方块 —— 标签本来**带颜色**（`tags.color`），却
+ * 在列表里被抹成一片，用户只能靠读字区分。色点用 6px：足够小到不抢标题，
+ * 又足够大到两枚标签并排时一眼分得开；文字仍用 `--c-muted`，不去赌用户的
+ * 标签色在当前主题上的对比度（那是用户数据，不是设计令牌）。
+ */
 .card-tag {
-  padding: 0 var(--sp-2);
-  border-radius: var(--radius-sm);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  /* 不参与收缩：flex 收缩会按比例压短**每一个** chip 的名字（"2026 年度规…"），
+   * 那比让这一组整体折行糟糕得多。 */
+  flex: 0 0 auto;
+  max-width: 150px;
+  padding: 1px 6px;
+  border-radius: 999px;
   background: var(--c-bg);
+  line-height: 18px;
+}
+.card-tag-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+.card-tag-name {
+  /* 超长标签名在 `max-width: 150px` 内走省略号（`min-width: 0` 是 flex 子项
+   * 能被压到内容宽以下的前提，少了它 `text-overflow` 不生效）。 */
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.card-tag-more {
+  /* `+N` 不被压缩：它是"还有几个"的唯一提示。 */
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  color: var(--c-muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .card-trash {

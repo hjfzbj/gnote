@@ -26,13 +26,17 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   ArrowLeftRight,
+  CircleCheck,
   Database,
+  Download,
+  HardDriveDownload,
   Keyboard,
   Palette,
   Paperclip,
   PenLine,
   RotateCcw,
   ShieldCheck,
+  Trash2,
   Type,
   X,
 } from '@lucide/vue'
@@ -51,12 +55,12 @@ import {
   type ThemeId,
 } from '../theme'
 import ThemeCard from './ThemeCard.vue'
-import { api } from '../api/client'
+import { api, downloadFile } from '../api/client'
 // 【第六十一轮】排版四项的落点（写 `:root` 的 `--ed-*` / `--content-max-width`）。
 import { applyTypography } from '../state/typography'
 import { bindingRows, prettyCombo } from '../composables/useKeybindings'
 import { pushToast } from '../ui/toast'
-import type { DailyStatItem } from '@shared/types'
+import type { BackupInfo, DailyStatItem } from '@shared/types'
 
 const props = defineProps<{
   /** false 时不渲染（与 ConfirmDialog 同形态：由调用方持有开合状态）。 */
@@ -270,6 +274,46 @@ const heat = ref<HeatCell[]>([])
 /** 三态而不是"空数组"：区分「加载中」「取数失败」「确实没写」。 */
 const heatState = ref<'loading' | 'ready' | 'error'>('loading')
 const heatTotal = computed(() => heat.value.reduce((s, c) => s + c.words, 0))
+
+/*
+ * ── 【第七十八轮】写作统计的**头部三项数字** ────────────────────────
+ *
+ * 此前这一栏只有"目标输入框 + 时区 + 一张热图"。热图回答的是"哪天写了"，
+ * 而用户真正想知道的是"今天写了多少 / 坚持了几天 / 这一阵总共多少"——
+ * 这三件事一张格子图读不出来（要自己数格子）。
+ *
+ * 行业口径（Bear 的统计卡、Day One 的 Streak、GitHub 的 contribution 摘要、
+ * 微信读书的周报）：**先给结论数字，再给明细图**。故在热图上方补三张数字卡。
+ *
+ * 数据全部来自已取回的热图数组与本地偏好，**不新增请求**：
+ *   · 今日 = 最后一格（区间终点恒为今天）；
+ *   · 连续 = 从今天往前数连续 `words > 0` 的天数（今天还没写时不判死，
+ *     从昨天起算 —— 与侧栏迷你面板 `WritingStatsPanel` 同一口径）；
+ *   · 近 120 天 = 求和。
+ */
+const wordsToday = computed(() => heat.value[heat.value.length - 1]?.words ?? 0)
+const activeDays = computed(() => heat.value.filter((c) => c.words > 0).length)
+const bestDay = computed(() => heat.value.reduce((m, c) => Math.max(m, c.words), 0))
+/** 今日目标进度（0–100 的整数）。未设目标时为 0。 */
+const goalPct = computed(() => {
+  const goal = wordGoal.value
+  if (!goal || goal <= 0) return 0
+  return Math.min(100, Math.round((wordsToday.value / goal) * 100))
+})
+
+const streakDays = computed(() => {
+  const cells = heat.value
+  if (cells.length === 0) return 0
+  // 今天没写不算断连：从昨天开始数（否则每天打开都会先看到归零）。
+  let i = cells.length - 1
+  if (cells[i].words <= 0) i -= 1
+  let n = 0
+  for (; i >= 0; i--) {
+    if (cells[i].words > 0) n += 1
+    else break
+  }
+  return n
+})
 
 /**
  * 网格的 roving tabindex：**整张热图只占一个 Tab 站**。
@@ -509,6 +553,124 @@ const backupOn = computed(() => prefs.value.backup_enabled === true)
 const backupHours = computed(() => prefs.value.backup_interval_hours ?? 24)
 const backupCount = computed(() => prefs.value.backup_retain_count ?? 7)
 const backupDir = computed(() => prefs.value.backup_dir ?? '')
+
+// ── 5.12 备份列表 / 立即备份 / 下载（第八十轮）────────────────────────
+//
+// 【为什么这块必须补】此前设置里有三个备份偏好，但**前端一次都没调用过
+// `/api/backup*`**：用户看不到"最后一次备份是什么时候"、没法手动触发、
+// 更没法把备份带走。而备份目录在服务端的 `{DATA_DIR}/backups/` 下 ——
+// 本产品是"解压双击单个二进制、用浏览器操作"，很多用户没有命令行去拷。
+// 结果是"我有备份"和"我能迁移"是两件事，迁移时卡在这里。
+//
+// 下载走已有的 `downloadFile`（它接住了迅雷按路径拦截、文件名回落这些坑），
+// 归档本身是**已有的备份目录**，不新造导出格式 —— 备份与可迁移是同一样东西。
+const backups = ref<BackupInfo[]>([])
+const backupLoading = ref(false)
+const backupRunning = ref(false)
+/** inline 二次确认：点一次"删除"变成"确认删除"，避免为低频操作再拉一个模态。 */
+const backupConfirm = ref<string | null>(null)
+
+async function loadBackups(): Promise<void> {
+  backupLoading.value = true
+  try {
+    backups.value = await api.get<BackupInfo[]>('/api/backups')
+  } catch (e) {
+    pushToast(e instanceof Error ? e.message : '读取备份列表失败', 'error')
+  } finally {
+    backupLoading.value = false
+  }
+}
+
+/*
+ * 何时取列表：**只在真的要看这一栏时**。
+ *
+ * 备份目录可以被指到网络盘（`backup_dir` 是用户填的绝对路径），`ListBackups`
+ * 要对每一份做 stat/读 manifest —— 跟着设置窗一起加载会让"打开设置"这个
+ * 最高频动作去等一个网络盘。这与「写作统计」跟着 onOpen 一把取是不同的
+ * 取舍：热图是本机 SQLite 的一次聚合，备份列表不是。
+ *
+ * `immediate: true` + 判 `props.open` 是必要的：外部可以把落点设成
+ * `backup`（`onOpen` 里改 `activeCategory`），而本 watch 注册晚于那次改动，
+ * 不加 immediate 就永远等不到"变成 backup"这一刻，列表会空着。
+ */
+watch(
+  [() => props.open, activeCategory],
+  ([open, cat]) => {
+    if (open && cat === 'backup') void loadBackups()
+  },
+  { immediate: true },
+)
+
+async function backupNow(): Promise<void> {
+  if (backupRunning.value) return
+  backupRunning.value = true
+  try {
+    // 202 + jobId + 轮询（6.5）。`VACUUM INTO` 没有中间进度，界面只显示忙态。
+    const { jobId } = await api.post<{ jobId: string }>('/api/backup', {})
+    let done = false
+    for (let i = 0; i < 300 && !done; i++) {
+      await new Promise((r) => setTimeout(r, 400))
+      const st = await api.get<{ status: string; error?: string }>(`/api/backup/${jobId}`)
+      if (st.status === 'done') done = true
+      else if (st.status === 'failed') throw new Error(st.error || '备份失败')
+    }
+    if (!done) throw new Error('备份超时（仍在后台进行，可稍后刷新列表）')
+    await loadBackups()
+    pushToast('备份完成', 'info')
+  } catch (e) {
+    pushToast(e instanceof Error ? e.message : '备份失败', 'error')
+  } finally {
+    backupRunning.value = false
+  }
+}
+
+async function downloadBackup(b: BackupInfo): Promise<void> {
+  try {
+    await downloadFile(
+      `/api/backups/${encodeURIComponent(b.name)}/archive`,
+      `${b.name}.zip`,
+    )
+    pushToast('归档已开始下载，可拷到新机器用 restore 还原', 'info')
+  } catch (e) {
+    pushToast(e instanceof Error ? e.message : '下载失败', 'error')
+  }
+}
+
+async function removeBackup(b: BackupInfo): Promise<void> {
+  if (backupConfirm.value !== b.name) {
+    backupConfirm.value = b.name
+    // 3 秒后自动收起：不让"确认删除"长期挂在那里，误触概率会随时间上升。
+    window.setTimeout(() => {
+      if (backupConfirm.value === b.name) backupConfirm.value = null
+    }, 3000)
+    return
+  }
+  backupConfirm.value = null
+  try {
+    await api.del(`/api/backups/${encodeURIComponent(b.name)}`)
+    await loadBackups()
+    pushToast('已删除该备份', 'info')
+  } catch (e) {
+    pushToast(e instanceof Error ? e.message : '删除失败', 'error')
+  }
+}
+
+/** 只给展示用的体量（1 位小数足够：用户判断的是"占不占地方"）。 */
+function fmtSize(n: number): string {
+  if (!n) return '—'
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`
+}
+
+function fmtTime(iso: string): string {
+  if (!iso) return '未知时间'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
 
 /** 5.16：时区是 IANA 名，给一份常用清单 + 保留手填能力。 */
 const TZ_OPTIONS = [
@@ -953,6 +1115,36 @@ function goto(path: string): void {
                 <option v-for="tz in TZ_OPTIONS" :key="tz" :value="tz">{{ tz }}</option>
               </select>
 
+              <!--
+                【第七十八轮】头部三项数字（今日 / 连续 / 近 120 天）。
+
+                放在热图**之前**：先给结论，再给明细。三张卡的数据全部来自上面
+                已取回的热图数组，不新增请求（见 script 里 wordsToday 的注释）。
+              -->
+              <h4 class="st-h4 st-h4-2">写作统计</h4>
+              <div class="st-stats">
+                <div class="st-stat">
+                  <span class="st-stat-label">今日新增</span>
+                  <strong class="st-stat-num">{{ wordsToday }}</strong>
+                  <span class="st-stat-sub">
+                    {{ wordGoal > 0 ? `目标 ${wordGoal} 字 · ${goalPct}%` : '未设目标' }}
+                  </span>
+                  <div v-if="wordGoal > 0" class="st-stat-bar" aria-hidden="true">
+                    <i :style="{ width: goalPct + '%' }" />
+                  </div>
+                </div>
+                <div class="st-stat">
+                  <span class="st-stat-label">连续写作</span>
+                  <strong class="st-stat-num">{{ streakDays }}<i class="st-stat-unit">天</i></strong>
+                  <span class="st-stat-sub">{{ activeDays }} / {{ HEAT_DAYS }} 天有记录</span>
+                </div>
+                <div class="st-stat">
+                  <span class="st-stat-label">近 {{ HEAT_DAYS }} 天</span>
+                  <strong class="st-stat-num">{{ heatTotal }}</strong>
+                  <span class="st-stat-sub">单日最高 {{ bestDay }} 字</span>
+                </div>
+              </div>
+
               <h4 class="st-h4 st-h4-2">写作热图</h4>
               <p class="st-desc st-desc-2">
                 最近 {{ HEAT_DAYS }} 天，颜色越深表示当天新增字数越多。
@@ -1117,6 +1309,100 @@ function goto(path: string): void {
                 路径须为绝对路径，或以 <code>{DATA_DIR}</code> 开头；不能包含
                 <code>..</code> 上级目录。格式不符时不会保存。
               </p>
+
+              <!-- ── 备份记录（第八十轮）：看得见、拿得走 ────────────── -->
+              <div class="st-bk-head">
+                <div class="st-row-text">
+                  <span class="st-row-label">备份记录</span>
+                  <span class="st-row-hint">
+                    {{
+                      backupLoading
+                        ? '读取中…'
+                        : backups.length
+                          ? `共 ${backups.length} 份`
+                          : '还没有备份'
+                    }}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  class="st-btn st-bk-run"
+                  :disabled="backupRunning"
+                  @click="backupNow"
+                >
+                  <HardDriveDownload :size="14" />
+                  {{ backupRunning ? '备份中…' : '立即备份' }}
+                </button>
+              </div>
+              <p v-if="!backupLoading && backups.length === 0" class="st-empty">
+                还没有可用的备份。点「立即备份」生成一份 —— 生成后可以整份下载带走。
+              </p>
+              <ul v-else-if="backups.length" class="st-bk-list">
+                <li v-for="b in backups" :key="b.name" class="st-bk-item">
+                  <div class="st-bk-main">
+                    <div class="st-bk-title">
+                      <span class="st-bk-time">{{ fmtTime(b.createdAt) }}</span>
+                      <span
+                        v-if="b.verified"
+                        class="st-bk-badge is-ok"
+                        title="产出时通过 quick_check 与 foreign_key_check"
+                      >
+                        <CircleCheck :size="11" />已校验
+                      </span>
+                      <span
+                        v-else
+                        class="st-bk-badge is-warn"
+                        title="产出时未通过完整性校验，建议重新备份"
+                      >
+                        未校验
+                      </span>
+                    </div>
+                    <div class="st-bk-meta">
+                      {{ b.noteCount }} 篇笔记 · {{ b.attachmentCount }} 个附件 ·
+                      {{ fmtSize(b.dbSize) }}
+                    </div>
+                  </div>
+                  <div class="st-bk-acts">
+                    <!-- 下载是这一栏存在的理由：备份在服务端目录里，用户拿不走
+                         就等于没有备份。 -->
+                    <button
+                      type="button"
+                      class="st-bk-icon"
+                      :aria-label="`下载备份 ${b.name}`"
+                      title="下载归档（zip，含数据库与附件）"
+                      @click="downloadBackup(b)"
+                    >
+                      <Download :size="15" />
+                    </button>
+                    <!-- inline 二次确认：低频危险操作不值得再叠一层模态。
+                         3 秒后自动收起（removeBackup 里定时），避免误触。 -->
+                    <button
+                      v-if="backupConfirm === b.name"
+                      type="button"
+                      class="st-bk-confirm"
+                      @click="removeBackup(b)"
+                    >
+                      确认删除
+                    </button>
+                    <button
+                      v-else
+                      type="button"
+                      class="st-bk-icon"
+                      :aria-label="`删除备份 ${b.name}`"
+                      title="删除这份备份"
+                      @click="removeBackup(b)"
+                    >
+                      <Trash2 :size="15" />
+                    </button>
+                  </div>
+                </li>
+              </ul>
+              <p class="st-hint">
+                下载得到的是<strong>自包含的 zip</strong>（数据库 + 附件 +
+                manifest.json）。迁移到新机器：停服后执行
+                <code>notes-server restore --from 该.zip</code>，原库只改名不删除，
+                出错可用打印出的回滚命令退回。
+              </p>
             </template>
 
             <!-- ── 附件（4.9 / 5.10）── -->
@@ -1230,7 +1516,8 @@ function goto(path: string): void {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(0, 0, 0, 0.45);
+  /* 全站唯一的模态遮罩色（tokens.css）。纯 alpha，不含模糊。 */
+  background: var(--scrim, rgb(0 0 0 / 45%));
   padding: 16px;
 }
 /*
@@ -1374,10 +1661,17 @@ function goto(path: string): void {
   background: var(--c-hover);
   color: var(--c-text);
 }
+/*
+ * 【第七十八轮】选中项去掉 `font-weight: 500`，改为"浅底 + 前景色"。
+ *
+ * 理由与侧栏（SidebarNav 的 `.side-active`）完全一致：改字重会改字形步进 ⇒
+ * 这一项的胶囊宽度跟着变 ⇒ 在横滑 chip 条里**整条位置都会挪一下**（后面的
+ * 分类右移），是一次真实的布局抖动；而这是每次点分类都会发生的事。
+ * 前景色只重绘字形。对比度用 `--c-nav-active-fg`（六套主题实算 ≥5:1）。
+ */
 .st-nav-item.is-active {
   background: var(--c-selected-soft);
-  color: var(--c-text);
-  font-weight: 500;
+  color: var(--c-nav-active-fg, var(--c-text));
 }
 .st-nav-ico {
   flex: 0 0 auto;
@@ -1569,10 +1863,21 @@ function goto(path: string): void {
   cursor: pointer;
   padding: 0 10px;
 }
+/*
+ * 【第七十八轮】选中态从"只换一圈描边"改为**浅强调底 + 前景色**，并去掉加粗。
+ *
+ * 旧实现（白底 + 强调色描边 + 500 字重）有两个问题：① 描边是 1px，在浅色主题
+ * 下与未选中的灰描边只差色相，扫一眼分不出哪个是当前档；② 加粗会改文字宽度，
+ * 而档位是等宽 grid 列 —— 大字号档位里文案一变宽就可能触到换行，行高随之跳。
+ *
+ * 现在是 iOS 分段控件 / M3 segmented button 的通行形态：选中档**有底**，
+ * 未选中档保持白面。文字对比度用 `--c-nav-active-fg`（各主题对该底色实算
+ * 6.6–7.0）。
+ */
 .st-seg-btn.is-on {
-  border-color: var(--c-accent);
-  color: var(--c-text);
-  font-weight: 500;
+  border-color: transparent;
+  background: color-mix(in srgb, var(--c-accent) 10%, var(--c-surface));
+  color: var(--c-nav-active-fg, var(--c-accent));
 }
 .st-grid {
   display: grid;
@@ -1620,6 +1925,66 @@ function goto(path: string): void {
 .st-text:focus {
   border-color: var(--c-accent);
   outline: none;
+  /* 与全局表单控件同一圈焦点环：只换 border 色在深色主题里几乎看不出来。 */
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--c-accent) 18%, transparent);
+}
+
+/* ── 写作统计数字卡（【第七十八轮】）──────────────────────────────
+ *
+ * 三张等宽卡：标签在上、数字在中、说明在下。数字用等宽数字（tabular-nums）
+ * —— 三张卡并排时，数字的位宽一致才不会出现"1 位数字的卡比 4 位的空"。
+ * 卡底色取 `--c-bg`（比面板再退一层），与旁边的 `.st-row` 白卡区分开：
+ * 一行是"可操作的设置项"，这三张是"只读的读数"。
+ */
+.st-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+.st-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 12px 14px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-bg);
+}
+.st-stat-label {
+  font-size: var(--fs-12);
+  color: var(--c-muted);
+}
+.st-stat-num {
+  font-size: var(--fs-24);
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--c-text);
+  font-variant-numeric: tabular-nums;
+}
+.st-stat-unit {
+  margin-left: 2px;
+  font-size: var(--fs-12);
+  font-weight: 400;
+  font-style: normal;
+  color: var(--c-muted);
+}
+.st-stat-sub {
+  font-size: var(--fs-12);
+  color: var(--c-muted);
+}
+.st-stat-bar {
+  height: 4px;
+  margin-top: 6px;
+  border-radius: 999px;
+  background: var(--c-surface-2);
+  overflow: hidden;
+}
+.st-stat-bar i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--c-accent);
+  transition: width var(--dur-base, 180ms) var(--ease-standard, ease);
 }
 
 /* ── 热图（完整版：按天铺开，7 行 × N 列不如横向自然换行好读）── */
@@ -1678,13 +2043,23 @@ function goto(path: string): void {
   font-size: var(--fs-14);
   color: var(--c-text);
 }
+/*
+ * 键位值做成**键帽**（kbd 语汇）：等宽字体 + 淡底 + 发丝描边。
+ *
+ * 旧实现是"灰字 + 描边胶囊"，读起来像一个只读标签；而这一栏的内容是"按键"，
+ * 用户要能一眼把它和旁边的文字标签区分开（VS Code / macOS 快捷键表都是键帽）。
+ */
 .st-key-val {
   flex: 0 0 auto;
-  font-size: var(--fs-12);
-  color: var(--c-muted);
+  padding: 2px 8px;
   border: 1px solid var(--c-border);
   border-radius: var(--radius-xs);
-  padding: 1px 8px;
+  background: var(--c-surface-2);
+  color: var(--c-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--fs-12);
+  line-height: 1.5;
+  box-shadow: 0 1px 0 var(--c-border);
 }
 .st-key-tag {
   flex: 0 0 auto;
@@ -1718,6 +2093,125 @@ function goto(path: string): void {
   display: block;
   width: 100%;
   margin-top: 16px;
+}
+
+/*
+ * 【第八十轮】备份记录列表。
+ *
+ * 行式单卡片（行间只一条发丝线，首行清零），不是一备份一卡片：保留份数默认
+ * 7、上限 30，卡片式在设置窗这个窄栏里一屏只能看到两三份，"最后一份是什么
+ * 时候"要滚动才读得到 —— 而这正是用户来这一栏最想知道的事。
+ *
+ * 时间用 `tabular-nums`：`2026-11-03 03:00` 与 `2026-11-03 15:00` 位数相同，
+ * 等宽后一列时间竖着对齐，扫读时才不会跳。
+ */
+.st-bk-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 20px 0 8px;
+}
+.st-bk-run {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+.st-bk-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+.st-bk-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  background: var(--c-surface);
+}
+.st-bk-item + .st-bk-item {
+  border-top: 1px solid var(--c-border);
+}
+.st-bk-main {
+  flex: 1 1 auto;
+  /* 不加这条，长内容会把 .st-bk-acts 挤出可视区（flex 子项默认 min-width:auto） */
+  min-width: 0;
+}
+.st-bk-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.st-bk-time {
+  font-size: var(--fs-14);
+  color: var(--c-text);
+  font-variant-numeric: tabular-nums;
+}
+.st-bk-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: var(--fs-12);
+  line-height: 1.6;
+  white-space: nowrap;
+}
+/* 徽标底色由状态色混出 12%：`--c-success` 当文字压 `--c-surface` 已过 AA，
+   再给它铺一层同色极浅底，就同时有"可读"与"可辨"。 */
+.st-bk-badge.is-ok {
+  color: var(--c-success);
+  background: color-mix(in srgb, var(--c-success) 12%, var(--c-surface));
+}
+.st-bk-badge.is-warn {
+  color: var(--c-warning);
+  background: color-mix(in srgb, var(--c-warning) 14%, var(--c-surface));
+}
+.st-bk-meta {
+  margin-top: 2px;
+  font-size: var(--fs-12);
+  color: var(--c-muted);
+  font-variant-numeric: tabular-nums;
+}
+.st-bk-acts {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+/* 纯图标按钮：`--tap-min` 见 tokens（36–40px），比图标本身大一圈，
+   否则相邻两个按钮的点击区会挤在一起。 */
+.st-bk-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--tap-min);
+  height: var(--tap-min);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--c-muted);
+  cursor: pointer;
+}
+.st-bk-icon:hover {
+  background: var(--c-hover);
+  color: var(--c-text);
+}
+.st-bk-confirm {
+  min-height: var(--tap-min);
+  padding: 0 10px;
+  border: 1px solid var(--c-danger);
+  border-radius: var(--radius-sm);
+  background: var(--c-danger);
+  color: var(--c-on-danger, #fff);
+  font-size: var(--fs-12);
+  white-space: nowrap;
+  cursor: pointer;
 }
 
 /* 二次确认：叠在窗体内部（不是第二个模态，避免两层遮罩） */

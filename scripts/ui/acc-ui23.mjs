@@ -108,8 +108,28 @@ async function clickOutline(line) {
   return clickPlain(sel)
 }
 
-await clickPlain('[aria-label="编辑"]')
-await sleep(600)
+/*
+ * 打开笔记默认进**预览**，要先切编辑态才有 `.cm-scroller` / `.cm-content`。
+ * Input 点击落在按钮中心，工具栏滚出可视区时会落空 ⇒ 编辑器没挂上，
+ * A1 的轮询只会看到"没有 max-height"，后面 `__lab.state()` 再抛 TypeError。
+ * 先保证进编辑态，进不去就把它写成一条 FAIL。
+ */
+async function ensureEditMode() {
+  if (await ev("!!document.querySelector('.cm-content')")) return 'already'
+  await clickPlain('[aria-label="编辑"]')
+  for (let i = 0; i < 12; i += 1) {
+    await sleep(250)
+    if (await ev("!!document.querySelector('.cm-content')")) return 'input-click'
+  }
+  await ev(`(function(){var b=document.querySelector('[aria-label="编辑"]'); if(b) b.click(); return 1})()`)
+  for (let i = 0; i < 12; i += 1) {
+    await sleep(250)
+    if (await ev("!!document.querySelector('.cm-content')")) return 'dom-click'
+  }
+  return 'failed'
+}
+const editMode = await ensureEditMode()
+step('前置：切到编辑态（.cm-content 挂载）', editMode !== 'failed', editMode)
 
 // ── 仪器：scrollTop 写入钩子 + 目标行偏移 + 空白帧 + 几何 ──────────────────
 // 原型级钩子必须用 Object.defineProperty：scrollTop 是 Element.prototype 上的
@@ -171,16 +191,30 @@ await ev(`(function(){
 // ── A 组：长文跳转 ────────────────────────────────────────────────────────
 // 等延迟精确化跑完（900ms 延迟 + 700ms 静默 + 测量），轮询 max-height 出现
 let maxH = ''
+let sawCm = false
 for (let i = 0; i < 40; i++) {
-  maxH = await ev("(function(){var c=document.querySelector('.cm-content');return c?c.style.maxHeight:''})()")
+  const probe = await ev(
+    "(function(){var c=document.querySelector('.cm-content');return {mh:c?c.style.maxHeight:'', cm:!!c, host:!!document.querySelector('.cm-host'), np:!!document.querySelector('.np-body'), editing:!!document.querySelector('.tb-save')}})()",
+  )
+  if (probe?.cm) sawCm = true
+  maxH = probe?.mh ?? ''
   if (maxH) break
+  if (i === 39) {
+    // 空 maxH 有两种成因：①编辑器在但没拿到封顶资格；②编辑器根本没挂上（预览态）。
+    // 二者的处理完全不同，所以把当时的 DOM 形态打出来。
+    console.log('  诊断（A1 轮询结束）: ' + JSON.stringify(probe))
+  }
   await sleep(300)
 }
-step('A1 延迟精确化生效：长文封顶资格被授予（max-height 出现）', !!maxH, 'maxH=' + maxH)
+step('A1 延迟精确化生效：长文封顶资格被授予（max-height 出现）', !!maxH, `maxH=${maxH} 编辑器已挂载=${sawCm}`)
 
-const st1 = await ev('(function(){return window.__lab.state()})()')
+// 取状态一律走这个包装：`.cm-content` 不在（预览态/编辑器没挂上）时
+// `__lab.state()` 会抛 TypeError 把整份脚本打断，于是后面十几条判据
+// 全部不执行、报告里只剩一个"崩了"。让它返回 null，失败落在判据里。
+const labState = () => ev('(function(){try{return window.__lab.state()}catch(e){return null}})()')
+const st1 = await labState()
 await sleep(2200)
-const st2 = await ev('(function(){return window.__lab.state()})()')
+const st2 = await labState()
 step('A2 模型收敛：两次间隔测量总高一致',
   !!st1 && !!st2 && Math.abs(st1.total - st2.total) < 2 && st1.lines > 10000,
   `lines=${st1.lines} total ${st1.total}→${st2.total}`)
@@ -230,7 +264,7 @@ await ev(`(function(){
   return 1;
 })()`)
 await sleep(300)
-const justAfter = await ev('(function(){return window.__lab.state().maxH})()')
+const justAfter = (await labState())?.maxH ?? ''
 step('A7 视口外大变更立即作废封顶（max-height 清掉，不可能裁新内容）', justAfter === '', 'maxH=' + JSON.stringify(justAfter))
 
 let restored = ''
@@ -239,13 +273,13 @@ for (let i = 0; i < 40; i++) {
   if (restored) break
   await sleep(300)
 }
-const st3 = await ev('(function(){return window.__lab.state()})()')
+const st3 = await labState()
 step('A8 静默后重新精确化：max-height 恢复且总高收敛',
   !!restored && st3.total > st2.total, `maxH=${restored} total ${st2.total}→${st3.total}`)
 
 await ev("(function(){var s=window.__lab.sc;s.scrollTop=s.scrollHeight;return 1})()")
 await sleep(1000)
-const st4 = await ev('(function(){return window.__lab.state()})()')
+const st4 = await labState()
 const maxHpx = parseFloat((st4.maxH || '0').replace('px', ''))
 step('A9 重精确化后无裁剪：滚到底 total ≤ maxH+16',
   maxHpx > 0 && st4.total <= maxHpx + 16, `total=${st4.total} maxH=${st4.maxH}`)
@@ -277,8 +311,25 @@ step('B3 折叠左栏+面板开：笔记区右缘与面板左缘重合（≤1px�
 
 await clickPlain('[aria-label="展开侧边栏（显示文字）"]')
 await sleep(600)
-await clickPlain('[aria-label="沉浸模式：只显示笔记"]')
-await sleep(600)
+/*
+ * 按**前缀**找按钮：沉浸模式的无障碍名从"只显示笔记"改成了"只显示内容区"，
+ * 精确等值匹配会点空 ⇒ 状态没切、几何断言却照常跑，报出来像"面板压住正文"。
+ * 这类"名字补了说明"的改动不该让判据失效。
+ */
+async function clickByLabel(reSource) {
+  const hit = await ev(`(function(){
+    var re = new RegExp(${JSON.stringify(reSource)})
+    var b = Array.from(document.querySelectorAll('button')).filter(function (x) {
+      return re.test(x.getAttribute('aria-label') || '')
+    })[0]
+    if (!b) return ''
+    b.click(); return b.getAttribute('aria-label')
+  })()`)
+  await sleep(600)
+  return hit
+}
+const zenLabel = await clickByLabel('沉浸模式')
+step('B0 沉浸模式可进入（按前缀匹配无障碍名）', /沉浸/.test(zenLabel), `label=${zenLabel}`)
 const gZen = await G()
 step('B4 沉浸+面板开：笔记区右缘与面板左缘重合（≤1px）',
   gZen.bm.w === 800 && Math.abs(gZen.overlap) <= 1,
@@ -330,12 +381,25 @@ await clickPlain('[aria-label="退出沉浸模式，恢复侧边栏与列表"]')
 await sleep(600)
 
 // ── 边界档：1300（舒适宽达不到）与 1800（达到且有余）────────────────────
+/*
+ * 量之前先把侧栏**显式**摆到展开态：B6/B7 在动画档来回切过折叠与沉浸，
+ * 走到这里的折叠状态取决于前面的点击是否都命中（沉浸按钮名换代时就会变），
+ * 旧判据直接把"1300 − 560"写进期望，状态一漂就报"正文列宽不对"。
+ */
+await ev(`(function(){
+  var sh = document.querySelector('.shell')
+  if (!sh || !sh.classList.contains('shell-collapsed')) return 0
+  var b = document.querySelector('[aria-label="展开侧边栏（显示文字）"]')
+  if (b) b.click(); return 1
+})()`)
+await sleep(800)
 await cdp.setViewport(1300, HEIGHT)
 await sleep(900)
 const g1300 = await G()
-step('B8 1300 档舒适宽达不到 ⇒ 笔记区取满可见宽（全屏语义）',
-  g1300.bm.w < 800 && g1300.bm.w === 1300 - 560 && g1300.bm.r === 1300,
-  `bm=${g1300.bm.l}..${g1300.bm.r} w=${g1300.bm.w}`)
+const avail1300 = g1300.pz ? g1300.pz.l - g1300.bm.l : 0
+step('B8 1300 档：正文列 = min(可用宽, 上限 800)，且右缘不越出面板区',
+  Math.abs(g1300.bm.w - Math.min(avail1300, 800)) <= 1 && g1300.bm.r <= g1300.pz.l + 1,
+  `bm=${g1300.bm.l}..${g1300.bm.r} w=${g1300.bm.w} pz.l=${g1300.pz.l} 可用≈${avail1300}`)
 
 await cdp.setViewport(1800, HEIGHT)
 await sleep(900)

@@ -150,14 +150,29 @@ try {
   // ── 手动 3：三条端点归属（页面内 fetch 包装记录） ─────────────────
   console.log('\n== 手动 3：三条端点归属 ==')
   await cdp.evalJs('window.__reqs = []')
-  // ① 标签：点亮一枚已有标签（或新建后点亮）
+  /*
+   * ① 标签：**先展开候选层再选**（第七十四轮）。
+   *
+   * 旧判据直接点 `.pp-tags .pp-tag` —— 那时 `.pp-tag` 是"全库标签"的
+   * `aria-pressed` 按钮，点一下就是增删。现在标签区分了两层：`.pp-tags` 里只画
+   * **这篇已选的** chips（点 × 才是移除），候选在 `.pp-add` 展开的 `.pp-opt` 里。
+   * 判据要验的语义没变（"点一下标签 → 发 PUT /tags 且不带 version"），
+   * 变的只是入口，故这里跟着改到候选层，而不是把设计退回去迁就旧判据。
+   */
   const tagClicked = await cdp.evalJs(`(function () {
-    var t = document.querySelector('.pp-tags .pp-tag');
-    if (!t) return false;
-    t.click();
+    var add = document.querySelector('.pp-tags .pp-add');
+    if (!add) return false;
+    add.click();
     return true;
   })()`)
-  await sleep(700)
+  await sleep(400)
+  const tagPicked = await cdp.evalJs(`(function () {
+    var o = document.querySelector('.pp-picker .pp-opt:not(.pp-opt-new)');
+    if (!o) return false;
+    o.click();
+    return true;
+  })()`)
+  await sleep(800)
   // ② 文件夹：select 切一个值
   await cdp.evalJs(`(function () {
     var s = document.querySelector('.pp-select');
@@ -171,7 +186,13 @@ try {
     }
   })()`)
   await sleep(700)
-  // ③ 图标：点第一枚 emoji（metadata 随正文走自动保存防抖，等足 2.5s）
+  // ③ 图标：先展开候选网格，再点第一枚 emoji（第七十四轮起网格默认收起）
+  //    metadata 随正文走自动保存防抖，等足 2.5s。
+  await cdp.evalJs(`(function () {
+    var cur = document.querySelector('.pp-icon-cur');
+    if (cur) cur.click();
+  })()`)
+  await sleep(400)
   await cdp.evalJs(`(function () {
     var b = document.querySelector('.pp-emoji-btn');
     if (b) b.click();
@@ -181,13 +202,13 @@ try {
   const tagsReq = reqs.filter((r) => /\/tags(\?|$)/.test(r.url) && r.m === 'PUT')
   const moveReq = reqs.filter((r) => /\/move(\?|$)/.test(r.url) && r.m === 'PUT')
   const noteReq = reqs.filter((r) => /\/api\/notes\/[^/]+$/.test(r.url) && r.m === 'PUT')
-  // 前提：面板里至少有一枚可点亮的标签（干净的数据目录可能一枚标签都没有）。
-  // 没有标签时"点亮标签"这一步根本不会发请求，tagsReq=0 是实现问题还是数据问题
-  // 区分不出来 —— 故明确 SKIP，不冒充 FAIL/PASS。
-  if (tagClicked) {
+  // 前提：候选层里至少有一枚可选的标签（干净的数据目录可能一枚标签都没有，
+  // 也可能这篇已经把全库标签都选上了）。没有候选时"选标签"根本不会发请求，
+  // tagsReq=0 是实现问题还是数据问题区分不出来 —— 故明确 SKIP，不冒充 FAIL/PASS。
+  if (tagClicked && tagPicked) {
     step('手动3 标签走 PUT /tags 且不带 version', tagsReq.length >= 1 && tagsReq.every((r) => !/"version"/.test(r.body)), `${tagsReq.length} 次`)
   } else {
-    skip('手动3 标签走 PUT /tags 且不带 version', '数据目录里没有已存在的标签（.pp-tags .pp-tag 为空），本判据需要一枚可点亮的标签')
+    skip('手动3 标签走 PUT /tags 且不带 version', '标签候选层为空（.pp-picker .pp-opt 无可选项），本判据需要一枚可选的标签')
   }
   step('手动3 文件夹走 PUT /move 且不带 version', moveReq.length >= 1 && moveReq.every((r) => !/"version"/.test(r.body)), `${moveReq.length} 次`)
   step('手动3 图标走 PUT notes 且带 version', noteReq.length >= 1 && noteReq.some((r) => /"version"/.test(r.body)), `${noteReq.length} 次`)
@@ -404,34 +425,89 @@ try {
   })()`)
   await sleep(400)
   await cdp.evalJs(`(function () {
-    var s = document.querySelector('.sp-scope');
-    if (s && /仅标题/.test(s.textContent)) s.click();
+    /*
+     * 【第七十三轮】范围切换从"单按钮（文案描述当前状态）"改成**分段控件**
+     * （标题 | 全文，当前段高亮）。判据因此从"读按钮文案"改成"点数据属性" ——
+     * 分段控件里两段同时存在，靠 textContent 判断当前态会永远命中"标题"。
+     */
+    var b = document.querySelector('.sp-scope [data-scope="title"]');
+    if (b) b.click();
   })()`)
   await sleep(300)
-  await cdp.evalJs(`(function () {
-    var i = document.querySelector('.sp-input');
-    i.value = '笔记';
-    i.dispatchEvent(new Event('input', { bubbles: true }));
+  /*
+   * 【第七十三轮】关键词**不能写死，也不能随便截**。
+   *
+   * 原来硬编码 `笔记`：它只在"库里恰好有一篇标题含『笔记』的笔记"时成立。换成
+   * 干净的验收库（种子只有 会议纪要 / 项目周报 / 灵感速记 / …）时命中 0 条，
+   * 而 `.sp-end` 在空结果下**根本不渲染** —— 判据报红，实现却是对的（假红：
+   * 判据自己假设了前置数据）。
+   *
+   * 改成"从真实标题里取一个**已验证可命中**的词"：直接截前 2 个字也不行 ——
+   * 标题是 `ACC-大文档导图` 时截出 `AC`，两点：① 英文标题的首段是 `ACC` 一个
+   * token，前缀 `AC` 不足 3 字符，FTS 前缀查询命中 0（实测 `AC`→0、`ACC`→1）；
+   * ② 收窄 chip 若还开着，搜索被限定在某个文件夹里。故先用搜索端点确认候选词
+   * 真的有命中，再拿它去验 UI。
+   */
+  const kw = await cdp.evalJs(`(async function () {
+    var r = await fetch('/api/notes?limit=10', { headers: { 'X-Notes-Client': '1' } });
+    var j = await r.json();
+    var titles = (j.data || []).map(function (n) { return n.title || ''; }).filter(Boolean);
+    for (var i = 0; i < titles.length; i++) {
+      var cands = [titles[i].slice(0, 4), titles[i]];
+      for (var k = 0; k < cands.length; k++) {
+        var c = cands[k];
+        if (!c) continue;
+        var s = await fetch('/api/search?q=' + encodeURIComponent(c) + '&scope=title&limit=5', {
+          headers: { 'X-Notes-Client': '1' },
+        });
+        var sr = await s.json();
+        if ((sr.total || 0) > 0) return c;
+      }
+    }
+    return '';
   })()`)
-  await waitFor(cdp, "!!document.querySelector('.sp-item')", 30, 300)
-  await sleep(500)
-  for (let i = 0; i < 30; i += 1) {
-    const more = await cdp.evalJs("!!document.querySelector('.sp-more')")
-    if (!more) break
-    await cdp.evalJs("document.querySelector('.sp-more').click()")
+  if (!kw) {
+    skip('手动10(反向) 未撞上限时无横幅、文案说"已显示全部"', '库里没有可用于搜出结果的笔记')
+  } else {
+    /*
+     * 收窄 chip 必须先关掉。
+     *
+     * 手动9 点过侧栏的文件夹 ⇒ `listContext` 有值 ⇒ 面板打开时"当前文件夹"
+     * chip 默认选中（4.10 的口径）。于是这次的搜索被限定在那一个文件夹里，
+     * 关键词恰好不在其中时命中 0 条 —— `.sp-end` 在空结果下不渲染，判据假红。
+     * 本条验的是"结束文案"，与收窄无关，因此把 chip 关掉再搜。
+     */
+    await cdp.evalJs(`(function () {
+      var on = document.querySelectorAll('.sp-chips .chip-on:not(:disabled)');
+      for (var i = 0; i < on.length; i++) on[i].click();
+    })()`)
     await sleep(400)
+    await cdp.evalJs(`(function () {
+      var i = document.querySelector('.sp-input');
+      i.value = ${JSON.stringify(kw)};
+      i.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`)
+    await waitFor(cdp, "!!document.querySelector('.sp-item')", 30, 300)
+    await sleep(500)
+    for (let i = 0; i < 30; i += 1) {
+      const more = await cdp.evalJs("!!document.querySelector('.sp-more')")
+      if (!more) break
+      await cdp.evalJs("document.querySelector('.sp-more').click()")
+      await sleep(400)
+    }
+    const endState = await cdp.evalJs(`(function () {
+      return {
+        warn: !!document.querySelector('.sp-warn'),
+        end: (document.querySelector('.sp-end') || {}).textContent || '',
+        total: (document.querySelector('.sp-total') || {}).textContent || '',
+        items: document.querySelectorAll('.sp-item').length,
+      };
+    })()`)
+    step('手动10(反向) 未撞上限时无横幅、文案说"已显示全部"',
+      endState.items > 0 && !endState.warn &&
+        /已显示全部/.test(endState.end) && !/上限 1000/.test(endState.end),
+      JSON.stringify(endState) + ' kw=' + kw)
   }
-  const endState = await cdp.evalJs(`(function () {
-    return {
-      warn: !!document.querySelector('.sp-warn'),
-      end: (document.querySelector('.sp-end') || {}).textContent || '',
-      total: (document.querySelector('.sp-total') || {}).textContent || '',
-      items: document.querySelectorAll('.sp-item').length,
-    };
-  })()`)
-  step('手动10(反向) 未撞上限时无横幅、文案说"已显示全部"',
-    !endState.warn && /已显示全部/.test(endState.end) && !/上限 1000/.test(endState.end),
-    JSON.stringify(endState))
 
   // 清场：本脚本造的「ACC-大文档导图」（>50KB）会按更新时间排到列表首位，
   // 把后续探针"首卡应有封面"的判据顶掉。前置清理管不到它（那时还没造）。

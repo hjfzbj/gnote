@@ -5,11 +5,18 @@
 //
 //   S1 上传了封面，第二栏卡片里要**真的显示出图**（`naturalWidth > 0`，
 //      不是"DOM 里有个 img" —— 双层 URL 前缀的旧 bug 正是 img 存在但静默 404）
-//   S2 预览态属性面板只读（默认进预览，所以打开就有）
+//   S2 预览态属性面板可改（【第六十九轮反转】原判据是"预览态只读"，该决策已被
+//      用户本人推翻：行业惯例 Notion / Obsidian 阅读态允许改属性，只读只剩回收站）
 //   S3 切到编辑态后同一批控件恢复可写（防止"为了只读而永久禁用"的假修）
 //   S4 改笔记本后面包屑跟着变（不刷新页面）
 //   S5 看板只有一列时**铺满**容器宽（不是一根 260px 窄柱贴左）
 //   S6 预览态点站内链接走路由跳转，不整页刷新（整页刷新就丢阅读位置）
+//
+// 【第七十四轮】补两条测试卫生：
+//   ① 封面只在**卡片**视图渲染 ⇒ S1 必须自己把展示方式钉到卡片。继承上一个脚本
+//      留下的 `list_view_mode='list'` 时，`img.card-cover` 一个都不存在，S1 会
+//      以 `[null]` 假红（判据不许假设前置状态）。
+//   ② S2 反转成当前口径（见上）。
 //
 // 用法：node scripts/ui/acc-ui33.mjs [--dump]
 import { launch, sleep } from './cdp.mjs'
@@ -79,6 +86,9 @@ await api('PUT', `/api/notes/${coverNote.uid}`, {
   metadata: { cover: att.uid },
   version: coverNote.version,
 })
+
+// 封面只在卡片视图渲染 ⇒ 自己把展示方式钉住，别继承上一个脚本留下的偏好
+await api('PUT', '/api/preferences', { list_view_mode: 'card' })
 
 // 双链：源 → 目标
 const target = await api('POST', '/api/notes', { title: '目标笔记' + stamp, content: '我是目标。' })
@@ -202,8 +212,8 @@ const roInfo = await evalJs(`(() => {
   }
 })()`)
 step(
-  'S2 预览态：属性面板可写控件全部只读，且说明写的是「预览中」',
-  roInfo.total > 0 && roInfo.locked === roInfo.total && /预览中为只读/.test(roInfo.hint),
+  'S2 预览态：属性面板可改（只读只属于回收站），且没有「预览中为只读」提示',
+  roInfo.total > 0 && roInfo.locked === 0 && !/预览中为只读/.test(roInfo.hint),
   JSON.stringify(roInfo),
 )
 

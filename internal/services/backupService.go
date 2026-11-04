@@ -8,11 +8,13 @@ package services
 // 几百篇笔记却挂着一堆失效图片。这比"整篇丢失"更难发现。
 
 import (
+	"archive/zip"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -542,6 +544,91 @@ func createdAtOf(dir string) string {
 		return ""
 	}
 	return fi.ModTime().UTC().Format(time.RFC3339)
+}
+
+// ── 归档下载（第八十轮：迁移能力）────────────────────────────────────
+//
+// 【为什么必须有这个端点】
+//
+// 备份一直是"服务端目录里的一份快照"：用户要把数据搬到另一台机器，只能
+// 通过 SSH / 文件管理器去 `{DATA_DIR}/backups/` 里拷 —— 而本产品的部署形态
+// 是"解压双击单个二进制、用浏览器操作"，很多用户根本没有一条命令行通道。
+// 于是"我有备份"和"我能把它带走"是两件事，这正是迁移时最容易卡住的地方。
+//
+// 行业口径（Trilium 的 Backup 面板、Vaultwarden 的 `backup` 命令、Memos 的
+// 数据库+资源目录说明）一致：**一份自包含的归档**（库 + 附件 + 版本清单），
+// 能下载、能拷走、能在新机器上还原。
+//
+// 这里刻意**不新建一种归档格式**：直接打包已有的 `backup-<时间戳>/` 目录。
+// 备份目录本来就是自包含的（notes.db + uploads/ + manifest.json），再发明
+// 一个"导出包"只会让"备份"和"可迁移"变成两套需要各自验证的东西。
+
+// ArchivableBackupDir 校验备份名并返回它的绝对目录。写响应头之前调用它，
+// 这样"名字不合法 / 目录不存在"还能返回 400 / 404，而不是写了一半 zip 才失败。
+func ArchivableBackupDir(backupDir, name string) (string, *apierr.Error) {
+	if !backupNameRe.MatchString(name) {
+		return "", apierr.New(apierr.InvalidArgument, "备份名不合白名单")
+	}
+	full := filepath.Clean(filepath.Join(backupDir, name))
+	prefix := filepath.Clean(backupDir) + string(os.PathSeparator)
+	if !strings.HasPrefix(full, prefix) {
+		return "", apierr.New(apierr.InvalidArgument, "备份名不合白名单")
+	}
+	fi, err := os.Stat(full)
+	if err != nil || !fi.IsDir() {
+		return "", apierr.New(apierr.NotFound, "备份不存在")
+	}
+	return full, nil
+}
+
+// WriteBackupArchive 把一个备份目录打成 zip 写入 w（流式，不落临时文件）。
+//
+// 流式而不是"先打包到磁盘再发送"：备份可能有几 GB（附件是大头），再复制一份
+// 就要额外占同样多的磁盘 —— 而磁盘紧张恰恰是用户来备份的常见原因。
+//
+// zip 条目保留原始修改时间（`zip.FileInfoHeader`）：否则解压出来全是 1980 年，
+// 用户无法在文件管理器里判断这批附件是哪次备份的。
+func WriteBackupArchive(dir string, w io.Writer) error {
+	zw := zip.NewWriter(w)
+	// 出错时也要 Close：它会把中央目录写完，让已经流出去的部分仍是合法 zip
+	// （用户至少能看到一个可打开、只是缺末尾文件的包，而不是一堆无意义的字节）。
+	defer func() { _ = zw.Close() }()
+
+	return filepath.WalkDir(dir, func(p string, de fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if p == dir || de.IsDir() {
+			return nil
+		}
+		info, ierr := de.Info()
+		if ierr != nil {
+			return ierr
+		}
+		rel, rerr := filepath.Rel(dir, p)
+		if rerr != nil {
+			return rerr
+		}
+		hdr, herr := zip.FileInfoHeader(info)
+		if herr != nil {
+			return herr
+		}
+		// 必须转成 `/`：zip 规范只认正斜杠，Windows 的反斜杠解压出来是一个
+		// 名字里带反斜杠的单文件，不是目录结构。
+		hdr.Name = filepath.ToSlash(rel)
+		hdr.Method = zip.Deflate
+		dw, derr := zw.CreateHeader(hdr)
+		if derr != nil {
+			return derr
+		}
+		f, oerr := os.Open(p)
+		if oerr != nil {
+			return oerr
+		}
+		defer func() { _ = f.Close() }()
+		_, cerr := io.Copy(dw, f)
+		return cerr
+	})
 }
 
 // backupNameRe 是备份**目录名**白名单（5.12 / 5.12.1）。

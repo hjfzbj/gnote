@@ -17,7 +17,8 @@
 //
 // 判据：
 //   A. Teleport 生效：`.vh-mask` 的父节点就是 `body`。
-//   B. 弹窗四边都在视口内（不留 8px 的被裁风险），宽度 = min(880, vw − 48)。
+//   B. 弹窗四边都在视口内（不留 8px 的被裁风险），宽度 = min(960, vw − 48)
+//      （第七十四轮从 880 提到 960：双栏每半栏 300 → 340px）。
 //   C. 遮罩铺满视口（不是铺满第三栏）。
 //   D. 恢复链路：选版本 → 恢复此版本 → 二次确认 → **编辑器正文变成该版本内容**。
 //   E. 全程无 console.error / 未捕获异常。
@@ -164,8 +165,9 @@ step('弹窗四边都在视口内（右侧不再被屏幕截掉）',
   geo.exists && geo.left >= 8 && geo.right <= geo.vw - 8 &&
   geo.top >= 8 && geo.bottom <= geo.vh - 8,
   geo.exists ? `L=${geo.left} R=${geo.right}/${geo.vw} T=${geo.top} B=${geo.bottom}/${geo.vh}` : '-')
-step('弹窗宽度 = min(880, 视口 − 48)，且没有横向溢出',
-  geo.exists && geo.w === Math.min(880, geo.vw - 48), geo.exists ? `w=${geo.w}` : '-')
+step('弹窗宽度 = min(960, 视口 − 48)，且没有横向溢出',
+  geo.exists && Math.abs(geo.w - Math.min(960, geo.vw - 48)) <= 1,
+  geo.exists ? `w=${geo.w} 期望=${Math.min(960, geo.vw - 48)}` : '-')
 
 // ── 恢复链路 ───────────────────────────────────────────────────────────
 if (geo.exists && geo.items >= 1) {

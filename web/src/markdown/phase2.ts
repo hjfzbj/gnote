@@ -252,7 +252,29 @@ async function runMermaid(nodes: HTMLElement[], signal?: AbortSignal): Promise<v
     }
     // suppressErrors: true —— 语法错误显示红框，不整页崩溃（5.3.3）。
     await api.run({ nodes, suppressErrors: true })
+    /*
+     * 【第八十一轮】"标了 processed 却没有 svg" 必须当成**没渲染**处理。
+     *
+     * mermaid 的 `run()` 是 `node.dataset.processed = 'true'` 之后才异步产出
+     * svg 的；`suppressErrors` 会把 run 内部抛的错一并吞掉 —— 于是在慢机器上
+     * （或上一轮渲染还没落地就被又一次 run 追上）会出现一个**永久空框**：
+     * 没有图、没有降级提示、后续重画还会因为 processed 存在而被跳过。
+     * 全量回归里表现为 acc-ui31-render 的「流程图宽度不变」偶发 FAIL，
+     * 而且每次挂在不同断点（本例 820 / 1440 各出现过）—— 正是竞态的样子。
+     *
+     * 处置：撤掉标记、还原源码、**重试一次**；仍失败就走降级提示，
+     * 让用户看见"为什么没有图"，而不是一个猜不出原因的空白。
+     */
+    const missing = () => nodes.filter((n) => !n.querySelector('svg'))
+    if (missing().length > 0) {
+      for (const n of missing()) {
+        n.removeAttribute('data-processed')
+        n.textContent = n.dataset.mermaidSrc ?? ''
+      }
+      await api.run({ nodes: missing(), suppressErrors: true })
+    }
     for (const n of nodes) fitSvg(n.querySelector('svg'))
+    if (missing().length > 0) throw new Error('mermaid 未产出 svg')
   } catch {
     for (const n of nodes) {
       if (n.parentElement?.querySelector('.mermaid-fallback-tip')) continue

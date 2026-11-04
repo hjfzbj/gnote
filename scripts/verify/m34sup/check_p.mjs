@@ -56,15 +56,15 @@ const checks = [
     // 第二十轮：:root = paper（浅色默认，无属性选择器），其余五套各一个属性块。
     // paper 的身份靠 :root 里的正文色钉住。
     //
-    // 【第六十五轮】正文色 #37352f → #33312c：纸白本轮按 WCAG 相对亮度实算
-    // 重排，正文对三面（surface / surface-2 / bg）的对比度全部收在 10.6–13.0。
-    // 判据钉的仍是"这一块就是 paper"这个事实，只是标志值跟着设计走 ——
-    // 换了值不同批改判据，就是永远假红。
+    // 【第七十一轮】正文色回到 #37352f：paper 改为锚定 Notion 浅色（它的正文
+    // 就是 #37352f），第六十五轮那版手调暖纸（#33312c）连同"与 sand 几乎同色"
+    // 的问题一起被替换。判据钉的仍是"这一块就是 paper"这个事实，标志值随设计走
+    // —— 换了值不同批改判据，就是永远假红。
     const s = read(TOK)
     if (!s) return false
     return ["data-theme='graphite'", "data-theme='sand'", "data-theme='graphite-dark'",
       "data-theme='midnight'", "data-theme='espresso'"].every((x) => s.includes(x)) &&
-      s.includes('--c-text: #33312c')
+      s.includes('--c-text: #37352f')
   })()],
   ['P4  首屏免闪白内联脚本',      has(IDX, 'data-theme')],
   ['P5  theme-color 不再写死',    hasnt(IDX, 'name="theme-color" content="#ffffff"')],
@@ -428,7 +428,7 @@ const checks = [
   })()],
   // 【第四十一轮 · 判据换锚】列表改为 `listRows` 统一渲染（每日笔记要按月分组，
   // 卡片不能再直接 `v-for="n in items"`），别名由 `n.` 变成 `row.note.`。
-  ['P69 当前高亮 prop 已传递',  has(LIST, ':current="row.note.uid === currentUid"')],
+  ['P69 当前高亮 prop 已传递',  has(LIST, ':current="n.uid === currentUid"')],
   ['P70 卡片声明 current prop', has('web/src/components/NoteCard.vue', 'current?: boolean')],
   ['P71 卡片摘要两行截断',      (() => {
     const s = read('web/src/components/NoteCard.vue') || ''
@@ -907,8 +907,9 @@ const checks = [
     if (card === null || list === null || types === null) return false
     if (!/dailyDate\?: string/.test(card)) return false
     if (!/showDailyDate/.test(card)) return false
-    // 【第四十一轮 · 判据换锚】渲染行的别名由 `n.` 变成 `row.note.`
-    if (!list.includes(':daily-date="dailyMode ? row.note.dailyDate')) return false
+    // 【第四十一轮 · 判据换锚】渲染行的别名由 `n.` 变成 `row.note.`；
+    // 【第七十一轮 · 换回去】按月分组删除后，模板重新直接 `v-for="n in items"`。
+    if (!list.includes(':daily-date="dailyMode ? n.dailyDate')) return false
     return /dailyDate\?: string/.test(types)
   })()],
   ['P154 移动目标含「回到收件箱」（NULL 的可见名字）', (() => {
@@ -1153,9 +1154,16 @@ checks.push(
     const v = V39(LIST)
     if (v === null) return false
     if (!/const noCreateEntry = computed\(/.test(v)) return false
-    // 两枚按钮都由 noCreateEntry 判显隐
+    // 【第七十七轮】两枚并列图标按钮合成**一枚分体按钮**（M3 split button），
+    // 故 `v-if="!noCreateEntry"` 只该有一处（守卫外层容器），主段与尾段都在里面。
+    // 同批反转：旧口径"有 2 处 v-if"判红，新增"分体结构存在"判红。
     const hits = v.match(/v-if="!noCreateEntry"/g) || []
-    if (hits.length !== 2) return false
+    if (hits.length !== 1) return false
+    if (!v.includes('class="list-new-split"')) return false
+    if (!v.includes('class="list-icon-btn list-new"')) return false
+    if (!v.includes('class="list-new-caret"')) return false
+    // 反向：并列的「从模板」按钮不许回来（那不是合并）
+    if (/class="list-icon-btn list-tpl"/.test(v)) return false
     // 旧的 isSmartFilter 判显隐必须消失（否则"全部笔记"仍有按钮）
     if (/v-if="!isSmartFilter"/.test(v)) return false
     // 判定要素：无文件夹收窄 / 无标签收窄 / 全部筛选 / 无日期区间
@@ -1216,17 +1224,17 @@ checks.push(
   })()],
 
   // 每日笔记的回顾结构：按月分组（可折叠）+ 往年今天。
-  ['P170 每日笔记：按月分组 + 往年今天（卡片仍为 list-body 直接子节点）', (() => {
+  ['P170 每日笔记：平铺时间线 + 往年今天（与「全部笔记」同构）', (() => {
     const v = V39(LIST)
     if (v === null) return false
-    if (!v.includes('const listRows = computed<DailyListRow[]>')) return false
-    if (!/v-for="row in listRows"/.test(v)) return false
-    // 反向：卡片不许再直接 v-for 整个 items（那会绕过分组）
-    if (/v-for="n in items"/.test(v)) return false
+    // ① 卡片直接 v-for items，不再经过 listRows 分组（同构 = 同一段渲染代码）
+    if (!/v-for="n in items"/.test(v)) return false
+    if (v.includes('const listRows = computed')) return false
+    // ② 往年今天仍在（Day One "On This Day" 口径，这是每日笔记真正的"回顾"）
     if (!v.includes('onThisDayRows')) return false
     if (!v.includes('daily-otd')) return false
-    // 打平而非包 wrapper：`.list-body > .card` 这类直接子节点规则不能被破坏
-    return !/class="daily-group"/.test(v)
+    // ③ 反向：月标题 / 折叠这一层必须整体消失（模板与计算属性都不许留）
+    return !/daily-month/.test(v) && !/collapsedMonths/.test(v)
   })()],
 
   ['P171 往年今天端点：MM-DD 窄查询 + 只认未删除', (() => {
@@ -1475,98 +1483,69 @@ checks.push(
   //
   // 断言要**成对**：只断言"有 hidden 字段"不够 —— 必须同时确认旧的 `continue`
   // 剔行已经不在了，否则两套逻辑并存（数组仍在变长变短）等于没修。
-  ['P186 分组折叠：保留 DOM 只打 hidden（单层月折叠，不再销毁重建）', (() => {
+  // 【第七十一轮 · 反向判据】"月标题 + 折叠"这一层被整体删除，本判据改成
+  // **不许回潮**：模板按钮、折叠状态、hidden 类、行类型、CSS 全都不许留。
+  //
+  // 为什么不再要求"保留 DOM 只打 hidden"：那套优化是为折叠服务的（折叠 = 收起
+  // 一个月的卡片，销毁 DOM 会连滚动位置与多选状态一起丢）。折叠本身没了，
+  // `hidden` 行也就无从谈起 —— 留着它反而是"折叠还在"的证据。
+  ['P186 每日笔记折叠层已整体移除（反向判据：不许回潮）', (() => {
     const v = V39(LIST)
     if (v === null) return false
-    // ① 笔记行带 hidden；月标题行只带 collapsed、**不带 hidden** —— 它自己就是
-    //    折叠把手，隐藏自己等于把唯一的展开入口也藏起来（第六十四轮给它加
-    //    hidden 是因为上面还有年层兜底，年层删了之后那条路径就不存在了）。
-    if (!/kind: 'note'; key: string; note: NoteListItem; hidden: boolean/.test(v)) return false
-    if (!/kind: 'month'[\s\S]{0,300}collapsed: boolean/.test(v)) return false
-    // ② 折叠只写 hidden，不再 continue
-    if (!v.includes('const hidden = collapsedMonths.value.includes(m.key)')) return false
-    if (/if \((collapsed|yearCollapsed|monthCollapsed|hiddenByYear)\)\s*continue/.test(v)) return false
-    if (v.includes('hiddenByYear')) return false
-    // ③ 模板把 hidden 落到 class 上，且该 class 必须是 display:none
-    if (!v.includes("'list-card-hidden': row.hidden")) return false
-    if (!/\.list-card-hidden \{\s*display: none;/.test(v)) return false
-    // ④ 旧的两套隐藏机制不许残留（.list-row-hidden 第六十五轮已整体删除）
-    if (v.includes('list-row-hidden')) return false
-    // ⑤ 折叠状态只参与 hidden 的计算，不参与行的取舍
-    return /const collapsedMonths = ref<string\[\]>\(\[\]\)/.test(v)
+    if (/daily-month/.test(v)) return false
+    if (/collapsedMonths|toggleMonth/.test(v)) return false
+    if (/list-card-hidden/.test(v)) return false
+    if (/DailyListRow/.test(v)) return false
+    if (/if \(collapsed\)\s*continue/.test(v)) return false
+    // 正向：平铺渲染 + 卡片自带日期，两者缺一不可（否则"删干净"会变成"没接上"）
+    return /v-for="n in items"/.test(v) && /:daily-date="dailyMode \? n\.dailyDate/.test(v)
   })()],
 
-  // 【第六十五轮】每日笔记的回顾结构：**只有一层折叠**（月）+ 吸顶不漏缝。
+  // 【第七十一轮 · 反转】每日笔记的回顾结构从"按月分组 + 折叠"改成**平铺时间线**
+  // （行业口径见 NoteListView 顶部注释：Obsidian / Logseq / Roam 都不折叠，
+  // Day One 只提供 On This Day）。本判据钉三件事：
+  //   ① 反向：`collapsedYears` / `toggleYear` / `.daily-year` / `--daily-year-h`
+  //      与整套月折叠机制都不许留（防两套并存、防悄悄回潮）；
+  //   ② 滚动容器恢复常规纵向内边距 —— 第六十四轮把它归零是为了吸顶标题不漏缝，
+  //      现在**没有任何吸顶元素**，再用"padding 归零 + 首尾 margin 补位"只是让
+  //      同一件事有两处真源；
+  //   ③ 往日今天仍在（那是每日笔记真正的回顾能力）。
   //
-  // 用户原话（第六十五轮）："第二栏现在是回退到了只有一个折叠按钮，那么后期
-  // 笔记多了，写了好几年，这个不会有月份重复问题吗？"
-  //
-  // "月份重复"的解法**不是第二层折叠**（第六十四轮那样，用户实测后否掉：两个
-  // 可点区域管同一片内容，用户要在"该点哪一个"上停一下），而是**标题自带年份**
-  // —— 见 P256。本判据钉两件事：
-  //   ① 折叠维度只有"月"一层：`collapsedYears` / `.daily-year` / `--daily-year-h`
-  //      三处必须全部消失（反向断言，防两套并存）；
-  //   ② 吸顶不漏缝：`position: sticky` 被钳制在包含块 content box 内，滚动容器
-  //      只要带纵向 `padding`，标题就吸在 padding 下沿、上方缝隙里持续穿过卡片。
-  //      通解是滚动容器纵向 padding 归零，间距交给首尾子元素 margin。
-  //
-  // 几何断言（标题顶边贴滚动容器顶边、滚动中不露缝）由 `acc-ui27` 在真实浏览器
-  // 里量；这里只钉**代码侧的成因**。
-  ['P254 每日笔记回顾：只有一层月折叠，且吸顶标题上方不许漏缝', (() => {
+  // 几何断言由 `acc-ui27` 在真实浏览器里量（卡片平铺、无月标题、往年今天可点）。
+  ['P254 每日笔记：无吸顶/折叠层，列表容器恢复常规内边距', (() => {
     const v = V39(LIST)
     if (v === null) return false
-    // ① 折叠维度只有一层
-    if (!/const collapsedMonths = ref<string\[\]>\(\[\]\)/.test(v)) return false
+    // ① 反向：折叠 / 吸顶那一层的任何残留都算失败
     if (v.includes('collapsedYears')) return false
     if (v.includes('toggleYear')) return false
-    // ② 标题只写月（年份是**前缀**，不是第二层标题）。两处都写是同一信息的
-    //    第二处真源，吸顶时会叠成"2026 年 / 2026 年 10 月"。
-    if (!/\$\{Number\(mm\[2\]\)\} 月/.test(v)) return false
-    if (/\$\{m\[1\]\} 年 \$\{Number\(m\[2\]\)\} 月/.test(v)) return false
-    // ③ 滚动容器的纵向 padding 必须是 0（这是"漏缝"的唯一根因）。
-    //    用 `block()` 取规则块体：块内那段解释性注释很长，
-    //    「`.list-body {` 后 N 字符内必须出现」这种窗口断言会因注释变长而假红。
+    if (/--daily-year-h/.test(v)) return false
+    if (/\.daily-year/.test(v)) return false
+    if (/\.daily-month/.test(v)) return false
+    // ② 滚动容器恢复常规 padding（用 `block()` 取规则块体：块内注释很长，
+    //    「选择器后 N 字符内必须出现」这种窗口断言会因注释变长而假红）
     const body = block(LIST, '\n.list-body {')
-    if (!/padding: 0 var\(--sp-4\);/.test(body)) return false
-    if (/padding: var\(--sp-3\) var\(--sp-4\);/.test(body)) return false
-    // ④ 月标题吸顶且贴 0。选择器前加 `\n` 锚定到**行首**：`.daily-month-chev`
-    //    之类的派生规则里也含 `.daily-month`，不带锚点会取错块（实测踩过）。
-    const mb = block(LIST, '\n.daily-month {')
-    if (!/position: sticky/.test(mb)) return false
-    if (!/\btop: 0;/.test(mb)) return false
-    // ⑤ 年层的东西一样都不许残留（CSS 变量 / 类名 / 元素）
-    return !/--daily-year-h/.test(v) && !/\.daily-year/.test(v)
+    if (!/padding: var\(--sp-3\) var\(--sp-4\);/.test(body)) return false
+    if (/padding: 0 var\(--sp-4\);/.test(body)) return false
+    // ③ 往年今天仍在
+    return v.includes('daily-otd')
   })()],
 
-  // 【第六十五轮 / 第六十六轮】用户真正担心的问题：**跨年后月份标题会重复**。
+  // 【第七十一轮】用户真正担心过的问题：**跨年后月份标题会重复**。
   //
-  // 第六十五轮的解法是"只在列表跨年时加年份"（`multiYear`），第六十六轮推翻它，
-  // 判据同批反转 —— 理由与代码注释同源：
-
-  //   · 第二栏是**游标分页**的，`multiYear` 只看已加载窗口 ⇒ 滚到底部加载出去年
-  //     那一页后，**已经渲染在屏上的**标题会当场从「10 月」变成「2026 年 10 月」；
-  //   · 跨年时每个标题都必须带年份（列表随时可能从中间被滚到），单年份时省略只是
-  //     省噪的优化，而它省掉的是唯一能回答"哪一年"的线索。
-  // 现在钉**恒定口径**：没有 `multiYear`，`yearLabel` 只看 `m.year`。
-  // 层次仍是 Apple Notes 那套：年份 `--c-muted`/400，月份 `--c-text`/600。
-  ['P256 每日笔记：月份标题恒带年份（不依赖分页窗口），非第二层折叠', (() => {
+  // 第六十五轮的办法是"只在跨年时加年份"（`multiYear`，被推翻：游标分页会在滚到
+  // 底时改写**已渲染**的标题），第六十六轮改成"标题恒带年份"。第七十一轮更进一步
+  // —— **把分组标题整个删掉**：日期改由卡片自己带（`daily-date`），于是"哪一年"
+  // 由每一张卡片回答，不再存在"标题需要跨年判定"这个问题。
+  // 判据因此要钉的是：分组机制的痕迹（multiYear / yearLabel / collapsed）全无，
+  // 且卡片确实拿到日期。
+  ['P256 每日笔记：日期由卡片自带（不再有按窗口改写的分组标题）', (() => {
     const v = V39(LIST)
     if (v === null) return false
-    // ① 反向下钉：跨年判定必须已经消失（它会随分页改写已渲染的标题）
     if (/multiYear/.test(v)) return false
-    // ② 年份恒在：只看 `m.year` 是否存在（日期缺失的兜底组不编年份）
-    if (!/yearLabel: m\.year \? `\$\{m\.year\} 年` : ''/.test(v)) return false
-    // ③ 模板把它渲染成前缀（与月份同一行、不同字重）
-    if (!/<span v-if="row\.yearLabel" class="daily-month-year">/.test(v)) return false
-    const yb = block(LIST, '\n.daily-month-year {')
-    if (!/font-weight: 400;/.test(yb)) return false
-    if (!/color: var\(--c-muted\)/.test(yb)) return false
-    const mb = block(LIST, '\n.daily-month {')
-    if (!/font-weight: 600;/.test(mb)) return false
-    if (!/color: var\(--c-text\)/.test(mb)) return false
-    // ④ 折叠箭头只有一个、一个尺寸（两枚 = 两级折叠的残留）
-    if (!/<ChevronRight :size="12" class="daily-month-chev"/.test(v)) return false
-    return !/daily-year-chev/.test(v)
+    if (/yearLabel/.test(v)) return false
+    if (/collapsed/.test(v)) return false
+    // 卡片通过 `daily-date` 拿到映射日期（只在这一栏传，其他视图传空串）
+    return /:daily-date="dailyMode \? n\.dailyDate \?\? '' : ''"/.test(v)
   })()],
 
   // 【第六十四轮】图谱"点了就是几个点、看不出有什么用" + "当前笔记恒灰点不了"。
@@ -2233,11 +2212,17 @@ checks.push(
     return !/100px \+ env/.test(app)
   })()],
   // ④ 笔记页移动端状态行：只读/预览 + 保存态 + 字数（桌面状态栏在 <840 是 none）
-  ['P205 移动端状态行：预览·只读 / 编辑中 / 保存态 / 字数', (() => {
+  ['P205 移动端状态行：预览中 / 编辑中 / 保存态 / 字数', (() => {
     const ed = V39(ED)
     if (ed === null) return false
     if (!/class="ed-meta"/.test(ed)) return false
-    if (!/预览 · 只读/.test(ed) || !/编辑中/.test(ed)) return false
+    /*
+     * 【第七十轮】状态行文案随第六十八→六十九轮回退一起反转：预览态**不再**
+     * 标"只读"（行业口径：预览只改变正文形态，属性照常可编辑），只标模式。
+     * 反向钉死旧文案不回归 —— "预览 · 只读"是那一轮误判的化石。
+     */
+    if (!/预览中/.test(ed) || !/编辑中/.test(ed)) return false
+    if (/预览 · 只读/.test(ed)) return false
     if (!/\{\{ statusText\(\) \}\}/.test(ed)) return false
     // 保存态必须单独一个 live region（整行挂着会把字数变化一起播报）
     if (!/class="edm-save"[\s\S]{0,160}?aria-live="polite"/.test(ed)) return false
@@ -2326,11 +2311,19 @@ checks.push(
     const i = sh.indexOf('\n.shell-mask {')
     if (i < 0) return false
     const mask = sh.slice(i, sh.indexOf('\n}', i))
-    // 纯色 alpha 填充（合成器一次全屏 blend，最便宜）
-    if (!/background:\s*rgb\(0 0 0 \/ 3\d%\)/.test(mask)) return false
+    // 纯色 alpha 填充（合成器一次全屏 blend，最便宜）。第七十七轮起颜色收口到
+    // `--scrim-soft` 令牌：全站遮罩色只在 tokens.css 定义一处，这里钉"读令牌"，
+    // 反向钉"不许再出现写死的百分比"。
+    if (!/background:\s*var\(--scrim-soft/.test(mask)) return false
+    if (/background:\s*rgb\(0 0 0/.test(mask)) return false
     // 反向：全屏模糊是移动端抽屉卡顿的头号原因，行业一律不用
     if (/backdrop-filter/.test(mask)) return false
     if (/filter:\s*blur/.test(mask)) return false
+    // 几何与层级：必须是 fixed 全屏浮层，且由独立一档的 --z-scrim 控制
+    // （旧写法 `calc(--z-drawer - 1)` 与底栏同值，同值只按 DOM 顺序决胜负）。
+    if (!/position:\s*fixed/.test(mask)) return false
+    if (!/z-index:\s*var\(--z-scrim/.test(mask)) return false
+    if (/calc\(var\(--z-drawer/.test(mask)) return false
     // 手势不穿透：否则手指在遮罩上滑会把底下的列表一起带着滚
     return /touch-action:\s*none/.test(mask)
   })()],
@@ -3223,18 +3216,33 @@ checks.push(
    * 双栏是专业比对工具（Beyond Compare / Meld）与 GitHub 齿轮菜单里的等价项。
    * 判据钉"两种都在、默认单栏、表头语义由宿主给"，不钉像素。
    */
-  ['P248 diff 单栏为默认、双栏可切换，表头语义由两个宿主各自给', (() => {
+  ['P248 diff 单栏为默认、双栏可切换，且视图模式由**宿主**持有（换版本不重置）', (() => {
     const dt = read('web/src/components/DiffTable.vue')
     const vh = read('web/src/components/VersionHistoryDialog.vue')
     const cf = read('web/src/components/ConflictDialog.vue')
     const df = read('web/src/markdown/difflines.ts')
     if (!dt || !vh || !cf || !df) return false
     if (!/export function alignSplit/.test(df) || !/export function foldSplit/.test(df)) return false
-    if (!/const mode = ref<DiffMode>\('unified'\)/.test(dt)) return false
+    /*
+     * 【第七十四轮 · 判据反转】原来钉的是 `const mode = ref<DiffMode>('unified')`
+     * —— 即"模式是本组件的局部状态"。那恰恰是缺陷本身：换一个版本时
+     * `diffLoading` 会走 `v-if` 分支把 `DiffTable` 卸载，局部状态随之归零，
+     * 用户切好的双栏在"点下一个版本"的瞬间被打回单栏。
+     *
+     * 现在钉的是**状态归属**：默认单栏 + `defineModel`（宿主可接管）+ 对话框
+     * 自己持有 `diffMode` 并 `v-model:mode` 绑定 + **加载中不得卸载表格**。
+     * 反向那条最关键：只要还有 `v-if="diffLoading"` 包着表格，缺陷就会复活。
+     */
+    if (!/const mode = defineModel<DiffMode>\('mode', \{ default: 'unified' \}\)/.test(dt)) return false
     if (!dt.includes("'split'")) return false
     // 表头不得写死在组件里（写死会让另一个场景读到错的名字）
     if (!/leftLabel/.test(dt) || !/rightLabel/.test(dt)) return false
     if (!vh.includes(':left-label=') || !vh.includes(':right-label=')) return false
+    if (!/const diffMode = ref<'unified' \| 'split'>\('unified'\)/.test(vh)) return false
+    if (!/v-model:mode="diffMode"/.test(vh)) return false
+    if (/v-if="diffLoading"/.test(vh)) return false
+    // 加载态下沉到表格内部：工具栏（模式开关）始终在
+    if (!/:loading="diffLoading"/.test(vh) || !/dt-loading/.test(dt)) return false
     return cf.includes('left-label="服务端最新"') && cf.includes('right-label="我的修改"')
   })()],
 
@@ -3521,25 +3529,38 @@ checks.push(
   })()],
 
   /*
-   * 原生 `<input type="file">` 里那个灰块是 **`::file-selector-button` 伪元素**
-   * 画的 —— 只给外层 input 设 border/background 完全无效，看起来就是"没样式"。
-   * 伪元素还不继承字体（会退回 UA 默认的按钮字体），必须显式 `font-family: inherit`。
+   * 封面「选择文件」的终局形态：**原生控件退出视觉层**。
+   *
+   * 【第七十四轮反转】上一版钉的是 `::file-selector-button` 的样式（当时的理由
+   * 是对的：那个灰块由伪元素画，只给外层 input 设 border 完全无效）。但修好之后
+   * 界面上仍留着一块不受控的东西 —— input 自带的那句「未选择任何文件」是 **UA
+   * 文案**，不跟主题、不能本地化、和旁边自绘的按钮不是一个世界。
+   *
+   * 行业口径（Notion / Craft / Obsidian）都是一个按钮触发、选完立刻看到预览：
+   * 反馈由缩略图承担，比一行文件名更好。故 input **视觉与键盘序列双隐藏**
+   * （`opacity:0` + `pointer-events:none` + `tabindex="-1"`，键盘可达性交给自绘
+   * 按钮），脚本里 `pickCover()` 去点它。反向钉死旧形态不许回来。
    */
-  ['P264 封面「选择文件」：样式写在 `::file-selector-button` 上（含字体继承）', (() => {
+  ['P264 封面：原生 file input 退出视觉层，由自绘按钮触发', (() => {
     const s = read(PP)
     if (!s) return false
-    // 模板里那枚 input 用的就是 .pp-file
     const tpl = s.replace(/<!--[\s\S]*?-->/g, '')
     if (!/class="pp-file"/.test(tpl)) return false
-    const btn = block(PP, '.pp-file::file-selector-button {')
-    if (!btn) return false
-    if (!/font-family:\s*inherit/.test(btn)) return false
-    if (!/border-radius:\s*var\(--radius-sm\)/.test(btn)) return false
-    if (!/min-height:\s*calc\(var\(--tap-min\)/.test(btn)) return false
-    // 外层 input 也要有可点区域下限与边框，否则空文件状态下看不出是个控件
+    // 键盘序列也得退出去，否则 Tab 会先停在一个看不见的控件上
+    if (!/class="pp-file"[\s\S]{0,220}tabindex="-1"/.test(tpl)) return false
     const outer = block(PP, '.pp-file {')
     if (!outer) return false
-    return /border:\s*1px solid var\(--c-border\)/.test(outer)
+    if (!/opacity:\s*0/.test(outer)) return false
+    if (!/pointer-events:\s*none/.test(outer)) return false
+    if (!/width:\s*1px/.test(outer) || !/height:\s*1px/.test(outer)) return false
+    // 触发按钮：自绘 + 绑定 pickCover
+    if (!/class="pp-btn"[\s\S]{0,220}@click="pickCover"/.test(tpl)) return false
+    // 脚本侧：pickCover 真去点那枚 input（不是只改了文案）
+    const pi = s.indexOf('function pickCover()')
+    if (pi < 0) return false
+    if (!/fileInput\.value\?\.click\(\)/.test(s.slice(pi, pi + 260))) return false
+    // 反向：旧形态（把样式写在伪元素上）不许回来
+    return hasntCode(PP, '::file-selector-button')
   })()],
 
   // ── 第六十八轮：预览只读 / 面包屑 / 封面四处 / 看板 / PDF 书签 / 双链 ────
@@ -3558,21 +3579,31 @@ checks.push(
    * 本人否决：行业惯例（Notion / Obsidian 阅读态）允许改属性，属性面板在预览态
    * 与编辑态同权。故 `panelReadOnly` 只由 `readOnly`（回收站）决定，`mode` 不再
    * 参与。只读文案只剩"回收站"一种来源。
+   *
+   * 【第七十轮审计】"可编辑→只读→可编辑"两次往返留下的冗余已清：
+   * `readOnlyHint` prop 链（双来源时期"文案由持有上下文的一方给"）已删除，
+   * 文案固定写在 PropertyPanel 里。反向钉死它不回归 —— 来源唯一后
+   * prop 化文案是纯冗余（传的永远是同一个常量）。
    */
   ['P265 预览态属性面板可改（只读仅回收站），`mode` 不参与只读判定', (() => {
     const ed = read(ED)
-    if (!ed) return false
+    const pp = read('web/src/components/PropertyPanel.vue')
+    if (!ed || !pp) return false
     // mode 不得参与只读：预览态必须可改属性（行业口径）
     if (!/const panelReadOnly = computed\(\(\) => readOnly\.value\)/.test(ed)) {
       return false
     }
     // 必须真的接到属性面板上（算了不用 = 什么也没发生）
     if (!/:read-only="panelReadOnly"/.test(ed)) return false
-    // 只读文案只剩回收站一种来源，不得再出现"预览中为只读"
-    const i = ed.indexOf('const panelReadOnlyHint')
-    if (i < 0) return false
-    const hint = ed.slice(i, i + 200)
-    return /回收站/.test(hint) && !/预览中为只读/.test(hint)
+    // 只读文案只剩回收站一种来源
+    if (!/此笔记在回收站中，属性只读/.test(pp)) return false
+    if (/预览中为只读/.test(ed) || /预览中为只读/.test(pp)) return false
+    // 冗余不回归：readOnlyHint prop 链（双只读来源的残迹）不得复活。
+    // 断言钉**代码形态**而非裸词 —— 注释里合法地提到这个旧 prop 名（审计说明），
+    // 裸词匹配会把注释也判进去（与 P272 同类假红，第七十轮实测）。
+    if (/readOnlyHint\??\s*:/.test(ed) || /readOnlyHint\??\s*:/.test(pp)) return false
+    if (/:read-only-hint=/.test(ed) || /props\.readOnlyHint/.test(pp)) return false
+    return true
   })()],
 
   /*
@@ -3715,26 +3746,36 @@ checks.push(
 
   /*
    * 用户原话："方案书说是 `[笔记标题](/note/<uid>)`，但 uid 怎么获得？"
-   * 以及"打两个 `[[` 什么提示框都没有"。
+   * 以及"打一个 `[` 有提示，打两个 `[[` 什么提示框都没有"（第六十九轮合并
+   * source 后**依然没好**）。
    *
-   * 第六十九轮重做：`[[` 与 `[` 合并成**同一个 source**（CM6 只重跑 active 的
-   * source，拆两个 source 会让输入第二个 `[` 时 `[[` 的 source 永远不被问）。
-   * 补全改走服务端 `GET /api/notes/suggest`（不再拉最近 50 篇本地过滤）。
-   * 产物：`[[` 插 `[[标题]]`（wiki 主语），`[` 插 `标题](/note/<uid>)`。
+   * 第七十轮定位到真正根因（读 @codemirror/autocomplete 源码）：
+   *   · validFor 命中 ⇒ 不重查 source，而是拿旧候选按 doc.slice(from,to) 就地
+   *     模糊过滤 —— 旧 validFor `^\[{0,2}` 容得下 `[`，过滤词变成 `[` ⇒ 候选全灭；
+   *   · wiki 分支 from 落在 `[[` 之前 ⇒ 过滤词自带 `[[`，新候选也留不下。
+   * 修法：from 落在开括号**之后**（apply 只写闭括号一侧）+ **不给 validFor**
+   * （每次按键重查服务端，满足"部分文字继续检索"）+ `filter: false`（候选是
+   * 服务端检索排序的产物，不再让 CM 二次模糊过滤误杀别名命中）。
    */
-  ['P272 `[[`/`[` 共用同一补全源：`[[` 插 wiki 链接、`[` 插 uid 链接、走服务端检索', (() => {
-    const c = read('web/src/editor/completion.ts')
-    if (!c) return false
+  ['P272 `[[`/`[` 共用同一补全源：from 过括号后、无 validFor、filter:false、走服务端检索', (() => {
+    const cRaw = read('web/src/editor/completion.ts')
+    if (!cRaw) return false
+    // 反向断言必须先剥注释：文件头注释里**引用**了旧写法
+    // （`旧实现的 validFor: /^\[{0,2}…$/`）作为根因说明，不剥就会假红。
+    const c = cRaw.replace(/\/\/[^\n]*/g, '')
     // 同一个 source 内部按方括号个数分支，不再有独立的 wikiSource
     if (/const wikiSource: CompletionSource/.test(c)) return false
     if (!/const linkSource: CompletionSource = \(ctx: CompletionContext\) =>/.test(c)) return false
     // 匹配 `[[` 与 `[`（1~2 个方括号）
     if (!c.includes('/\\[{1,2}([^\\[\\]|\\n]{0,60})$')) return false
     if (!/const wiki = m\.text\.startsWith\('\[\['\)/.test(c)) return false
-    // 产物：wiki 插 [[标题]]，显式插 标题](/note/<uid>)
-    if (!c.includes('apply: wiki ? `[[${it.title}]]` : `${it.title}](/note/${it.uid})`')) return false
-    // validFor 必须容得下第二个方括号（否则输入 [[ 时框照样关）：`{0,2}` 是关键
-    if (!c.includes('validFor: /^\\[{0,2}')) return false
+    // 产物：wiki 插 标题]]（与留下的 `[[` 合成 [[标题]]），显式插 标题](/note/<uid>)
+    if (!c.includes('apply: wiki ? `${it.title}]]` : `${it.title}](/note/${it.uid})`')) return false
+    // 死因判据（反向钉死）：旧 validFor 容得下 `[`，第二个 `[` 让旧候选被 `[` 滤光
+    if (c.includes('validFor: /^\\[{0,2}')) return false
+    // from 必须落在开括号之后（过滤/替换范围不含方括号）+ 不做 CM 二次过滤
+    if (!c.includes('const from = m.from + open')) return false
+    if (!/filter: false/.test(c)) return false
     // 服务端检索（不再拉最近 50 篇本地过滤）
     if (!/const url = `\/api\/notes\/suggest\?limit=/.test(c)) return false
     if (!/export function scoreTitle\(title: string, q: string\): number/.test(c)) return false
@@ -3772,16 +3813,25 @@ checks.push(
    * 说出来；而只有「未分类」一列是**分组为空**时的正确行为（Notion board 同样
    * 只有 "No value"），缺的是一句解释。
    */
-  ['P274 看板列宽可分配（flex: 1 1 260px）+ 说明「两种视图」+ 单列提示', (() => {
+  ['P274 看板列宽等分（flex: 1 1 0 + min-width 240px）+ 说明「两种视图」+ 单列提示', (() => {
     const tv = read('web/src/views/TasksView.vue')
     if (!tv) return false
     const col = block('web/src/views/TasksView.vue', '.tv-col {')
     if (!col) return false
-    if (!/flex:\s*1 1 260px/.test(col)) return false
+    /*
+     * 【第七十六轮】基准从 `260px` 改为 `0`。
+     *
+     * `flex: 1 1 260px` 的基准是**内容偏好宽度**：于是同一块板上内容多的列分到
+     * 277px、只有两张卡的列只剩 203px，一行列宽参差。行业口径（Trello / Notion /
+     * Linear）一致是**等宽列** —— 基准设 0，剩余空间纯均分，可读下限由
+     * `min-width` 兜住。判据随设计同批反转：旧的两个写法都进反向断言。
+     */
+    if (!/flex:\s*1 1 0;/.test(col)) return false
     if (!/min-width:\s*240px/.test(col)) return false
-    // 反向：固定宽的旧写法不许回来（先剥注释 —— 解释性注释里就写着旧值）
+    // 反向：固定宽与"按内容加权"两种旧写法都不许回来（先剥注释）
     const code = tv.replace(/\/\*[\s\S]*?\*\//g, '')
     if (/flex:\s*0 0 260px/.test(code)) return false
+    if (/flex:\s*1 1 260px/.test(code)) return false
     // 两种视图的关系要写在界面上
     if (!/const singleUntagged = computed/.test(code)) return false
     const tpl = tv.replace(/<!--[\s\S]*?-->/g, '')
@@ -3880,6 +3930,789 @@ checks.push(
     if (!a.includes("closest?.('a.wiki-missing')")) return false
     if (!/onMissing\?\.\(/.test(a)) return false
     return pv.includes("detachNoteLinks = attachInternalNoteLinks(root, openNoteByUid, onWikiMissing)")
+  })()],
+
+  // 【第七十一轮 · 真缺陷】第一栏「标签管理」的篇数不随打标签实时变化。
+  //
+  // 用户的描述里藏着根因线索："点一下全部笔记再回来就好了"。右侧主区用
+  // `<KeepAlive :max="2">` 缓存路由视图（保留草稿 / 滚动 / 光标），回到同一视图
+  // **不会重新挂载** —— 只有 `onMounted` 取数的页面就永远停在上一次的结果上；
+  // 而"绕一圈"会把缓存挤掉，再回来是真挂载，于是看起来"绕一下才同步"。
+  //
+  // 判据钉两件事：① 五个管理视图都走 `useViewRefresh`（它同时挂 onMounted 与
+  // onActivated）；② 反向 —— 标签管理不许再把 `onMounted(load)` 当作唯一入口。
+  ['P280 管理视图激活即重取（KeepAlive 缓存不许让数据停在打开时）', (() => {
+    const comp = read('web/src/composables/useViewRefresh.ts')
+    if (comp === null) return false
+    if (!/onActivated\(/.test(comp)) return false
+    if (!/onMounted\(/.test(comp)) return false
+    for (const v of ['TagsView', 'TemplatesView', 'AttachmentsView', 'TrashView', 'TasksView']) {
+      const s = read(`web/src/views/${v}.vue`)
+      if (s === null) return false
+      if (!/useViewRefresh\(/.test(s)) return false
+    }
+    const tags = read('web/src/views/TagsView.vue') || ''
+    if (/onMounted\(\(\) => \{\s*void load\(\)/.test(tags)) return false
+    // 标签管理还要订阅数据变更：本页可见时，第二栏的批量打标也要让篇数动
+    if (!tags.includes("addEventListener('gnote:notes-changed'")) return false
+    return /useViewRefresh\(\(reason\) => load\(reason === 'activate'\)\)/.test(tags)
+  })()],
+
+  // 【第七十一轮 · 真缺陷】六套主题里有五套的 `--c-hover` 是**实色**，其中
+  // sand / midnight / espresso 与 `--c-surface-2` **完全同值**（比值 1.00）：
+  // 侧栏行、列表行悬停时屏幕上没有任何变化。paper 早就是半透明（压在任一表面
+  // 都是同幅度加深），但没推广到其余五套。
+  //
+  // 判据只钉**结构性成因**（半透明 + 不与表面同值 + active 比 hover 重），
+  // 不钉具体色值 —— 具体比值由 `tmp/c71-theme-audit.mjs` 逐对实算把关。
+  ['P281 六套主题：hover/active 为半透明且不得与次级表面同值', (() => {
+    const sels = [
+      '\n:root {',
+      ":root[data-theme='graphite'] {",
+      ":root[data-theme='sand'] {",
+      ":root[data-theme='graphite-dark'] {",
+      ":root[data-theme='midnight'] {",
+      ":root[data-theme='espresso'] {",
+    ]
+    for (const sel of sels) {
+      // 先剥注释：块内的说明文字里出现 `--c-hover` 字样会被裸词匹配误判
+      const b = block(TOK, sel).replace(/\/\*[\s\S]*?\*\//g, '')
+      if (!b) return false
+      const val = (name) => (b.match(new RegExp(`--c-${name}:\\s*([^;]+);`)) ?? [])[1]?.trim() ?? ''
+      const hover = val('hover')
+      const active = val('active')
+      const s2 = val('surface-2')
+      if (!s2) return false
+      // ① 必须半透明：实色只能对着某一个表面调，换到 surface-2 上就失效
+      if (!/^rgb\([^)]*\/\s*[\d.]+%\)$/.test(hover)) return false
+      if (!/^rgb\([^)]*\/\s*[\d.]+%\)$/.test(active)) return false
+      // ② 反向：不许与次级表面同值（历史上三套完全相等 ⇒ 悬停无反馈）
+      if (hover === s2 || active === s2) return false
+      // ③ active 必须比 hover 更重（透明度更大），否则"当前位置"和"指针在这"分不出
+      const alpha = (v) => Number((v.match(/\/\s*([\d.]+)%/) ?? [])[1] ?? 0)
+      if (!(alpha(active) > alpha(hover))) return false
+    }
+    return true
+  })()],
+
+  /*
+   * 【第七十二轮 · 真缺陷】把一篇笔记"移动到另一个文件夹"之后，**第一栏的文件夹
+   * 篇数**与**第三栏标题左边的归属**都停在旧值上，必须刷新整页。
+   *
+   * 用户补了一条极有价值的对照实验：从第二栏勾选后批量移动，第一栏的篇数**会**
+   * 变（因为列表的 `reload()` 里顺手广播了 `gnote:notes-changed`），但标题归属
+   * 仍然不变。两条路径各缺一半 —— 说明问题从来不是"服务端没存"，而是**通知没发**：
+   *
+   *   · 编辑器 ⋯ 菜单的"移动到…"（`onEdPick`）只 `load()` + `loadCrumbs()`，
+   *     一个事件都不发 ⇒ 左栏篇数、第二栏列表都不动；
+   *   · 第二栏的移动只发 `gnote:notes-changed`（只有左栏在听）⇒ 编辑器不知道
+   *     自己正在显示的那篇换了文件夹。
+   *
+   * 所以判据不是"某处加了 dispatch"，而是**三条路径都收口到同一个出口**，且
+   * 编辑器**双向**都能同步（自己改 → 通知别人；别人改 → 自己收到）。反向那条
+   * （不许再出现"loadCrumbs 之后直接 return"）是关键：只加正向，下次仍会漏。
+   */
+  ['P282 移动笔记：三条路径都收口到 onFolderChanged，编辑器双向同步归属', (() => {
+    const ed = read('web/src/views/NoteEditorView.vue')
+    const lv = read('web/src/views/NoteListView.vue')
+    if (!ed || !lv) return false
+
+    // ① 编辑器 ⋯ 菜单的移动分支：必须调用 onFolderChanged（不再自己拼一套）
+    const pickAt = ed.indexOf('async function onEdPick(')
+    if (pickAt < 0) return false
+    const pick = ed.slice(pickAt)
+    const brAt = pick.indexOf("if (edPickerKind.value === 'move')")
+    if (brAt < 0) return false
+    const branch = pick.slice(brAt, pick.indexOf('\n    }', brAt))
+    if (!branch.includes('onFolderChanged(folderId)')) return false
+    // 反向：不许回到"只重拉自己"的旧写法（那时面包屑靠 loadCrumbs 单独修过一次，
+    // 看着像对的，但左栏与第二栏完全没通知）
+    if (/await loadCrumbs\(\)/.test(branch)) return false
+
+    // ② onFolderChanged 三件事齐全：面包屑 + 左栏计数 + 第二栏就地更新
+    const ofcAt = ed.indexOf('function onFolderChanged(')
+    if (ofcAt < 0) return false
+    const ofc = ed.slice(ofcAt, ed.indexOf('\n}', ofcAt))
+    if (!ofc.includes('void loadCrumbs()')) return false
+    if (!ofc.includes('notifyNotesChanged()')) return false
+    if (!ofc.includes("kind: 'folder'")) return false
+
+    // ③ 编辑器要能收到"别处改了归属"（第二栏批量 / 右键移动）
+    if (!ed.includes("addEventListener('gnote:note-props', onExternalNoteProps)")) return false
+    if (!ed.includes("removeEventListener('gnote:note-props', onExternalNoteProps)")) return false
+    if (!/function onExternalNoteProps\(/.test(ed)) return false
+    // 幂等守卫：自己发的广播会立刻回到自己，值没变就不许重拉
+    if (!/\(note\.value\.folderId \?\? null\) === next/.test(ed)) return false
+
+    // ④ 第二栏两条移动路径都要发事件（批量 / 单篇）
+    if (!lv.includes('function notifyNoteProps(')) return false
+    if (!lv.includes("notifyNoteProps({ uid: u, kind: 'folder', folderId })")) return false
+    if (!lv.includes("notifyNoteProps({ uid, kind: 'folder', folderId })")) return false
+
+    // ⑤ 反向：编辑器的监听必须挂在生命周期上并在卸载时摘掉（否则 KeepAlive
+    //    多次进入会叠加监听器，一次移动触发 N 次重拉）
+    return /onMounted\(\(\) => window\.addEventListener\('gnote:note-props'/.test(ed)
+  })()],
+
+  /*
+   * 【第七十二轮】属性面板的"自定义属性"能加任意键，服务端的 `meta:<任意名>`
+   * 分组也早就支持 —— 但看板"分组依据"下拉里写死了 status / priority 两项，
+   * 第三个键在整个应用里**没有任何消费方**（填了等于扔进黑洞）。这一轮补上
+   * "候选由数据决定"的清单端点。
+   *
+   * 判据钉四件事：① 清单来自全库扫描（`json_each`）且排除系统槽位；② 路由
+   * 必须是**静态段排在 `/:uid` 之前**（否则 gin 把它当 uid）；③ 下拉真的渲染
+   * 这一组；④ 属性名校验接受 Unicode —— 否则中文键列出来了也点不动，等于没修。
+   */
+  ['P283 看板分组：自定义属性候选由全库扫描得出，不是写死的两项', (() => {
+    const svc = read('internal/services/propertyKeys.go')
+    if (svc === null) return false
+    if (!svc.includes('json_each(n.metadata)')) return false
+    if (!svc.includes('reservedMetadataKeys')) return false
+    // 列出来的键必须真的能当分组依据（否则"选了 400"比"不列"更糟）
+    if (!svc.includes('groupableKeyRe.MatchString(k.Name)')) return false
+    // 非标量值排除
+    if (!svc.includes("je.type IN ('text','integer','real','true','false')")) return false
+
+    const r = read('internal/routes/router.go') || ''
+    const at = r.indexOf('notes.GET("/property-keys"')
+    const uidAt = r.indexOf('notes.GET("/:uid", noteH.Get)')
+    if (at < 0 || uidAt < 0 || at > uidAt) return false
+
+    const tv = read('web/src/views/TasksView.vue')
+    if (tv === null) return false
+    if (!tv.includes("'/api/notes/property-keys'")) return false
+    if (!tv.includes('v-for="k in extraPropKeys"')) return false
+    // 反向：固定两项之后直接闭合 select = 又回到写死清单
+    if (/<option value="meta:priority">metadata\.priority<\/option>\s*<\/select>/.test(tv)) return false
+
+    // 属性名白名单必须接受 Unicode 字母（含中文）与连字符，仍拒绝 . ' 空格
+    const ts = read('internal/services/taskService.go') || ''
+    return ts.includes('`^[\\p{L}\\p{N}_-]{1,32}$`')
+  })()],
+  // ── 第七十三轮：搜索面板 / 多选提示 / 附件守卫 / 标签默认色 ─────────
+  //
+  // 本轮的共同形态是**"界面说成功了，但其实少了半条路"**：
+  //   · 搜索面板能搜、能点，但键盘用户按 ↑↓ 毫无反应（少了一半使用方式）；
+  //   · 多选态的提示在退出多选后还挂着（看起来像"连退出都没成功"）；
+  //   · 删掉一个正文还在用的附件，服务端一声不响（正文图片当场 404）。
+  // 三条都只有"真按一遍 / 真删一次"才会暴露，故判据钉的是**成因**。
+  ['P284 搜索面板：结果列表是 listbox，↑↓/Enter 可键盘操作', (() => {
+    const sp = read('web/src/components/SearchPanel.vue')
+    if (sp === null) return false
+    for (const n of [
+      'role="combobox"',
+      'aria-activedescendant',
+      '@keydown.down.prevent="moveCursor(1)"',
+      '@keydown.up.prevent="moveCursor(-1)"',
+      'role="listbox"',
+      'role="option"',
+      ':aria-selected',
+      'class="sp-foot"',
+      'class="sp-idle"',
+    ]) {
+      if (!sp.includes(n)) return false
+    }
+    // 5.4.3.1 P0：结果永远不许拼 HTML。
+    // **只看模板段、且先剥 HTML 注释**：注释里有两处写着"全程不碰 v-html"，
+    // 整文件 includes 会打到自己的说明上（"反向断言先剥注释"的同一条教训）。
+    const tpl = sp.slice(sp.indexOf('<template>'), sp.indexOf('</template>')).replace(/<!--[\s\S]*?-->/g, '')
+    if (/\bv-html\b/.test(tpl)) return false
+    // 范围切换是**分段控件**（两个选项同时摊开），不是描述当前状态的单按钮
+    if (!sp.includes('data-scope="title"') || !sp.includes('data-scope="full"')) return false
+    // 反向：旧形态是"一个 .sp-scope 按钮，文案随状态变" —— 那让用户必须点一下
+    // 才知道另一半是什么（选错范围 → 0 条结果，且看不出是自己选错了）。
+    return !/{{ scope === 'title' \? '仅标题' : '全文' }}/.test(sp)
+  })()],
+  ['P285 多选：选择态提示与列表错误分开，退出多选即清', (() => {
+    const s = read(LIST)
+    if (s === null) return false
+    if (!s.includes('const selectError = ref(')) return false
+    if (!s.includes('const inlineError = computed(() => errorText.value || selectError.value)')) return false
+    // 展示位只认 inlineError（两源合一），模板里不许再直接渲染 errorText
+    if (!s.includes('{{ inlineError }}')) return false
+    // 退出多选的两条入口都必须清：图标按钮（toggleSelectMode）与导航切换
+    // （exitSelectMode）。只清一条 = 另一条路径上提示照样残留。
+    const exitFn = block(LIST, 'function exitSelectMode')
+    const toggleFn = block(LIST, 'function toggleSelectMode')
+    if (!exitFn.includes("selectError.value = ''")) return false
+    if (!toggleFn.includes("selectError.value = ''")) return false
+    // 反向：选择类提示不许再写进 errorText（写了就会活到下次加载）
+    return !s.includes("errorText.value = '请先勾选笔记")
+  })()],
+  ['P286 附件删除：仍被正文/封面引用时 409，带 force 才放行', (() => {
+    const h = read('internal/handlers/attachmentHandler.go')
+    if (h === null) return false
+    if (!h.includes('services.CountAttachmentRefs')) return false
+    if (!h.includes('apierr.AttachmentInUse')) return false
+    if (!h.includes('c.Query("force")')) return false
+    // 错误码必须进 409 那一档（不进 status 映射 = 500，前端拿不到 409 分支）
+    const err = read('internal/apierr/apierr.go') || ''
+    if (!err.includes('AttachmentInUse = "ATTACHMENT_IN_USE"')) return false
+    if (!/JobNotCancellable, AttachmentInUse:/.test(err)) return false
+    const svc = read('internal/services/attachmentService.go') || ''
+    if (!svc.includes('func CountAttachmentRefs')) return false
+    // 谓词必须与封面移除同源：正文按 instr(content)、封面按 instr(metadata)。
+    // 只数"note_id 还绑着"会漏掉正文仍在引用的行（那正是会 404 的情形）。
+    if (!svc.includes('instr(content, ?) > 0')) return false
+    if (!svc.includes('instr(metadata, ?) > 0')) return false
+    // 前端收到 409 要弹二次确认，并用 force=1 重发 —— 直接吞掉就白拦了
+    const view = read('web/src/views/AttachmentsView.vue') || ''
+    return view.includes('e.status === 409') && view.includes('?force=1')
+  })()],
+  ['P287 附件管理：总数与占用取全量统计，列表可翻页', (() => {
+    const h = read('internal/handlers/attachmentHandler.go') || ''
+    if (!h.includes('func (h *AttachmentHandler) Stats')) return false
+    const svc = read('internal/services/attachmentService.go') || ''
+    if (!svc.includes('func GetAttachmentStats')) return false
+    if (!svc.includes('COALESCE(SUM(size), 0)')) return false
+    // 静态段必须排在 /:uid 之前（否则 gin 把它当 uid，或直接 panic）
+    const r = read('internal/routes/router.go') || ''
+    const at = r.indexOf('atts.GET("/stats"')
+    const uidAt = r.indexOf('atts.GET("/:uid/content"')
+    if (at < 0 || uidAt < 0 || at > uidAt) return false
+
+    const v = read('web/src/views/AttachmentsView.vue') || ''
+    if (!v.includes("'/api/attachments/stats'")) return false
+    if (!v.includes('allCursor') || !v.includes('async function loadMore')) return false
+    // 反向：头部不许再把"已加载页"当全库总数（附件 >200 个时这是在说谎）
+    if (/共 \{\{ all\.length \}\} 个附件/.test(v)) return false
+    const t = read('shared/types.ts') || ''
+    return t.includes('export interface AttachmentStats')
+  })()],
+  ['P288 标签：侧栏「+」与管理页共用一套默认色', (() => {
+    const p = read('web/src/tags/palette.ts')
+    if (p === null) return false
+    if (!p.includes('export const PRESET_TAG_COLORS')) return false
+    if (!p.includes('export const DEFAULT_TAG_COLOR')) return false
+    const tv = read('web/src/views/TagsView.vue') || ''
+    if (tv.includes("const PRESET_COLORS = [\n  '#3b82f6'")) return false // 色板不许再各存一份
+    if (!tv.includes('DEFAULT_TAG_COLOR')) return false
+    const side = read(SIDE) || ''
+    if (!side.includes('DEFAULT_TAG_COLOR')) return false
+    // 反向：写死的默认色必须消失（两处各写一个 = 同一动作两种结果）
+    return !side.includes("color: '#8a8a8a'")
+  })()],
+
+  // ═══════════════════════════════════════════════════════════════════
+  // 第七十五轮：卡片圆角与封面 · 多选操作条 · 回收站同步与重做 · 任务/看板/日历
+  // ═══════════════════════════════════════════════════════════════════
+
+  /*
+   * 卡片圆角：行业口径是 **8px 一档**（Notion 画廊 6px / Apple Notes 8px /
+   * Bear 8px）。方角（0）在浅色底上读作"表格单元格"，12px 以上读作"玩具"。
+   * 封面不能锁死 16:9 全高 —— 栏宽 420px 时封面 236px，比正文区还高。
+   */
+  ['P289 卡片圆角 8px、封面 16:9 但有 max-height 封顶', (() => {
+    const NC = 'web/src/components/NoteCard.vue'
+    const cardBlk = block(NC, '.card {')
+    if (!cardBlk) return false
+    if (!/border-radius:\s*var\(--radius-md\)/.test(cardBlk)) return false
+    const cover = block(NC, '.card-cover {')
+    if (!cover) return false
+    if (!/aspect-ratio:\s*16 \/ 9/.test(cover)) return false
+    return /max-height:\s*\d+px/.test(cover)
+  })()],
+
+  /*
+   * 多选操作条：四个纯文字描边按钮 → 图标 + 文字工具条。
+   * 图标承担"扫一眼识别"，文字承担"确认"；删除的危险色只染图标不整块变红。
+   */
+  ['P290 多选操作条：图标 + 文字（不是四个纯文字按钮）', (() => {
+    const s = read(LIST)
+    if (!s) return false
+    if (!s.includes('<FolderInput :size="18"')) return false
+    if (!s.includes('<Tag :size="18"')) return false
+    if (!s.includes('<Archive :size="18"')) return false
+    if (!s.includes('<Trash2 :size="18"')) return false
+    const btnCss = block(LIST, '.act-btn {')
+    if (!/display:\s*flex/.test(btnCss)) return false
+    return s.includes('class="sel-done"')
+  })()],
+
+  /*
+   * 编辑器移入回收站后第二栏不更新：根因是 note-props 判别联合缺 trash 分支。
+   * `kind:'trash'` 从编辑器广播，列表就地摘除该条（不 reload、不动滚动位置）。
+   */
+  ['P291 note-props 增加 kind:\'trash\'（编辑器→列表就地摘除）', (() => {
+    const ed = read(ED)
+    if (!ed) return false
+    if (!ed.includes("kind: 'meta' | 'folder' | 'tags' | 'trash'")) return false
+    if (!ed.includes("kind: 'trash'")) return false
+    const lv = read(LIST)
+    if (!lv) return false
+    if (!lv.includes("kind: 'meta' | 'folder' | 'tags' | 'trash'")) return false
+    return lv.includes("d.kind === 'trash'")
+  })()],
+
+  /*
+   * 回收站批量彻底删除：后端 batch 增加 purge 动作（对齐单篇 DeletePermanent），
+   * 前端回收站多选后可批量恢复 / 批量彻底删除。
+   */
+  ['P292 回收站批量：purge 动作 + 恢复/彻底删除按钮', (() => {
+    const svc = read('internal/services/noteAdvanced.go')
+    if (!svc) return false
+    if (!svc.includes('case "purge":')) return false
+    const tv = read('web/src/views/TrashView.vue')
+    if (!tv) return false
+    if (!tv.includes("action: 'purge'")) return false
+    return tv.includes('恢复') && tv.includes('彻底删除')
+  })()],
+
+  /*
+   * 回收站界面三段：头部（标题+计数+保留期+清空）/ 批量条 / 卡片网格。
+   * 卡片必须带"剩余天数"（不是只显示删除日期）。
+   */
+  ['P293 回收站：头部 + 批量条 + 卡片网格 + 保留期', (() => {
+    const tv = read('web/src/views/TrashView.vue')
+    if (!tv) return false
+    if (!tv.includes('class="tr-head"')) return false
+    if (!tv.includes('class="tr-bar"')) return false
+    if (!tv.includes('class="tr-grid"')) return false
+    if (!tv.includes('class="tr-card"')) return false
+    if (!tv.includes('清空回收站')) return false
+    return /天后清理|天后自动清理/.test(tv)
+  })()],
+
+  /*
+   * 任务视图：状态筛选是连体分段控件（三个 aria-pressed 互斥），
+   * 任务行有来源笔记与跳转箭头。
+   */
+  ['P294 任务视图：分段控件 + 行结构（勾选/标题/来源/箭头）', (() => {
+    const tv = read('web/src/views/TasksView.vue')
+    if (!tv) return false
+    if (!tv.includes(":aria-pressed=\"statusFilter === 'open'\"")) return false
+    if (!tv.includes(":aria-pressed=\"statusFilter === 'done'\"")) return false
+    if (!tv.includes(":aria-pressed=\"statusFilter === 'all'\"")) return false
+    if (!tv.includes('class="tv-row"')) return false
+    return tv.includes('class="tv-go"')
+  })()],
+
+  /*
+   * 日历：今天按钮（回到本月）+ 月份统计副标题 + 今天用实心圆点（不是整格描边）。
+   */
+  ['P295 日历：今天按钮 + 月份统计 + 今天圆点', (() => {
+    const cv = read('web/src/views/CalendarView.vue')
+    if (!cv) return false
+    if (!cv.includes('class="cal-today"')) return false
+    if (!cv.includes('monthStats')) return false
+    // 今天标记：日期数字上画实心圆点（.cal-cell.today .cal-day 背景变 accent）
+    return cv.includes('.cal-cell.today .cal-day')
+  })()],
+
+  /*
+   * 看板卡片：拖拽把手悬停才显形（不是常驻）；卡片结构是勾选圆 + 标题。
+   * 常驻把手在每张卡上画一个 ≡ 图标，16 张卡 = 16 个噪音点。
+   */
+  ['P296 看板卡片：拖拽把手悬停显形 + 勾选圆在左', (() => {
+    const tv = read('web/src/views/TasksView.vue')
+    if (!tv) return false
+    if (!tv.includes('.tv-card:hover .tv-grip')) return false
+    return tv.includes('class="tv-card-act"')
+  })()],
+
+  /*
+   * ── 第七十六轮：属性面板的候选层必须是**浮层**（不参与宿主布局）──────
+   *
+   * 用户报的现象链：
+   *   ① "点击添加标签后，弹出的标签列表框会不会使得属性面板重排重绘"；
+   *   ② "标签很多以后，下拉框是不是会很长，把属性面板撑爆"；
+   *   ③ "点击清除按钮，重新出现 + 按钮，然后图标面板没有收起来，再点 +，
+   *      这时图标面板反而收起来了"。
+   *
+   * ①② 是同一件事：候选层原来是面板内的**内联块**（实测展开把 `.pp` 的
+   * scrollHeight 从 877 抬到 1146，下面五节整体位移 270px+）。③ 是浮层状态与
+   * 图标状态脱钩（选中/清除都不收，于是"再点 + 等于按了一次开关"）。
+   *
+   * 判据钉的是**结构**而不是数字：内联块不许回来、浮层必须 Teleport + fixed、
+   * 关闭只能发生在 `setIcon` 这一个出口上。
+   */
+  ['P297 属性面板：标签/图标候选层是 Teleport + fixed 浮层（不再内联撑高面板）', (() => {
+    const pp = read('web/src/components/PropertyPanel.vue')
+    const pop = read('web/src/components/PanelPopover.vue')
+    if (!pp || !pop) return false
+    // 浮层组件本身：必须真的搬出宿主（.pp 是滚动容器、.shell-main 有 contain: paint）
+    if (!/<Teleport\s+to="body">/.test(pop)) return false
+    if (!/position:\s*fixed/.test(pop)) return false
+    // 定位必须由锚点 rect 实算，且纵向能上翻（下方放不下时）
+    if (!/getBoundingClientRect\(\)/.test(pop)) return false
+    if (!/roomBelow/.test(pop) || !/roomAbove/.test(pop)) return false
+    // 点外部与 Esc 是浮层的必备出口
+    if (!/pointerdown/.test(pop) || !/Escape/.test(pop)) return false
+    // 两处候选层都走它
+    if (!pp.includes('<PanelPopover')) return false
+    if (!/:open="tagPicker"/.test(pp) || !/:open="iconPicker"/.test(pp)) return false
+    if (!pp.includes(':anchor="tagAnchor"') || !pp.includes(':anchor="iconAnchor"')) return false
+    // 反向：内联展开的旧结构不许回来（先剥注释）
+    const code = pp.replace(/\/\*[\s\S]*?\*\//g, '').replace(/<!--[\s\S]*?-->/g, '')
+    if (/<div v-if="tagPicker" class="pp-picker">/.test(code)) return false
+    if (/<div v-if="iconPicker" class="pp-emoji">/.test(code)) return false
+    // 触发按钮必须常驻：它同时是浮层锚点，随展开而消失会让浮层停在旧坐标
+    if (/v-if="!tagPicker"/.test(code)) return false
+    return /ref="tagBtn"/.test(code) && /ref="iconBtn"/.test(code)
+  })()],
+
+  /*
+   * 图标是**单选**：选完即收。「清除」也是"选中无"，同样收。
+   * 关闭写在 `setIcon` 唯一出口上 —— 三条路径（选一枚 / 选同一枚 / 清除）
+   * 各自写一遍必漏一处，这正是用户报的"清除后网格不收、再点 + 反而收起"。
+   */
+  ['P298 图标：选中/清除后浮层自动关闭（关闭只在 setIcon 出口）', (() => {
+    const pp = stripComments('web/src/components/PropertyPanel.vue')
+    if (!pp) return false
+    const fn = block('web/src/components/PropertyPanel.vue', 'function setIcon(')
+    if (!fn) return false
+    if (!/iconPicker\.value = false/.test(fn)) return false
+    // 反向：旧的"点一下取反"开关写法不许回来
+    if (/iconPicker = !iconPicker/.test(pp)) return false
+    // 清除必须走同一个出口（否则又分叉出一条不关浮层的路径）
+    return /@click="setIcon\(''\)"/.test(pp)
+  })()],
+
+  /*
+   * "标签很多"的两个兜底：候选上限 + 计数说明（用户要知道"是不是还有没显示的"）。
+   * 上限本身是语义而不是省性能：超过三屏之后没人滚动着找，应该打字。
+   */
+  ['P299 标签候选：上限常量 + 计数说明 + 「完成」出口', (() => {
+    const pp = read('web/src/components/PropertyPanel.vue')
+    if (!pp) return false
+    if (!/TAG_CANDIDATE_LIMIT\s*=\s*\d+/.test(pp)) return false
+    if (!/out\.length >= TAG_CANDIDATE_LIMIT/.test(pp)) return false
+    if (!pp.includes('pp-picker-count')) return false
+    if (!pp.includes('pp-picker-done')) return false
+    // 索引化：每次按键对全部标签重复 toLowerCase 是"标签多就卡"的真实来源
+    return /tagIndex = computed/.test(pp) && /tagAvailableCount = computed/.test(pp)
+  })()],
+
+  /*
+   * 日历必须能**跳到任意年份**（用户原话："比如要选择 2021 年，是没法跳的"）。
+   * 口径：标题可点 + 两级网格（月份 / 年份），不是"逐月翻 59 次"。
+   */
+  ['P300 日历：标题可点 + 年月两级网格（任意年份两次点击可达）', (() => {
+    const cv = read('web/src/views/CalendarView.vue')
+    if (!cv) return false
+    if (!cv.includes('class="cal-h1-btn"')) return false
+    if (!cv.includes('class="cal-pick"')) return false
+    if (!/pickerStep/.test(cv)) return false
+    if (!/function chooseYear\(/.test(cv) || !/function chooseMonth\(/.test(cv)) return false
+    // 年份窗口以当前年为第 6 格：往前 5 年必须直接可点（2021 之于 2026）
+    if (!/yearBase\.value = ymYear\.value - 5/.test(cv)) return false
+    // 二级网格是 12 年一屏
+    if (!/YEARS_PER_PAGE\s*=\s*12/.test(cv)) return false
+    // 反向：标题不许退回不可点的纯文本
+    const tpl = cv.replace(/<!--[\s\S]*?-->/g, '')
+    return !/<h1 class="cal-h1">\{\{ monthLabel \}\}<\/h1>/.test(tpl)
+  })()],
+
+  /*
+   * 42 个圆角卡片 ≠ 日历。
+   * 上一版每格 1px 描边 + 8px 圆角，铺满屏幕读作"卡片网格"；行业口径
+   * （Apple / Google / Outlook / Notion Calendar）都是**一张带内部分隔线的表**。
+   */
+  ['P301 日历：连续网格（gap 0 / 格子无圆角 / 只有右下线）', (() => {
+    const grid = block('web/src/views/CalendarView.vue', '.cal-grid {')
+    const cell = block('web/src/views/CalendarView.vue', '.cal-cell {')
+    if (!grid || !cell) return false
+    if (!/gap:\s*0;/.test(grid)) return false
+    if (!/border-right:\s*1px solid var\(--cal-line\)/.test(cell)) return false
+    if (!/border-bottom:\s*1px solid var\(--cal-line\)/.test(cell)) return false
+    if (!/border-radius:\s*0;/.test(cell)) return false
+    // 反向：整格描边的旧写法不许回来
+    return !/border:\s*1px solid color-mix/.test(cell)
+  })()],
+
+  /*
+   * 看板：列高由内容决定（不撑满视口）+ 单层滚动 + 空提示无虚线框 + 分组不靠描边。
+   *
+   * 三个都是"看起来能用"级别的缺陷：四列拉满整屏、一列两个滚动条、八个虚线框。
+   * 修法记在 `.tv-board` 的注释里 —— 两条"让列齐平"的路都试过并且都失败
+   * （`stretch` + 容器 grow ⇒ 回到撑满；`stretch` + 容器不 grow ⇒ basis 与列高
+   * 互为依赖，浏览器按撑满解析）。正解是**列高随内容 + 底色压到 32% 且不描边**：
+   * 参差在 32% 的底色下几乎不可见，而"空列不撑满"这条保住了。
+   */
+  ['P302 看板：列高随内容 + 单层滚动 + 空提示无虚线框 + 分组不靠描边', (() => {
+    const tv = read('web/src/views/TasksView.vue')
+    if (!tv) return false
+    const board = block('web/src/views/TasksView.vue', '.tv-board {')
+    if (!board) return false
+    if (!/align-items:\s*flex-start/.test(board)) return false
+    // 反向只看 `.tv-board` 这一块：`flex-start` 在 `.tv-row` 里是正确写法。
+    if (/align-items:\s*stretch/.test(board)) return false
+    const zone = block('web/src/views/TasksView.vue', '.tv-zone {')
+    if (!zone) return false
+    if (/overflow-y:\s*auto/.test(zone)) return false
+    const hint = block('web/src/views/TasksView.vue', '.tv-zone-hint {')
+    if (!hint) return false
+    if (/border:\s*1px dashed/.test(hint)) return false
+    const col = block('web/src/views/TasksView.vue', '.tv-col {')
+    if (!col) return false
+    // 分组暗示 = 32% 底色；描边会让"容器"与"卡片"同权
+    if (!/background:\s*color-mix\(in srgb, var\(--c-surface-2\) 32%, transparent\)/.test(col)) return false
+    return !/border:\s*1px solid var\(--c-border\)/.test(col)
+  })()],
+
+  /*
+   * ── 第七十七轮：移动端抽屉层次 ────────────────────────────────────────
+   *
+   * 用户原话："点击底下的菜单，左边弹出来窗体层次不对，它应当是最高，结果它在
+   * 底下一排菜单的下面一层。"
+   *
+   * 两个成因都不能少改一个：
+   *   ① 几何 —— 抽屉是 `.shell` 内的 absolute，而 `.app-main.has-tabbar` 有
+   *      56px 下内边距，抽屉下缘永远停在底栏上沿；
+   *   ② 层级 —— 遮罩与底栏都写成 `calc(--z-drawer - 1)` = 99，同值只按 DOM
+   *      顺序决胜负，而底栏渲染在 AppShell 之后。
+   */
+  ['P303 层级阶梯：底栏 90 < 遮罩 95 < 抽屉 100（不再借用 calc 表达式）', (() => {
+    const tok = read(TOK)
+    if (!tok) return false
+    const num = (n) => {
+      const m = tok.match(new RegExp('--' + n + ':\\s*(\\d+)'))
+      return m ? Number(m[1]) : NaN
+    }
+    const tabbar = num('z-tabbar')
+    const scrim = num('z-scrim')
+    const drawer = num('z-drawer')
+    if (!(tabbar < scrim && scrim < drawer)) return false
+    const shell = V39(SHELL) || ''
+    const bar = V39('web/src/components/MobileTabBar.vue') || ''
+    // 底栏占独立一档
+    if (!/z-index:\s*var\(--z-tabbar/.test(bar)) return false
+    // 抽屉与遮罩各占一档
+    if (!/z-index:\s*var\(--z-drawer/.test(shell)) return false
+    if (!/z-index:\s*var\(--z-scrim/.test(shell)) return false
+    // 反向：谁都不许再"借抽屉-1"（那个表达式让胜负取决于 DOM 顺序）
+    if (/z-index:\s*calc\(var\(--z-drawer/.test(shell)) return false
+    return !/z-index:\s*calc\(var\(--z-drawer/.test(bar)
+  })()],
+
+  ['P304 移动端抽屉：fixed 全屏（不被底栏内边距截短）', (() => {
+    const side = block(SHELL, '.shell-side {')
+    if (!side) return false
+    // 用"行首声明"匹配而不是裸串：这块的注释里就写着 `position: absolute` 的
+    // 来龙去脉，裸串会把注释判成声明（反向断言会因此假红）。
+    if (!/^\s*position:\s*fixed;/m.test(side)) return false
+    if (!/^\s*top:\s*0;/m.test(side)) return false
+    if (!/^\s*bottom:\s*0;/m.test(side)) return false
+    // 反向：绝对的旧写法不许回来（它会被 .shell 的内容盒裁在底栏之上）
+    return !/^\s*position:\s*absolute;/m.test(side)
+  })()],
+
+  /*
+   * 分体按钮：主段直接建空白、尾段弹菜单（新建空白 / 从模板）。
+   * 用户要的是"合为一个按钮 + 下拉菜单"，行业正解是 M3 split button ——
+   * 最高频的动作不许多付一次点击，变体挂在尾段的三角上。
+   */
+  ['P305 新建=分体按钮：主段建空白 + 尾段弹菜单（两条动作写全）', (() => {
+    const v = V39(LIST) || ''
+    if (!v.includes('class="list-new-split"')) return false
+    if (!v.includes('aria-haspopup="menu"')) return false
+    if (!v.includes('role="menuitem"')) return false
+    if (!/新建空白笔记/.test(v) || !/从模板新建/.test(v)) return false
+    if (!/function toggleCreateMenu\(/.test(v)) return false
+    if (!/function onCreateFromTemplate\(/.test(v)) return false
+    // 关闭必须是开关语义（再点收起），不能只开不收
+    if (!/if \(createMenuOpen\.value\) \{\s*createMenuOpen\.value = false/.test(v)) return false
+    const wrap = block(LIST, '.list-new-split {')
+    if (!wrap || !/display:\s*inline-flex/.test(wrap)) return false
+    const caret = block(LIST, '.list-new-caret {')
+    if (!caret) return false
+    // 半宽 + 只有外侧圆角 + 发丝分隔线（间距会让它重新读成两颗按钮）
+    if (!/width:\s*calc\(var\(--tap-min\) \/ 2\)/.test(caret)) return false
+    if (!/border-radius:\s*0 var\(--radius-sm\) var\(--radius-sm\) 0/.test(caret)) return false
+    return /box-shadow:\s*inset 1px 0 0 var\(--c-border\)/.test(caret)
+  })()],
+
+  ['P306 标题栏置顶 / 收藏有 hover 提示（且随状态改写）', (() => {
+    const ed = V39(ED) || ''
+    if (!ed.includes(`:title="isPinned ? '取消置顶' : '置顶（固定到列表顶部）'"`)) return false
+    return ed.includes(`:title="isFavorite ? '取消收藏' : '收藏'"`)
+  })()],
+
+  /*
+   * 遮罩色收口：全站模态遮罩只读 `--scrim`，不再各写 rgba(0,0,0,.45/.35)。
+   * 上一轮之前 13 个组件里有三种写法（45% / 35% / rgba 字面量），
+   * 同一屏弹出两个对话框会看到两种暗度。
+   */
+  ['P307 模态遮罩色收口到 --scrim（各组件不再写死 rgba）', (() => {
+    const files = [
+      'web/src/App.vue',
+      'web/src/components/ConfirmDialog.vue',
+      'web/src/components/CommandPalette.vue',
+      'web/src/components/ConflictDialog.vue',
+      'web/src/components/PickerDialog.vue',
+      'web/src/components/SettingsDialog.vue',
+      'web/src/components/ShortcutsDialog.vue',
+      'web/src/components/SearchPanel.vue',
+      'web/src/components/QuickCaptureDialog.vue',
+      'web/src/components/TemplatePickerDialog.vue',
+      'web/src/components/VersionHistoryDialog.vue',
+      'web/src/views/TagsView.vue',
+      'web/src/views/AttachmentsView.vue',
+    ]
+    for (const f of files) {
+      const s = V39(f)
+      if (s === null) return false
+      if (!s.includes('var(--scrim')) return false
+      if (/background:\s*rgba\(0, 0, 0, 0?\.(45|35)\)/.test(s)) return false
+    }
+    return true
+  })()],
+
+  /*
+   * 导入导出：拖放区是文件导入这一步的行业形态（Obsidian / Joplin / Notion
+   * 的导入页都是"拖进来或点选"）。同时清掉列表批量遮罩上那层 1px 模糊 ——
+   * 看不清、却要每帧重采样整栏底图。
+   */
+  ['P308 导入导出：拖放接收区 + 分区图标 + 操作栏分隔线；列表遮罩无模糊', (() => {
+    const tv = V39('web/src/views/TransferView.vue') || ''
+    if (!tv.includes('class="tr-drop"')) return false
+    if (!/function onDrop\(ev: DragEvent\)/.test(tv)) return false
+    // dragDepth 计数：dragleave 会在每个子元素上各触发一次，布尔量会闪
+    if (!/dragDepth/.test(tv)) return false
+    if (!tv.includes('class="tr-card-ico"')) return false
+    const acts = block('web/src/views/TransferView.vue', '.tr-actions {')
+    if (!acts || !/border-top:\s*1px solid var\(--c-border\)/.test(acts)) return false
+    const mask = block(LIST, '.list-mask {')
+    if (!mask) return false
+    return !/backdrop-filter/.test(mask)
+  })()],
+
+  /*
+   * ── 【第七十八轮】动效与"激活态不许改字重" ──────────────────────────
+   *
+   * 两条都是**可回归的形态判据**，不是审美：
+   *   · 动效令牌：三处时长与两条曲线必须存在，否则各组件又会各写一套；
+   *   · 导航激活前景色：六套主题各一档 —— 少一套就有主题在 `--c-nav-active-fg`
+   *     上回落成强调色，而强调色压激活底实测只有 3.2–4.1（不达 4.5）。
+   */
+  ['P309 动效令牌 + 六套导航激活前景色齐备', (() => {
+    const t = read('web/src/styles/tokens.css') || ''
+    for (const k of ['--dur-fast: 120ms', '--dur-base: 180ms', '--dur-slow: 240ms', '--ease-standard:', '--ease-exit:']) {
+      if (!t.includes(k)) return false
+    }
+    return (t.match(/--c-nav-active-fg:/g) || []).length === 6
+  })()],
+
+  /*
+   * 共享动效文件：遮罩淡入 + 抽屉/面板滑入，且必须带减动效守卫。
+   * 少那条守卫，前庭敏感用户会被每次开合的位移影响到。
+   */
+  ['P310 共享浮层动效文件落位（含减动效守卫）', (() => {
+    if (!has('web/src/main.ts', "import './styles/motion.css'")) return false
+    const m = read('web/src/styles/motion.css') || ''
+    if (!m.includes('.scrim-enter-active')) return false
+    if (!m.includes('.sheet-enter-active')) return false
+    if (!m.includes('.sheet-leave-active')) return false
+    return /prefers-reduced-motion:\s*reduce/.test(m)
+  })()],
+
+  /*
+   * 右侧面板进出场。三条一起才成立：
+   *   ① 用了 `<Transition>`（纯 CSS 过渡在 v-if 上是不生效的 —— 元素插入那一刻
+   *      两条规则同时存在，浏览器直接算成终态，观感仍是"直接出现"）；
+   *   ② 退场期间**内容还在**（`lastPanelKind`），否则用户看到一块空壳往下滑；
+   *   ③ 子面板的判定不许再直接读 `activePanel`（那一置 null 就卸了）。
+   */
+  ['P311 右侧面板进出场：Transition + 退场保留内容 + 减动效', (() => {
+    const ed = V39('web/src/views/NoteEditorView.vue') || ''
+    if (!ed.includes('<Transition name="sheet">')) return false
+    if (!ed.includes('<Transition name="scrim">')) return false
+    if (!/const lastPanelKind = ref/.test(ed)) return false
+    if (ed.includes(`v-if="activePanel === 'property'"`)) return false
+    if (!ed.includes(`v-if="lastPanelKind === 'property'"`)) return false
+    return /prefers-reduced-motion:\s*reduce[\s\S]{0,200}\.panel\.sheet-enter-active/.test(ed)
+  })()],
+
+  /*
+   * 悬停预览态**一交互就固定**。
+   *
+   * 这是本轮修的真缺陷：预览态只有 hover 一条生命线，而面板内的候选浮层
+   * （Teleport 到 body）与原生文件选择框都会把焦点带出容器 ⇒ `focusout` 判据
+   * 立刻把面板卸掉 ⇒ "点了添加标签/添加封面，面板一收，什么也没发生"。
+   */
+  ['P312 悬停预览态一经交互即固定（别再靠 focusout 兜浮层）', (() => {
+    const ed = V39('web/src/views/NoteEditorView.vue') || ''
+    if (!/function pinPeekedPanel\(\): void/.test(ed)) return false
+    if (!/@pointerdown="pinPeekedPanel"/.test(ed)) return false
+    if (!/@focusin="pinPeekedPanel"/.test(ed)) return false
+    // 固定必须是"落成真固定态"，不能只是压住 peek（否则移开又没了）
+    if (!/panel\.value = kind/.test(ed)) return false
+    return /writePanelState\(kind\)/.test(ed)
+  })()],
+
+  /*
+   * 激活态**不许改字重**。字重会改字形步进 ⇒ 行内每一项重新量宽 ⇒ 真实重排；
+   * 侧栏是左侧对齐 + 省略号 + 右侧计数，一次加粗会让整行文字跳一下。
+   * 底色给"位置"，前景色给"当前"，两条通道都不靠字重。
+   */
+  ['P313 侧栏激活项：底色 + 前景色，不改字重', (() => {
+    const b = block('web/src/components/SidebarNav.vue', '.side-active {')
+    if (!b) return false
+    if (/font-weight/.test(b)) return false
+    if (!/background:\s*var\(--c-active/.test(b)) return false
+    return /color:\s*var\(--c-nav-active-fg/.test(b)
+  })()],
+
+  /* 同一条纪律落到设置窗体的导航与分段控件上。 */
+  ['P314 设置：导航项与档位控件的选中态不靠字重', (() => {
+    const nav = block('web/src/components/SettingsDialog.vue', '.st-nav-item.is-active {')
+    const seg = block('web/src/components/SettingsDialog.vue', '.st-seg-btn.is-on {')
+    if (!nav || !seg) return false
+    if (/font-weight/.test(nav) || /font-weight/.test(seg)) return false
+    return nav.includes('--c-nav-active-fg') && seg.includes('--c-nav-active-fg')
+  })()],
+
+  /*
+   * 写作统计：**先给结论数字，再给明细热图**。
+   * 并且三个数字必须复用已取回的热图数组 —— 这一段里出现 `api.get` 就说明
+   * 又发了一次请求（这一栏原本只有热图那一次）。
+   */
+  ['P315 写作统计：结论数字在热图之前，且不新增请求', (() => {
+    const s = V39('web/src/components/SettingsDialog.vue') || ''
+    for (const k of ['const wordsToday', 'const streakDays', 'const bestDay', 'class="st-stats"']) {
+      if (!s.includes(k)) return false
+    }
+    const i = s.indexOf('const wordsToday')
+    const j = s.indexOf('const streakDays')
+    if (i < 0 || j < 0) return false
+    return !/api\.get/.test(s.slice(i, j + 500))
+  })()],
+
+  /*
+   * 管理视图的列表形态：**一张卡片 + 发丝线分行**，不再是 N 张描边小卡。
+   * 反向断言（行上不许有完整 `border:`）是必要的 —— 只加不删，旧写法留着
+   * 依旧是"每行一圈框"。
+   */
+  ['P316 标签 / 附件列表改为单卡片 + 发丝线分行', (() => {
+    const tgList = block('web/src/views/TagsView.vue', '.tg-list {')
+    if (!tgList || !/border:\s*1px solid var\(--c-border\)/.test(tgList)) return false
+    const tgRow = block('web/src/views/TagsView.vue', '.tg-row {')
+    if (!tgRow) return false
+    if (/border:\s*1px solid var\(--c-border\)/.test(tgRow)) return false
+    if (!/border-top:\s*1px solid var\(--c-border\)/.test(tgRow)) return false
+    const atRow = block('web/src/views/AttachmentsView.vue', '.at-row {')
+    if (!atRow) return false
+    if (/border:\s*1px solid var\(--c-border\)/.test(atRow)) return false
+    return /border-top:\s*1px solid var\(--c-border\)/.test(atRow)
+  })()],
+
+  /*
+   * 文案守卫：三份管理视图的行内按钮**按 textContent 精确匹配**（5 个 acc
+   * 脚本据此点按）。加图标安全（SVG 没有文本节点），改字就会全红。
+   */
+  ['P317 管理视图按 textContent 匹配的文案未变', (() => {
+    const need = [
+      ['web/src/views/TagsView.vue', ['查看笔记', '编辑', '删除']],
+      ['web/src/views/AttachmentsView.vue', ['恢复关联', '打开', '移入待清理']],
+      ['web/src/views/TemplatesView.vue', ['用此模板新建', '删除']],
+    ]
+    for (const [f, list] of need) {
+      const s = V39(f)
+      if (s === null) return false
+      for (const k of list) if (!s.includes(k)) return false
+    }
+    return true
   })()],
 )
 

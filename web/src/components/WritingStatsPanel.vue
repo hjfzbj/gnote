@@ -15,6 +15,7 @@
 //  ④ 完整版热图（可点击跳转）在设置页（4.9 / M3.10），本组件是侧边栏的
 //     常驻迷你形态（4.10 表格"侧边栏底部固定区（迷你）"）。
 import { computed, onMounted, ref } from 'vue'
+import { Flame } from '@lucide/vue'
 import { api } from '../api/client'
 import type { DailyStatItem } from '@shared/types'
 
@@ -105,7 +106,11 @@ function level(words: number): number {
         <div class="ws-bar-inner" :style="{ width: Math.min(100, (today?.progress ?? 0) * 100) + '%' }" />
       </div>
     </div>
-    <div class="ws-streak">连续写作 {{ streak }} 天{{ wroteToday ? '（今天已写）' : '' }}</div>
+    <div class="ws-streak">
+      <Flame :size="13" aria-hidden="true" />
+      <span>连续写作 <strong>{{ streak }}</strong> 天</span>
+      <span v-if="wroteToday" class="ws-flag">今天已写</span>
+    </div>
     <div class="ws-heat" aria-hidden="true">
       <span
         v-for="c in cells"
@@ -138,26 +143,58 @@ function level(words: number): number {
 }
 .ws-words {
   font-size: var(--fs-18);
+  line-height: 1.2;
   color: var(--c-text);
+  /* 等宽数字：这个数字每保存一次都会变，比例数字会让整行左右抖动。 */
+  font-variant-numeric: tabular-nums;
 }
 .ws-goal {
   font-size: var(--fs-12);
   color: var(--c-muted);
+  font-variant-numeric: tabular-nums;
 }
 .ws-bar {
   flex: 1 1 100%;
-  height: 4px;
+  height: 5px;
   border-radius: 999px;
   background: var(--c-surface-2);
   overflow: hidden;
 }
 .ws-bar-inner {
   height: 100%;
+  /* 有进度但极小时也要看得见（1px 的"几乎为 0"等于没画）。 */
+  min-width: 3px;
+  border-radius: 999px;
   background: var(--c-accent);
+  transition: width var(--dur-base, 180ms) var(--ease-standard, ease);
 }
+/*
+ * 连续天数：图标 + 数字 + 一个"今天已写"的小标记。
+ *
+ * 这里是侧栏底部唯一的"成就型"信息，数字用 600 加粗 —— 它是**静态**的
+ * （每次挂载算一次），不随交互变，不会引起重排抖动：加粗的性能代价只在
+ * "状态切换时改字重"这一种情况，静态排版没有。
+ */
 .ws-streak {
+  display: flex;
+  align-items: center;
+  gap: 4px;
   font-size: var(--fs-12);
   color: var(--c-muted);
+}
+.ws-streak strong {
+  font-weight: 600;
+  color: var(--c-text);
+  font-variant-numeric: tabular-nums;
+}
+.ws-flag {
+  margin-left: auto;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--c-accent) 12%, transparent);
+  color: var(--c-nav-active-fg, var(--c-accent));
+  font-size: 10px;
+  line-height: 1.8;
 }
 .ws-heat {
   display: grid;

@@ -1,0 +1,67 @@
+/*
+ * 共享的浮层进出场（【第七十八轮】）。
+ *
+ * 为什么单独一个文件：同一组 `*-enter-active / *-leave-active` 类要**跨组件**
+ * 复用（外壳的左栏遮罩、编辑器的面板遮罩、抽屉…）。写在任何一个组件的
+ * `<style scoped>` 里都只能自己用，复制三份则一定漂移。
+ *
+ * 只有两类，刻意不更多：
+ *   ① `.scrim`  —— 全屏遮罩的淡入淡出。**只动 opacity**（合成层），且遮罩
+ *      本来就只是一层纯 alpha 填充，"淡出来"是它唯一的入场方式；
+ *   ② `.sheet`  —— 从边上滑入的容器（抽屉 / 底部面板）。位移 + 轻淡入。
+ *
+ * 进出**不对称**是有意的：进入用 `--dur-base`（180ms，看得清方向），退出用
+ * `--dur-fast`（120ms，用户已经做了决定，别让他等）。Material 3 的
+ * "emphasized decelerate / standard accelerate" 就是这个口径。
+ */
+
+/* ① 遮罩 */
+.scrim-enter-active {
+  transition: opacity var(--dur-base, 180ms) var(--ease-standard, ease);
+}
+.scrim-leave-active {
+  transition: opacity var(--dur-fast, 120ms) var(--ease-exit, ease);
+}
+.scrim-enter-from,
+.scrim-leave-to {
+  opacity: 0;
+}
+
+/*
+ * ② 滑入容器
+ *
+ * 注意这里**不写 transform 的终值**：起点 / 终点由各组件自己的布局决定
+ * （侧栏从左侧 -100%、底部面板从下方 100%）。共享类只负责时长与曲线，
+ * 位移方向留在组件里 —— 否则共享文件就得知道每种容器的几何。
+ */
+.sheet-enter-active {
+  transition:
+    transform var(--dur-base, 180ms) var(--ease-standard, ease),
+    opacity var(--dur-base, 180ms) var(--ease-standard, ease);
+}
+.sheet-leave-active {
+  transition:
+    transform var(--dur-fast, 120ms) var(--ease-exit, ease),
+    opacity var(--dur-fast, 120ms) var(--ease-exit, ease);
+}
+
+/*
+ * `prefers-reduced-motion`：位移会让前庭不适的用户难受，这里**只保留淡入淡出**。
+ *
+ * 与 tokens.css 里那段全局 reduced-motion 规则的分工：那段把 `transition-property`
+ * 限定到非几何属性（防止 CM6 的垫片高度被"过渡"），这里再明确一次"位移类
+ * 过渡在减动效下不参与"—— 两处都写是必要的，因为组件里的 transition 声明
+ * 可能来自 scoped 样式，特异性更高。
+ */
+@media (prefers-reduced-motion: reduce) {
+  .sheet-enter-active,
+  .sheet-leave-active,
+  .scrim-enter-active,
+  .scrim-leave-active {
+    transition: opacity 1ms linear;
+  }
+  .sheet-enter-from,
+  .sheet-leave-to {
+    transform: none;
+  }
+}

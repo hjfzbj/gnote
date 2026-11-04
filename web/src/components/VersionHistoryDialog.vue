@@ -12,7 +12,7 @@
 //  ④ 底部"恢复此版本"**二次确认**（4.12：破坏性操作），恢复前服务端会自动
 //     把当前内容存入历史；恢复走乐观锁（5.9 验收 C）。
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { X } from '@lucide/vue'
+import { ArrowRight, X } from '@lucide/vue'
 import { api, ApiRequestError } from '../api/client'
 import type { DiffResult, VersionItem } from '@shared/types'
 import { diffRows, type DiffRow } from '../markdown/difflines'
@@ -50,6 +50,16 @@ const diffRowsData = ref<DiffRow[]>([])
 const diffLoading = ref(false)
 const diffError = ref('')
 const diffTruncated = ref(false)
+
+/**
+ * 对比视图（单栏 / 双栏）**由对话框持有**（第七十四轮）。
+ *
+ * 用户报的缺陷："切到双栏 → 再选另一个版本 → 自动变回单栏"。
+ * 根因不在按钮，在状态归属：`mode` 原本在 `DiffTable` 内部，而换版本会经历
+ * `diffLoading` ⇒ 表格被卸载再挂载 ⇒ 局部状态归零。凡是"跨渲染周期要保留"的
+ * 状态，都必须活在**寿命更长**的那一层。默认仍是单栏（git 原生 / GitHub 默认）。
+ */
+const diffMode = ref<'unified' | 'split'>('unified')
 
 /** 恢复此版本的二次确认（4.12）。 */
 const restoring = ref(false)
@@ -323,23 +333,28 @@ async function doRestore(): Promise<void> {
                 {{ fmt(selectedMeta.createdAt) }}
               </span>
             </span>
-            <span class="vh-arrow" aria-hidden="true">→</span>
+            <ArrowRight :size="14" class="vh-arrow" aria-hidden="true" />
             <span class="vh-side">
               <span class="vh-side-tag">{{ rightTitle }}</span>
             </span>
+            <!--
+              改动统计（`+N −M`）：用户判断"要不要继续看"的唯一依据。
+              用等宽数字 + 方块底色（GitHub diffstat 的口径），不套 999px 胶囊 ——
+              两个胶囊在一行里会读成"两个标签"，而它们其实是同一处的增删计数。
+            -->
             <span v-if="counts.add + counts.del > 0" class="vh-chips">
-              <span class="vh-chip add">+{{ counts.add }}</span>
-              <span class="vh-chip del">−{{ counts.del }}</span>
+              <span class="vh-chip add" :title="`新增 ${counts.add} 行`">+{{ counts.add }}</span>
+              <span class="vh-chip del" :title="`删除 ${counts.del} 行`">−{{ counts.del }}</span>
             </span>
           </div>
           <p v-if="diffTruncated" class="vh-banner" role="status">
             版本正文超过 500 KB，服务端已截断，对比结果可能不完整。
           </p>
           <p v-if="diffError" class="vh-error" role="alert">{{ diffError }}</p>
-          <p v-if="diffLoading" class="vh-loading">计算对比中…</p>
-          <p v-else-if="selected === null" class="vh-hint">
-            在左侧选择一个版本，查看它与当前版本的差异
-          </p>
+          <div v-else-if="selected === null" class="vh-empty">
+            <ArrowRight :size="18" class="vh-empty-ico" aria-hidden="true" />
+            <p>在左侧选择一个版本，查看它与当前版本的差异</p>
+          </div>
           <!--
             【第六十二轮】改用共用的 `DiffTable`：它只渲染"改动行 + 前后各 3 行上下文"，
             其余未改动行折叠成一条可展开的横条（GitHub / `git diff -U3` 口径）。
@@ -347,10 +362,17 @@ async function doRestore(): Promise<void> {
             原来这里把**全量行**塞进 `<tr>`：一篇 3000 行的笔记只改了两行，也要渲染
             3000 行 DOM —— 打开慢、滚动条细如发丝，用户还得自己翻过 2998 行找改动。
             diff 计算本身没有变（仍是 `diffRows`），省下的是渲染。
+
+            【第七十四轮】`v-model:mode` + `loading`：
+              · 视图模式由本对话框持有，换版本不再被重置（见 script 里 diffMode 的说明）；
+              · 计算中**不再卸载表格**，只把正文区换成一行提示 —— 工具栏（即模式开关）
+                始终在，用户切好的视图不会在加载的那一瞬间消失。
           -->
           <DiffTable
             v-else
+            v-model:mode="diffMode"
             :rows="diffRowsData"
+            :loading="diffLoading"
             label="与当前版本的差异"
             :left-label="selected === null ? '旧版本' : `版本 #${selected}`"
             :right-label="rightTitle"
@@ -359,16 +381,20 @@ async function doRestore(): Promise<void> {
       </div>
 
       <footer class="vh-foot">
-        <button type="button" class="vh-btn" @click="emit('close')">关闭</button>
-        <button
-          v-if="selected !== null"
-          type="button"
-          class="vh-btn primary"
-          :disabled="restoring"
-          @click="confirmRestore = selected"
-        >
-          {{ restoring ? '恢复中…' : '恢复此版本' }}
-        </button>
+        <!-- 恢复的后果写在按钮旁边（行业口径：破坏性动作的原因要贴着动作说）。 -->
+        <span class="vh-foot-hint">恢复前会自动把当前内容存入版本历史</span>
+        <div class="vh-foot-acts">
+          <button type="button" class="vh-btn" @click="emit('close')">关闭</button>
+          <button
+            v-if="selected !== null"
+            type="button"
+            class="vh-btn primary"
+            :disabled="restoring"
+            @click="confirmRestore = selected"
+          >
+            {{ restoring ? '恢复中…' : '恢复此版本' }}
+          </button>
+        </div>
       </footer>
 
       <!--
@@ -394,7 +420,8 @@ async function doRestore(): Promise<void> {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(0, 0, 0, 0.35);
+  /* 全站唯一的模态遮罩色（tokens.css）。纯 alpha，不含模糊。 */
+  background: var(--scrim, rgb(0 0 0 / 45%));
 }
 .vh-mask.inner {
   position: absolute;
@@ -403,26 +430,32 @@ async function doRestore(): Promise<void> {
   position: relative;
   display: flex;
   flex-direction: column;
-  width: min(880px, calc(100vw - 48px));
-  height: min(640px, calc(100vh - 48px));
+  /*
+   * 960 而不是 880（第七十四轮）：双栏对比是"一左一右两段正文"，每半栏在 880 下
+   * 只有约 300px，长段落会碎成三四行；960 时每半栏 340px，与 GitHub 的 split
+   * 视图（正文区约 700px / 2）同一量级。判据 `acc-ui30` 同步改为 min(960, vw−48)。
+   */
+  width: min(960px, calc(100vw - 48px));
+  height: min(680px, calc(100vh - 48px));
   border: 1px solid var(--c-border);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
   background: var(--c-surface);
   box-shadow: var(--shadow-3, 0 16px 48px rgba(0, 0, 0, 0.24));
   overflow: hidden;
 }
 .vh-head {
   position: relative;
-  padding: 16px 48px 12px 20px;
+  padding: 14px 52px 12px 20px;
   border-bottom: 1px solid var(--c-border);
 }
 .vh-head h2 {
   margin: 0;
   font-size: var(--fs-16);
+  font-weight: 600;
   color: var(--c-text);
 }
 .vh-retain {
-  margin: 4px 0 0;
+  margin: 3px 0 0;
   font-size: var(--fs-12);
   color: var(--c-muted);
 }
@@ -472,14 +505,23 @@ async function doRestore(): Promise<void> {
   flex-direction: column;
   gap: 2px;
 }
+/*
+ * 版本项（第七十四轮重做）。
+ *
+ * 旧选中态是"强调色描边 + 浅底"，在一列 8px 内边距的列表里，描边框会与相邻项
+ * 挤在一起、看起来像两个格子套在一起。行业口径（GitHub 的 commit 列表、
+ * VS Code 的 timeline、Notion 的版本侧栏）一律是**左侧竖条 + 浅底**：
+ * 竖条是"哪一项"的答案，浅底是"这一项被选中"的答案，两条视觉通道不打架。
+ */
 .vh-item {
+  position: relative;
   width: 100%;
   display: flex;
   flex-direction: column;
   gap: 2px;
   align-items: flex-start;
   padding: 8px 10px;
-  border: 1px solid transparent;
+  border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
   text-align: left;
@@ -489,20 +531,31 @@ async function doRestore(): Promise<void> {
   background: var(--c-hover);
 }
 .vh-item.on {
-  border-color: var(--c-accent);
   background: var(--c-selected-soft);
 }
+.vh-item.on::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--c-accent);
+}
 .vh-item-title {
+  width: 100%;
   font-size: var(--fs-14);
+  font-weight: 500;
   color: var(--c-text);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 100%;
 }
 .vh-item-meta {
   font-size: var(--fs-12);
   color: var(--c-muted);
+  font-variant-numeric: tabular-nums;
 }
 .vh-more {
   padding: 8px 0 0;
@@ -550,6 +603,8 @@ async function doRestore(): Promise<void> {
 }
 .vh-side-tag {
   color: var(--c-text);
+  font-size: var(--fs-12);
+  font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -558,30 +613,42 @@ async function doRestore(): Promise<void> {
   font-size: var(--fs-12);
   color: var(--c-muted);
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 .vh-arrow {
-  color: var(--c-accent);
   flex: 0 0 auto;
+  color: var(--c-muted);
 }
+/*
+ * `+N −M`：方块底色 + 等宽数字（GitHub diffstat）。
+ *
+ * 不用 999px 胶囊 —— 胶囊是"标签"的形状，而这里是一组**计数**；两个胶囊并排
+ * 还会与"对比版本"的语义抢读。方块 + 语义色（绿增红删）足够，且与下方 diff
+ * 表里的行底色是同一套色相。
+ */
 .vh-chips {
   margin-left: auto;
   display: flex;
-  gap: 6px;
+  gap: 4px;
   flex: 0 0 auto;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: var(--fs-12);
+  font-variant-numeric: tabular-nums;
 }
 .vh-chip {
-  padding: 1px 7px;
-  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
 }
 .vh-chip.add {
   color: var(--c-success);
-  background: color-mix(in srgb, var(--c-success) 14%, transparent);
+  background: color-mix(in srgb, var(--c-success) 12%, transparent);
 }
 .vh-chip.del {
   color: var(--c-danger);
-  background: color-mix(in srgb, var(--c-danger) 14%, transparent);
+  background: color-mix(in srgb, var(--c-danger) 12%, transparent);
 }
 .vh-banner {
   margin: 8px 16px 0;
@@ -596,17 +663,38 @@ async function doRestore(): Promise<void> {
   color: var(--c-danger);
   font-size: var(--fs-14);
 }
-.vh-loading,
-.vh-hint {
+.vh-loading {
   margin: 8px 16px;
   color: var(--c-muted);
   font-size: var(--fs-14);
 }
-/* 空态在整栏里**居中**（`auto` 上下外边距吃掉剩余高度）：一栏空着、提示语贴在
- * 顶端，会让人以为下面还在加载。 */
-.vh-hint {
-  margin: auto 16px;
+/*
+ * 空态：图标 + 一句说明，**在整栏里居中**。
+ *
+ * 旧版是一行贴顶的灰字，一栏空着会让人以为下面还在加载。给一个 18px 的方向
+ * 图标（指向左侧列表）比纯文字更快传达"这一步要你做什么"。
+ */
+.vh-empty {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  padding: var(--sp-6);
   text-align: center;
+}
+.vh-empty-ico {
+  color: var(--c-muted);
+  opacity: 0.7;
+  /* 图标朝左：指示"去左侧选一个版本"（`ArrowRight` 旋转 180°）。 */
+  transform: rotate(180deg);
+}
+.vh-empty p {
+  margin: 0;
+  font-size: var(--fs-14);
+  color: var(--c-muted);
 }
 /*
  * 表格本身的样式（双行号 / 符号列 / 行内 mark / 折叠条）已随渲染逻辑一起移进
@@ -616,10 +704,22 @@ async function doRestore(): Promise<void> {
 
 .vh-foot {
   display: flex;
-  justify-content: flex-end;
-  gap: 8px;
+  align-items: center;
+  gap: var(--sp-3);
   padding: 12px 20px;
   border-top: 1px solid var(--c-border);
+}
+/* 恢复的后果贴在动作旁边：破坏性操作的"为什么"不该只藏在二次确认里。 */
+.vh-foot-hint {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--fs-12);
+  color: var(--c-muted);
+}
+.vh-foot-acts {
+  flex: none;
+  display: flex;
+  gap: 8px;
 }
 .vh-btn {
   min-height: var(--tap-min);
@@ -631,10 +731,18 @@ async function doRestore(): Promise<void> {
   font-size: var(--fs-14);
   cursor: pointer;
 }
+.vh-btn:hover:not(:disabled) {
+  border-color: var(--c-accent);
+  color: var(--c-accent);
+}
 .vh-btn.primary {
   border-color: var(--c-accent);
   background: var(--c-accent);
   color: var(--c-on-accent);
+}
+.vh-btn.primary:hover:not(:disabled) {
+  color: var(--c-on-accent);
+  filter: brightness(0.94);
 }
 .vh-btn:disabled {
   opacity: 0.6;

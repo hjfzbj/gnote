@@ -28,6 +28,27 @@ func QuickCheck(ctx context.Context, d *sql.DB) (string, error) {
 	return result, nil
 }
 
+// SchemaVersionOf 读一个**离线**数据库文件的 user_version。
+//
+// 用途：`notes-server restore` 在替换数据库**之前**判断这份归档来自哪个版本。
+// 本程序只允许升序（Migrate 对 `current > target` 直接拒绝启动），所以若把一份
+// 更新版本的归档换进去，服务下次启动会失败，而那时用户的旧库已经被改名了 ——
+// 必须在替换前就问清楚。
+//
+// 用与校验同一个 openForVerify：只读、不改写被检查的文件。
+func SchemaVersionOf(path string) (int, error) {
+	d, err := openForVerify(path)
+	if err != nil {
+		return 0, fmt.Errorf("打开数据库失败: %w", err)
+	}
+	defer func() { _ = d.Close() }()
+	var v int
+	if err := d.QueryRow("PRAGMA user_version").Scan(&v); err != nil {
+		return 0, fmt.Errorf("读取 schema 版本失败: %w", err)
+	}
+	return v, nil
+}
+
 // VerifyBackupCopy 对备份副本执行 5.12.3 要求的**两项**检查，全部通过才返回 nil。
 //
 // 两个都要跑：`quick_check` 只查结构与索引一致性，**不检测外键违规**；
