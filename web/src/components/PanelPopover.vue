@@ -41,8 +41,8 @@ const props = withDefaults(
     maxWidth?: number
     align?: 'start' | 'end'
     label?: string
-    /** 语义角色：属性候选是 dialog，动作菜单是 menu（第七十七轮补）。 */
-    role?: 'dialog' | 'menu'
+    /** 语义角色：属性候选是 dialog，动作菜单是 menu，选择列表是 listbox。 */
+    role?: 'dialog' | 'menu' | 'listbox'
   }>(),
   { minWidth: 240, maxWidth: 340, align: 'start', label: '', role: 'dialog' },
 )
@@ -50,8 +50,16 @@ const props = withDefaults(
 const emit = defineEmits<{ (e: 'close'): void }>()
 
 const el = ref<HTMLElement | null>(null)
-/** 实算坐标与可用高度；`up` 只用于换箭头方向与圆角朝向。 */
-const pos = ref({ left: 0, top: 0, width: 0, maxHeight: 320, up: false })
+/**
+ * 实算坐标与可用高度；`up` 只用于换箭头方向与圆角朝向。
+ *
+ * 【第十轮】`sheet`：≤600px 时改为**底部抽屉**形态。窄屏上锚定浮层有两个
+ * 硬伤：① 锚点常在屏幕右缘，浮层被钳到 8px 边距后只剩一条窄带；
+ * ② 系统键盘弹出后 `innerHeight` 变小，浮层会被推到可视区外。
+ * Material 3 与 iOS HIG 对 compact width 的下拉/菜单一致规定为底部 sheet，
+ * 宽度 = 视口宽 − 两侧安全边距、底部对齐、内部滚动。
+ */
+const pos = ref({ left: 0, top: 0, width: 0, maxHeight: 320, up: false, sheet: false })
 
 const EDGE = 8
 const GAP = 6
@@ -65,6 +73,18 @@ function place(): void {
   const r = a.getBoundingClientRect()
   const vw = window.innerWidth
   const vh = window.innerHeight
+  // 窄屏：底部 sheet，宽度吃满视口，不再按锚点定位。
+  if (vw <= 600) {
+    pos.value = {
+      left: EDGE,
+      top: 0,
+      width: vw - EDGE * 2,
+      maxHeight: Math.max(MIN_ROOM, Math.round(vh * 0.6)),
+      up: false,
+      sheet: true,
+    }
+    return
+  }
   const width = Math.min(Math.max(props.minWidth, r.width), Math.min(props.maxWidth, vw - EDGE * 2))
   let left = props.align === 'end' ? r.right - width : r.left
   left = Math.min(Math.max(EDGE, left), Math.max(EDGE, vw - width - EDGE))
@@ -77,7 +97,7 @@ function place(): void {
   const top = up
     ? Math.max(EDGE, r.bottom - GAP - Math.min(want, maxHeight))
     : Math.min(r.bottom + GAP, Math.max(EDGE, vh - MIN_ROOM))
-  pos.value = { left, top, width, maxHeight, up }
+  pos.value = { left, top, width, maxHeight, up, sheet: false }
 }
 
 /** 尺寸变化（候选列表变长/变短）也要重算可用高度，否则会出现"半截浮层"。 */
@@ -93,12 +113,43 @@ function onDocDown(e: Event): void {
   emit('close')
 }
 
+/**
+ * 【第十轮 · 下拉框无障碍】ARIA 菜单 / listbox 的键盘模型。
+ *
+ * 此前只有 Esc：键盘用户打开「展开全部」菜单或标签候选后，Tab 能逐项走，
+ * 但方向键完全无效 —— 而 `role="menu"` / `role="listbox"` 的**契约**就是
+ * ↑/↓ 移动、Home/End 跳首尾、Enter 激活（WAI-ARIA Authoring Practices）。
+ * 缺这层时读屏会宣布"菜单"，实际操作却要 Tab 出浮层才能到下一项。
+ * 只对 menu / listbox 生效：属性候选那种 `role="dialog"` 里有输入框，
+ * 抢方向键会破坏文本编辑。
+ */
+function menuItems(): HTMLElement[] {
+  if (!el.value) return []
+  return Array.from(
+    el.value.querySelectorAll<HTMLElement>('[role="menuitem"], [role="option"]'),
+  ).filter((n) => !n.hasAttribute('disabled') && n.getAttribute('aria-disabled') !== 'true')
+}
 function onKey(e: KeyboardEvent): void {
   if (!props.open) return
   if (e.key === 'Escape') {
     e.preventDefault()
     emit('close')
+    // 焦点归还触发控件：否则菜单关掉后焦点掉到 body，键盘用户丢位置。
+    props.anchor?.focus?.()
+    return
   }
+  if (props.role !== 'menu' && props.role !== 'listbox') return
+  const items = menuItems()
+  if (!items.length) return
+  const cur = items.indexOf(document.activeElement as HTMLElement)
+  let next = -1
+  if (e.key === 'ArrowDown') next = cur < 0 ? 0 : (cur + 1) % items.length
+  else if (e.key === 'ArrowUp') next = cur < 0 ? items.length - 1 : (cur - 1 + items.length) % items.length
+  else if (e.key === 'Home') next = 0
+  else if (e.key === 'End') next = items.length - 1
+  else return
+  e.preventDefault()
+  items[next].focus()
 }
 
 const onViewportChange = (): void => {
@@ -154,12 +205,13 @@ watch(el, (v, old) => {
       v-if="open"
       ref="el"
       class="pop"
-      :class="{ 'pop-up': pos.up }"
+      :class="{ 'pop-up': pos.up, 'pop-sheet': pos.sheet }"
       :role="role"
       :aria-label="label"
       :style="{
         left: `${pos.left}px`,
-        top: `${pos.top}px`,
+        top: pos.sheet ? undefined : `${pos.top}px`,
+        bottom: pos.sheet ? '8px' : undefined,
         width: `${pos.width}px`,
         maxHeight: `${pos.maxHeight}px`,
       }"
@@ -192,5 +244,15 @@ watch(el, (v, old) => {
   box-shadow: var(--shadow-2);
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+/*
+ * ≤600px：底部 sheet（坐标由 place() 给出，这里只补形态）。
+ * 圆角比桌面锚定浮层大一档、阴影高一档 —— 它是"从底部抬起的一张纸"，
+ * 不是"贴着按钮的小卡片"；底部内边距让最后一枚菜单项不压在手势条下。
+ */
+.pop-sheet {
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-3);
+  padding-bottom: max(var(--sp-2), env(safe-area-inset-bottom, 0px));
 }
 </style>

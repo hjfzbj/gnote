@@ -12,11 +12,12 @@
 //  ④ 底部"恢复此版本"**二次确认**（4.12：破坏性操作），恢复前服务端会自动
 //     把当前内容存入历史；恢复走乐观锁（5.9 验收 C）。
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { ArrowRight, X } from '@lucide/vue'
+import { ArrowRight, Copy, GitCompareArrows, X } from '@lucide/vue'
 import { api, ApiRequestError } from '../api/client'
-import type { DiffResult, VersionItem } from '@shared/types'
+import type { DiffResult, VersionDetail, VersionItem } from '@shared/types'
 import { diffRows, type DiffRow } from '../markdown/difflines'
 import { pushToast } from '../ui/toast'
+import { copyText } from '../ui/clipboard'
 import ConfirmDialog from './ConfirmDialog.vue'
 import DiffTable from './DiffTable.vue'
 
@@ -60,6 +61,24 @@ const diffTruncated = ref(false)
  * 状态，都必须活在**寿命更长**的那一层。默认仍是单栏（git 原生 / GitHub 默认）。
  */
 const diffMode = ref<'unified' | 'split'>('unified')
+
+/**
+ * 【第十六轮 · 补行业必备的「版本全文」视图】
+ *
+ * 原有右栏**只有 diff**（且 DiffTable 只显示改动行 ±3 行上下文），用户无法看到
+ * 某个版本"当时整篇是什么样"。而 Notion（"点击任何过去版本，即可查看该页面
+ * 在当时的状态"）、Google Docs（点版本文档就切到那一刻）、Notion 恢复前的
+ * preview 都把**全文预览**当作版本历史的第一等公民 —— 恢复是一个覆盖当前
+ * 正文的操作，只看几行 diff 就点下去是不可靠的。
+ *
+ * 后端 `GET /api/notes/:uid/versions/:vid`（services.VersionDetail）早已实现
+ * 并且一直没人调用，这里把它接上，不新增任何端点。
+ */
+const viewMode = ref<'diff' | 'full'>('diff')
+const fullText = ref('')
+const fullLoading = ref(false)
+const fullError = ref('')
+const fullTruncated = ref(false)
 
 /** 恢复此版本的二次确认（4.12）。 */
 const restoring = ref(false)
@@ -194,9 +213,76 @@ async function loadDiff(): Promise<void> {
   }
 }
 
+/**
+ * 拉取选中版本的**完整正文**（行业：恢复前先看全文）。
+ * 只在切到全文视图 / 全文态下换版本时调用，不随 diff 一起拉 —— 500 KB 的
+ * 正文不该在用户只想看几行改动时白白走一次网络与解压。
+ */
+async function loadFull(): Promise<void> {
+  const vid = selected.value
+  if (vid === null) return
+  fullLoading.value = true
+  fullError.value = ''
+  fullText.value = ''
+  fullTruncated.value = false
+  try {
+    const d = await api.get<VersionDetail>(`/api/notes/${props.uid}/versions/${vid}`)
+    fullText.value = d?.content ?? ''
+    fullTruncated.value = Boolean(d?.truncated)
+  } catch (e) {
+    fullError.value = e instanceof ApiRequestError ? e.message : '加载失败'
+  } finally {
+    fullLoading.value = false
+  }
+}
+
+function setViewMode(m: 'diff' | 'full'): void {
+  viewMode.value = m
+  if (m === 'full' && selected.value !== null && !fullText.value && !fullError.value) {
+    void loadFull()
+  }
+}
+
+/** 复制此版本全文（Google Docs「Make a copy」/ Notion「拷贝区块」的等价入口）。 */
+async function copyFullText(): Promise<void> {
+  const ok = await copyText(fullText.value)
+  pushToast(ok ? '已复制此版本全文' : '复制失败，请检查浏览器剪贴板权限', ok ? 'info' : 'error')
+}
+
 function selectVersion(v: VersionItem): void {
   selected.value = v.id
   // 选新基准时清掉 against（否则两个历史版本的组合会让用户失去方位）。
+  against.value = null
+  // 全文缓存必须随版本失效 —— 否则切到另一版本还显示上一篇的正文。
+  fullText.value = ''
+  fullError.value = ''
+  fullTruncated.value = false
+  void loadDiff()
+  if (viewMode.value === 'full') void loadFull()
+}
+
+/**
+ * 【第十六轮 · 补规格 5.9.1 的 UI 入口】对比**任意两个历史版本**。
+ *
+ * `?against=<vid>` 在后端（versionHandler.Diff）和本组件的 `against` / `rightTitle`
+ * 里都已就绪，但模板里**从来没有任何控件**能把它设成非 null —— 代码完整、
+ * 功能不可达。GitHub 的 compare / VS Code 的 timeline "Select for compare"
+ * 都是同一件事：先选基准，再把另一项标成对比方。
+ *
+ * 基准与对比方不能是同一版本（diff 自己没意义），故命中时给提示而不是静默。
+ */
+function setAgainst(v: VersionItem): void {
+  if (v.id === selected.value) {
+    pushToast('请选择与当前基准不同的版本', 'info')
+    return
+  }
+  against.value = v.id
+  viewMode.value = 'diff'
+  void loadDiff()
+}
+
+function clearAgainst(): void {
+  if (against.value === null) return
   against.value = null
   void loadDiff()
 }
@@ -302,8 +388,17 @@ async function doRestore(): Promise<void> {
         <aside class="vh-list" aria-label="版本列表">
           <p v-if="errorText" class="vh-error" role="alert">{{ errorText }}</p>
           <p v-if="loading" class="vh-loading">加载中…</p>
+          <!-- 空版本库不该是"一片空白 + 一个加载更多"，专业软件都给一句解释。 -->
+          <p v-else-if="items.length === 0" class="vh-list-empty">
+            暂无历史版本，继续编辑会自动记录
+          </p>
           <ul v-else>
-            <li v-for="v in items" :key="v.id">
+            <li
+              v-for="v in items"
+              :key="v.id"
+              class="vh-row"
+              :class="{ 'as-against': against === v.id }"
+            >
               <button
                 type="button"
                 class="vh-item"
@@ -313,6 +408,20 @@ async function doRestore(): Promise<void> {
               >
                 <span class="vh-item-title">{{ v.title || '（无标题）' }}</span>
                 <span class="vh-item-meta">{{ fmt(v.createdAt) }} · {{ fmtSize(v.size) }}</span>
+              </button>
+              <!--
+                「设为对比方」：5.9.1 的 `?against=<vid>` 在后端与 script 里都早已
+                就绪，缺的只是这个入口。按钮与主按钮**并列**（不是嵌套 button），
+                且常驻可见 —— 藏进 hover 会让触屏完全没有这个能力。
+              -->
+              <button
+                type="button"
+                class="vh-compare"
+                :title="`把版本 #${v.id} 设为对比方`"
+                :aria-label="`把版本 #${v.id} 设为对比方`"
+                @click="setAgainst(v)"
+              >
+                <GitCompareArrows :size="14" aria-hidden="true" />
               </button>
             </li>
           </ul>
@@ -336,17 +445,55 @@ async function doRestore(): Promise<void> {
             <ArrowRight :size="14" class="vh-arrow" aria-hidden="true" />
             <span class="vh-side">
               <span class="vh-side-tag">{{ rightTitle }}</span>
+              <!-- 任意两版本对比时可一键回到"与当前版本比"，不留隐藏状态。 -->
+              <button
+                v-if="against !== null"
+                type="button"
+                class="vh-against-clear"
+                title="改回与当前版本对比"
+                aria-label="改回与当前版本对比"
+                @click="clearAgainst()"
+              >
+                <X :size="12" aria-hidden="true" />
+              </button>
             </span>
             <!--
               改动统计（`+N −M`）：用户判断"要不要继续看"的唯一依据。
               用等宽数字 + 方块底色（GitHub diffstat 的口径），不套 999px 胶囊 ——
               两个胶囊在一行里会读成"两个标签"，而它们其实是同一处的增删计数。
             -->
-            <span v-if="counts.add + counts.del > 0" class="vh-chips">
+            <span v-if="viewMode === 'diff' && counts.add + counts.del > 0" class="vh-chips">
               <span class="vh-chip add" :title="`新增 ${counts.add} 行`">+{{ counts.add }}</span>
               <span class="vh-chip del" :title="`删除 ${counts.del} 行`">−{{ counts.del }}</span>
             </span>
+            <!--
+              【第十六轮】「差异 / 全文」分段：Notion / Google Docs 的版本历史都是
+              "点版本即看到当时的完整状态"，恢复前尤其需要。用 `.vh-tab` 而不是
+              DiffTable 的 `.dt-mode-btn`，两者是不同的维度（单/双栏 vs 差异/全文）。
+            -->
+            <span class="vh-tabs" role="group" aria-label="查看方式">
+              <button
+                type="button"
+                class="vh-tab"
+                :class="{ on: viewMode === 'diff' }"
+                :aria-pressed="viewMode === 'diff'"
+                @click="setViewMode('diff')"
+              >差异</button>
+              <button
+                type="button"
+                class="vh-tab"
+                :class="{ on: viewMode === 'full' }"
+                :aria-pressed="viewMode === 'full'"
+                :disabled="selected === null"
+                @click="setViewMode('full')"
+              >全文</button>
+            </span>
           </div>
+          <!--
+            【第十六轮】差异 / 全文两套视图。默认仍是差异（规格 4.11 的口径不变，
+            现有回归判据也都跑在差异态）；切到全文才去拉单版本正文。
+          -->
+          <template v-if="viewMode === 'diff'">
           <p v-if="diffTruncated" class="vh-banner" role="status">
             版本正文超过 500 KB，服务端已截断，对比结果可能不完整。
           </p>
@@ -377,6 +524,36 @@ async function doRestore(): Promise<void> {
             :left-label="selected === null ? '旧版本' : `版本 #${selected}`"
             :right-label="rightTitle"
           />
+          </template>
+          <template v-else>
+            <div v-if="selected === null" class="vh-empty">
+              <ArrowRight :size="18" class="vh-empty-ico" aria-hidden="true" />
+              <p>在左侧选择一个版本，查看它当时的完整内容</p>
+            </div>
+            <template v-else>
+              <!--
+                行业口径：Google Docs 的 "Make a copy" / Notion 的"拷贝旧版本区块"。
+                恢复之前能先复制一份全文，等价于给不可逆操作多留一条退路。
+              -->
+              <div class="vh-full-bar">
+                <span>版本 #{{ selected }} 的完整内容</span>
+                <button
+                  type="button"
+                  class="vh-copy"
+                  :disabled="!fullText"
+                  @click="copyFullText()"
+                >
+                  <Copy :size="14" aria-hidden="true" /><span>复制全文</span>
+                </button>
+              </div>
+              <p v-if="fullTruncated" class="vh-banner" role="status">
+                版本正文超过 500 KB，服务端已截断，此处只显示前半部分。
+              </p>
+              <p v-if="fullLoading" class="vh-loading">加载中…</p>
+              <p v-else-if="fullError" class="vh-error" role="alert">{{ fullError }}</p>
+              <pre v-else class="vh-full-text">{{ fullText || '（此版本为空）' }}</pre>
+            </template>
+          </template>
         </section>
       </div>
 
@@ -422,9 +599,6 @@ async function doRestore(): Promise<void> {
   justify-content: center;
   /* 全站唯一的模态遮罩色（tokens.css）。纯 alpha，不含模糊。 */
   background: var(--scrim, rgb(0 0 0 / 45%));
-}
-.vh-mask.inner {
-  position: absolute;
 }
 .vh-dialog {
   position: relative;
@@ -513,9 +687,45 @@ async function doRestore(): Promise<void> {
  * VS Code 的 timeline、Notion 的版本侧栏）一律是**左侧竖条 + 浅底**：
  * 竖条是"哪一项"的答案，浅底是"这一项被选中"的答案，两条视觉通道不打架。
  */
+/*
+ * 【第十六轮】一行 = 主按钮 + 「设为对比方」，两者**并列**——
+ * HTML 不允许 button 嵌 button（点击会被内层吞掉），故拆成兄弟节点。
+ */
+.vh-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+/* 对比方用虚线 outline：不占盒尺寸，且与"基准"的左侧实心竖条是两条独立视觉通道。 */
+.vh-row.as-against .vh-item {
+  outline: 1px dashed var(--c-accent);
+  outline-offset: -1px;
+}
+.vh-compare {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--c-muted);
+  opacity: 0.6;
+  cursor: pointer;
+}
+.vh-compare:hover,
+.vh-row.as-against .vh-compare {
+  opacity: 1;
+  color: var(--c-accent);
+  background: var(--c-hover);
+}
 .vh-item {
   position: relative;
-  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -556,6 +766,13 @@ async function doRestore(): Promise<void> {
   font-size: var(--fs-12);
   color: var(--c-muted);
   font-variant-numeric: tabular-nums;
+}
+.vh-list-empty {
+  margin: auto;
+  padding: 12px;
+  text-align: center;
+  font-size: var(--fs-12);
+  color: var(--c-muted);
 }
 .vh-more {
   padding: 8px 0 0;
@@ -649,6 +866,114 @@ async function doRestore(): Promise<void> {
 .vh-chip.del {
   color: var(--c-danger);
   background: color-mix(in srgb, var(--c-danger) 12%, transparent);
+}
+.vh-against-clear {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--c-muted);
+  cursor: pointer;
+}
+.vh-against-clear:hover {
+  color: var(--c-text);
+  background: var(--c-hover);
+}
+/*
+ * 「差异 / 全文」分段：连体两枚、零间隙、共享内分隔线（与 DiffTable 的
+ * `.dt-mode-btn` 同一形态语言，但用独立类名，避免与"单栏/双栏"那组混淆）。
+ * 激活态只换底色与前景色 —— `font-weight` 会改字形步进，让每个行内 flex
+ * 子项重新量宽（真重排），项目已明令禁止。
+ */
+.vh-tabs {
+  margin-left: 8px;
+  display: inline-flex;
+  flex: 0 0 auto;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-xs);
+  overflow: hidden;
+}
+.vh-tab {
+  min-height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-right: 1px solid var(--c-border);
+  background: var(--c-surface);
+  color: var(--c-muted);
+  font-size: var(--fs-12);
+  cursor: pointer;
+}
+.vh-tab:last-child {
+  border-right: 0;
+}
+.vh-tab:hover:not(:disabled) {
+  color: var(--c-text);
+  background: var(--c-hover);
+}
+.vh-tab.on {
+  background: var(--c-selected-soft);
+  color: var(--c-nav-active-fg);
+}
+.vh-tab:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+/* ── 全文视图（第十六轮）────────────────────────────────────────────── */
+.vh-full-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--c-border);
+  font-size: var(--fs-12);
+  color: var(--c-muted);
+}
+.vh-full-bar > span {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.vh-copy {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-surface);
+  color: var(--c-text);
+  font-size: var(--fs-12);
+  cursor: pointer;
+}
+.vh-copy:hover:not(:disabled) {
+  border-color: var(--c-accent);
+  color: var(--c-accent);
+}
+.vh-copy:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.vh-full-text {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 0;
+  padding: 16px;
+  overflow: auto;
+  /* 版本正文是 Markdown 源码，按源码读；不用渲染态样式去假装是预览。 */
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--fs-14);
+  line-height: 1.7;
+  color: var(--c-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 2;
 }
 .vh-banner {
   margin: 8px 16px 0;
@@ -749,30 +1074,6 @@ async function doRestore(): Promise<void> {
   cursor: default;
 }
 
-.vh-confirm {
-  width: min(420px, calc(100vw - 48px));
-  padding: 20px;
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-md);
-  background: var(--c-surface);
-  box-shadow: var(--shadow-3, 0 16px 48px rgba(0, 0, 0, 0.24));
-}
-.vh-confirm h3 {
-  margin: 0 0 8px;
-  font-size: var(--fs-16);
-  color: var(--c-text);
-}
-.vh-confirm p {
-  margin: 0 0 16px;
-  font-size: var(--fs-14);
-  color: var(--c-muted);
-}
-.vh-confirm-acts {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-}
-
 /* 4.2【移动优先】：宽度够了左右分栏（列表 + diff）。 */
 @media (min-width: 721px) {
   .vh-body {
@@ -785,10 +1086,4 @@ async function doRestore(): Promise<void> {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .vh-item,
-  .vh-btn {
-    transition: none;
-  }
-}
 </style>

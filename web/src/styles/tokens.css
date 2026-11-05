@@ -80,13 +80,31 @@
   --sp-6: 24px;
   --sp-8: 32px;
 
-  /* 字号阶梯 12/14/16/18/20/24，正文基准 16 */
+  /*
+   * 字号阶梯 12/14/16/18/20/24，正文基准 16。
+   *
+   * 【第十轮 · 字号审查】这是全站**唯一**允许的字号集合，档位依据：
+   *   · 12px = 辅助文字的下限。桌面端 11px 及以下在 100% 缩放的中文里
+   *     笔画已经并开始糊，行业（Notion / Linear / GitHub / Apple HIG）的
+   *     caption 档一律 12px；移动端辅助文字也**不低于 12px**。
+   *   · 14px = 界面正文（列表行、按钮、输入框标签、面板属性值）。
+   *   · 16px = 阅读正文 + **所有文本输入框的最小字号** —— iOS Safari 对
+   *     <16px 的输入框会自动缩放整页，这是移动端的硬约束，见下方
+   *     窄屏输入框兜底规则。
+   *   · 18/20/24 = 分区标题 / 页标题 / 读数。
+   * 组件里不允许再出现 10px / 11px / 13px / 15px 这类字面量（第十轮已全量清理）。
+   *
+   * 【辅助文字档 --fs-aux】移动优先：默认 14px（触摸 / 户外可读性），
+   * ≥840px 桌面才降到 12px。属性面板这类"桌面讲信息密度、移动讲可读"的
+   * 辅助文字一律引用它，组件里不许再各自写窄屏覆盖规则去逆向抬字号。
+   */
   --fs-12: 12px;
   --fs-14: 14px;
   --fs-16: 16px;
   --fs-18: 18px;
   --fs-20: 20px;
   --fs-24: 24px;
+  --fs-aux: var(--fs-14);
 
   /* 行高 */
   --lh-body: 1.6;
@@ -136,6 +154,19 @@
    * 用户实测"窄得不够舒适"（第三轮问题 3）。
    */
   --content-max-width: 800px;
+
+  /*
+   * 【第十三轮】窄宽模式正文列宽度（用户可调，640–960）。
+   *
+   * 与 `--content-max-width` 的分工：后者是编辑/预览文本块的行宽上限
+   * （由 `editor_line_width` 控制，720/800/960/100%）；本变量是窄宽模式下
+   * `.body-main` 容器的宽度（由 `editor_narrow_width` 控制）。
+   *
+   * `.body-main` 的 `width: min(var(--narrow-width), …)` 与
+   * `margin-left: max(0px, … - var(--narrow-width))` 消费本变量。
+   * 默认 800 与 `--content-max-width` 一致。
+   */
+  --narrow-width: 800px;
 
   /*
    * ── 4.5 触摸目标：**唯一来源** ─────────────────────────────────────────
@@ -222,6 +253,34 @@
    *
    * 只动 `transform` / `opacity`：两者都在合成层，不触发布局与重绘。这条是
    * 硬约束 —— 侧栏折叠那条 160ms 的注释已经证明过"边移动边重排"的代价。
+   *
+   * 【第十轮 · 实测复核】档位本身**合规**，不需要改数值：
+   *   · M3 `short3/short4` = 150–200ms，`medium1/medium2` = 250–300ms；
+   *     本项目的 180（进入）/ 240（大位移）/ 120（退出）都落在区间内；
+   *   · `--ease-standard: cubic-bezier(.2,0,0,1)` 就是 M3 的
+   *     emphasized-decelerate（起步快、收尾缓，进入用）；
+   *     `--ease-exit: cubic-bezier(.3,0,1,1)` 对应 accelerated（退出用）。
+   *     Apple HIG 的 "ease out for appearance / ease in for disappearance" 同向。
+   * 真正的缺陷不在参数，而在**被过渡的属性**：`margin-left` / `width` /
+   * `border-radius` 都是布局属性，240ms 里每帧重排一次。CDP 实测折叠第一栏
+   * 16 次 layout（关掉布局属性过渡后 2 次）。现在全站只保留 `transform` /
+   * `opacity`，外加两处 `clip-path`（`.shell-side` 折叠、`.shell-rail-tab`
+   * 把手）—— 后者只重绘、不重排，且两端都写成可插值的 `inset()`。
+   *
+   * 【第十轮 · 冷热对照修正】早先记的"打开属性面板 39~48ms"是**首屏懒加载
+   * 冷启动**，不是动画：预热后首尾两组都稳定在 17 次 layout / 4.0ms，
+   * 只有全关 transition 才降到 2 次 / 1.3ms。多出的 14~15 次来自 `.panel`
+   * 自身的 `transform` 过渡（单独禁它 → 3 次），`will-change` 与 `contain`
+   * 都压不下去 —— Blink 对带滚动容器做 transform 动画时每帧重算一次
+   * 可滚动溢出，每次仅 ~0.25ms，240ms 动画里合计不到 2%，不属于
+   * "大量重排"。而折叠/展开修后已是 1~2 次 / 0.3ms，与全关过渡持平。
+   * 实测：`tmp/r84-perf.mjs`（A/B/C）、`tmp/r84-panel.mjs`（冷热对照）、
+   * `tmp/r84-panel2.mjs`（合成层/contain 排除）。
+   *
+   * 复核判据：`document.styleSheets` 枚举所有 `transition-property`，
+   * 出现在 `width|margin|padding|height|top|left|right|bottom|border-radius|
+   * font-size|font-weight` 之一即为违规（颜色类属性允许，它们只重绘）；
+   * 静态版见 check_p 的 P318（递归扫 web/src，含新组件）。
    */
   --dur-fast: 120ms;
   --dur-base: 180ms;
@@ -660,48 +719,92 @@
 @media (min-width: 840px) {
   :root {
     --tap-min: 36px;
+    /* 辅助文字在鼠标端回到 12px 的信息密度（移动优先的另一半）。 */
+    --fs-aux: var(--fs-12);
   }
 }
 
-/* 4.6 + 4.13：prefers-reduced-motion 下关闭位移与缩放动画。
- * 只关 transform/animation，**不关 opacity**（淡入淡出不引发前庭不适）。 */
+/*
+ * 【第十轮 · 移动端字号硬约束】文本输入框一律 16px。
+ *
+ * iOS Safari / 安卓 Chrome 在 `<input>` 的 font-size < 16px 时，聚焦会自动
+ * **缩放整个视口**（防止用户看不清），表现为"点一下输入框，页面突然放大、
+ * 布局全乱"。这是移动端表单最经典的一条兼容坑，Apple HIG 与 Material 都把
+ * 16px 写作输入框下限。本项目的组件里输入框普遍写 `--fs-14`（桌面界面正文
+ * 档是对的），故在 < 840px 这一档统一兜底。
+ *
+ * `:root :is(...)` 的特异性 (0,2,1) 压过组件 scoped 的 (0,2,0)，
+ * 因此组件不需要各自再写一遍媒体查询；桌面 / 平板横屏不受影响。
+ * 排除 checkbox / radio / range / color —— 它们没有文字，设字号没有意义。
+ *
+ * 【为什么这里用 max-width】本仓库 P60 / P138 禁的是**布局断点**写
+ * max-width（一律移动优先、用 min-width 做加法）。这是一条**兼容性覆盖**：
+ * 目的不是定义某档布局，而是在窄屏把组件字号顶掉、宽屏完全不干预；
+ * 若改成 min-width 移动优先，就必须在宽屏再写一条"把组件字号还回去"
+ * 的规则，而 CSS 没有可靠的"撤销上层声明"写法，会把每个组件的输入
+ * 字号强行统一成 14px。故全局 token 文件保留这一处，组件里一处不留。
+ */
+@media (max-width: 839px) {
+  :root :is(
+    input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='color']),
+    textarea,
+    select
+  ) {
+    font-size: var(--fs-16);
+  }
+}
+
+/* 4.6 + 4.13 + 【第十一轮】减动效：关位移，但**保留可见的淡入反馈**。
+ *
+ * 【第十一轮 · 真因】此前这一段由 `@media (prefers-reduced-motion: reduce)`
+ * 直接驱动，且把 `transition-duration` 压到 0.01ms。Windows「调整为最佳
+ * 性能」会让 Chromium 上报 reduce，于是**全站所有动画在用户机器上一帧都不播**，
+ * 用户看到的永远是瞬时跳变 —— 注释写着"只关 transform、不关 opacity"，
+ * 实现却连 opacity 也一起抹掉了。改由 `<html data-motion>` 驱动：系统偏好
+ * 是默认值，用户可以在「设置 → 外观 → 界面动效」里覆盖（见 state/motion.ts）。
+ */
+:root[data-motion='reduce'] *,
+:root[data-motion='reduce'] *::before,
+:root[data-motion='reduce'] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  scroll-behavior: auto !important;
+}
+/*
+ * 【第三十五轮 · 真因之一】`transition-duration` **不能**挂在裸 `*` 上。
+ *
+ * `transition-property` 的初始值是 `all`，所以"只给 `*` 设 duration"等于给
+ * **每个元素的每个可动画属性**都开了过渡。后果落在 CM6 的布局几何上：
+ * `.cm-gap` / `.cm-content` 的高度每次 measure 都变，绘制出来的是过渡起点
+ * （旧高度）⇒ 大纲跳转时整屏空白、分两步移动、要点两次才贴顶。
+ * 故 `transition-property` 必须显式限定到"不引起布局位移"的属性 ——
+ * 几何属性（height / width / margin / transform / clip-path）不启动过渡。
+ *
+ * 【第十一轮 · 第二个修正】原先 `transition-duration: 0.01ms !important`
+ * 把淡入也做成了 0 帧，reduced-motion 下**任何状态变化都毫无反馈**。
+ * 现在保留 120ms 的淡入 / 颜色过渡（不引发前庭不适），只剔除几何位移。
+ */
+:root[data-motion='reduce'] *,
+:root[data-motion='reduce'] *::before,
+:root[data-motion='reduce'] *::after {
+  transition-property: opacity, color, background-color, border-color, box-shadow !important;
+  transition-duration: var(--dur-fast, 120ms) !important;
+}
+
+/*
+ * 首屏兜底：样式表已生效、但 `state/motion.ts` 还没把 `data-motion` 写到根
+ * 元素上的那一小段时间，仍要尊重系统偏好（避免先播一段大幅位移再突然关掉）。
+ * JS 一到位 `data-motion` 就有值，这条随即失效。
+ */
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
+  :root:not([data-motion]) *,
+  :root:not([data-motion]) *::before,
+  :root:not([data-motion]) *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     scroll-behavior: auto !important;
-  }
-  /*
-   * 【第三十五轮 · 真因之一】`transition-duration` **不能**挂在 `*` 上。
-   *
-   * `transition-property` 的初始值是 `all`，所以"只给 `*` 设 duration"等于给
-   * **每个元素的每个可动画属性**都开了过渡。后果落在 CM6 的布局几何上：
-   *
-   *   · `.cm-gap`（撑起视口外高度的垫片）与 `.cm-content` 的高度每次 measure 都变，
-   *     每次都变成一次"过渡"：**这一帧绘制出来的是过渡起点（旧高度）**；
-   *   · 大纲跳转的时序恰好是"写 scrollTop（立即生效）+ 重算垫片（下一帧才生效）"，
-   *     于是那一帧里滚动条已在目标处、正文还被旧垫片顶在视口外 ⇒ **整屏空白**。
-   *     这就是用户报的"文字残影"，与渲染正确与否无关；
-   *   · 再过一帧垫片才到新高度 ⇒ 内容分两步移动 ⇒ **抖动**；
-   *   · 中间态的 max-height / 垫片不一致又会让引擎把 scrollTop 钳回去 ⇒
-   *     **要点两次才贴顶**。
-   *
-   * 实测（CDP，headless 默认就是 reduce）：在应用页里把新建 div（挂在 body 上）
-   * 与 `.cm-gap` 的 `height` 改成 123px，**同一任务内**读 `getBoundingClientRect()`
-   * 与 `offsetHeight` 仍是旧值（500 / 580223），隔两帧才变；同样代码在没有这段
-   * CSS 的空白页里立刻就是新值。这就是此前"同步读 DOM 拿不到真值"的全部原因。
-   *
-   * 口径：reduced-motion 的目的是**关掉位移与缩放**，不是给所有元素加过渡。故这里
-   * 把 `transition-property` 显式限定到"不引起布局位移"的几个属性 —— 几何属性
-   * （height / width / margin / transform）根本不启动过渡，改完即终值。
-   */
-  *,
-  *::before,
-  *::after {
     transition-property: opacity, color, background-color, border-color, box-shadow !important;
-    transition-duration: 0.01ms !important;
+    transition-duration: var(--dur-fast, 120ms) !important;
   }
 }
 
@@ -975,10 +1078,12 @@ select:focus {
     5px 5px,
     5px 5px;
   background-repeat: no-repeat;
+  /* 【第十轮】hover / focus 反馈 200ms → 120ms：Material 3 的 state-layer
+     与 Apple HIG 的控件反馈都在 100–150ms，200ms 读起来"慢半拍"。 */
   transition:
-    border-color var(--transition),
-    background-color var(--transition),
-    box-shadow var(--transition);
+    border-color var(--dur-fast, 120ms) var(--ease-standard, ease),
+    background-color var(--dur-fast, 120ms) var(--ease-standard, ease),
+    box-shadow var(--dur-fast, 120ms) var(--ease-standard, ease);
 }
 .field-select:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--c-muted) 45%, var(--c-border));

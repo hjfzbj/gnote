@@ -1097,7 +1097,7 @@ function fmtSize(n: number): string {
 }
 .pp-ver {
   flex: none;
-  font-size: var(--fs-12);
+  font-size: var(--fs-aux);
   color: var(--c-muted);
   font-variant-numeric: tabular-nums;
 }
@@ -1109,7 +1109,7 @@ function fmtSize(n: number): string {
   border-radius: var(--radius-sm);
   background: color-mix(in srgb, var(--c-warning) 12%, transparent);
   color: var(--c-warning);
-  font-size: var(--fs-12);
+  font-size: var(--fs-aux);
 }
 
 /* 节：节间一条发丝线，节内不再画线。 */
@@ -1129,14 +1129,14 @@ function fmtSize(n: number): string {
 /* 字段名：比正文小一档、半粗、静音色 —— 它回答"这是什么"，不参与阅读。 */
 .pp-h {
   margin: 0;
-  font-size: var(--fs-12);
+  font-size: var(--fs-aux);
   font-weight: 600;
   color: var(--c-muted);
   letter-spacing: 0.03em;
 }
 .pp-h2 {
   margin: var(--sp-2) 0 0;
-  font-size: var(--fs-12);
+  font-size: var(--fs-aux);
   font-weight: 600;
   color: var(--c-muted);
   letter-spacing: 0.03em;
@@ -1161,7 +1161,7 @@ function fmtSize(n: number): string {
   border-radius: 999px;
   background: var(--c-bg);
   color: var(--c-text);
-  font-size: var(--fs-12);
+  font-size: var(--fs-aux);
   line-height: 1;
 }
 .pp-chip {
@@ -1221,7 +1221,7 @@ function fmtSize(n: number): string {
   border-radius: 999px;
   background: transparent;
   color: var(--c-muted);
-  font-size: var(--fs-12);
+  font-size: var(--fs-aux);
 }
 .pp-add:hover:not(:disabled) {
   border-color: var(--c-accent);
@@ -1246,7 +1246,7 @@ function fmtSize(n: number): string {
   border: 0;
   background: transparent;
   color: var(--c-muted);
-  font-size: var(--fs-12);
+  font-size: var(--fs-aux);
   text-decoration: underline;
   text-underline-offset: 2px;
 }
@@ -1297,7 +1297,7 @@ function fmtSize(n: number): string {
   border-radius: var(--radius-xs);
   background: transparent;
   color: var(--c-text);
-  font-size: var(--fs-12);
+  font-size: var(--fs-aux);
   text-align: left;
 }
 .pp-opt:hover:not(:disabled) {
@@ -1327,7 +1327,7 @@ function fmtSize(n: number): string {
 .pp-picker-count {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 11px;
+  font-size: var(--fs-aux);
   color: var(--c-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1340,7 +1340,7 @@ function fmtSize(n: number): string {
   border-radius: var(--radius-xs);
   background: transparent;
   color: var(--c-accent);
-  font-size: var(--fs-12);
+  font-size: var(--fs-aux);
   font-weight: 600;
 }
 .pp-picker-done:hover {
@@ -1373,7 +1373,7 @@ function fmtSize(n: number): string {
   height: 26px;
   padding: 0 9px;
   border-radius: 999px;
-  font-size: var(--fs-12);
+  font-size: var(--fs-aux);
   background: transparent;
   border-style: dashed;
 }
@@ -1387,7 +1387,7 @@ function fmtSize(n: number): string {
 .pp-btn {
   min-height: var(--tap-min);
   padding: 0 var(--sp-3);
-  font-size: var(--fs-12);
+  font-size: var(--fs-aux);
   color: var(--c-text);
   background: var(--c-surface);
   border: 1px solid var(--c-border);
@@ -1411,7 +1411,7 @@ function fmtSize(n: number): string {
   width: 40px;
   height: 40px;
   padding: 0;
-  font-size: 20px;
+  font-size: var(--fs-20);
   line-height: 1;
   background: var(--c-surface);
   border: 1px solid var(--c-border);
@@ -1436,7 +1436,7 @@ function fmtSize(n: number): string {
   cursor: not-allowed;
 }
 .pp-hint-inline {
-  font-size: var(--fs-12);
+  font-size: var(--fs-aux);
   color: var(--c-muted);
 }
 /* 行尾动作（清除 / 移除）顶到右缘：与左侧"当前值"拉开，避免读成
@@ -1457,7 +1457,7 @@ function fmtSize(n: number): string {
 .pp-emoji-btn {
   height: 32px;
   padding: 0;
-  font-size: 18px;
+  font-size: var(--fs-18);
   line-height: 1;
   background: transparent;
   border: 0;
@@ -1499,7 +1499,7 @@ function fmtSize(n: number): string {
   border: 1px dashed var(--c-border);
   border-radius: var(--radius-xs);
   color: var(--c-muted);
-  font-size: var(--fs-12);
+  font-size: var(--fs-aux);
 }
 .pp-cover-acts {
   position: relative;
@@ -1547,7 +1547,7 @@ function fmtSize(n: number): string {
   box-shadow: inset 0 -1px 0 var(--c-accent);
 }
 .pp-k {
-  font-size: var(--fs-12);
+  font-size: var(--fs-aux);
   color: var(--c-muted);
 }
 .pp-v {
@@ -1580,7 +1580,7 @@ function fmtSize(n: number): string {
   grid-template-columns: auto minmax(0, 1fr);
   gap: 6px var(--sp-3);
   margin: 0;
-  font-size: var(--fs-12);
+  font-size: var(--fs-aux);
 }
 .pp-dl dt {
   color: var(--c-muted);
@@ -1605,7 +1605,7 @@ function fmtSize(n: number): string {
   align-items: center;
   gap: 6px;
   min-width: 0;
-  font-size: var(--fs-12);
+  font-size: var(--fs-aux);
 }
 .pp-att-ico {
   flex: none;
@@ -1625,16 +1625,31 @@ function fmtSize(n: number): string {
 }
 .pp-empty {
   margin: 0;
-  font-size: var(--fs-12);
+  font-size: var(--fs-aux);
   color: var(--c-muted);
 }
 
 /* 说明文字：解释"这个控件怎么用"，比内容更淡更小。 */
 .pp-hint {
   margin: 0;
-  font-size: var(--fs-12);
+  font-size: var(--fs-aux);
   line-height: 1.5;
   color: var(--c-muted);
   overflow-wrap: anywhere;
 }
+
+/*
+ * 【第十轮 · 属性面板字号审查】辅助文字统一引用 `--fs-aux`。
+ *
+ * 桌面：节标题 / chip / 计数 12px、属性值 / 输入 14px、面板标题 16px ——
+ * 这是 Notion 属性面板与 VS Code 检查器的同一档信息密度，不需要改。
+ * 触摸端属性面板是**底部抽屉**、手指操作、常在户外看：12px 中文辅助文字
+ * 偏小，Apple HIG 的 caption 下限 12pt、Material 要求触控场景优先
+ * body-medium 14sp，故窄屏抬到 14px。
+ *
+ * 实现刻意不在本组件写窄屏媒体查询：那会违反本仓库「移动优先、布局断点
+ * 只用 min-width」的纪律（check_p P60 / P138）。档位由 tokens.css 的
+ * `--fs-aux`（默认 14 / ≥840px 降 12）一处表达，组件只引用变量。
+ * 文本输入框另由 tokens.css 的窄屏兜底升到 16px（防 iOS 自动缩放）。
+ */
 </style>

@@ -31,6 +31,8 @@ export interface TypographyPrefs {
   strict_line_breaks?: boolean
   show_line_numbers?: boolean
   spellcheck?: boolean
+  /** 【第十三轮】窄宽模式正文列宽度（640–960，由设置窗体调整）。 */
+  editor_narrow_width?: number
 }
 
 /** 字体档位 → 字体族变量。`--font-serif` 见 styles/tokens.css。 */
@@ -84,6 +86,55 @@ export const LINE_WIDTH_KEY = 'ui:line-width'
 
 /** 舒适行宽的像素上限：工具栏按钮的判定阈值与 CSS 默认值必须同源。 */
 export const COMFORT_WIDTH = 800
+
+/**
+ * 【第十三轮】窄宽模式正文列宽度的设置范围与默认值。
+ *
+ * 行业标准最佳舒适阅读行宽：Bringhurst 45–75 字符；中文 16px 约 30–45 字/行
+ * ≈ 480–720px；英文 16px 约 600–900px。取 640–960 覆盖中英文舒适区。
+ * 默认 800 与既有 `COMFORT_WIDTH` 一致。
+ */
+export const NARROW_WIDTH_MIN = 640
+export const NARROW_WIDTH_MAX = 960
+export const NARROW_WIDTH_DEFAULT = 800
+
+/** 窄宽宽度的 localStorage 镜像键（首屏同步可读）。 */
+export const NARROW_WIDTH_KEY = 'ui:narrow-width'
+
+/**
+ * 窄宽宽度的唯一写入点（CSS 变量 `--narrow-width` + 本地镜像）。
+ *
+ * `--narrow-width` 被 `.body-main` 的 `width: min(var(--narrow-width), …)` 与
+ * `margin-left: max(0px, … - var(--narrow-width))` 消费 —— 它是"窄宽模式下
+ * 正文列有多宽"的唯一真源，与 `--content-max-width`（编辑/预览文本块宽度）
+ * 分工不同。
+ */
+function setNarrowWidth(px: number): void {
+  const v = Math.round(px)
+  const clamped = Math.max(NARROW_WIDTH_MIN, Math.min(NARROW_WIDTH_MAX, v))
+  const root = document.documentElement
+  if (root) {
+    root.style.setProperty('--narrow-width', `${clamped}px`)
+  }
+  try {
+    localStorage.setItem(NARROW_WIDTH_KEY, String(clamped))
+  } catch {
+    // 隐私模式 / 配额满：回落 CSS 默认 800px，不阻断本次生效。
+  }
+}
+
+/** 首屏可用的窄宽宽度：读本地镜像，缺省/非法值回落默认 800。 */
+export function initialNarrowWidth(): number {
+  try {
+    const v = Number(localStorage.getItem(NARROW_WIDTH_KEY))
+    if (Number.isFinite(v) && v >= NARROW_WIDTH_MIN && v <= NARROW_WIDTH_MAX) {
+      return Math.round(v)
+    }
+  } catch {
+    // ignore
+  }
+  return NARROW_WIDTH_DEFAULT
+}
 
 /**
  * 行宽的唯一写入点（CSS 变量 + 本地镜像）。
@@ -152,6 +203,12 @@ export function applyTypography(p: TypographyPrefs): void {
   const width = String(p.editor_line_width ?? '')
   if (WIDTH_ALLOWED.has(width)) {
     setWidth(width)
+  }
+
+  // 【第十三轮】窄宽宽度：范围 640–960，越界跳过（保持 CSS 默认）。
+  const nw = Number(p.editor_narrow_width)
+  if (Number.isFinite(nw) && nw >= NARROW_WIDTH_MIN && nw <= NARROW_WIDTH_MAX) {
+    setNarrowWidth(nw)
   }
 
   const paraGap = String(p.editor_paragraph_spacing ?? '')

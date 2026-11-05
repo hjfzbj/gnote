@@ -45,6 +45,9 @@ import {
   ArrowLeftRight,
   CalendarDays,
   ChartColumn,
+  ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Clock,
   Columns2,
   FileText,
@@ -53,6 +56,7 @@ import {
   LayoutTemplate,
   Maximize2,
   Minimize2,
+  MoreHorizontal,
   Network,
   PanelLeftClose,
   PanelLeftOpen,
@@ -72,6 +76,7 @@ import { bindingFor, prettyCombo } from '../composables/useKeybindings'
 import { onLongPress } from '../composables/useGestures'
 import ConfirmDialog from './ConfirmDialog.vue'
 import ContextMenu from './ContextMenu.vue'
+import PanelPopover from './PanelPopover.vue'
 import PickerDialog from './PickerDialog.vue'
 import WritingStatsPanel from './WritingStatsPanel.vue'
 import { recentNotes } from '../state/recents'
@@ -351,12 +356,48 @@ interface TagDTO {
 const tree = ref<FolderNodeDTO[]>([])
 const tags = ref<TagDTO[]>([])
 const expanded = ref<Set<number>>(new Set())
-/** 标签树的展开态用**完整名**做键：父节点可能是虚拟节点（没有 id）。 */
-const tagExpanded = ref<Set<string>>(new Set())
 const activeFolder = ref<number | null>(null)
 const activeTag = ref<number | null>(null)
-/** 当前选中的标签**完整名**（虚拟父节点没有 id，只能靠名字标记选中）。 */
+/** 当前选中的标签完整名（扁平列表按名字标记选中，收窄也走这个名字）。 */
 const activeTagName = ref('')
+
+/*
+ * 【第十轮 · 标签溢出】标签多起来时不能把文件夹树、最近查看全推到屏幕外。
+ *
+ * 行业口径（Bear 的 Tag 列表、Obsidian 的 tag pane、Notion 侧栏的
+ * "private / favourites" 分段）一致是**分组内限量 + 显式"显示全部"**：
+ * 侧栏不是一个无限长的页面，它是导航；一个分组吃掉整屏就等于别的分组
+ * 不可用。默认只渲染前 8 个标签，展开后给这一组**自己的**滚动容器
+ * （限高 40vh），不是让整个侧栏跟着变长。
+ */
+const TAG_COLLAPSED_LIMIT = 8
+const tagShowAll = ref(false)
+
+/*
+ * 【第十轮 · 批量展开 / 折叠】**只有文件夹段头**有「⋯」菜单。
+ *
+ * 行业评审：VS Code 资源管理器有 "Collapse Folders in Explorer"、
+ * Obsidian 有 "Collapse all folders"、Joplin 有笔记本的展开/折叠全部；
+ * Notion / Apple Notes 没有。共同点是都不常驻一排按钮 —— 批量动作是低频
+ * 整理操作，常驻图标会与每行自己的 caret 抢权重；单个节点用行首 caret
+ * 与 ← / → 键，不另造按钮。
+ *
+ * 【第十一轮】标签区**不再有**这个菜单：标签是扁平集合，没有层级可展开 /
+ * 折叠。给扁平列表配「展开全部 / 折叠全部」是语义错误（用户实测指出的），
+ * 标签多起来时的正解是限量 + 「显示全部」+ 分组内滚，见 TAG_COLLAPSED_LIMIT。
+ */
+const bulkAnchor = ref<HTMLElement | null>(null)
+const bulkOpen = ref(false)
+
+function openBulkMenu(e: MouseEvent): void {
+  const btn = e.currentTarget as HTMLElement
+  if (bulkOpen.value) {
+    bulkOpen.value = false
+    return
+  }
+  bulkAnchor.value = btn
+  bulkOpen.value = true
+}
 
 // ──【M3 第 4 批 · UI 修复】文件夹树：**任意层级**渲染 ──────────────────────
 //
@@ -406,111 +447,123 @@ const flatFolders = computed<FlatFolder[]>(() => {
   return out
 })
 
-// ──【M3 第 4 批 · UI 修复】标签按 `/` 归类为树 ────────────────────────────
-//
-// 4.8 与 5.15.2 明文要求：`工作/会议` 这类名字按 `/` 拆分**渲染为树形**，
-// 点父标签命中**整棵子树**。此前标签是**一字排开的扁平列表**：建了
-// `工作/会议`、`工作/周报`、`生活/记账` 之后，界面上是三条互不相干的项，
-// "按标签归类"这个能力等于没做 —— 用户（VNote / QOwnNotes 的使用习惯）
-// 期待的是能折叠展开的标签树。
-//
-// 后端不参与：`tags.name` 仍存完整字符串、仍不解析 `/`（5.15.2 的刻意为之），
-// 拆树纯在前端做，不加表不加列。
-interface TagNode {
-  /** 完整名（如 `工作/会议`），树的键，也是发给后端的筛选前缀。 */
-  fullName: string
-  /** 末段显示名（如 `会议`）。 */
-  label: string
-  /** 该节点是否对应一条**真实**标签行。虚拟父节点（如只有 `工作/会议` 时的 `工作`）为 null。 */
-  id: number | null
-  color: string
-  /** 直接挂在本标签上的笔记数（不含子孙）。 */
-  ownCount: number
-  /** 含全部子孙的累计笔记数 —— 父节点显示这个才是用户要的（QOwnNotes 同）。 */
-  total: number
-  children: TagNode[]
-  depth: number
+/*
+ * 「展开全部」需要的是**整棵树**里所有可展开节点的 id，而不是 `flatFolders`
+ * —— 后者只包含当前已展开的分支（折叠的子树压根没进渲染列表），拿它去
+ * 展开会永远差一层。这里单独递归全树，不受展开态影响。
+ */
+function collectFolderIds(list: FolderNodeDTO[], out: number[]): void {
+  for (const n of list) {
+    if (n.isSystem) continue
+    const kids = n.children ?? []
+    if (kids.length) out.push(n.id)
+    collectFolderIds(kids, out)
+  }
 }
-
-const tagTree = computed<TagNode[]>(() => {
-  const roots: TagNode[] = []
-  const index = new Map<string, TagNode>()
-
-  for (const t of tags.value) {
-    const parts = t.name.split('/').map((s) => s.trim()).filter((s) => s !== '')
-    if (parts.length === 0) continue
-    let parent: TagNode | null = null
-    let path = ''
-    for (let i = 0; i < parts.length; i++) {
-      path = path === '' ? parts[i] : path + '/' + parts[i]
-      let node = index.get(path)
-      if (!node) {
-        node = {
-          fullName: path,
-          label: parts[i],
-          id: null,
-          color: '',
-          ownCount: 0,
-          total: 0,
-          children: [],
-          depth: i,
-        }
-        index.set(path, node)
-        if (parent) parent.children.push(node)
-        else roots.push(node)
-      }
-      parent = node
-    }
-    // 末段才是真实标签行：带上 id / color / 自身笔记数。
-    if (parent) {
-      parent.id = t.id
-      parent.color = t.color
-      parent.ownCount = t.noteCount
-    }
-  }
-
-  // 累计：自底向上把子树的笔记数加到父节点。
-  const sumUp = (n: TagNode): number => {
-    let s = n.ownCount
-    for (const c of n.children) s += sumUp(c)
-    n.total = s
-    return s
-  }
-  for (const r of roots) sumUp(r)
-
-  // 排序：有子节点的一律排在前面（文件夹优先是树形控件的通行顺序），
-  // 同级内按名字排，保证顺序稳定不随接口返回顺序漂移。
-  const sortRec = (list: TagNode[]): void => {
-    list.sort((a, b) => {
-      const ga = a.children.length > 0 ? 0 : 1
-      const gb = b.children.length > 0 ? 0 : 1
-      if (ga !== gb) return ga - gb
-      return a.label.localeCompare(b.label, 'zh-Hans-CN')
-    })
-    for (const n of list) sortRec(n.children)
-  }
-  sortRec(roots)
-  return roots
-})
-
-/** 展平后的标签渲染列表（与文件夹树同一手法）。 */
-const flatTags = computed<TagNode[]>(() => {
-  const out: TagNode[] = []
-  const walk = (list: TagNode[]): void => {
-    for (const n of list) {
-      out.push(n)
-      if (tagExpanded.value.has(n.fullName) && n.children.length > 0) walk(n.children)
-    }
-  }
-  walk(tagTree.value)
+const allFolderIds = computed<number[]>(() => {
+  const out: number[] = []
+  collectFolderIds(tree.value, out)
   return out
 })
+function expandAllFolders(): void {
+  expanded.value = new Set(allFolderIds.value)
+  bulkOpen.value = false
+}
+function collapseAllFolders(): void {
+  expanded.value = new Set()
+  bulkOpen.value = false
+}
+/** 右键菜单的「展开此文件夹（含子层）」：只动这一棵子树，不动别的分支。 */
+function expandSubtree(root: FolderNodeDTO): void {
+  const ids: number[] = []
+  collectFolderIds([root], ids)
+  const s = new Set(expanded.value)
+  for (const id of ids) s.add(id)
+  expanded.value = s
+}
+function collapseSubtree(root: FolderNodeDTO): void {
+  const ids: number[] = []
+  collectFolderIds([root], ids)
+  const s = new Set(expanded.value)
+  s.delete(root.id)
+  for (const id of ids) s.delete(id)
+  expanded.value = s
+}
 
-function toggleTagExpand(name: string): void {
-  const s = new Set(tagExpanded.value)
-  if (s.has(name)) s.delete(name)
-  else s.add(name)
-  tagExpanded.value = s
+// ──【M3 第 4 批 · UI 修复】标签按 `/` 归类为树 ────────────────────────────
+//
+/*
+ * 【第十一轮 · 标签语义审查】标签 = **扁平的多对多集合**，不分层级。
+ *
+ * 行业口径：WordPress / Ghost / Hexo / Typecho 等博客与文档系统的 tag 都是
+ * 扁平集合；Notion 的「多选」、GitHub Labels、Bear 的标签栏同样没有父子关系。
+ * Obsidian / Bear 的 `#work/meeting` 是**命名空间**（可前缀筛选），属于可选的
+ * 高级写法而不是树形控件 —— 它们也不会给标签配「折叠全部 / 展开全部」这种
+ * 文件夹语义的操作。本项目里层次归属由**文件夹**唯一承担，标签跨文件夹
+ * 归类、一篇可挂多个（见 6.4 的不变量）。
+ *
+ * 旧实现把 `tags.name` 按 `/` 拆成树、造出「虚拟父节点」，是设计越界：后端
+ * `tags.name` 从来只存完整字符串、不解析 `/`（见 tagService.go 文件头），前端
+ * 单方面造层级，于是出现了用户指出的荒谬组合 —— 标签区里有「折叠全部 /
+ * 展开全部」，可标签本身根本没有层级可折叠。
+ *
+ * 现在改回扁平：一行 = 一条真实标签行，名称原样显示（历史数据里已存在的
+ * `A/B` 当普通字符，不再拆树）。后端 `tagPrefix` 前缀筛选保持不变以兼容
+ * 历史数据，但界面不再把它表达成树，也不再引导用户用 `/` 建层级。
+ */
+interface FlatTag {
+  /** 标签全名（含历史数据里的 `/`，原样显示，也是收窄用的筛选前缀）。 */
+  fullName: string
+  id: number
+  color: string
+  count: number
+}
+
+/**
+ * 扁平标签列表：一行对应 `tags` 表里的一条真实记录。
+ *
+ * 排序放在前端是为了让顺序不随接口返回顺序漂移（后端 `ListTags` 只按 name
+ * 排序，但历史数据里大小写 / 全角会让 SQLite 的二进制序与中文习惯不一致）。
+ */
+const flatTags = computed<FlatTag[]>(() =>
+  [...tags.value]
+    .sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'))
+    .map((t) => ({
+      fullName: t.name,
+      id: t.id,
+      color: t.color,
+      count: t.noteCount ?? 0,
+    })),
+)
+
+/* 第十轮：限量渲染 + 「显示全部」（见上方 TAG_COLLAPSED_LIMIT 处的行业评审）。 */
+const visibleTags = computed<FlatTag[]>(() =>
+  tagShowAll.value ? flatTags.value : flatTags.value.slice(0, TAG_COLLAPSED_LIMIT),
+)
+const tagHidden = computed(() => Math.max(0, flatTags.value.length - visibleTags.value.length))
+
+/** 「收起标签」：回到限量视图。扁平列表没有展开态可收，只需关掉开关。 */
+function collapseTagList(): void {
+  tagShowAll.value = false
+}
+
+/*
+ * ARIA treeview 的键盘语义：→ 展开当前、← 折叠当前。
+ * 这就是"展开当前 / 折叠当前"的行业做法 —— 不另造按钮，行本身的 caret
+ * 与方向键是同一件事（VS Code / Obsidian / macOS Finder 列表视图同款）。
+ *
+ * 【第十一轮】**只对文件夹树成立**：标签是扁平列表，没有可展开的子层，
+ * 因此不再给它绑 ← / →（绑了也是空操作，反而误导键盘用户）。
+ */
+function onFolderKeydown(e: KeyboardEvent, row: FlatFolder): void {
+  if (!row.hasChildren) return
+  if (e.key === 'ArrowRight' && !expanded.value.has(row.node.id)) {
+    e.preventDefault()
+    toggleExpand(row.node.id)
+  } else if (e.key === 'ArrowLeft' && expanded.value.has(row.node.id)) {
+    e.preventDefault()
+    toggleExpand(row.node.id)
+  }
 }
 
 // ──【M3 第 4 批 · UI 修复】新建文件夹 / 新建标签的**常驻入口** ──────────────
@@ -539,18 +592,27 @@ async function createFolder(): Promise<void> {
 }
 
 /**
- * 新建标签。名字里写 `/` 即建出层级（如 `工作/会议`）—— 这是"按标签归类"
- * 的入口，故提示语里就要把这件事说清，否则用户只会建出一堆平级标签。
+ * 新建标签。
  *
- * 【第七十三轮】默认色改为与管理页**同一个常量**（`tags/palette.ts`）。
- * 此前这里写死 `#8a8a8a`、管理页取色板第一格（蓝）—— 同一个动作在两个入口
- * 产出两种颜色的标签，"侧栏建的和页面建的看起来不像一种东西"。
+ * 【第十一轮】不再引导 `/` 层级：标签是扁平集合（见 FlatTag 处的行业评审），
+ * 层次归属用文件夹。旧提示语「用 / 表示层级，如 工作/会议」会让用户以为
+ * 标签有父子关系，进而期待一套根本不存在的树操作 —— 用户实测正是这么问的。
+ *
+ * 输入含 `/` 时直接拒绝并说明原因；历史数据里已有的 `A/B` 仍原样显示，
+ * 后端前缀筛选也保留兼容，只是不再新增这种含混命名。
+ *
+ * 【第七十三轮】默认色与管理页共用 `tags/palette.ts` 的同一个常量。
  */
 async function createTag(): Promise<void> {
-  const name = window.prompt('新建标签的名称（用 / 表示层级，如 工作/会议）', '')
+  const name = window.prompt('新建标签的名称', '')
   if (!name || !name.trim()) return
+  const clean = name.trim()
+  if (clean.includes('/')) {
+    pushToast('标签不支持层级。需要层级请使用文件夹；标签可跨文件夹归类。', 'error')
+    return
+  }
   try {
-    await api.post('/api/tags', { name: name.trim(), color: DEFAULT_TAG_COLOR })
+    await api.post('/api/tags', { name: clean, color: DEFAULT_TAG_COLOR })
     await loadTags()
     pushToast('已新建标签', 'info')
   } catch (e) {
@@ -676,6 +738,9 @@ const folderMenuItems = computed<MenuItem[]>(() => {
   const f = menuFolder.value
   if (!f) return []
   return [
+    /* 第十轮：行级的"展开当前 / 折叠当前"放在右键菜单，与段头的批量动作分开。 */
+    { key: 'expand-subtree', text: '展开此文件夹（含子层）' },
+    { key: 'collapse-subtree', text: '折叠此文件夹' },
     { key: 'new', text: '新建子文件夹' },
     { key: 'rename', text: '重命名', hint: f.isSystem ? '系统文件夹拒绝重命名（5.15.1）' : '' },
     { key: 'move', text: '移动到…', hint: f.isSystem ? '系统文件夹不可移动' : '' },
@@ -825,6 +890,12 @@ async function onMenuSelect(key: string): Promise<void> {
       const f = menuFolder.value
       if (!f) return
       switch (key) {
+        case 'expand-subtree':
+          expandSubtree(f)
+          return
+        case 'collapse-subtree':
+          collapseSubtree(f)
+          return
         case 'new': {
           const name = window.prompt('新建子文件夹的名称', '')
           if (!name) return
@@ -1054,35 +1125,22 @@ function pickFolder(f: FolderNodeDTO): void {
 }
 
 /*
- * 【第十三轮】删掉了 `pickTag`（扁平标签项入口）。
- *
- * 它在 `vue-tsc` 下报 TS6133「声明但从未使用」—— 全仓搜索确认**没有任何调用点**：
- * 侧栏的标签区早已全部改成标签**树**（`flatTags` 渲染的也是 `TagNode`，
- * 走 `pickTagNode`），右键菜单的"筛选此标签"同样走 `pickTagNode`。
- * 注释里那句"右键菜单等老路径仍在用"是**过期说明**，函数本身是死代码。
+ * 【第十三轮】删掉了 `pickTag`（旧扁平标签项入口，无调用点）。
  *
  * 教训与 4.15 同源：`.vue` 里的死代码 tsc 看不见（它不检查 .vue），只有
  * `vue-tsc` 或实跑能抓到。
- */
-
-/**
- * 【M3 第 4 批 · UI 修复】点击标签**树节点**。
  *
- * 树节点可能是**虚拟父节点**（`tags` 表里没有对应行、`id` 为 null）。此时也要
- * 能收窄 —— 靠 `fullName` 走 `tagPrefix` 前缀命中（5.15.2：父标签命中整棵子树）。
- *
- * 有子节点时顺带展开：点"工作"却只收窄不展开，用户还得再点一次箭头才能
- * 看到下面有哪些子标签，等于把两步拆成了三步。
+ * 【第十一轮】标签改回扁平后，`pickTagNode` 也回归为「点一条真实标签」：
+ * 不再有虚拟父节点，也不再顺带展开子树。`fullName` 仍作为 `tagPrefix` 传给
+ * 父级 —— 历史数据里含 `/` 的标签依然能按前缀收窄，但界面不做树形表达。
  */
-function pickTagNode(n: TagNode): void {
+/** 点击一条标签：把中间栏收窄到该标签。 */
+function pickTagNode(n: FlatTag): void {
   activeFolder.value = null
   activeTag.value = n.id
   activeTagName.value = n.fullName
   activeQuick.value = ''
   emit('select-tag', n.id, n.fullName)
-  if (n.children.length > 0 && !tagExpanded.value.has(n.fullName)) {
-    toggleTagExpand(n.fullName)
-  }
 }
 
 /** 点"全部笔记"要把文件夹 / 标签的收窄一起清掉（两者互斥，见 6.4）。 */
@@ -1384,37 +1442,60 @@ watch(tree, (t) => {
         -->
         <div class="side-head">
           <p class="side-title side-title-2">文件夹</p>
-          <button
-            class="side-add"
-            type="button"
-            aria-label="新建顶层文件夹"
-            title="新建顶层文件夹"
-            @click="createFolder"
-          >
-            <Plus :size="14" />
-          </button>
+          <div class="side-head-acts">
+            <button
+              class="side-add"
+              type="button"
+              aria-label="文件夹的展开与折叠操作"
+              title="展开全部 / 折叠全部"
+              :aria-expanded="bulkOpen"
+              aria-haspopup="menu"
+              @click="openBulkMenu($event)"
+            >
+              <MoreHorizontal :size="14" />
+            </button>
+            <button
+              class="side-add"
+              type="button"
+              aria-label="新建顶层文件夹"
+              title="新建顶层文件夹"
+              @click="createFolder"
+            >
+              <Plus :size="14" />
+            </button>
+          </div>
         </div>
-        <ul class="side-list side-tree">
-          <li v-for="row in flatFolders" :key="row.node.id">
+        <!--
+          【第十轮】树行按 ARIA treeview 语义标注：role=tree / treeitem +
+          aria-expanded + aria-level，并补 → 展开当前 / ← 折叠当前。
+          行高单独收紧到 28px（见 .side-node 的行业评审），缩进 14 → 12px/级。
+        -->
+        <ul class="side-list side-tree" role="tree" aria-label="文件夹树">
+          <li v-for="row in flatFolders" :key="row.node.id" role="none">
             <div
               class="side-item side-node"
               :class="{ 'side-active': activeFolder === row.node.id }"
-              :style="{ paddingLeft: 10 + row.depth * 14 + 'px' }"
-              role="button"
+              :style="{ paddingLeft: 8 + row.depth * 12 + 'px' }"
+              role="treeitem"
+              :aria-level="row.depth + 1"
+              :aria-expanded="row.hasChildren ? expanded.has(row.node.id) : undefined"
+              :aria-selected="activeFolder === row.node.id"
               tabindex="0"
               :ref="(el) => bindLongPress(el as RowRef, 'f' + row.node.id, (ev) => onFolderContextMenu(ev, row.node))"
               @click="pickFolder(row.node)"
               @keydown.enter="pickFolder(row.node)"
+              @keydown="onFolderKeydown($event, row)"
               @contextmenu="onFolderContextMenu($event, row.node)"
             >
               <button
                 v-if="row.hasChildren"
                 class="side-caret"
+                :class="{ 'is-open': expanded.has(row.node.id) }"
                 type="button"
                 :aria-label="expanded.has(row.node.id) ? '折叠' : '展开'"
                 @click.stop="toggleExpand(row.node.id)"
               >
-                {{ expanded.has(row.node.id) ? '▾' : '▸' }}
+                <ChevronRight :size="14" class="side-caret-ico" aria-hidden="true" />
               </button>
               <span v-else class="side-caret side-caret-empty" aria-hidden="true"></span>
               <span class="side-text">{{ row.node.name }}</span>
@@ -1427,56 +1508,70 @@ watch(tree, (t) => {
         <!--
           4.4.1 ③ 标签（5.15.2：含颜色点与笔记数）。
 
-          【M3 第 4 批 · UI 修复】按 `/` 归类为**标签树**（4.8 / 5.15.2 明文要求，
-          原实现是扁平列表，"按标签归类"等于没做）。
-          点任一节点 → `tagPrefix` 命中**整棵子树**（含虚拟父节点）。
+          【第十一轮】标签 = 扁平的多对多集合（见 script 里 FlatTag 处的行业评审）。
+          一行就是一条真实标签行；没有虚拟父节点、没有 caret、没有展开/折叠，
+          段头也**没有**「⋯」批量菜单 —— 那些都属于有层级的文件夹树。
+          点任一行 → `tagPrefix` 收窄（历史数据里含 `/` 的名字仍可按前缀命中）。
         -->
         <div class="side-head">
           <p class="side-title side-title-2">标签</p>
-          <button
-            class="side-add"
-            type="button"
-            aria-label="新建标签（用 / 表示层级）"
-            title="新建标签（用 / 表示层级，如 工作/会议）"
-            @click="createTag"
-          >
-            <Plus :size="14" />
-          </button>
+          <div class="side-head-acts">
+            <button
+              class="side-add"
+              type="button"
+              aria-label="新建标签"
+              title="新建标签（标签不分层级，层级请用文件夹）"
+              @click="createTag"
+            >
+              <Plus :size="14" />
+            </button>
+          </div>
         </div>
-        <ul class="side-list">
-          <li v-for="n in flatTags" :key="n.fullName">
+        <!--
+          【第十轮】标签分组**自己**限高内滚：默认只渲染 8 个标签，
+          超出给「显示全部」；展开后这一组最多 40vh 且内部滚动。
+          无论有多少标签，文件夹树、最近查看与底部设置都仍在原位。
+        -->
+        <ul class="side-list side-tags" :class="{ 'is-expanded': tagShowAll }" role="list" aria-label="标签">
+          <li v-for="n in visibleTags" :key="n.id">
             <div
               class="side-item side-node"
               :class="{ 'side-active': activeTagName === n.fullName }"
-              :style="{ paddingLeft: 10 + n.depth * 14 + 'px' }"
               role="button"
+              :aria-current="activeTagName === n.fullName ? 'true' : undefined"
               tabindex="0"
-              :title="n.children.length > 0 ? `${n.fullName}（含子标签共 ${n.total} 篇）` : n.fullName"
-              :ref="(el) => (n.id !== null ? bindLongPress(el as RowRef, 't' + n.id, (ev) => onTagContextMenu(ev, { id: n.id!, name: n.fullName, color: n.color, noteCount: n.ownCount })) : undefined)"
+              :title="n.fullName"
+              :ref="(el) => bindLongPress(el as RowRef, 't' + n.id, (ev) => onTagContextMenu(ev, { id: n.id, name: n.fullName, color: n.color, noteCount: n.count }))"
               @click="pickTagNode(n)"
               @keydown.enter="pickTagNode(n)"
-              @contextmenu="n.id !== null ? onTagContextMenu($event, { id: n.id, name: n.fullName, color: n.color, noteCount: n.ownCount }) : null"
+              @contextmenu="onTagContextMenu($event, { id: n.id, name: n.fullName, color: n.color, noteCount: n.count })"
             >
-              <button
-                v-if="n.children.length > 0"
-                class="side-caret"
-                type="button"
-                :aria-label="tagExpanded.has(n.fullName) ? '折叠' : '展开'"
-                @click.stop="toggleTagExpand(n.fullName)"
-              >
-                {{ tagExpanded.has(n.fullName) ? '▾' : '▸' }}
-              </button>
-              <span v-else class="side-caret side-caret-empty" aria-hidden="true"></span>
               <span
                 class="side-dot"
                 :style="{ background: n.color || 'var(--c-muted)' }"
                 aria-hidden="true"
               ></span>
-              <span class="side-text">{{ n.label }}</span>
-              <span class="side-count">{{ n.total }}</span>
+              <span class="side-text">{{ n.fullName }}</span>
+              <span class="side-count">{{ n.count }}</span>
             </div>
           </li>
         </ul>
+        <button
+          v-if="tagHidden > 0"
+          type="button"
+          class="side-more"
+          @click="tagShowAll = true"
+        >
+          显示全部 {{ flatTags.length }} 个标签
+        </button>
+        <button
+          v-else-if="tagShowAll && flatTags.length > TAG_COLLAPSED_LIMIT"
+          type="button"
+          class="side-more"
+          @click="collapseTagList"
+        >
+          收起标签
+        </button>
         <p v-if="tags.length === 0" class="side-empty">暂无标签</p>
       </template>
     </div>
@@ -1531,6 +1626,31 @@ watch(tree, (t) => {
         <span v-if="showLabels" class="side-text">设置</span>
       </button>
     </div>
+
+    <!--
+      第十轮：段头「⋯」的批量展开 / 折叠菜单。
+      用锚定浮层而不是内联展开 —— 内联会把下面每一节往下推（PanelPopover
+      文件头那条"整棵面板子树重排"的实测），浮层不改变侧栏布局。
+    -->
+    <PanelPopover
+      :open="bulkOpen"
+      :anchor="bulkAnchor"
+      :min-width="200"
+      :max-width="240"
+      label="文件夹的批量操作"
+      role="menu"
+      @close="bulkOpen = false"
+    >
+      <div class="side-bulk">
+        <button type="button" role="menuitem" class="side-bulk-item" @click="expandAllFolders">
+          <ChevronsUpDown :size="15" aria-hidden="true" />展开全部文件夹
+        </button>
+        <button type="button" role="menuitem" class="side-bulk-item" @click="collapseAllFolders">
+          <ChevronsDownUp :size="15" aria-hidden="true" />折叠全部文件夹
+        </button>
+        <p class="side-bulk-hint">单个文件夹：点行首箭头，或用 ← / → 键</p>
+      </div>
+    </PanelPopover>
 
     <!-- 4.4.3.1：文件夹树节点 / 标签的右键菜单。 -->
     <ContextMenu
@@ -1788,8 +1908,43 @@ watch(tree, (t) => {
   color: var(--c-text);
   background: var(--c-hover);
 }
+/*
+ * 【第十轮】分组间距 14 → 10px。用户原话"文件夹名字之间的空隙太大"，
+ * 一部分来自行高（见 .side-node），另一部分来自每个分组标题的上边距。
+ * 行业口径（VS Code 资源管理器 / Obsidian 文件树 / Notion 侧栏）分组间隔
+ * 是 8–12px，14px 配 36px 的段头就拉出近 50px 的空档。
+ */
 .side-title-2 {
-  margin-top: 14px;
+  margin-top: 10px;
+}
+/* 段头右侧两枚图标成组，之间只留 2px；不要各自 space-between 拉开。 */
+.side-head-acts {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+/*
+ * 【第十四轮 · 段头紧凑化】行业口径（Apple Notes 侧栏 / Notion / Obsidian /
+ * Bear 的文档类软件侧栏）：分组标签是**轻量小标**（24–32px 高、无分隔线），
+ * 不是工具栏。本产品段头复用 `.side-head`（40px + border-bottom，那是顶部
+ * 折叠条对齐 .list-bar 的规格）+ 36px 图标按钮，两组之间拉出近 50px 空档 ——
+ * 用户报的"上下间隙过大"，行高之外的另一半就在这里。
+ *
+ * 只压**段头**（`.side-scroll` 内的），顶部折叠条不动（它要与中间栏标题栏
+ * 共基线）。按钮 28×28：桌面指针端 ≥ WCAG 2.5.8（AA）24×24，且与树行 28px
+ * 同一密度档；触摸端（<840）维持 --tap-min 不变（移动优先：紧凑是大屏追加）。
+ */
+@media (min-width: 840px) {
+  .side-scroll .side-head {
+    height: auto;
+    min-height: 30px;
+    border-bottom: none;
+  }
+  .side-scroll .side-add {
+    width: 28px;
+    height: 28px;
+  }
 }
 .side-list {
   list-style: none;
@@ -1797,7 +1952,34 @@ watch(tree, (t) => {
   padding: 0;
 }
 .side-sub {
-  padding-left: 14px;
+  padding-left: 12px;
+}
+/*
+ * 标签分组自己限高内滚：**第一栏不会被标签撑爆**。
+ * 行业口径见 script 里 TAG_COLLAPSED_LIMIT 处的评审；展开态最多 40vh，
+ * 其余高度留给文件夹树、最近查看和底部设置。
+ */
+.side-tags.is-expanded {
+  max-height: min(40vh, 320px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.side-more {
+  display: block;
+  width: calc(100% - 12px);
+  margin: 4px 6px 0;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--c-muted);
+  font-size: var(--fs-12);
+  text-align: left;
+  cursor: pointer;
+}
+.side-more:hover {
+  background: var(--c-hover);
+  color: var(--c-nav-active-fg, var(--c-accent));
 }
 .side-item {
   display: flex;
@@ -1816,6 +1998,71 @@ watch(tree, (t) => {
 }
 .side-item:hover {
   background: var(--c-hover, var(--c-border));
+}
+/*
+ * 【第十轮 · 树行紧凑化】28px 而不是 36/48px。
+ *
+ * 行业实测口径：VS Code 资源管理器 22px、Obsidian 文件树 26px、
+ * Notion 侧栏 27px、Apple Notes 文件夹列表 28px；本产品原来给树行套用了
+ * 通用 `.side-item` 的 `min-height: var(--tap-min)`（桌面 36 / 移动 48），
+ * 加上 8px 上下内边距，视觉行高接近 52px —— 同样高度的侧栏里少放近一半
+ * 条目，层级深时还得滚。这正是用户说的"上下间距太大"。
+ *
+ * 28px 仍高于 WCAG 2.5.8（AA）对指针目标 24×24 的下限；`--tap-min`
+ * 那档是给**纯图标按钮**定的，树行是带文字的列表项，不需要同档。
+ *
+ * 但断点方向按本仓库纪律必须**移动优先**：基础态就是触摸端的
+ * `--tap-min`（48px，沿用 `.side-item` 的原始内边距），只有 ≥840px 的
+ * 鼠标端才覆盖成 28px 紧凑行。反过来写窄屏覆盖会撞 P60 / P138。
+ *
+ * 缩进也由 14px/级收到 12px/级（VS Code 12 / Notion 16），
+ * 配合 lucide chevron 让深层级不至于把名称挤成省略号。
+ */
+.side-item.side-node {
+  min-height: var(--tap-min);
+  gap: 6px;
+  line-height: 1.35;
+}
+@media (min-width: 840px) {
+  .side-item.side-node {
+    min-height: 28px;
+    padding-top: 2px;
+    padding-bottom: 2px;
+  }
+}
+/* 段头「⋯」菜单（锚定浮层，展开不推动侧栏布局）。 */
+.side-bulk {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.side-bulk-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--c-text);
+  font-size: var(--fs-14);
+  text-align: left;
+  cursor: pointer;
+}
+.side-bulk-item:hover,
+.side-bulk-item:focus-visible {
+  background: var(--c-hover);
+  color: var(--c-nav-active-fg, var(--c-accent));
+}
+.side-bulk-hint {
+  margin: 4px 0 0;
+  padding: 6px 10px 2px;
+  border-top: 1px solid var(--c-border);
+  color: var(--c-muted);
+  font-size: var(--fs-12);
+  line-height: 1.45;
 }
 /*
  * 【第三十六轮】**当前项与 hover 必须可分**。
@@ -1879,17 +2126,43 @@ watch(tree, (t) => {
   padding: 8px 0;
   gap: 0;
 }
+/*
+ * 【第十轮】caret 由文本符号 `▾ / ▸` 改成 lucide `ChevronRight` + 旋转。
+ *
+ * 文本符号有三个问题：字形随系统字体变（Windows / macOS 宽度不同）、
+ * 无法用主题令牌控制颜色、也没有"旋转 90° 表示展开"这个行业通用的
+ * 状态语言（VS Code / Obsidian / Finder / Notion 都是右箭头转 90°）。
+ * 项目自己的图标纪律也要求一律用 lucide，不用文本符号。
+ *
+ * 旋转只动 transform（合成层），每帧零重排；`is-open` 只切换一个 class。
+ */
 .side-caret {
   flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   width: 16px;
+  height: 20px;
+  padding: 0;
   border: 0;
+  border-radius: var(--radius-xs);
   background: transparent;
   color: var(--c-muted);
-  font-size: var(--fs-12);
   cursor: pointer;
-  padding: 0;
+}
+.side-caret:hover {
+  background: var(--c-hover);
+  color: var(--c-text);
+}
+.side-caret-ico {
+  transition: transform var(--dur-fast, 120ms) var(--ease-standard, ease);
+}
+.side-caret.is-open .side-caret-ico {
+  transform: rotate(90deg);
 }
 .side-caret-empty {
+  width: 16px;
+  height: 20px;
   cursor: default;
 }
 .side-dot {

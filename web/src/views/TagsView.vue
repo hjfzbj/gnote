@@ -104,14 +104,15 @@ function onNotesChanged(): void {
 onMounted(() => window.addEventListener('gnote:notes-changed', onNotesChanged))
 
 const sorted = computed(() => {
-  // 层级标签（`工作/会议`）按完整名排序，父节点自然聚在一起。
-  return [...tags.value].sort((a, b) => a.name.localeCompare(b.name))
+  // 【第十二轮】标签是**扁平集合**（后端只存完整字符串）：按中文排序即可。
+  // 旧注释说"层级标签按完整名排序，父节点自然聚在一起"——那个前提已经不成立。
+  return [...tags.value].sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'))
 })
 
 /**
  * 【第七十八轮】筛选框。
  *
- * 标签是"越用越多"的一类对象（几十个很常见，层级命名后会更多），而管理页的
+ * 标签是"越用越多"的一类对象（几十个很常见），而管理页的
  * 唯一任务就是"找到某一个 → 改它"。行业里这一档一定有一个就地过滤框
  * （Notion 数据库视图的 Filter、Bear 的标签搜索、Evernote 的标签栏搜索），
  * 而不是让用户用眼睛在长列表里扫。
@@ -309,9 +310,14 @@ async function doMerge(): Promise<void> {
  * 【第二十五轮】「查看笔记」：收窄中间栏列表到该标签。
  *
  * 这里是路由视图，拿不到侧边栏 / 列表的实例，沿用 AppShell 已有的
- * `gnote:open-folder` 同一条事件惯例转发。语义与侧边栏点标签完全一致
- * （tagPrefix 命中整棵子树，含虚拟父节点），不另设"只看精确 id"的路径
- * —— 两条路径给出不同结果集，是"同一个动作两套语义"的典型来源。
+ * `gnote:open-folder` 同一条事件惯例转发。语义与侧边栏点标签完全一致，
+ * 不另设"只看精确 id"的路径 —— 两条路径给出不同结果集，是"同一个动作
+ * 两套语义"的典型来源。
+ *
+ * 【第十二轮】括号里的旧说法"tagPrefix 命中整棵子树，含虚拟父节点"已作废：
+ * 标签不再被前端拆成树，也不再造虚拟父节点。后端 `tagPrefix` 能力**保留**，
+ * 只为兼容历史库里已存在含 `/` 的标签名（那时前缀筛选仍是合理的收窄口径，
+ * B 组判据钉着这条兼容路径）。
  */
 function viewNotes(t: TagItem): void {
   window.dispatchEvent(new CustomEvent('gnote:narrow-tag', { detail: { id: t.id, name: t.name } }))
@@ -354,9 +360,21 @@ function viewNotes(t: TagItem): void {
     <p v-if="loading" class="tg-loading">加载中…</p>
 
     <ul v-else class="tg-list">
+      <!--
+        【第十一轮 · 响应式重构】**删掉三列栏头**。
+        标签管理是「列表」，不是三列表格：旧实现栏头用 grid（固定 92/216px
+        列宽）、行用 flex-wrap，两套布局系统必然对不齐；在 601–900px 之间
+        第一列被压到几十像素 →「标签」两字竖排换行、名称被 ellipsis 吃掉，
+        栏头的半透明底又与行底读成两种颜色。专业软件（GitHub Labels /
+        Notion database / Bear）都不给标签列表配三列表头。
+        现在行自己用一套 CSS Grid 分两态排布，名称完整换行显示。
+        类名与三枚按钮文案一字未改（acc 判据按 textContent 匹配）。
+      -->
       <li v-for="t in filtered" :key="t.id" class="tg-row">
-        <span class="tg-dot" :style="{ background: t.color || 'var(--c-muted)' }" aria-hidden="true" />
-        <span class="tg-name">{{ t.name }}</span>
+        <span class="tg-chip" :style="{ '--tg-color': t.color || 'var(--c-muted)' }">
+          <span class="tg-dot" aria-hidden="true" />
+          <span class="tg-name" :title="t.name">{{ t.name }}</span>
+        </span>
         <span class="tg-count">{{ t.noteCount ?? 0 }} 篇</span>
         <span class="tg-acts">
           <button type="button" class="tg-act" @click="viewNotes(t)">
@@ -468,6 +486,23 @@ function viewNotes(t: TagItem): void {
   height: 100%;
   overflow: hidden;
   padding: 16px;
+  /*
+   * 【第十二轮 · 真根因】**用容器查询，不用媒体查询**。
+   *
+   * 上一轮把断点从 601 提到 840，仍然用 `@media (min-width)` —— 而媒体查询
+   * 量的是**视口**，本页可用宽度却由布局决定：≥841px 时第一栏 / 第二栏是
+   * 占位的，管理视图真实宽度 ≈ 视口 − 240 − 320 − 32。
+   *
+   * 用户说的"刚超出平板端、进入桌面端规定的宽度"正好落在 840–1080 之间：
+   * 视口 840 ⇒ 三列生效（1fr + 72 + auto）；可容器只有 ~250px，而动作组
+   * `auto` 要 200px 上下 ⇒ `minmax(0,1fr)` 被压到 0，中文名称只能一字一行
+   * 竖着排 —— 他看到的"挤成一条竖线"。
+   *
+   * 容器查询量的是**列表自己的宽度**，视口多宽都无所谓：同一个断点在
+   * 1440 的宽主区、980 的窄主区、抽屉里的手机宽度下都各自成立。
+   */
+  container-type: inline-size;
+  container-name: taglist;
 }
 .tg-head {
   display: flex;
@@ -480,7 +515,10 @@ function viewNotes(t: TagItem): void {
 }
 .tg-head h1 {
   margin: 0;
-  font-size: var(--fs-18);
+  /* 第十轮：页标题 18 → 24px，与下面表格的 14px 行拉开两级主次。 */
+  font-size: var(--fs-24);
+  font-weight: 600;
+  letter-spacing: -0.01em;
   line-height: 1.3;
   color: var(--c-text);
 }
@@ -590,26 +628,42 @@ function viewNotes(t: TagItem): void {
   overflow-y: auto;
   min-height: 0;
   border: 1px solid var(--c-border);
+  /*
+   * 【第十一轮】`--radius-lg`(16px) → `--radius-md`(8px)。列表卡片不是独立
+   * 浮层，大圆角配发丝线会读成「一张贴了圆角贴纸的 Excel」；专业软件
+   * （Notion database / GitHub Labels / Linear）的列表容器一律是小圆角或
+   * 无圆角。注意 `--radius-sm` 是 12px，不够 —— 用户指的「那么大」就是
+   * 这一档。同时删掉栏头 ⇒ 卡片内不再有第二种背景色。
+   */
   border-radius: var(--radius-md);
   background: var(--c-surface);
+  box-shadow: var(--shadow-1);
   overscroll-behavior: contain;
 }
 /*
- * 行内排布**移动优先**（本仓库的纪律：这些视图里不写 `max-width` 断点 ——
- * 见 check_p 对"管理视图一律移动优先"的断言）。基础态就是窄屏形态：
- * 名称 + 计数一行，三个动作换行靠右；宽屏再收成一行。
+ * 行：**单一 CSS Grid 系统**（第十一轮 · 响应式重构）。
  *
- * 不隐藏动作、也不缩成纯图标：手机上"编辑 / 删除"两枚图标歧义太大，而
- * 本页的测试按文字匹配。增长的是行高，不是信息量。
+ * 旧实现是栏头用 grid（固定 92 / 216px 列宽）、行用 flex-wrap，两套系统必然
+ * 对不齐；在 601–900px 之间第一列被压到几十像素 ——「标签」两字竖排换行、
+ * 栏头出现两种底色、chip 里的名称被 ellipsis 吃掉，用户报的四个症状同源。
+ *
+ * 现在行自己用一套 grid 定义两态：
+ *   基础（窄 / 中宽）：名称 + 计数一行，三枚动作换行靠右；
+ *   ≥560px（**容器**宽）：三列收成一行。
+ * 名称一律**完整换行显示**，不省略号、不纵向压缩；不隐藏动作也不缩成纯
+ * 图标（手机上图标歧义大，且 acc 判据按文字匹配）。增长的是行高，不是信息量。
  */
 .tg-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    'name count'
+    'acts acts';
   align-items: center;
-  flex-wrap: wrap;
-  gap: 10px;
-  row-gap: 2px; /* 必须写在 gap 之后：gap 会把它一并重置 */
-  padding: 8px 12px;
-  min-height: 44px;
+  column-gap: 10px;
+  row-gap: 4px;
+  padding: 10px 14px;
+  min-height: 48px;
   border-top: 1px solid var(--c-border);
   background: transparent;
   transition: background var(--dur-fast, 120ms) var(--ease-standard, ease);
@@ -622,39 +676,68 @@ function viewNotes(t: TagItem): void {
 .tg-row:focus-within {
   background: var(--c-hover);
 }
+/*
+ * 【第十轮】标签 chip：颜色不再只是一个 10px 小点，而是这一整条数据的身份色。
+ * 用 `color-mix` 把用户选的颜色压到 9% / 22% 两档做底与描边 —— 六套主题
+ * 下都读得出来，又不会变成一排高饱和色块（Notion / Linear 的 tag 同款）。
+ */
+.tg-chip {
+  grid-area: name;
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 10px 4px 8px;
+  border: 1px solid color-mix(in srgb, var(--tg-color) 22%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--tg-color) 9%, transparent);
+}
 .tg-dot {
-  width: 10px;
-  height: 10px;
+  /* 名称换行时颜色点贴住首行，而不是垂直居中到胶囊正中。 */
+  margin-top: 6px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
   flex: 0 0 auto;
-  /* 无边框：颜色本身是用户数据，加环会改掉它的观感；靠 10px + 间距定位。 */
+  background: var(--tg-color);
 }
 .tg-name {
-  flex: 1 1 auto;
   min-width: 0;
   font-size: var(--fs-14);
+  line-height: 1.5;
   color: var(--c-text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  /* 【第十一轮】不再 ellipsis：标签是用户自己起的名字，宁可换行也要显示全。
+     旧写法 `white-space: nowrap` + `min-width: 0` 在中等宽度下把名称吃成
+     「工作…」甚至完全看不见，是用户实测报的缺陷。 */
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
+/* 篇数改成读数 badge：与名称拉开层次，一列数字竖着能对齐。 */
 .tg-count {
-  flex: 0 0 auto;
-  margin-right: 4px;
+  grid-area: count;
+  justify-self: end;
+  min-width: 56px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--c-surface-2);
   font-size: var(--fs-12);
   color: var(--c-muted);
-  /* 数字等宽：一列"篇数"要能竖着对齐成一条读数栏。 */
+  text-align: center;
   font-variant-numeric: tabular-nums;
 }
 .tg-acts {
-  flex: 0 0 auto;
+  grid-area: acts;
+  justify-self: end;
   display: flex;
-  gap: 2px;
-  /* 基础态（窄屏）：动作独占第二行、靠右。宽屏由下面的断点收成行内。 */
-  width: 100%;
+  /* 极窄容器（抽屉里的手机宽度）下三枚按钮宁可折成两行，也不横向溢出。 */
+  flex-wrap: wrap;
   justify-content: flex-end;
-  /* 静止时略压低存在感（行本身就是主体），悬停整行再提到 100%。 */
-  opacity: 0.75;
+  gap: 2px;
+  /* 基础态：动作独占第二行、靠右。≥560px（容器）由底部断点收成行内第三列。 */
+  /* 静止时压到 55%（行本身就是主体，三枚文字按钮不该与 chip 同权重），
+     悬停整行再提到 100%。 */
+  opacity: 0.55;
   transition: opacity var(--dur-fast, 120ms) var(--ease-standard, ease);
 }
 .tg-row:hover .tg-acts,
@@ -700,6 +783,15 @@ function viewNotes(t: TagItem): void {
   text-align: center;
   color: var(--c-muted);
   font-size: var(--fs-14);
+}
+/* 空态图标给一枚浅色圆底，避免"一个孤零零的 22px 图标悬在中间"。 */
+.tg-empty > svg {
+  box-sizing: content-box;
+  padding: 12px;
+  margin-bottom: 4px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--c-accent) 10%, transparent);
+  color: var(--c-accent);
 }
 .tg-empty strong {
   font-size: var(--fs-14);
@@ -832,31 +924,25 @@ function viewNotes(t: TagItem): void {
   color: var(--c-on-danger);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .tg-act,
-  .tg-btn,
-  .tg-swatch,
-  .tg-new,
-  .tg-row,
-  .tg-acts {
-    transition: none;
-  }
-}
 
 /*
- * ≥ 601px：行内一行排完（名称 / 计数 / 三枚动作）。
+ * ≥ 560px（**容器**宽度）：三列收成一行（名称 / 计数 / 动作）。
  *
- * 只用 `min-width` 断点：本仓库对这批管理视图的判据是"**不得出现
- * `@media (max-width …)`**"（移动优先纪律，见 check_p 的对应断言），
- * 所以窄屏形态写在基础态里、宽屏靠这一条收拢。
+ * 为什么是容器查询而不是 `@media (min-width: 840px)`：本页真正的可用宽度
+ * 取决于第一栏 / 第二栏是否占位，与视口不同步。840–1080 这段视口里，
+ * 媒体查询判"桌面"，容器却只有 250px 左右 —— 名称被压成一字一行。
+ * 560 这个数由三列的非名称部分反推：动作组 ≈ 200px + 计数 72px +
+ * 两道 10px 列距 ≈ 292px，留 268px 给名称才不至于每行只放两个字。
+ *
+ * 只用容器查询，**不再保留 840 那条媒体断点**：两条同时存在时，视口 ≥840
+ * 但容器 300px 的情况下媒体查询会赢（同在级联末尾，源序更后），竖排问题
+ * 会原样回来。新旧两套判据同时留着，等于没修。
  */
-@media (min-width: 601px) {
+@container taglist (min-width: 560px) {
   .tg-row {
-    flex-wrap: nowrap;
-    padding: 6px 12px;
-  }
-  .tg-acts {
-    width: auto;
+    grid-template-columns: minmax(0, 1fr) 72px auto;
+    grid-template-areas: 'name count acts';
+    padding: 8px 14px;
   }
 }
 </style>

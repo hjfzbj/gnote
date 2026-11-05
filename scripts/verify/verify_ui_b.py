@@ -168,11 +168,15 @@ def main():
           ia >= 0 and ib >= 0 and ia < ib,
           f"实际顺序={order_seq}（apple 索引 {ia}，banana 索引 {ib}）")
 
-    # ── 层级标签：父标签命中整棵子树（5.15.2 / 第 15 条）──
+    # ── 后端前缀筛选：兼容历史数据里含 `/` 的标签名（第十一轮）──
     #
-    # 建两枚嵌套标签（中间那枚刻意只做**虚拟父节点**：tags 表里没有 `UI-TEST/组`
-    # 这一行），分别挂到 apple 与 cherry 上。
-    # 判据：按父标签收窄时**两篇都命中**，按子标签收窄时只命中一篇。
+    # 【第十一轮】前端已撤销「标签按 / 拆层级」的设计（标签是扁平多对多集合，
+    # 层次归属由文件夹唯一承担），侧栏不再有虚拟父节点，也不引导用户用 /
+    # 命名。但后端 `TagPrefix` **刻意保留**：历史库里已经存在带 / 的标签名，
+    # 直接删掉会让这些笔记再也筛不出来。这里验的是这条兼容路径，不是 UI 树。
+    #
+    # 建两枚带 / 的标签（中间那枚前缀在 tags 表里没有对应行），分别挂到
+    # apple 与 cherry 上。判据：按前缀收窄时**两篇都命中**，按全名只命中一篇。
     def mktag(name):
         st, res = api("POST", "/api/tags", {"name": name, "color": "#8a8a8a"})
         if st in CREATED_OK:
@@ -188,9 +192,9 @@ def main():
     t_child1 = mktag("[UI-TEST]组/甲")
     t_child2 = mktag("[UI-TEST]组/乙")
     if not t_child1 or not t_child2:
-        check("B8  创建层级标签", False, f"child1={t_child1} child2={t_child2}")
+        check("B8  创建含 / 的历史形态标签", False, f"child1={t_child1} child2={t_child2}")
     else:
-        check("B8  创建层级标签", True)
+        check("B8  创建含 / 的历史形态标签", True)
         api("PUT", f"/api/notes/{uids['[UI-TEST] apple']}/tags", {"tagIds": [t_child1]})
         api("PUT", f"/api/notes/{uids['[UI-TEST] cherry']}/tags", {"tagIds": [t_child2]})
 
@@ -204,12 +208,12 @@ def main():
                     if i.get("title", "").startswith("[UI-TEST]")]
 
         got = titles_with(tagPrefix="[UI-TEST]组") or []
-        check("B9  父标签命中整棵子树（虚拟父节点也要能点）",
+        check("B9  后端前缀筛选仍命中含 / 的历史标签（无实体父节点）",
               "[UI-TEST] apple" in got and "[UI-TEST] cherry" in got,
               f"tagPrefix=[UI-TEST]组 → {got}（期望含 apple 与 cherry）")
 
         got2 = titles_with(tagPrefix="[UI-TEST]组/甲") or []
-        check("B10 子标签只命中自己",
+        check("B10 完整标签名只命中自己",
               "[UI-TEST] apple" in got2 and "[UI-TEST] cherry" not in got2,
               f"tagPrefix=[UI-TEST]组/甲 → {got2}（期望只含 apple）")
 

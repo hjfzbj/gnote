@@ -480,11 +480,7 @@ const dailyDateText = computed(() => {
   transition: transform 160ms cubic-bezier(0.4, 0, 0.2, 1);
 }
 /* 4.6 / 4.13：`prefers-reduced-motion` 下不做位移。 */
-@media (prefers-reduced-motion: reduce) {
-  .card-main {
-    transition: none;
-  }
-}
+
 
 /*
  * 4.3.2 三态视图。**三者必须有各自的规则，不得共用同一条选择器**。
@@ -528,11 +524,7 @@ const dailyDateText = computed(() => {
   border-color: color-mix(in srgb, var(--c-accent) 40%, var(--c-border));
   box-shadow: var(--shadow-2);
 }
-@media (prefers-reduced-motion: reduce) {
-  .card-card {
-    transition: none;
-  }
-}
+
 /* 卡片态的摘要是"预览"，两行；列表态被压成一行（见 .card-list 的覆写）。 */
 .card-card .card-excerpt {
   -webkit-line-clamp: 2;
@@ -782,7 +774,7 @@ const dailyDateText = computed(() => {
   justify-content: center;
   width: 30px;
   height: 30px;
-  font-size: 18px;
+  font-size: var(--fs-18);
   line-height: 1;
   background: var(--c-surface);
   border: 1px solid var(--c-border);

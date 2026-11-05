@@ -310,13 +310,13 @@ window.addEventListener('afterprint', () => {
 }
 .pv-title {
   margin: 0;
-  font-size: 26px;
+  font-size: var(--fs-24);
   line-height: 1.3;
   font-weight: 650;
 }
 .pv-meta {
   margin: 8px 0 0;
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: #767472;
 }
 
@@ -329,7 +329,7 @@ window.addEventListener('afterprint', () => {
 }
 .pv-toc-head {
   margin: 0 0 8px;
-  font-size: 13px;
+  font-size: var(--fs-14);
   font-weight: 600;
   letter-spacing: 0.04em;
   color: #55524e;
@@ -340,7 +340,7 @@ window.addEventListener('afterprint', () => {
   list-style: none;
 }
 .pv-toc li {
-  font-size: 13px;
+  font-size: var(--fs-14);
   line-height: 1.7;
   color: #33312c;
 }
@@ -378,7 +378,7 @@ window.addEventListener('afterprint', () => {
   margin-top: 28px;
   padding-top: 8px;
   border-top: 1px solid #eeede9;
-  font-size: 11px;
+  font-size: var(--fs-12);
   color: #a3a19d;
 }
 

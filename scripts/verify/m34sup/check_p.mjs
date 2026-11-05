@@ -393,7 +393,7 @@ const checks = [
   // 旧机制不在（没有 ≥1440 挤压块）。
   ['P58 面板恒覆盖 + 平移（挤压式作废）',
                                  has(SHELL, '--rail-shift-max: 560px') &&
-                                 has(SHELL, 'width: min(var(--content-max-width), calc(100% - var(--rail-shift, 0px)))') &&
+                                 has(SHELL, 'width: min(var(--narrow-width), calc(100% - var(--rail-shift, 0px)))') &&
                                  has(SHELL, 'transform: translateX(calc(-1 * var(--rail-shift, 0px)))') &&
                                  hasnt(ED, '@media (min-width: 1440px)') &&
                                  hasnt(SHELL, '@media (min-width: 1440px)')],
@@ -455,7 +455,27 @@ const checks = [
   ['P75 菜单可点外部关闭',      has(LIST, 'function onDocPointerDown')],
   ['P76 菜单可 Esc 关闭',       has(LIST, 'function onDocKeydown')],
   ['P77 面板焦点移出收起',      has(ED, 'function onZoneFocusOut')],
-  ['P78 标签树可折叠',          has(SIDE, 'function toggleTagExpand')],
+  /*
+   * 【第十一轮】P78 语义反转：标签 = **扁平的多对多集合**，不分层级。
+   *
+   * 旧判据钉的是 `toggleTagExpand`（标签树折叠）。用户实测指出「标签没有
+   * 层级，却配了折叠全部 / 展开全部」是语义错误；后端 `tags.name` 也从来
+   * 只存完整字符串、不解析 `/`。现在反向钉死：扁平列表 + 限量渲染，
+   * 且不许再出现拆树 / 标签展开折叠 / 标签区 role="tree"。
+   */
+  ['P78 标签为扁平列表（无层级树 / 无展开折叠）', (() => {
+    const s = (read(SIDE) || '')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/<!--[\s\S]*?-->/g, '')
+    if (!s.includes('interface FlatTag')) return false
+    if (!s.includes('const flatTags = computed<FlatTag[]>')) return false
+    if (!/TAG_COLLAPSED_LIMIT\s*=\s*8/.test(s)) return false
+    // 反向：不许按 / 拆树，也不许保留任何标签展开/折叠入口
+    if (/\.name\.split\('\/'\)/.test(s)) return false
+    if (/toggleTagExpand|expandAllTags|collapseAllTags|tagExpanded|openBulkMenu\('tag'/.test(s)) return false
+    if (/role="tree" aria-label="标签树"/.test(s)) return false
+    return s.includes('role="list" aria-label="标签"')
+  })()],
 
   // ══ M3 第 5 批（五视图 / 回收站 / 4.11 其余页面 / 快速捕获）═════════════
   // 任务视图三模式：4.3.1 的底部导航只有 5 位，"日历"只能作为任务视图的标签。
@@ -1791,13 +1811,19 @@ checks.push(
   //   ① 图标 = `PanelLeftOpen`（"显示左侧栏"，与 VS Code / Obsidian / JetBrains
   //      同一个动作同一个图标）。`ChevronLeft` 只说方向、`Ellipsis` 是"更多"、
   //      `X` 是"关闭当前对象"，三者都不准确。
-  //   ② 常态 = 一条 6×48 的贴边竖条（`--c-muted` 30%），hover = 34×48 的页签，
+  //   ② 【第十轮 · 性能改写】常态与 hover 是**同一张 34×48 页签**，差别
+  //      只在 `clip-path: inset(0 28px 0 0)` ↔ `inset(0 0 0 0)`：视觉上仍是
+  //      "常态只露 6px 的竖条、hover 长出带图标的浅底方块"，但宽度不再被
+  //      动画。原 6↔34 的 `width` 过渡是布局属性，hover 一次就逐帧重排
+  //      （CDP A/B/C 实测 LayoutCount 16 → 2）。两个 inset 缺一不可：
+  //      `none ↔ inset()` 按 css-masking-1 取离散值，会瞬跳。
   //      右缘圆角 10。**不许圆角 50%**（圆 = FAB 语汇，第 52 轮已被否）。
   //   ③ 反向钉死：`backdrop-filter`（玻璃）、`conic-gradient` / `@property
   //      --rail-spin`（弧光）、`::before` / `::after`（辉光）、`gnote-rail-*`
   //      keyframes、`rail-sheen`、`shell-rail-pill` / `shell-rail-grip` 类名 ——
-  //      全部不许回来。少一条判断，下一轮就会"顺手加回来"。
-  ['P194 沉浸把手=贴边页签（PanelLeftOpen 图标；无玻璃/无弧光/无辉光）', (() => {
+  //      全部不许回来；外加"过渡清单里不许出现布局属性"（全站见 P318）。
+  //      少一条判断，下一轮就会"顺手加回来"。
+  ['P194 沉浸把手=恒定宽度 clip-path 页签（PanelLeftOpen；无布局属性过渡/玻璃/弧光/辉光）', (() => {
     const sh = V39(SHELL)
     if (sh === null) return false
 
@@ -1818,29 +1844,39 @@ checks.push(
     if (!/position:\s*absolute/.test(rail)) return false
     if (!/left:\s*0/.test(rail)) return false
 
-    // ③ 常态：贴边竖条（窄、哑色、右缘小圆角），没有任何装饰层
+    // ③ 常态：宽度**恒定 34px**，靠 `clip-path` 只露出左边 6px。
+    //    【第十轮 · 性能审查】淘汰 `width: 6px ↔ 34px` 的布局属性过渡：
+    //    hover 一次就逐帧重排（CDP A/B/C 实测 LayoutCount 16 → 2）。
+    //    现在两端都写 `inset()`（可插值、只重绘），宽高圆角一次定死。
+    //    两个 inset 缺一不可：`none ↔ inset()` 按 css-masking-1 取离散值。
     const ti = sh.indexOf('\n.shell-rail-tab {')
     if (ti < 0) return false
     const tab = sh.slice(ti, sh.indexOf('\n}', ti))
-    if (!/width:\s*6px/.test(tab)) return false
+    if (!/width:\s*34px/.test(tab)) return false
     if (!/height:\s*48px/.test(tab)) return false
-    if (!/border-radius:\s*0 3px 3px 0/.test(tab)) return false
+    if (!/border-radius:\s*0 10px 10px 0/.test(tab)) return false
+    if (!/clip-path:\s*inset\(0 28px 0 0\)/.test(tab)) return false
     if (!/background:\s*color-mix\(in srgb, var\(--c-muted\) 30%/.test(tab)) return false
-    if (!/transition:/.test(tab)) return false
+    const transAt = tab.indexOf('transition:')
+    if (transAt < 0) return false
+    // 反向护栏：过渡清单里一个布局属性都不许有；`clip-path` 必须在列。
+    const trans = tab.slice(transAt)
+    if (/\b(width|height|margin|padding|top|left|right|bottom|border-radius)\b/.test(trans)) return false
+    if (!/clip-path/.test(trans)) return false
     // 反向：本体上不许有模糊 / 渐变
     if (/backdrop-filter/.test(tab)) return false
     if (/gradient/.test(tab)) return false
 
-    // ④ hover：34×48 页签 + 右缘圆角 10 + surface 底 + 发丝环 + 浅影
+    // ④ hover：只把裁剪放开到全宽（绘制层），盒模型一个字节不改
     const hIdx = sh.indexOf('.shell-rail:hover .shell-rail-tab,')
     if (hIdx < 0) return false
     const hover = sh.slice(hIdx, sh.indexOf('\n}', hIdx))
-    if (!/width:\s*34px/.test(hover)) return false
-    if (!/border-radius:\s*0 10px 10px 0/.test(hover)) return false
+    if (!/clip-path:\s*inset\(0 0 0 0\)/.test(hover)) return false
     if (!/background:\s*var\(--c-surface\)/.test(hover)) return false
     if (!/inset 0 0 0 1px var\(--c-border\)/.test(hover)) return false
     if (!/rgb\(0 0 0 \/ \d+%\)/.test(hover)) return false
-    // 反向：正圆是 FAB 语汇（第 52 轮被否），弧光/辉光一律不许
+    // 反向：hover 终态不许再改宽度 / 圆角（那会把布局属性带回过渡链）
+    if (/\b(width|border-radius)\s*:/.test(hover)) return false
     if (/border-radius:\s*50%/.test(hover)) return false
     if (/backdrop-filter/.test(hover)) return false
 
@@ -3109,16 +3145,22 @@ checks.push(
 
   /*
    * 【第六十二轮】行宽**只有一个入口**：编辑区工具栏的「宽度」按钮。
+   * 【第十三轮】窄宽宽度**新增独立设置**（editor_narrow_width，640–960）。
    *
    * 设置里删掉四档不是"功能变少"，是"同一件事不再有两个真源"：原来设置写
    * `--content-max-width`，按钮却按硬编码 800 判断是否窄栏，两者能同时成立
    * 且互相拆台。判据盯的是"只剩一条链路"，不是某个档位值。
+   *
+   * 第十三轮新增：窄宽宽度（editor_narrow_width）是**独立偏好**，控制窄宽模式
+   * 下正文列有多宽（--narrow-width），由设置窗体调整。工具栏按钮仍写
+   * editor_line_width（当前模式：窄宽值或 100%），两者分工不同。
    */
   ['P243 行宽单入口：设置无档位，工具栏按钮写同一偏好并持久化', (() => {
     const rawSet = read('web/src/components/SettingsDialog.vue')
     const ed = V39(ED)
     const ty = read('web/src/state/typography.ts')
-    if (!rawSet || ed === null || !ty) return false
+    const pref = read('internal/services/prefStore.go')
+    if (!rawSet || ed === null || !ty || !pref) return false
     const set = rawSet.replace(/<!--[\s\S]*?-->/g, '').replace(/\/\*[\s\S]*?\*\//g, '')
     if (set.includes("putPref('editor_line_width'")) return false
     if (/const LINE_WIDTHS = \[/.test(set)) return false
@@ -3127,9 +3169,14 @@ checks.push(
     if (!ed.includes('applyLineWidth(next)')) return false
     if (/const previewWide = ref\(false\)/.test(ed)) return false
     if (!/ref\(initialLineWidth\(\) === '100%'\)/.test(ed)) return false
-    // 阈值与 typography 同源（两处各写一个 800 就是下一次漂移的起点）
-    if (!/const PREVIEW_COMFORT_PX = COMFORT_WIDTH/.test(ed)) return false
-    return ty.includes('export const COMFORT_WIDTH = 800') && ty.includes('export function initialLineWidth')
+    // 阈值改用 narrowWidth ref（初始值来自 initialNarrowWidth，不再硬编码 800）
+    if (!/const narrowWidth = ref\(initialNarrowWidth\(\)\)/.test(ed)) return false
+    if (!ed.includes('syncNarrowWidth')) return false
+    // 窄宽宽度设置：设置窗体有 putPref('editor_narrow_width') + prefStore 有白名单
+    if (!set.includes("putPref('editor_narrow_width'")) return false
+    if (!pref.includes('"editor_narrow_width"')) return false
+    // typography 导出窄宽常量与写入点
+    return ty.includes('export const NARROW_WIDTH_MIN') && ty.includes('export function initialNarrowWidth')
   })()],
 
   /*
@@ -4713,6 +4760,208 @@ checks.push(
       for (const k of list) if (!s.includes(k)) return false
     }
     return true
+  })()],
+
+  /*
+   * 【第十轮 · 动画性能护栏】CDP `Performance.getMetrics` A/B/C 实测：
+   * 现状折叠第一栏产生 16 次 LayoutCount（LayoutDuration ≈ 40ms），
+   * 禁掉布局属性过渡后降到 2 次；根因是 `margin-left` / `width` /
+   * `border-radius` 逐帧变化。颜色类属性、clip-path(inset) 只重绘，
+   * transform / opacity 走合成层，都允许；布局状态一律一次提交。
+   *
+   * 全量递归扫描（不写死文件清单，新组件自动纳入）；先剥注释，否则
+   * "为什么禁掉它"的说明会把反向断言打到自己。`out.length > 20` 防
+   * 空列表假绿 —— 扫描没跑就通过等于没有判据。
+   */
+  ['P318 过渡清单不含布局属性（动画不逐帧重排）', (() => {
+    const out = []
+    const walk = (dir) => {
+      for (const ent of readdirSync(`${ROOT}/${dir}`)) {
+        const rel = `${dir}/${ent}`
+        if (statSync(`${ROOT}/${rel}`).isDirectory()) walk(rel)
+        else if (/\.(vue|css|ts)$/.test(ent)) out.push(rel)
+      }
+    }
+    walk('web/src')
+    const layoutProp = /\b(?:all|width|height|margin(?:-[\w-]+)?|padding(?:-[\w-]+)?|top|left|right|bottom|border-radius|font-size|font-weight|flex-basis)\b/
+    for (const f of out) {
+      const s = S39(read(f))
+      if (s === null) return false
+      // `(?<![\w-])` 排除自定义属性 `--transition: 200ms`（那是时长变量）。
+      const decls = s.match(/(?<![\w-])transition(?:-property)?\s*:\s*[^;}]*/g) || []
+      for (const d of decls) if (layoutProp.test(d)) return false
+    }
+    return out.length > 20
+  })()],
+
+  /*
+   * 【第十轮】Esc 必须逐层关闭：最上层的 PanelPopover 先消费，第二次才轮到
+   * 属性/信息面板。`onImmersiveKey` 是 window capture 且会 stopPropagation，
+   * 不让路就会把浮层的 Esc 吃掉（实测：面板消失、`.pop` 还在、焦点丢 body）。
+   * 判据先剥注释，且要求让路判断写在 Escape 守卫之后、任何 stopPropagation
+   * 之前 —— 放错位置同样等于没有判据。
+   */
+  ['P319 Esc 逐层关闭：面板 capture 给浮层让路', (() => {
+    const s = V39(ED)
+    if (s === null) return false
+    const i = s.indexOf('function onImmersiveKey(')
+    if (i < 0) return false
+    const body = s.slice(i, s.indexOf('\n}', i))
+    const escAt = body.indexOf("e.key !== 'Escape'")
+    const popAt = body.indexOf("document.querySelector('.pop')")
+    const stopAt = body.indexOf('e.stopPropagation()')
+    if (escAt < 0 || popAt < escAt) return false
+    if (stopAt >= 0 && popAt > stopAt) return false
+    return /if \(document\.querySelector\('\.pop'\)\) return/.test(body)
+  })()],
+
+  /*
+   * 【第十四轮】激活态不靠字重（P313/P314 的纪律补齐全站）。
+   * 字重改字形步进 ⇒ 行内每一项重新量宽 ⇒ 真实重排；分段控件/网格/列表
+   * 的选中态只允许换底色与前景色。
+   */
+  ['P320 分段/网格/列表选中态不靠字重', (() => {
+    const targets = [
+      ['web/src/components/SearchPanel.vue', '.sp-seg.on {'],
+      ['web/src/views/TasksView.vue', '.tv-filter button.on {'],
+      ['web/src/views/CalendarView.vue', '.cal-pick-cell.on {'],
+      ['web/src/components/TemplatePickerDialog.vue', '.tp-item.on {'],
+    ]
+    for (const [f, anchor] of targets) {
+      // 反向断言先剥注释（块内注释里出现 "font-weight" 是说明文字，不是声明）。
+      const b = block(f, anchor).replace(/\/\*[\s\S]*?\*\//g, '')
+      if (!b || /font-weight/.test(b)) return false
+    }
+    return true
+  })()],
+
+  /*
+   * 【第十四轮】transition 简写里**时长/缓动各用各的令牌**。
+   * `opacity 120ms var(--transition)` 这类写法会展开成 `120ms 200ms` ——
+   * 第二个时间值被解析成 delay（实测：图标淡入凭空晚 200ms）。全站不得
+   * 出现"时间值 + var(--transition)"的组合；两处历史落点钉正向形态。
+   */
+  ['P321 过渡时长后不得再跟 var(--transition)', (() => {
+    const files = [
+      'web/src/components/AppShell.vue',
+      'web/src/views/NoteEditorView.vue',
+      'web/src/components/FilterChip.vue',
+    ]
+    for (const f of files) {
+      const s = read(f)
+      if (!s) return false
+      // 剥注释后扫 transition 简写：时间值后第二个位置不得是 var(--transition)
+      const bare = s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/<!--[\s\S]*?-->/g, '')
+      if (/transition:[^;{}]*\b\d+m?s\s+var\(--transition/.test(bare)) return false
+    }
+    const sh = read('web/src/components/AppShell.vue') || ''
+    const ed = read('web/src/views/NoteEditorView.vue') || ''
+    return sh.includes('transition: opacity var(--dur-fast, 120ms) var(--ease-standard, ease)') &&
+      ed.includes('transition: opacity var(--dur-slow, 240ms) var(--ease-standard, ease)')
+  })()],
+
+  /*
+   * 【第十四轮】跨 1081px 断点不许播折叠动画 + 拖拽跟随层纯 transform。
+   * ① resize 期间全局挂起过渡（`win-resizing`），打标必须**同步**于 resize
+   *    处理器（晚一拍就拦不住触发过渡的那次样式重算）；
+   * ② 看板拖拽跟随层带 --shadow-2，定位走 translate3d，不得回到 left/top
+   *    逐帧重排（"动画元素叠加会重复栅格化的大阴影"正是性能准则点名项）。
+   */
+  ['P322 resize 挂起过渡 + 拖拽跟随层纯 transform', (() => {
+    const mo = read('web/src/styles/motion.css') || ''
+    if (!mo.includes('html.win-resizing')) return false
+    if (!/html\.win-resizing \*[^}]*transition:\s*none\s*!important/.test(mo.replace(/\/\*[\s\S]*?\*\//g, ''))) return false
+    const sh = read('web/src/components/AppShell.vue') || ''
+    const i = sh.indexOf('function onViewportResize(')
+    if (i < 0) return false
+    const body = sh.slice(i, sh.indexOf('\n}', i))
+    const addAt = body.indexOf("classList.add('win-resizing')")
+    const rafAt = body.indexOf('requestAnimationFrame')
+    if (addAt < 0 || rafAt < 0 || addAt > rafAt) return false
+    if (!body.includes("classList.remove('win-resizing')")) return false
+    const tv = read('web/src/views/TasksView.vue') || ''
+    if (!tv.includes('translate3d(${dragging.x}px')) return false
+    return !/:style="\{[^}]*left:\s*dragging\.x/.test(tv)
+  })()],
+
+  /*
+   * 【第十六轮】选区快捷菜单对齐行业：删除线（Notion / Word / Google Docs /
+   * Typora 选区菜单的共同项）、Cut 的正确中文「剪切」、被自定义右键菜单屏蔽后
+   * 必须补回的「粘贴」，以及两处真实缺陷：
+   *   · 旧 `watch(visible)` 里的 `void el.value?.offsetWidth` 只是读 DOM，
+   *     没写响应式状态 ⇒ computed 永不重算，定位一直用兜底 220px（浮层右侧被裁）；
+   *   · 一行近 480px 在手机上不做限宽/换行，后半组按钮看不见。
+   * 反向断言一律先剥注释（本轮注释里引用了旧写法作为反例）。
+   */
+  ['P323 选区菜单行业项 + 真实尺寸测量 + 窄屏可见', (() => {
+    const f = 'web/src/components/FloatingToolbar.vue'
+    const s = read(f)
+    if (!s) return false
+    const bare = s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/<!--[\s\S]*?-->/g, '')
+    if (!bare.includes("name: 'strike'") || !bare.includes('Strikethrough')) return false
+    if (!bare.includes('>剪切<') || bare.includes('>剪贴<')) return false
+    if (!bare.includes('const canPaste =') || !bare.includes('readText()')) return false
+    if (!bare.includes('boxW.value = node.offsetWidth') || !bare.includes('boxH.value = node.offsetHeight')) return false
+    if (bare.includes('void el.value?.offsetWidth')) return false
+    if (!bare.includes('max-width: calc(100vw - 16px)') || !bare.includes('flex-wrap: wrap')) return false
+    // P55 钉的垂直夹取不能被改坏
+    return bare.includes('window.innerHeight - height - 8')
+  })()],
+
+  /*
+   * 【第十六轮】合并的延迟数据丢失：正文拼过去了、attachments 行的 note_id
+   * 还指向源笔记；源被彻底删除后行被标孤儿、宽限期过物理文件被删 ⇒ 目标
+   * 笔记里的图片全变死链。必须给目标建新行并改写正文链接。
+   */
+  ['P324 合并迁移附件与图片尺寸键 + 副本标题带括号', (() => {
+    const f = 'internal/services/noteAdvanced.go'
+    const s = read(f)
+    if (!s) return false
+    const bare = s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '')
+    const i = bare.indexOf('func MergeNotes(')
+    if (i < 0) return false
+    const body = bare.slice(i, bare.indexOf('func ', i + 20))
+    if (!body.includes('attIdMap[a.UID] = nu')) return false
+    if (!body.includes('strings.ReplaceAll(srcPart,')) return false
+    if (!body.includes('mergeImageSizes(tgt.Metadata, src.Metadata, attIdMap)')) return false
+    if (!bare.includes('func mergeImageSizes(')) return false
+    return bare.includes('src.Title+"（副本）"')
+  })()],
+
+  /*
+   * 【第十六轮】版本历史补两个"后端早已实现、前端完全没有入口"的能力：
+   * 单版本全文（恢复前预览，Notion / Google Docs 口径）与任意两版本对比
+   * （5.9.1 `?against=`）。顺带钉死死 CSS 不再回来。
+   */
+  ['P325 版本历史全文视图 + 任意两版本对比 + 死 CSS 清理', (() => {
+    const f = 'web/src/components/VersionHistoryDialog.vue'
+    const s = read(f)
+    if (!s) return false
+    const bare = s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/<!--[\s\S]*?-->/g, '')
+    if (!bare.includes("viewMode = ref<'diff' | 'full'>('diff')")) return false
+    if (!bare.includes('/versions/${vid}`')) return false
+    if (!bare.includes('function setAgainst(') || !bare.includes('function clearAgainst(')) return false
+    if (!bare.includes('@click="setAgainst(v)"')) return false
+    if (!bare.includes('class="vh-full-text"') || !bare.includes('copyFullText()')) return false
+    if (/\.vh-confirm\b|\.vh-mask\.inner/.test(bare)) return false
+    // 既有回归契约：页脚恰好两枚按钮、保留期文案不许改
+    return bare.includes('保留最近 30 个版本') && bare.includes('恢复此版本')
+  })()],
+
+  /*
+   * 【第十六轮】「合并至…」候选原来硬编码 ?limit=20，库里第 21 篇之后的目标
+   * 永远选不到（PickerDialog 的搜索只过滤已传入的选项）。改为 cursor 分页拉全。
+   */
+  ['P326 合并目标用游标分页取全量，不再只给 20 条', (() => {
+    const s = read('web/src/views/NoteEditorView.vue')
+    if (!s) return false
+    const bare = s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/<!--[\s\S]*?-->/g, '')
+    if (bare.includes('/api/notes?limit=20')) return false
+    const i = bare.indexOf("case 'merge': {")
+    if (i < 0) return false
+    const body = bare.slice(i, bare.indexOf("case 'move'", i))
+    return body.includes('api.getList<') && body.includes("qs.set('cursor', cur)") &&
+      body.includes("limit: '200'") && body.includes('all.push(...chunk)')
   })()],
 )
 

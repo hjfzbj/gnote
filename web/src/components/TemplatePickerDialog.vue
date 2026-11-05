@@ -219,7 +219,8 @@ function onKeydown(e: KeyboardEvent): void {
 }
 .tp-item.on {
   background: var(--c-hover);
-  font-weight: 600;
+  /* 【第十四轮】激活态不靠字重（P313/P314 同一纪律）：模板行是"标题 + 描述"
+     的 grid，字重变化会让每行重新量宽 ⇒ 列表真重排。 */
 }
 .tp-item-name {
   flex: 1 1 auto;

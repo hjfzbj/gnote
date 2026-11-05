@@ -11,9 +11,10 @@
 //
 // 按钮**只复用 editor/commands.ts 已定义的命令**，不新增渲染逻辑（4.4.2.2）。
 
-import { computed, ref, watch, type Component } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
 import {
   Bold,
+  ClipboardPaste,
   Code,
   Copy,
   Heading2,
@@ -22,10 +23,12 @@ import {
   Link,
   Scissors,
   SquareSplitVertical,
+  Strikethrough,
 } from '@lucide/vue'
 import type { EditorView } from '@codemirror/view'
 import { runCommand, type CommandName } from '../editor/commands'
 import { copyText } from '../ui/clipboard'
+import { pushToast } from '../ui/toast'
 
 const props = defineProps<{
   /** 编辑器实例：命令直接作用于它（组件不复制正文，避免两份真源）。 */
@@ -41,7 +44,7 @@ const props = defineProps<{
 }>()
 
 /**
- * 5.13：按钮固定六项 —— 加粗 / 斜体 / 高亮 / 链接 / 行内代码 / 标题。
+ * 选区格式命令（5.13 的六项 + 删除线）。
  *
  * 【第二十九轮 · 控件层】原来是 B / I / H / 🔗 / <> / H2 六个**字符**按钮：
  *   · 字号 12、按钮 36×36，字符在盒子里显得又小又散；
@@ -49,10 +52,24 @@ const props = defineProps<{
  *     自带彩色（在纸白主题里是一块突兀的蓝）。
  * 改为 16px lucide 图标 + `title`/`aria-label`（图标本身 aria-hidden，
  * 与工具栏同一口径），可读性由形状承担，尺寸回归 4.6 的主档。
+ *
+ * 【第十六轮 · 行业对齐】补 `strike`（删除线 `~~`）：
+ *   · Notion 选中文字的浮动菜单、Word 的 Mini Toolbar、Google Docs 的浮动
+ *     工具条、Typora 的选区右键菜单**全部**包含删除线；它是"加粗/斜体/删除线"
+ *     这组最基础的行内三态之一，少一项就是行业口径上的功能缺失；
+ *   · 本项目顶部工具栏本来就有删除线（4.4.2 加粗组四件套），
+ *     `editor/commands.ts` 的 `strike` 命令也早已实现 —— 只是选区浮层漏接，
+ *     属于"能力已有、入口漏给"，不需要新增任何渲染逻辑。
+ *
+ * 【不提供的两项与理由】下划线 / 文字颜色：CommonMark 没有下划线语法，
+ * 富文本颜色也无法无损落到 Markdown 源码；Typora / Obsidian 这类**源码型**
+ * Markdown 编辑器同样不提供。它们属于 Word / Google Docs（富文本文档）的语汇，
+ * 不是本项目同类产品的口径。
  */
 const BUTTONS: { name: CommandName; text: string; title: string; icon: Component }[] = [
   { name: 'bold', text: '加粗', title: '加粗', icon: Bold },
   { name: 'italic', text: '斜体', title: '斜体', icon: Italic },
+  { name: 'strike', text: '删除线', title: '删除线', icon: Strikethrough },
   { name: 'highlight', text: '高亮', title: '高亮', icon: Highlighter },
   { name: 'link', text: '链接', title: '链接', icon: Link },
   { name: 'inlineCode', text: '行内代码', title: '行内代码', icon: Code },
@@ -63,14 +80,41 @@ const el = ref<HTMLElement | null>(null)
 const visible = computed(() => !!props.view && !!props.rect && (props.hasSelection || !!props.forced))
 
 /**
+ * 【第十六轮 · 修真实缺陷】浮层实际尺寸必须由**响应式 ref** 持有。
+ *
+ * 旧实现在 `style` computed 里直接读 `el.value?.offsetWidth`，然后 `watch(visible)`
+ * 里 `requestAnimationFrame(() => void el.value?.offsetWidth)` 想"下一帧校正一次"——
+ * 但那只是**读一次 DOM**，没有写任何响应式状态，computed 永远不会因此失效。
+ * 首次显示时 `el.value` 还是 null，于是**整个可见期间**都拿兜底的 220×32 在算
+ * 夹取：补了删除线 / 粘贴后实际宽度接近 480px，贴视口右缘选中文字时浮层右半截
+ * 会被裁掉。这类"注释说修了、代码其实什么都没做"的静默失效最难发现。
+ *
+ * 现在测量写进 ref → computed 依赖它 → 重算真的发生；resize 会让浮层换行、
+ * 高度变化，故 resize 也重测一次（不重测垂直夹取就会用旧高度算偏）。
+ */
+const boxW = ref(0)
+const boxH = ref(0)
+function measure(): void {
+  const node = el.value
+  if (!node) return
+  boxW.value = node.offsetWidth
+  boxH.value = node.offsetHeight
+}
+watch(visible, (v) => {
+  if (v) requestAnimationFrame(measure)
+})
+onMounted(() => window.addEventListener('resize', measure))
+onBeforeUnmount(() => window.removeEventListener('resize', measure))
+
+/**
  * 定位：优先**浮在选区上方**（5.13），上方空间不足时落到下方。
  * 贴边时做水平夹取 —— 被视口裁掉一半的工具栏等于没有。
  */
 const style = computed(() => {
   const r = props.rect
   if (!r) return {}
-  const width = el.value?.offsetWidth ?? 220
-  const height = el.value?.offsetHeight ?? 32
+  const width = boxW.value || 220
+  const height = boxH.value || 32
   /*
    * 水平夹取：贴边时不能把工具栏推出视口 —— 被裁掉一半的工具栏等于没有。
    */
@@ -98,11 +142,6 @@ const style = computed(() => {
   return { left: `${left}px`, top: `${top}px` }
 })
 
-watch(visible, (v) => {
-  // 尺寸要在挂载后才能量到，故下一帧再校正一次位置。
-  if (v) requestAnimationFrame(() => void el.value?.offsetWidth)
-})
-
 /*
  * 【第 15 章第六轮审查补录 · 5.2「笔记重组（拆分）」】
  *
@@ -123,7 +162,7 @@ function apply(name: CommandName): void {
   props.view.focus()
 }
 
-// ── 4.4.3.1：编辑器选区菜单除六项格式化命令外，还要有「复制 / 剪贴」 ──
+// ── 4.4.3.1：编辑器选区菜单除格式化命令外，还要有「复制 / 剪切 / 粘贴」──
 //
 // 【第 15 章第二轮审查补录 · M3.5 第 4 批】4.4.3.1 的表格写明：编辑器选区 =
 // "复用 5.13 的快捷操作菜单（加粗 / 斜体 / 高亮 / 链接 / 行内代码 / 标题）
@@ -133,6 +172,16 @@ function apply(name: CommandName): void {
 //
 // 这两项**不走 editor/commands.ts**：命令表是"改变文档内容"的语义，复制不改
 // 文档、剪贴还要动剪贴板，混进命令表会让"所有命令都进撤销栈"这条口径出现例外。
+//
+// 【第十六轮 · 两处修正】
+//   · **术语**："剪贴"是 clipboard / 剪贴板 / 剪贴画，Cut 的中文是「**剪切**」。
+//     规格书 4.4.3.1 里那处是笔误，菜单文案不能跟着把行业术语写错。
+//   · **补粘贴**：本组件在选区内右键时 `preventDefault()` 屏蔽了浏览器原生菜单
+//     （见 NoteEditorView 的 contextmenu 扩展），用户因此失去原生的「粘贴」入口。
+//     桌面端选区菜单的复制 / 剪切 / 粘贴三件套是 Word / Google Docs / Notion /
+//     Typora 的共同口径，缺一项就是功能倒退。
+const canPaste =
+  typeof navigator !== 'undefined' && typeof navigator.clipboard?.readText === 'function'
 
 async function copySelection(): Promise<void> {
   const v = props.view
@@ -145,7 +194,7 @@ async function copySelection(): Promise<void> {
   // execCommand 不受安全上下文限制，这条兜底在这里才是真正能用的那条。
   const ok = await copyText(text)
   v.focus()
-  if (!ok) return
+  if (!ok) pushToast('复制失败，请检查浏览器剪贴板权限', 'error')
 }
 
 async function cutSelection(): Promise<void> {
@@ -157,11 +206,42 @@ async function cutSelection(): Promise<void> {
   const ok = await copyText(text)
   if (!ok) {
     v.focus()
+    pushToast('复制失败，未删除选区', 'error')
     return
   }
-  // 剪贴 = 复制 + 删除。删在复制**成功之后**：先删再复制，一旦复制失败
+  // 剪切 = 复制 + 删除。删在复制**成功之后**：先删再复制，一旦复制失败
   // 选区内容就没了（且这一步会进撤销栈，Ctrl+Z 可回退，但用户不一定知道）。
   v.dispatch({ changes: { from, to, insert: '' } })
+  v.focus()
+}
+
+/**
+ * 粘贴：替换当前选区，光标落在插入内容之后。
+ *
+ * `readText()` 只在安全上下文 + 已授权时可用，`execCommand('paste')` 又被现代
+ * 浏览器禁用，没有等效降级链 —— 所以按**能力检测**决定是否给入口（不给一个
+ * 点了永远没反应的假按钮，4.10 同口径）：不可用时菜单少一项，但 CodeMirror
+ * 的 Ctrl/⌘+V 始终可用，不会真的失去粘贴能力。
+ */
+async function pasteSelection(): Promise<void> {
+  const v = props.view
+  if (!v || !canPaste) return
+  let text = ''
+  try {
+    text = await navigator.clipboard.readText()
+  } catch {
+    text = ''
+  }
+  if (!text) {
+    v.focus()
+    pushToast('无法读取剪贴板，请用 Ctrl/⌘+V 粘贴', 'error')
+    return
+  }
+  const { from, to } = v.state.selection.main
+  v.dispatch({
+    changes: { from, to, insert: text },
+    selection: { anchor: from + text.length },
+  })
   v.focus()
 }
 </script>
@@ -193,13 +273,23 @@ async function cutSelection(): Promise<void> {
     >
       <component :is="b.icon" :size="16" aria-hidden="true" />
     </button>
-    <!-- 4.4.3.1：与六项格式化命令分隔开 —— 前者改格式，后者动剪贴板。 -->
+    <!-- 4.4.3.1：与格式化命令分隔开 —— 前者改格式，后者动剪贴板。 -->
     <span class="ft-sep" aria-hidden="true"></span>
     <button class="ft-btn" type="button" title="复制" aria-label="复制" @mousedown.prevent="copySelection()">
       <Copy :size="16" aria-hidden="true" /><span>复制</span>
     </button>
-    <button class="ft-btn" type="button" title="剪贴" aria-label="剪贴" @mousedown.prevent="cutSelection()">
-      <Scissors :size="16" aria-hidden="true" /><span>剪贴</span>
+    <button class="ft-btn" type="button" title="剪切" aria-label="剪切" @mousedown.prevent="cutSelection()">
+      <Scissors :size="16" aria-hidden="true" /><span>剪切</span>
+    </button>
+    <button
+      v-if="canPaste"
+      class="ft-btn"
+      type="button"
+      title="粘贴"
+      aria-label="粘贴"
+      @mousedown.prevent="pasteSelection()"
+    >
+      <ClipboardPaste :size="16" aria-hidden="true" /><span>粘贴</span>
     </button>
     <!--
       与剪贴隔开：前两组改的是格式与剪贴板，拆分是**笔记级**写操作。
@@ -241,8 +331,20 @@ async function cutSelection(): Promise<void> {
   border: 1px solid var(--c-border);
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-2);
+  /*
+   * 【第十六轮 · 响应式】补删除线 / 粘贴后一行接近 480px：手机上（375px）
+   * 旧代码只做水平夹取、不限宽，浮层右侧一截必然被视口裁掉，而且被裁的
+   * 恰好是"剪切 / 粘贴 / 拆分"这几项 —— 用户会以为功能没做。
+   *
+   * 行业口径（Notion / Google Docs 的选区工具条）在窄容器里是**换行**而不是
+   * 横向滚动：滚动条会把后半组藏起来，换行则所有动作一屏可见。换行后高度
+   * 变化由 `measure()` 实测写进 boxH，垂直夹取仍按真实高度算，不会砸到选区上。
+   */
+  max-width: calc(100vw - 16px);
+  flex-wrap: wrap;
 }
 .ft-btn {
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -276,9 +378,5 @@ async function cutSelection(): Promise<void> {
   margin: 0 var(--sp-1);
   background: var(--c-border);
 }
-@media (prefers-reduced-motion: reduce) {
-  .ft-btn {
-    transition: none;
-  }
-}
+
 </style>

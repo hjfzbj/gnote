@@ -8,6 +8,8 @@
 // 抄完必然漂移：改了列表的选中态颜色，搜索面板还是旧的那套，而两处都是
 // "筛选器"，用户会当成两个不同的东西。提到组件里，样式与语义只有一份。
 
+import { Folder, Tag } from '@lucide/vue'
+
 interface Props {
   /** 显示文案。 */
   text: string
@@ -25,12 +27,26 @@ interface Props {
    */
   role?: 'tab' | 'toggle'
   title?: string
+  /**
+   * 【第十四轮】筛选对象的**类型**：文件夹 / 标签 / 无类型。
+   *
+   * 用户实测："文件夹和标签被选中的样式是一样的，完全无法区分是文件夹还是
+   * 标签。"只靠文案区分类型在短名/同名时必然失败。行业口径（Todoist 的
+   * filter、Notion 的 database filter、Things 的 Areas/Tags）都是
+   * **类型图标 + 外形**双通道：
+   *   · 文件夹 = Folder 图标 + 方肩圆角（文件夹页签的语汇）；
+   *   · 标签   = Tag 图标 + 全圆胶囊（标签 pill 的语汇）。
+   * 选中态两者共用"描边转强调"（同一动作的反馈必须一致），类型由图标与外形
+   * 常驻区分，不靠选中色各画一套。
+   */
+  kind?: 'folder' | 'tag' | 'plain'
 }
 
 const props = withDefaults(defineProps<Props>(), {
   disabled: false,
   role: 'toggle',
   title: '',
+  kind: 'plain',
 })
 
 const emit = defineEmits<{ (e: 'click'): void }>()
@@ -39,7 +55,7 @@ const emit = defineEmits<{ (e: 'click'): void }>()
 <template>
   <button
     class="chip"
-    :class="{ 'chip-on': props.on }"
+    :class="{ 'chip-on': props.on, 'chip-folder': props.kind === 'folder', 'chip-tag': props.kind === 'tag' }"
     type="button"
     :role="props.role"
     :aria-selected="props.role === 'tab' ? props.on : undefined"
@@ -48,6 +64,8 @@ const emit = defineEmits<{ (e: 'click'): void }>()
     :title="props.title || props.text"
     @click="emit('click')"
   >
+    <Folder v-if="props.kind === 'folder'" :size="13" class="chip-ico" aria-hidden="true" />
+    <Tag v-if="props.kind === 'tag'" :size="13" class="chip-ico" aria-hidden="true" />
     <slot>{{ props.text }}</slot>
   </button>
 </template>
@@ -55,6 +73,9 @@ const emit = defineEmits<{ (e: 'click'): void }>()
 <style scoped>
 /* 4.6：圆角用容器档（16px），字号 14，颜色一律走语义变量（不写死色值）。 */
 .chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   padding: var(--sp-1) var(--sp-3);
   font-size: var(--fs-14);
   color: var(--c-muted);
@@ -62,7 +83,25 @@ const emit = defineEmits<{ (e: 'click'): void }>()
   border: 1px solid var(--c-border);
   border-radius: var(--radius-lg);
   white-space: nowrap;
-  transition: color var(--transition), border-color var(--transition);
+  /* 【第十四轮】时长/缓动各用各的令牌（旧 `var(--transition)` 单值虽合法，
+     但与全站 --dur/--ease 两套令牌并存会漂移）。 */
+  transition:
+    color var(--dur-fast, 120ms) var(--ease-standard, ease),
+    border-color var(--dur-fast, 120ms) var(--ease-standard, ease);
+}
+.chip-ico {
+  flex: 0 0 auto;
+}
+/* 类型外形：文件夹 = 方肩（8px）；标签 = 全圆胶囊。plain 维持容器档 16px。 */
+.chip-folder {
+  border-radius: var(--radius-md);
+}
+.chip-tag {
+  border-radius: 999px;
+}
+/* 标签的图标在选中时跟强调色走（类型识别的第二条通道）。 */
+.chip-tag.chip-on .chip-ico {
+  color: var(--c-accent);
 }
 .chip:hover:not(:disabled) {
   color: var(--c-text);

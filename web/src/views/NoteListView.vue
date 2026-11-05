@@ -3970,10 +3970,16 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
     transform: none;
   }
 }
-@media (prefers-reduced-motion: reduce) {
-  .list-submenu {
-    animation: none;
-  }
+/*
+ * 【第十二轮】`@media (prefers-reduced-motion: reduce)` → `:root[data-motion='reduce']`。
+ *
+ * 组件里的媒体查询只看系统偏好，看不到用户在设置里选的「完整动画」——
+ * 系统是 reduce（Windows「最佳性能」）、用户明确选了完整动画时，这一条会把
+ * 过渡/动画继续关掉，与 `state/motion.ts` 的覆盖机制直接打架。
+ * 全站现在只有一个判据：`<html data-motion>`。
+ */
+:root[data-motion='reduce'] .list-submenu {
+  animation: none;
 }
 /* 右侧空间不足 → 翻到父项左侧（判据见 script 里的 submenuFlip）。 */
 .list-submenu-left {
@@ -4585,9 +4591,8 @@ defineExpose({ setFilter, setScope, setDaily, createNoteInScope, createFromTempl
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .sk-line {
-    animation: none;
-  }
+/* 骨架屏脉冲：同上，改由 `<html data-motion>` 驱动（系统偏好只是默认值）。 */
+:root[data-motion='reduce'] .sk-line {
+  animation: none;
 }
 </style>

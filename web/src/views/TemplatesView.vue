@@ -476,7 +476,7 @@ function insertVariable(v: string): void {
   padding: 1px 6px;
   border: 1px solid color-mix(in srgb, currentcolor 30%, transparent);
   border-radius: 999px;
-  font-size: 10px;
+  font-size: var(--fs-12);
   line-height: 1.6;
   color: var(--c-muted);
 }
@@ -663,11 +663,4 @@ function insertVariable(v: string): void {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .tp-btn,
-  .tp-var,
-  .tp-item {
-    transition: none;
-  }
-}
 </style>

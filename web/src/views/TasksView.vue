@@ -602,8 +602,10 @@ async function onCardToggle(t: TaskItem): Promise<void> {
             里会让人以为 `status` 也是自己加的属性，删不掉就会去属性面板找它。
           -->
           <optgroup label="看板属性">
-            <option value="meta:status">metadata.status</option>
-            <option value="meta:priority">metadata.priority</option>
+            <!-- 【第十五轮】行业对齐：Trello / Jira / Notion 的看板分组选项均用
+                 人话（Status / Priority），不暴露 metadata 前缀。 -->
+            <option value="meta:status">状态</option>
+            <option value="meta:priority">优先级</option>
           </optgroup>
           <!--
             【第七十二轮】用户自定义属性 —— 候选来自服务端扫描全库 metadata
@@ -851,15 +853,29 @@ async function onCardToggle(t: TaskItem): Promise<void> {
     <!-- 日历模式（4.3.1：移动端第三个标签；桌面端另有 /calendar 独立入口）。 -->
     <CalendarView v-else-if="mode === 'calendar'" embedded />
 
-    <!-- 拖拽跟随层：pointer-events: none，让 elementFromPoint 穿透到放置区。 -->
-    <div
-      v-if="dragging"
-      class="tv-drag-ghost"
-      :style="{ left: dragging.x + 'px', top: dragging.y + 'px' }"
-      aria-hidden="true"
-    >
-      {{ dragging.task.text }}
-    </div>
+    <!--
+      拖拽跟随层：pointer-events: none，让 elementFromPoint 穿透到放置区。
+      【第十四轮】位置走 **transform** 而不是 left/top：跟随层带 --shadow-2
+      （8–24px 模糊），用 left/top 定位就是"带大阴影的元素逐帧重排重绘"——
+      正是性能准则点名要避免的组合。translate3d 由合成器搬层，阴影随层整体
+      移动、零逐帧栅格化；layer 只在拖拽期间存在，结束后即回收。
+      【第十五轮】**Teleport to body**：`.shell-main` 有
+      `transform: translateX(var(--rail-shift))`，transform 祖先会把
+      `position:fixed` 后代的包含块变成自己（CSS 规范：transform 非 none 时
+      建立 fixed containing block）—— ghost 的 `left:0; top:0` 锚在
+      `.shell-main` 左缘而非视口，被整体右移 rail-shift 像素（376–560px）。
+      这正是用户报的"任务名出现在手形鼠标右侧很远的地方"。
+    -->
+    <Teleport to="body">
+      <div
+        v-if="dragging"
+        class="tv-drag-ghost"
+        :style="{ transform: `translate3d(${dragging.x}px, ${dragging.y}px, 0) translate(-50%, -120%)` }"
+        aria-hidden="true"
+      >
+        {{ dragging.task.text }}
+      </div>
+    </Teleport>
   </main>
 </template>
 
@@ -975,7 +991,8 @@ async function onCardToggle(t: TaskItem): Promise<void> {
 .tv-filter button.on {
   background: var(--c-selected-soft);
   color: var(--c-accent);
-  font-weight: 600;
+  /* 【第十四轮】激活态不靠字重（P313/P314 同一纪律）：font-weight 改字形步进
+     ⇒ 行内每个按钮重新量宽 ⇒ 分段控件整条真重排。底色 + 前景色两条通道够了。 */
 }
 @media (pointer: coarse) {
   .tv-filter button {
@@ -1062,7 +1079,7 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   border-radius: 999px;
   background: var(--c-surface-2);
   color: var(--c-muted);
-  font-size: 11px;
+  font-size: var(--fs-12);
   font-variant-numeric: tabular-nums;
 }
 .tv-list {
@@ -1309,7 +1326,7 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   background: var(--c-surface);
   border: 1px solid var(--c-border);
   color: var(--c-muted);
-  font-size: 11px;
+  font-size: var(--fs-12);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
@@ -1354,7 +1371,7 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   gap: var(--sp-1);
   margin: 0;
   padding: 0 2px;
-  font-size: 11px;
+  font-size: var(--fs-12);
   font-weight: 600;
   letter-spacing: 0.02em;
   color: var(--c-muted);
@@ -1377,7 +1394,7 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   padding: var(--sp-2);
   border-radius: var(--radius-sm);
   text-align: center;
-  font-size: 11px;
+  font-size: var(--fs-12);
   color: var(--c-muted);
 }
 .tv-col-list {
@@ -1514,10 +1531,13 @@ async function onCardToggle(t: TaskItem): Promise<void> {
 
 .tv-drag-ghost {
   position: fixed;
+  left: 0;
+  top: 0;
   z-index: 1100;
   max-width: 240px;
   padding: 6px 10px;
-  transform: translate(-50%, -120%);
+  /* 位置由模板的 translate3d 携带（见模板处注释），这里不再写 translate(-50%,-120%)
+     ——两个 translate 会合成一条 transform，由 :style 一并给出。 */
   border: 1px solid var(--c-accent);
   border-radius: var(--radius-sm);
   background: var(--c-surface);
@@ -1528,11 +1548,8 @@ async function onCardToggle(t: TaskItem): Promise<void> {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  /* 只在拖拽期间存在的单元素，且确定逐帧移动 —— will-change 的"按需"用法。 */
+  will-change: transform;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .tv-zone {
-    transition: none;
-  }
-}
 </style>

@@ -206,9 +206,4 @@ function onKeydown(e: KeyboardEvent): void {
   background: var(--c-surface-2);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .qc-btn {
-    transition: none;
-  }
-}
 </style>

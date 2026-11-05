@@ -335,11 +335,7 @@ function gotoTasks(): void {
 }
 
 /* 4.6：尊重"减少动效" */
-@media (prefers-reduced-motion: reduce) {
-  .mtb-fab {
-    transition: none;
-  }
-}
+
 
 @media (min-width: 600px) {
   .mtb {

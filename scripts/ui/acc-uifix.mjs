@@ -215,6 +215,8 @@ console.log('===== 折叠 / 沉浸 / 菜单（1600 视口）=====')
         exists: true, w: Math.round(b.width), h: Math.round(b.height),
         left: Math.round(b.left), cy: Math.round(b.top + b.height / 2),
         bgImage: c.backgroundImage, bgColor: c.backgroundColor, bw: c.borderTopWidth,
+        // 第十轮：恒定 34px + clip-path 只露 6px，宽度不再是布局动画的输入。
+        clip: c.clipPath || '', tp: c.transitionProperty || '',
         rTL: parseFloat(c.borderTopLeftRadius), rTR: parseFloat(c.borderTopRightRadius),
         bf: c.backdropFilter || c.webkitBackdropFilter || 'none',
         hasSvg: !!ico, icoCls: ico ? (ico.getAttribute('class') || '') : '',
@@ -224,16 +226,17 @@ console.log('===== 折叠 / 沉浸 / 菜单（1600 视口）=====')
       };
     })()`)
     /*
-     * 【第五十三轮 · 第九版】把手从"玻璃作品"退回成**贴边控件**。
-     *
-     * 常态 = 6×48 竖条：无模糊、无渐变、无伪元素（弧光/辉光全删）。
-     * 判据必须是反向的 —— 前八版每一版都是"加一样东西"，而这一版的正确性
-     * 恰恰由"少了几样东西"定义。
+     * 【第十轮 · 性能改写】把手从 6↔34 的 `width` 过渡改成**恒定 34px +
+     * clip-path 只露 6px**：视觉不变，但不再逐帧重排（P194 / P318 同口径）。
+     * 减法仍然成立：无模糊、无渐变、无伪元素；再加一条反向断言 ——
+     * 过渡清单里不许出现任何布局属性，否则等于把重排又请回来。
      */
-    step('沉浸把手常态：6×48 贴边竖条（哑色、右缘 3px 圆角、无描边）',
-      railRest.exists && railRest.w === 6 && railRest.h === 48 &&
-      railRest.bw === '0px' && railRest.rTL === 0 && railRest.rTR === 3,
-      JSON.stringify(railRest).slice(0, 300))
+    step('沉浸把手常态：恒定 34×48 页签 + clip-path 只露 6px（无布局属性过渡）',
+      railRest.exists && railRest.w === 34 && railRest.h === 48 &&
+      railRest.bw === '0px' && railRest.rTL === 0 && railRest.rTR === 10 &&
+      /^inset\(/.test(railRest.clip) && /28px/.test(railRest.clip) &&
+      !/\b(width|height|margin|padding|top|left|right|bottom|border-radius|all)\b/.test(railRest.tp),
+      JSON.stringify(railRest).slice(0, 340))
     step('沉浸把手常态：无玻璃、无渐变、无光（减法版）',
       (railRest.bf === 'none' || railRest.bf === '') &&
       railRest.bgImage === 'none' &&

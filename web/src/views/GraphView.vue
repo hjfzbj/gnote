@@ -1070,7 +1070,7 @@ onBeforeUnmount(() => {
 }
 .gv-zoom-pct {
   padding: 1px 0 2px;
-  font-size: 10px;
+  font-size: var(--fs-12);
   font-variant-numeric: tabular-nums;
   color: var(--c-muted);
   text-align: center;

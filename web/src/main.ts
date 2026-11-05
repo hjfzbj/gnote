@@ -18,6 +18,11 @@ import { installNavHistory } from './state/navHistory'
 import { loadTypography } from './state/typography'
 // 5.13.1：键位是服务端偏好（跨设备同步），要在首次按键之前读回来。
 import { loadKeybindings } from './composables/useKeybindings'
+// 【第十一轮】动效偏好：解析 system/full/reduced → `<html data-motion>`。
+// 纯本地、无网络请求，必须在 mount 之前同步跑完（首屏第一帧就要定好）。
+import { installMotionPreference } from './state/motion'
+
+installMotionPreference()
 
 // M3.1：真实入口（M0 的占位入口到此结束）。
 //

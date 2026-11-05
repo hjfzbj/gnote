@@ -883,12 +883,4 @@ async function onConfirm(): Promise<void> {
  * 复制第 6 份的代价是"下一次改确认框只改了 5 个地方"。
  */
 
-@media (prefers-reduced-motion: reduce) {
-  .tr-card,
-  .tr-act,
-  .tr-acts,
-  .tr-empty-btn {
-    transition: none;
-  }
-}
 </style>

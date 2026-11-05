@@ -390,9 +390,14 @@ function openRecent(uid: string): void {
         </div>
       </div>
 
-      <!-- 4.10：顶部固定一行筛选 chip，两项互斥，与列表筛选器同一套组件 -->
+      <!--
+        4.10：顶部固定一行筛选 chip，两项互斥，与列表筛选器同一套组件。
+        【第十四轮】补 `kind`：文件夹与标签各有图标 + 外形（FilterChip 处的
+        行业评审）——此前两者选中样式完全一样，用户无法区分在按哪个收窄。
+      -->
       <div class="sp-chips">
         <FilterChip
+          kind="folder"
           :text="folderLabel"
           :on="folderOn"
           :disabled="!hasFolder"
@@ -400,6 +405,7 @@ function openRecent(uid: string): void {
           @click="onFolderChip"
         />
         <FilterChip
+          kind="tag"
           :text="tagLabel"
           :on="tagOn"
           :disabled="!hasTag"
@@ -617,7 +623,7 @@ function openRecent(uid: string): void {
 .sp-seg.on {
   background: var(--c-surface-2);
   color: var(--c-text);
-  font-weight: 600;
+  /* 【第十四轮】激活态不靠字重（P313/P314 同一纪律）：改字重会重排分段控件整条。 */
 }
 .sp-seg:hover:not(.on) {
   color: var(--c-text);

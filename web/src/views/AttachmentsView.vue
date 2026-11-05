@@ -665,7 +665,7 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 10px;
+  font-size: var(--fs-12);
   font-weight: 500;
   letter-spacing: 0.02em;
   color: var(--c-muted);
@@ -856,11 +856,4 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .at-btn,
-  .at-act,
-  .at-hit {
-    transition: none;
-  }
-}
 </style>

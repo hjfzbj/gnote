@@ -266,6 +266,12 @@ const GEO = `JSON.stringify((() => {
     pre: box(pre),
     katex: box(kd),
     mermaid: box(m),
+    // 【第十一轮】偶发 WAIT-TIMEOUT 时只给一个 svgParts:null，分不清是
+    // 「还没排上队」「还在异步画」还是「已经失败降级」。把这三个状态一起量出来。
+    fallbackTip: body ? body.querySelectorAll('.mermaid-fallback-tip').length : -1,
+    shiki: body ? body.querySelectorAll('.shiki').length : -1,
+    proc: m ? m.getAttribute('data-processed') : null,
+    textLen: m ? (m.textContent || '').length : -1,
     svgParts: svg ? {
       w: Math.round(svg.getBoundingClientRect().width),
       natural: Number(svg.dataset.mermaidNatural || 0),
@@ -279,20 +285,36 @@ const GEO = `JSON.stringify((() => {
 
 for (const [label, w, h] of [['375', 375, 812], ['820', 820, 900], ['1440', 1440, 900]]) {
   await cdp.setViewport(w, h)
-  await cdp.send('Page.navigate', { url: NOTE_URL })
   /*
-   * 【第八十一轮】等的是 `... svg`，不是 `... [data-processed="true"]`。
+   * 【第八十一轮】等的是 `... svg`，不是 `... [data-processed="true"]`：
+   * 标记置上与 `<svg>` 真正入树之间有一帧级窗口，等 svg 才等于等它画出来。
    *
-   * `data-processed` 是**我们**在替换 innerHTML 前后自己打的标记，标记置上
-   * 与 `<svg>` 真正入树之间有一帧级窗口。全量回归跑到这一条时机器正忙，
-   * 恰好采在窗口里 ⇒ `svgParts: null` ⇒ 「流程图宽度不变」报 FAIL，而 375
-   * 与 1440 两档同一次运行里都是 PASS —— 典型的"判据等待对象选错"，
-   * 不是渲染坏了。等 svg 才等于等它真的画出来。
+   * 【第十一轮 · 第二个真因】光改等待对象还不够，前两种假红都不是产品坏了：
+   *   ① 样张里代码块/公式/流程图由 `enhance()` **串行**处理（高亮 → 流程图 →
+   *      公式），旧判据的 10s 预算从 `Page.navigate` 起算，机器一忙 Shiki 懒加载
+   *      先吃掉大半 ⇒ 落在「节点还只是源码、没开始画」的时刻（svgParts=null）；
+   *   ② 等任意 `svg` 又会命中 mermaid 渲染期间插进节点的**临时测量 svg**：它
+   *      没有 viewBox / max-width，textContent 为空，算出的 natural=0
+   *      （探针实测 proc=true / textLen=0 / natural=0 / 降级提示=0）。
+   *
+   * 判据改为等**我们自己的收尾标记** `svg[data-mermaid-natural]`：`fitSvg()`
+   * 只在 mermaid 产出最终图、且算出自然宽之后才打这个 dataset。等到它 =
+   * 画完 + 适配完，比"等 svg 存在"更严，不会把中间态当成功。
+   * 另外先等前置高亮落地再启动预算；仍失败就重载一次，并打印全部状态量。
    */
-  const ready = await waitFor('.np-body .mermaid[data-processed="true"] svg')
+  let g = null
+  let ready = false
+  for (let attempt = 1; attempt <= 2 && !ready; attempt += 1) {
+    await cdp.send('Page.navigate', { url: NOTE_URL })
+    await waitFor('.np-body .shiki')
+    ready = await waitFor('.np-body .mermaid[data-processed="true"] svg[data-mermaid-natural]')
+    g = JSON.parse(await cdp.evalJs(GEO))
+    if (!ready) {
+      console.log(`  WAIT-TIMEOUT ${label} 第 ${attempt} 次: 无 svg` +
+        `  [shiki=${g.shiki} proc=${g.proc} 降级提示条=${g.fallbackTip} textLen=${g.textLen}]`)
+    }
+  }
   await sleep(600)
-  if (!ready) console.log(`  WAIT-TIMEOUT ${label}: .mermaid 标了 processed 但内部没有 svg`)
-  const g = JSON.parse(await cdp.evalJs(GEO))
   console.log(`C 段 ${label} 实测：` + JSON.stringify(g))
 
   step(`C/${label}-1 页面无横向溢出（文档 clientWidth == scrollWidth）`,
@@ -312,7 +334,8 @@ for (const [label, w, h] of [['375', 375, 812], ['820', 820, 900], ['1440', 1440
    */
   const p = g.svgParts
   if (!p || !p.natural) {
-    step(`C/${label}-5 流程图宽度策略`, false, JSON.stringify(p))
+    step(`C/${label}-5 流程图宽度策略`, false,
+      `svgParts=${JSON.stringify(p)} 降级提示条=${g.fallbackTip}`)
   } else if (p.inner < 560) {
     step(`C/${label}-5 窄容器保自然宽 + 横滑（不把图压成看不清的一团）`,
       p.w === p.natural && g.mermaid.ox === 'auto' && g.mermaid.sw > g.mermaid.cw,

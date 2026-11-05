@@ -62,6 +62,19 @@ let detachAnchor: (() => void) | null = null
 let detachNoteLinks: (() => void) | null = null
 let detachScroll: (() => void) | null = null
 let controller: AbortController | null = null
+/**
+ * 【第十二轮】阶段二增强自己的中止器，**与渲染的 controller 解耦**。
+ *
+ * 旧实现把 `controller.signal` 同时喂给 `renderWithMath` 与 `enhance`：每次
+ * `renderNow()` 开头的 `controller.abort()` 会把上一轮**增强**也一并掐掉。
+ * 而 `watch(html)` 只在 HTML 字符串真的变化时触发 —— HTML 没变（改排版设置、
+ * 重复渲染、快速连续导航后落到同一份正文）就不会有人补跑增强，那块"高亮 /
+ * 流程图还没替换"的中间态就永久留在 DOM 里。症状正是"正文在、代码没高亮、
+ * 流程图还是源码，刷新一下又好"。
+ */
+let enhanceCtrl: AbortController | null = null
+/** 增强轮次：只有最后一轮能 emit('rendered') / 刷新横滑提示。 */
+let enhanceSeq = 0
 
 /**
  * 站内笔记链接（双链）走路由跳转，而不是整页刷新（第六十八轮）。
@@ -150,6 +163,16 @@ async function renderNow(): Promise<void> {
     }
   }
   if (signal.aborted) return
+  /*
+   * 【第十二轮】HTML 未变时 `html.value = out` 是**空操作**（ref 的值相等，
+   * `watch(html)` 一次都不触发）。而上一轮增强可能已被中止在半路，没人补。
+   * 见 enhanceCtrl 的注释。这里显式补跑，`mountAndEnhance()` 是幂等的。
+   */
+  if (out === html.value) {
+    await nextTick()
+    void mountAndEnhance()
+    return
+  }
   html.value = out
 }
 
@@ -170,11 +193,22 @@ onBeforeUnmount(() => {
   window.removeEventListener(TYPOGRAPHY_EVENT, onTypographyChange)
 })
 
-// html 落地后再挂交互（早于此拿到的是空容器）。
-watch(html, async () => {
-  await nextTick()
+/**
+ * 把交互挂到当前 DOM 上，然后跑阶段二增强。
+ *
+ * 【第十二轮】从 `watch(html)` 里抽出来，供两条路径共用：
+ *   ① HTML 变了（正常重渲染）；
+ *   ② HTML 没变但上一轮增强被中止了（`renderNow` 的补跑分支）。
+ * 自身幂等：委托先 detach 再 attach，增强会 abort 上一轮（`enhanceCtrl`）。
+ */
+async function mountAndEnhance(): Promise<void> {
   const root = el.value
   if (!root) return
+  const seq = ++enhanceSeq
+  enhanceCtrl?.abort()
+  const ctrl = new AbortController()
+  enhanceCtrl = ctrl
+
   detachCopy?.()
   detachCopy = attachCodeCopy(root)
   detachLightbox?.()
@@ -198,12 +232,20 @@ watch(html, async () => {
     applyAttachmentPreview(root, props.attachmentMimes)
   }
   try {
-    await enhance(root, { imageSizes: props.imageSizes, signal: controller?.signal })
+    await enhance(root, { imageSizes: props.imageSizes, signal: ctrl.signal })
   } catch {
     // 增强失败不阻断：正文已渲染出来，降级为无高亮纯文本好过整页空白。
   }
+  // 期间又起了一轮 ⇒ 这一轮的结果已经过期，别再用它去 emit / 量宽度。
+  if (seq !== enhanceSeq || ctrl.signal.aborted) return
   refreshScrollX(root)
   emit('rendered')
+}
+
+// html 落地后再挂交互（早于此拿到的是空容器）。
+watch(html, async () => {
+  await nextTick()
+  void mountAndEnhance()
 })
 
 watch(() => props.disabled, () => applyTaskState(el.value))
@@ -254,6 +296,8 @@ onBeforeUnmount(() => {
   if (debounce !== null) window.clearTimeout(debounce)
   if (missingTimer !== null) window.clearTimeout(missingTimer)
   controller?.abort()
+  // 增强有自己的中止器（见 enhanceCtrl）：渲染停了不等于高亮要停，但卸载必须停。
+  enhanceCtrl?.abort()
   detachCopy?.()
   detachLightbox?.()
   detachAnchor?.()

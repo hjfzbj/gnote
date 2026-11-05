@@ -59,6 +59,17 @@ var prefKeys = map[string]func(string) (string, error){
 	"editor_font_family": enumPref("editor_font_family", "sans", "serif", "mono"),
 	"editor_line_height": enumPref("editor_line_height", "1.5", "1.7", "2"),
 	"editor_line_width":  enumPref("editor_line_width", "720", "800", "960", "100%"),
+	/*
+	 * 【第十三轮】窄宽模式的正文列宽度（用户可调）。
+	 *
+	 * 行业标准最佳舒适阅读行宽：Bringhurst《The Elements of Typographic Style》
+	 * 45–75 字符；中文 16px 正文约 30–45 字/行 ≈ 480–720px；英文 16px 约
+	 * 600–900px。取 640–960 覆盖中英文舒适区，默认 800（本项目既有默认）。
+	 *
+	 * 与 `editor_line_width` 的分工：后者是"当前模式"（窄宽值或 100%），
+	 * 由工具栏按钮切换；本项是"窄宽模式下正文列有多宽"，由设置窗体调整。
+	 */
+	"editor_narrow_width": intRangePref("editor_narrow_width", 640, 960),
 	"default_open_mode":  enumPref("default_open_mode", "preview", "edit"),
 	/*
 	 * 【第六十三轮】对标行业笔记/写作软件后补齐的编辑器项（010 迁移）。
@@ -98,6 +109,7 @@ var prefKeys = map[string]func(string) (string, error){
 var prefIntKeys = map[string]bool{
 	"daily_word_goal":        true,
 	"editor_font_size":       true,
+	"editor_narrow_width":    true,
 	"history_retain_days":    true,
 	"history_max_versions":   true,
 	"history_dedup_minutes":  true,

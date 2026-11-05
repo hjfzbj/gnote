@@ -103,7 +103,12 @@ function level(words: number): number {
       <strong class="ws-words">{{ today?.wordsAdded ?? 0 }}</strong>
       <span class="ws-goal">/ {{ today?.goal ?? 0 }} 字</span>
       <div class="ws-bar" role="progressbar" :aria-valuenow="today?.wordsAdded ?? 0" :aria-valuemax="today?.goal ?? 0">
-        <div class="ws-bar-inner" :style="{ width: Math.min(100, (today?.progress ?? 0) * 100) + '%' }" />
+        <!-- 进度用 scaleX 而不是 width：width 是布局属性，每次刷新统计都要逐帧重排；
+             transform 走合成层。0 值仍是 0，非零但极小时给 3% 的可视下限。 -->
+        <div
+          class="ws-bar-inner"
+          :style="{ transform: 'scaleX(' + (today?.progress ? Math.max(0.03, Math.min(1, today.progress)) : 0) + ')' }"
+        />
       </div>
     </div>
     <div class="ws-streak">
@@ -161,12 +166,14 @@ function level(words: number): number {
   overflow: hidden;
 }
 .ws-bar-inner {
+  /* 【第十轮】宽度恒定、只缩放：进度条不再动画布局属性。
+     极小的非零进度由模板里的 0.03 下限保证可见。 */
+  width: 100%;
   height: 100%;
-  /* 有进度但极小时也要看得见（1px 的"几乎为 0"等于没画）。 */
-  min-width: 3px;
+  transform-origin: left center;
   border-radius: 999px;
   background: var(--c-accent);
-  transition: width var(--dur-base, 180ms) var(--ease-standard, ease);
+  transition: transform var(--dur-base, 180ms) var(--ease-standard, ease);
 }
 /*
  * 连续天数：图标 + 数字 + 一个"今天已写"的小标记。
@@ -193,7 +200,7 @@ function level(words: number): number {
   border-radius: 999px;
   background: color-mix(in srgb, var(--c-accent) 12%, transparent);
   color: var(--c-nav-active-fg, var(--c-accent));
-  font-size: 10px;
+  font-size: var(--fs-12);
   line-height: 1.8;
 }
 .ws-heat {
@@ -212,9 +219,4 @@ function level(words: number): number {
 .ws-cell.lv2 { background: color-mix(in srgb, var(--c-accent) 55%, var(--c-surface)); }
 .ws-cell.lv3 { background: var(--c-accent); }
 
-@media (prefers-reduced-motion: reduce) {
-  .ws-bar-inner {
-    transition: none;
-  }
-}
 </style>

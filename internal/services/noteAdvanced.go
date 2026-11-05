@@ -73,11 +73,15 @@ func DuplicateNote(ctx context.Context, d *sql.DB, uid, now string) (*Note, erro
 			return err
 		}
 		// 【第四十轮】副本同样不占位置：手动序是视图级的，位置只在用户显式排序时写入。
+		// 【第十六轮】标题后缀用带括号的「（副本）」：与中文文档软件（WPS /
+		// 腾讯文档 / 飞书文档）的副本命名一致。原来直接拼 `+ "副本"` 会让
+		// 英文标题变成 "Meeting notes副本"（中英粘连），且"副本"两字贴着原名
+		// 时容易被读成原标题的一部分。
 		res, err := conn.ExecContext(ctx,
 			`INSERT INTO notes(uid, title, content, aliases, metadata, folder_id,
 		                   word_count, created_at, updated_at)
 		 VALUES(?, ?, ?, '', ?, ?, ?, ?, ?)`,
-			newUID, src.Title+"副本", src.Content, src.Metadata, src.FolderID,
+			newUID, src.Title+"（副本）", src.Content, src.Metadata, src.FolderID,
 			codePoints(src.Content), now, now)
 		if err != nil {
 			return err
@@ -194,6 +198,55 @@ func rewriteImageSizeKeys(meta string, idMap map[string]string) string {
 	return string(out)
 }
 
+// mergeImageSizes 把源笔记 metadata 里以**旧附件 uid** 为键的图片尺寸偏好，
+// 按 idMap 换成**新 uid** 后并入目标笔记的 metadata（第十六轮）。
+//
+// 合并只搬正文与附件，源笔记的 metadata 其余字段（封面、mergedInto 等）属于
+// "这篇笔记的身份"，不跟过去；唯独 imageSizes 是**正文里那张图**的显示参数，
+// 键却是附件 uid —— 不迁就会在合并后全部失效（与 DuplicateNote 的
+// rewriteImageSizeKeys 完全同因）。目标已有同名键时以目标的设置为准。
+//
+// 解析失败一律原样返回：metadata 非法不应让一次不可逆的合并整笔失败。
+func mergeImageSizes(targetMeta, sourceMeta string, idMap map[string]string) string {
+	if len(idMap) == 0 {
+		return targetMeta
+	}
+	var sm map[string]interface{}
+	if json.Unmarshal([]byte(sourceMeta), &sm) != nil || sm == nil {
+		return targetMeta
+	}
+	src, ok := sm["imageSizes"].(map[string]interface{})
+	if !ok || len(src) == 0 {
+		return targetMeta
+	}
+	var tm map[string]interface{}
+	if json.Unmarshal([]byte(targetMeta), &tm) != nil || tm == nil {
+		tm = map[string]interface{}{}
+	}
+	dst, _ := tm["imageSizes"].(map[string]interface{})
+	if dst == nil {
+		dst = map[string]interface{}{}
+	}
+	changed := false
+	for oldUID, v := range src {
+		if nu, exists := idMap[oldUID]; exists {
+			if _, taken := dst[nu]; !taken {
+				dst[nu] = v
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return targetMeta
+	}
+	tm["imageSizes"] = dst
+	out, err := json.Marshal(tm)
+	if err != nil {
+		return targetMeta
+	}
+	return string(out)
+}
+
 // ── 合并 ─────────────────────────────────────────────────────────────
 
 // MergeInput 是 POST /api/notes/merge 的请求体（6.2）。
@@ -271,10 +324,67 @@ func MergeNotes(ctx context.Context, d *sql.DB, in MergeInput, now string) (*Not
 		if err := recordVersion(ctx, conn, tgt.ID, tgt.Title, tgt.Content, now, true); err != nil {
 			return err
 		}
-		merged := tgt.Content + "\n\n" + src.Content
+		/*
+		 * 【第十六轮 · 修延迟发作的数据丢失】源笔记的附件必须**随正文一起并入目标**。
+		 *
+		 * 根因：正文只是字符串拼接（`tgt.Content + "\n\n" + src.Content`），但
+		 * attachments 行的 `note_id` 仍指向 source。source 随后软删进回收站；
+		 * 用户清空回收站 / 回收站满 30 天自动清理时，markOrphaned() 会把这些行
+		 * 置成 `note_id = NULL, orphaned_at = now`，宽限期一过物理文件被删 ——
+		 * **目标笔记里所有来自源笔记的图片变成死链**。合并当场看不出问题，
+		 * 属于最难被发现的一类数据丢失。
+		 *
+		 * 做法与 DuplicateNote 同口径：新 uid 的新行指向同一 sha256 物理文件
+		 * （磁盘零增长），拼接进目标的正文链接同步改写；源笔记保留自己的行，
+		 * 万一从回收站恢复仍是一篇自洽的笔记。
+		 */
+		srcPart := src.Content
+		var srcAtts []attachmentRow
+		attRows, err := conn.QueryContext(ctx,
+			`SELECT uid, filename, filepath, mime_type, size, sha256
+			   FROM attachments WHERE note_id = ? AND orphaned_at IS NULL`, src.ID)
+		if err != nil {
+			return err
+		}
+		for attRows.Next() {
+			var a attachmentRow
+			if err := attRows.Scan(&a.UID, &a.Filename, &a.Filepath, &a.Mime, &a.Size, &a.Sha); err != nil {
+				_ = attRows.Close()
+				return err
+			}
+			srcAtts = append(srcAtts, a)
+		}
+		if err := attRows.Err(); err != nil {
+			_ = attRows.Close()
+			return err
+		}
+		_ = attRows.Close()
+
+		attIdMap := make(map[string]string, len(srcAtts))
+		for _, a := range srcAtts {
+			nu, err := NewUID()
+			if err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(ctx,
+				`INSERT INTO attachments(uid, note_id, filename, filepath, mime_type,
+				                         size, sha256, created_at)
+				 VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+				nu, tgt.ID, a.Filename, a.Filepath, a.Mime, a.Size, a.Sha, now); err != nil {
+				return err
+			}
+			attIdMap[a.UID] = nu
+			srcPart = strings.ReplaceAll(srcPart,
+				"/api/attachments/"+a.UID+"/content",
+				"/api/attachments/"+nu+"/content")
+		}
+		// imageSizes 以附件 uid 为键，也要跟着迁过去（与 rewriteImageSizeKeys 同因）。
+		mergedMeta := mergeImageSizes(tgt.Metadata, src.Metadata, attIdMap)
+
+		merged := tgt.Content + "\n\n" + srcPart
 		if _, err := conn.ExecContext(ctx,
-			`UPDATE notes SET content = ?, word_count = ?, version = version + 1, updated_at = ?
-			  WHERE id = ?`, merged, codePoints(merged), now, tgt.ID); err != nil {
+			`UPDATE notes SET content = ?, metadata = ?, word_count = ?, version = version + 1, updated_at = ?
+			  WHERE id = ?`, merged, mergedMeta, codePoints(merged), now, tgt.ID); err != nil {
 			return err
 		}
 		if err := pruneVersions(ctx, conn, tgt.ID, now); err != nil {
@@ -312,7 +422,7 @@ func MergeNotes(ctx context.Context, d *sql.DB, in MergeInput, now string) (*Not
 		}
 		// 【审查修正 M2.4-F3】合并后正文超 200 KB 同样要标记（5.5.2"不静默丢失"）。
 		if truncT {
-			nm, err := SetMentionTruncated(tgt.Metadata, true)
+			nm, err := SetMentionTruncated(mergedMeta, true)
 			if err != nil {
 				return err
 			}

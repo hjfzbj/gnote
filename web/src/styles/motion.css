@@ -46,22 +46,56 @@
 }
 
 /*
- * `prefers-reduced-motion`：位移会让前庭不适的用户难受，这里**只保留淡入淡出**。
+ * 减动效：位移会让前庭不适的用户难受，这里**只保留淡入淡出**。
  *
- * 与 tokens.css 里那段全局 reduced-motion 规则的分工：那段把 `transition-property`
- * 限定到非几何属性（防止 CM6 的垫片高度被"过渡"），这里再明确一次"位移类
- * 过渡在减动效下不参与"—— 两处都写是必要的，因为组件里的 transition 声明
- * 可能来自 scoped 样式，特异性更高。
+ * 与 tokens.css 里那段全局规则的分工：那段把 `transition-property` 限定到非
+ * 几何属性（防止 CM6 的垫片高度被"过渡"），这里再明确一次"位移类过渡在减
+ * 动效下不参与"—— 两处都写是必要的，因为组件里的 transition 声明可能来自
+ * scoped 样式，特异性更高。
+ *
+ * 【第十一轮】两处修正：
+ *   ① 判据由 `@media` 改为 `<html data-motion>`，让设置页的「界面动效」能
+ *      覆盖系统偏好（Windows「最佳性能」用户此前一帧动画都看不到）；
+ *   ② `1ms` → `120ms`。1ms 不是"淡入"，是**没有反馈**：用户开合面板看到的是
+ *      硬切。淡入淡出不引发前庭不适，本就该保留（注释一直这么写，实现却
+ *      把时长压成了 1ms）。
  */
+:root[data-motion='reduce'] .sheet-enter-active,
+:root[data-motion='reduce'] .sheet-leave-active,
+:root[data-motion='reduce'] .scrim-enter-active,
+:root[data-motion='reduce'] .scrim-leave-active {
+  transition: opacity var(--dur-fast, 120ms) linear;
+}
+:root[data-motion='reduce'] .sheet-enter-from,
+:root[data-motion='reduce'] .sheet-leave-to {
+  transform: none;
+}
+
+/* 首屏兜底：JS 写入 `data-motion` 之前仍尊重系统偏好。 */
 @media (prefers-reduced-motion: reduce) {
-  .sheet-enter-active,
-  .sheet-leave-active,
-  .scrim-enter-active,
-  .scrim-leave-active {
-    transition: opacity 1ms linear;
+  :root:not([data-motion]) .sheet-enter-active,
+  :root:not([data-motion]) .sheet-leave-active,
+  :root:not([data-motion]) .scrim-enter-active,
+  :root:not([data-motion]) .scrim-leave-active {
+    transition: opacity var(--dur-fast, 120ms) linear;
   }
-  .sheet-enter-from,
-  .sheet-leave-to {
+  :root:not([data-motion]) .sheet-enter-from,
+  :root:not([data-motion]) .sheet-leave-to {
     transform: none;
   }
+}
+
+/*
+ * 【第十四轮】窗口尺寸变化期间**全局挂起过渡**（AppShell 的 `onViewportResize`
+ * 打/撤 `win-resizing` 标，见该处注释）。
+ *
+ * 为什么是全局 `*` 而不是只挑三栏：跨 1081px 断点时翻转的不只是三栏的
+ * clip-path/transform —— 移动端抽屉的 180ms 平移、面板停靠区的补偿位移都在
+ * 同一次样式重算里换值。逐个挑选择器必然漏；而 resize 是瞬态（最后一个
+ * resize 事件后 200ms 即撤），此刻用户也不在做悬停/开合交互，全挂起无副作用。
+ */
+html.win-resizing *,
+html.win-resizing *::before,
+html.win-resizing *::after {
+  transition: none !important;
 }

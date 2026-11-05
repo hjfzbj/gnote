@@ -36,8 +36,8 @@ import { railShiftPx } from '../state/layout'
 import {
   applyLineWidth,
   applyTypography,
-  COMFORT_WIDTH,
   initialLineWidth,
+  initialNarrowWidth,
   initialOpenMode,
   getShowLineNumbers,
   getSpellcheck,
@@ -200,8 +200,16 @@ const SPLIT_DIVIDER_PX = 4
  * 【第六十二轮】改为引用 `state/typography.ts` 的 `COMFORT_WIDTH`：这个阈值
  * 同时也是"设置里没有行宽档位、只有工具栏按钮"那条决定的判据来源，两处各写
  * 一个 800 就是下一次"改了这边忘了那边"的起点。
+ *
+ * 【第十三轮】改为**用户可调的窄宽宽度**（`editor_narrow_width`，640–960）。
+ * 旧版硬编码 800 与 `--content-max-width` 同源；现在窄宽宽度由设置窗体控制，
+ * 阈值跟随用户设定。
  */
-const PREVIEW_COMFORT_PX = COMFORT_WIDTH
+const narrowWidth = ref(initialNarrowWidth())
+// 窄宽设置变更时同步（设置窗体改 editor_narrow_width → typography 写 localStorage → 此处跟上）。
+function syncNarrowWidth(): void {
+  narrowWidth.value = initialNarrowWidth()
+}
 
 /**
  * 用户显式选择：true = 全屏铺满；false = 舒适宽度窄栏。
@@ -221,7 +229,7 @@ const previewWide = ref(initialLineWidth() === '100%')
  * 首帧（读到旧值），不会让按钮"点了没反应"。
  */
 function toggleWidth(): void {
-  const next = previewWide.value ? String(PREVIEW_COMFORT_PX) : '100%'
+  const next = previewWide.value ? String(narrowWidth.value) : '100%'
   previewWide.value = !previewWide.value
   applyLineWidth(next)
   void api.put('/api/preferences', { editor_line_width: next }).catch(() => {
@@ -1844,6 +1852,19 @@ function toggleImmersive(): void {
 /** `Esc` 退出沉浸（外接键盘 / 桌面浏览器缩放测试时唯一的键盘出口）。 */
 function onImmersiveKey(e: KeyboardEvent): void {
   if (e.key !== 'Escape') return
+  /*
+   * 【第十轮 · 下拉框键盘可达性】最上层锚定浮层优先消费 Esc。
+   *
+   * 本监听挂在 window 的 **capture** 阶段（见下方 addEventListener 第三个
+   * 参数），比 PanelPopover 的 window 冒泡监听更早；若这里照旧直接
+   * stopPropagation，属性面板里打开的下拉 / 候选 / 菜单按 Esc 会变成
+   * 「整块面板消失、浮层还挂在屏幕上、焦点丢失」。WAI-ARIA menu / listbox
+   * 的惯例是逐层关闭：先收最上面那层，第二次 Esc 才收面板。
+   *
+   * `.pop` 是 PanelPopover 唯一且 Teleport 到 body 的根类名（v-if="open"），
+   * 存在即代表有一层浮层正压在面板之上。
+   */
+  if (document.querySelector('.pop')) return
   if (immersive.value) {
     immersive.value = false
     e.stopPropagation()
@@ -2861,6 +2882,7 @@ stopBindingsWatch = onBindingsChange(() => {
  * 用 Compartment.reconfigure 而不是销毁重建：滚动位置、选区、撤销栈全部保留。
  */
 function onTypographyChange(): void {
+  syncNarrowWidth()
   if (!view) return
   view.dispatch({
     effects: [
@@ -3186,18 +3208,18 @@ const moreItems = computed<CmdButton[]>(() => {
  *   · **分屏态**：每栏已经比窄栏还窄，再套 800px 上限只会更挤，还会与分隔条
  *     拖动互相打架（方案书 782 行：分屏取消该上限）；
  *   · **用户显式选了全屏**；
- *   · **容器 ≤ 舒适宽度**：窄栏没有意义，自动全屏（见 PREVIEW_COMFORT_PX）。
+ *   · **容器 ≤ 窄宽设定**：窄栏没有意义，自动全屏（见 narrowWidth）。
  *
  * 最后一条按容器实测宽度判定（理由见 `availableWidth` 处）。
  */
 const contentNarrow = computed(() => {
   if (mode.value === 'split') return false
   if (previewWide.value) return false
-  return availableWidth.value > PREVIEW_COMFORT_PX
+  return availableWidth.value > narrowWidth.value
 })
 
-/** 窄栏当前是否"有意义"：容器必须宽于舒适宽度，否则窄栏 = 铺满。 */
-const narrowAvailable = computed(() => availableWidth.value > PREVIEW_COMFORT_PX)
+/** 窄栏当前是否"有意义"：容器必须宽于窄宽设定，否则窄栏 = 铺满。 */
+const narrowAvailable = computed(() => availableWidth.value > narrowWidth.value)
 
 /**
  * 铺满态是否生效（供按钮高亮）。
@@ -3212,7 +3234,7 @@ const previewFullOn = computed(() => mode.value !== 'split' && !contentNarrow.va
 const widthToggleTitle = computed(() => {
   if (mode.value === 'split') return '双栏模式两栏平分宽度，无需切换'
   if (!narrowAvailable.value) {
-    return `当前可用宽度 ${Math.round(availableWidth.value)}px，未超过舒适宽度 ${PREVIEW_COMFORT_PX}px，已是铺满显示`
+    return `当前可用宽度 ${Math.round(availableWidth.value)}px，未超过窄宽设定 ${narrowWidth.value}px，已是铺满显示`
   }
   return contentNarrow.value ? '切换为全屏宽度' : '切换为舒适宽度'
 })
@@ -4258,9 +4280,32 @@ async function onMoreSelect(key: string): Promise<void> {
          * 返回数组。原来的写法 `api.get<{ items: ... }>` 再读 `r.items` 恒得
          * undefined ⇒ 编辑器右键菜单的「合并至…」**永远**提示"没有其他笔记
          * 可合并至"。类型断言骗过了 vue-tsc，源码级判据也看不出来。
+         *
+         * 【第十六轮 · 修"目标永远找不到"】再往下一层：上面修好之后取的是
+         * `?limit=20` —— 库里超过 20 篇时，排在第 21 篇之后的目标**根本不在
+         * 候选里**，而 PickerDialog 的搜索框只能过滤已传入的选项（搜不到就是
+         * 搜不到），用户会以为"合并功能坏了"。行业口径（Notion「Move to」、
+         * Evernote「合并笔记」）是**全部可选 + 输入即搜**。
+         *
+         * 3.3 的 limit 硬上限是 200，故用 cursor 分页拉全（只取 uid / title，
+         * 几千篇也就几十 KB，且只在点开菜单时拉一次）；页数与"游标不再前进"
+         * 双闸门防止异常 cursor 造成死循环。
          */
-        const list0 = await api.get<{ uid: string; title: string }[]>('/api/notes?limit=20')
-        const list = (list0 ?? []).filter((n) => n.uid !== uid)
+        const all: { uid: string; title: string }[] = []
+        let cur = ''
+        for (let page = 0; page < 50; page++) {
+          const qs = new URLSearchParams({ limit: '200' })
+          if (cur) qs.set('cursor', cur)
+          const r = await api.getList<{ uid: string; title: string }[]>(
+            `/api/notes?${qs.toString()}`,
+          )
+          const chunk = (r as { data?: { uid: string; title: string }[] }).data ?? []
+          all.push(...chunk)
+          const next = (r as { cursor?: string | null }).cursor ?? ''
+          if (!next || chunk.length === 0 || next === cur) break
+          cur = next
+        }
+        const list = all.filter((n) => n.uid !== uid)
         if (list.length === 0) {
           pushToast('没有其他笔记可合并至', 'info')
           return
@@ -7480,7 +7525,8 @@ watch(
   width: calc(100% - var(--rail-shift, 0px));
   transform-origin: left center;
   transform: scaleX(0);
-  transition: transform 0.2s ease-out;
+  /* 【第十轮】与全站动效令牌同源（原本是硬编码 0.2s ease-out）。 */
+  transition: transform var(--dur-base, 180ms) var(--ease-standard, ease);
 }
 .upbar-text {
   position: absolute;
@@ -8257,7 +8303,10 @@ watch(
    */
   padding-bottom: env(safe-area-inset-bottom, 0px);
   transform: translateY(100%);
-  transition: transform 180ms ease;
+  /* 【第十轮】基础态也用令牌：原 `180ms ease` 是唯一一处没跟全站曲线同源的
+     面板过渡。实际进出场由 `.sheet-enter-active / .sheet-leave-active` 覆写，
+     这里只负责"没有 Transition 类时"的兜底，时长与曲线仍须一致。 */
+  transition: transform var(--dur-base, 180ms) var(--ease-standard, ease);
 }
 /*
  * `will-change` **只在展开态开**：常驻会让浏览器为面板永久保留一个合成层，
@@ -8358,9 +8407,14 @@ watch(
   flex: 1 1 auto;
   min-height: 0;
 }
-/* 4.13：尊重系统"减少动效"设置 —— 位移是前庭不适的主要来源，必须关掉。 */
+/* 4.13 + 【第十一轮】：减动效改由 `<html data-motion>` 驱动（设置页可覆盖系统）。
+ * 位移是前庭不适的主要来源，必须关掉；淡入仍由 .sheet-enter-active 保留。 */
+:root[data-motion='reduce'] .panel {
+  transition: none;
+}
+/* 首屏兜底：JS 写入 data-motion 之前仍尊重系统偏好。 */
 @media (prefers-reduced-motion: reduce) {
-  .panel {
+  :root:not([data-motion]) .panel {
     transition: none;
   }
 }
@@ -8453,14 +8507,24 @@ watch(
     opacity: 0;
   }
 }
-/* 减动效守卫也必须在起点规则之后：它要把位移按下去。 */
+/* 减动效守卫也必须在起点规则之后：它要把位移按下去。
+ * 【第十一轮】改由 data-motion 驱动；1ms → 120ms 淡入（1ms 等于硬切，
+ * 用户连续两轮反馈的「感觉不到任何动画」正有一半来自这里）。 */
+:root[data-motion='reduce'] .panel.sheet-enter-active,
+:root[data-motion='reduce'] .panel.sheet-leave-active {
+  transition: opacity var(--dur-fast, 120ms) linear;
+}
+:root[data-motion='reduce'] .panel-zone .panel.sheet-enter-from,
+:root[data-motion='reduce'] .panel-zone .panel.sheet-leave-to {
+  transform: none;
+}
 @media (prefers-reduced-motion: reduce) {
-  .panel.sheet-enter-active,
-  .panel.sheet-leave-active {
-    transition: opacity 1ms linear;
+  :root:not([data-motion]) .panel.sheet-enter-active,
+  :root:not([data-motion]) .panel.sheet-leave-active {
+    transition: opacity var(--dur-fast, 120ms) linear;
   }
-  .panel-zone .panel.sheet-enter-from,
-  .panel-zone .panel.sheet-leave-to {
+  :root:not([data-motion]) .panel-zone .panel.sheet-enter-from,
+  :root:not([data-motion]) .panel-zone .panel.sheet-leave-to {
     transform: none;
   }
 }
@@ -8757,15 +8821,26 @@ watch(
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  transition: opacity 240ms var(--transition, ease);
+  /* 【第十四轮】旧写法 `opacity 240ms var(--transition, ease)`：`--transition`
+     存在时展开成 `240ms 200ms`（200ms 被解析成 delay，淡出晚 200ms 才开始），
+     不存在时 fallback 的 `ease` 又落在时长位。时长/缓动各用各的令牌。 */
+  transition: opacity var(--dur-slow, 240ms) var(--ease-standard, ease);
 }
 .edm-save.is-dim {
   opacity: 0;
 }
-/* 4.6：尊重"减少动效" —— 淡出走瞬时切换。 */
+/* 4.6：尊重"减少动效" —— 淡出走瞬时切换。
+ *
+ * 【第十二轮】媒体块保留（P216 钉着它），但里面补一条 full 覆盖：
+ * 块的条件是**系统**偏好，而用户可以在设置里选「完整动画」把系统偏好覆盖掉。
+ * 不补这条时，"系统 reduce + 用户选完整动画"下「已保存」仍然硬切 ——
+ * 用户报的"改了还是看不到动画"里就有这一份。 */
 @media (prefers-reduced-motion: reduce) {
   .edm-save {
     transition: none;
+  }
+  :root[data-motion='full'] .edm-save {
+    transition: opacity var(--dur-slow, 240ms) var(--ease-standard, ease);
   }
 }
 .edm-save.is-saving {

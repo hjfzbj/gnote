@@ -61,6 +61,22 @@ const LS_PINNED = 'ui:sidebar-pinned'
  */
 const LS_ZEN = 'ui:zen-mode'
 
+/**
+ * 【第十三轮】同步读 localStorage 布尔值。
+ *
+ * 折叠 / 置顶 / 沉浸三个偏好必须在 **setup 阶段**就恢复到位 —— 此前在
+ * `onMounted` 里才读，首帧渲染用的是 `false` 初始值，mount 后 Vue 再把
+ * 类名切到折叠态，CSS 过渡看见"从未折叠变成折叠"就播了 240ms 动画。
+ * 用户在刷新 / resize 触发重新加载时看到的"莫名动画"就是这么来的。
+ */
+function readLS(key: string): boolean {
+  try {
+    return localStorage.getItem(key) === '1'
+  } catch {
+    return false
+  }
+}
+
 // `settings` 是 4.4.1 ④ 的底部固定项：【第二十轮】起它打开**设置窗体**
 // （SettingsDialog，模态），不再是 toast 占位。窗体由本组件持有开合状态 ——
 // 它是 App 级界面（将来快捷键 / 工具栏都可能打开它），挂在布局容器上，
@@ -75,8 +91,8 @@ type NavKey =
 const route = useRoute()
 const router = useRouter()
 
-const collapsed = ref(false)
-const pinned = ref(false)
+const collapsed = ref(readLS(LS_COLLAPSED))
+const pinned = ref(readLS(LS_PINNED))
 /*
  * 【第五十三轮】**抽屉开合升成共享 ref**（`state/drawer.ts`）。
  *
@@ -89,7 +105,7 @@ const pinned = ref(false)
  */
 const drawerOpen = shellDrawerOpen
 /** 沉浸模式：只显示编辑区。窄屏（≤ 1080px）不启用（那里本来就是单列）。 */
-const zenMode = ref(false)
+const zenMode = ref(readLS(LS_ZEN))
 const listRef = ref<InstanceType<typeof NoteListView> | null>(null)
 /** 设置窗体开合（4.4.1 ④ / 4.6.1，第二十轮落地）。 */
 const settingsOpen = ref(false)
@@ -269,9 +285,8 @@ onMounted(() => {
     })
   }
   syncDesktop()
-  collapsed.value = localStorage.getItem(LS_COLLAPSED) === '1'
-  pinned.value = localStorage.getItem(LS_PINNED) === '1'
-  zenMode.value = localStorage.getItem(LS_ZEN) === '1'
+  // 【第十三轮】折叠 / 置顶 / 沉浸偏好已在 setup 阶段同步读取（readLS），
+  // 不再在 mount 后恢复 —— 那会触发一次类切换，让 CSS 过渡在刷新时"莫名播放"。
 })
 
 watch(collapsed, (v) => localStorage.setItem(LS_COLLAPSED, v ? '1' : '0'))
@@ -603,6 +618,22 @@ const railShiftPx = computed<string>(() => {
 const desktopNow = ref(false)
 /** 4.14：resize 每帧至多合并一次（不做逐次响应式更新）。 */
 let vwRaf = 0
+/**
+ * 【第十四轮】窗口尺寸变化期间**全局挂起过渡**。
+ *
+ * 用户实测："桌面端改变浏览器尺寸，三栏变两栏时会有第一栏第二栏的折叠动画。"
+ * 根因：跨 1081px 断点的那一刻，CSS 媒体查询与 Vue 的 `desktopNow` 类绑定在
+ * 同一次样式重算里翻转 —— 桌面档的 `clip-path` / `transform` 过渡看见"值变了"
+ * 就当真动画播一遍（收回抽屉的 180ms 平移同理）。这不是重载 bug 的残留
+ * （那个已由 setup 阶段 readLS 修掉），是**断点切换本身的过渡误触发**。
+ *
+ * 修法（行业惯例：resize 期间禁动画，如 GitHub/Linear 的窗口拖拽期）：
+ * 第一个 resize 事件**同步**给 `<html>` 打 `win-resizing` 标（必须同步 ——
+ * rAF/vue 调度会晚于触发过渡的那次样式重算），最后一个事件 200ms 后撤标。
+ * 拖拽调宽期间标一直在 ⇒ 跨断点时 `transition: none !important` 已生效，
+ * 零动画；单发的"最大化"最坏也只漏 1 帧就被截停。
+ */
+let winResizeTimer: ReturnType<typeof setTimeout> | 0 = 0
 function syncDesktop(): void {
   const desktop = window.matchMedia('(min-width: 1081px)').matches
   desktopNow.value = desktop
@@ -617,6 +648,12 @@ function syncDesktop(): void {
   if (desktop && drawerOpen.value) drawerOpen.value = false
 }
 function onViewportResize(): void {
+  document.documentElement.classList.add('win-resizing')
+  if (winResizeTimer !== 0) clearTimeout(winResizeTimer)
+  winResizeTimer = setTimeout(() => {
+    winResizeTimer = 0
+    document.documentElement.classList.remove('win-resizing')
+  }, 200)
   if (vwRaf !== 0) return
   vwRaf = requestAnimationFrame(() => {
     vwRaf = 0
@@ -808,6 +845,8 @@ function labelOf(key: NavKey): string {
 // 但热更新 / 路由重建时会重新挂载，重复注册会让一次点击触发多次 setScope
 // （Esc 同理：不移除会挂出多份，关一次抽屉就取消多份）。
 onBeforeUnmount(() => {
+  if (winResizeTimer !== 0) clearTimeout(winResizeTimer)
+  document.documentElement.classList.remove('win-resizing')
   window.removeEventListener('gnote:open-folder', onOpenFolder)
   window.removeEventListener('gnote:narrow-tag', onNarrowTag)
   window.removeEventListener('gnote:create-from-template', onCreateFromTemplate)
@@ -1339,19 +1378,28 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
-  width: 6px;
+  /*
+   * 【第十轮 · 性能审查】宽度**恒定 34px**，常态只靠 `clip-path` 露出左边 6px。
+   *
+   * 原来是 `width: 6px` ↔ `34px` 加 160ms 过渡 —— `width` 是布局属性，
+   * hover 一次就逐帧重排。把手是贴边的小控件，范围虽小，但它是全站
+   * 最后一处"动画布局属性"的残留；统一改成可插值的 `inset()` 裁剪
+   * （两端都写 inset，不能用 `none`，否则按 css-masking-1 取离散值 ⇒ 瞬跳），
+   * 只重绘、零布局。命中区由外层 `.shell-rail` 提供，被裁区域本来就不接事件。
+   */
+  width: 34px;
   height: 48px;
-  border-radius: 0 3px 3px 0;
+  border-radius: 0 10px 10px 0;
+  clip-path: inset(0 28px 0 0);
   /* `--c-muted` 的 30%：在 6 套主题里与正文底色都有明确明度差，是"一眼能看见、
    * 又不构成一条边"的位置。`--c-border` 太淡（44 轮被判"太淡"），实色太抢
    * （47 轮被判"屏上最亮的一块"）。 */
   background: color-mix(in srgb, var(--c-muted) 30%, transparent);
   color: var(--c-muted);
   transition:
-    width 160ms var(--transition),
-    border-radius 160ms var(--transition),
-    background-color 160ms var(--transition),
-    box-shadow 160ms var(--transition);
+    clip-path var(--dur-fast, 120ms) var(--ease-standard, ease),
+    background-color var(--dur-fast, 120ms) var(--ease-standard, ease),
+    box-shadow var(--dur-fast, 120ms) var(--ease-standard, ease);
 }
 
 /*
@@ -1362,13 +1410,15 @@ onBeforeUnmount(() => {
  */
 .shell-rail-ico {
   opacity: 0;
-  transition: opacity 120ms var(--transition);
+  /* 【第十四轮】旧写法 `opacity 120ms var(--transition)` 展开成 `120ms 200ms`
+     —— 第二个时间值被解析成 **delay**，图标淡入凭空晚 200ms。时长/缓动各用
+     各的令牌，不再让 `--transition`（时长）冒充缓动。 */
+  transition: opacity var(--dur-fast, 120ms) var(--ease-standard, ease);
 }
 
 .shell-rail:hover .shell-rail-tab,
 .shell-rail:focus-visible .shell-rail-tab {
-  width: 34px;
-  border-radius: 0 10px 10px 0;
+  clip-path: inset(0 0 0 0);
   background: var(--c-surface);
   color: var(--c-text);
   /* 一层浅影 + 内发丝环：页签是"从边上抽出来的一张纸片"，需要一条边界和
@@ -1391,12 +1441,6 @@ onBeforeUnmount(() => {
   border-radius: 8px;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .shell-rail-tab,
-  .shell-rail-ico {
-    transition: none;
-  }
-}
 
 /*
  * ── ≥ 600px：Tablet Portrait —— **双栏（列表 + 编辑器）** ──────────────
@@ -1702,12 +1746,12 @@ onBeforeUnmount(() => {
   .shell-main :deep(.body-main) {
     flex: 0 0 auto;
     min-width: 0;
-    width: min(var(--content-max-width), calc(100% - var(--rail-shift, 0px)));
+    width: min(var(--narrow-width), calc(100% - var(--rail-shift, 0px)));
     transform: none;
     /*
      * 【第十二轮】窄宽模式的**左移量**（用户给定的算法，写死在此）：
      *
-     *   可用宽 W = 100% − rail-shift；舒适宽 C = --content-max-width(800)；
+     *   可用宽 W = 100% − rail-shift；窄宽 C = --narrow-width(800)；
      *   面板预留 P = --panel-reserve（= 停靠条 + 面板 320，与
      *   `.panel-zone.zone-open` 同源，见上方变量定义处）。
      *
@@ -1726,10 +1770,15 @@ onBeforeUnmount(() => {
      * P 用的是**含停靠条的整个停靠区**。故"紧贴"= 盒右缘与面板左缘相接，
      * 视觉上的间隙由正文自身的 16px 右内边距提供 —— 不额外加 margin，
      * 否则实际间隙会变成 16+gap，与"紧贴"的意图不符。
+     *
+     * 【第十三轮 · 算法确认】移动量**不依赖窄宽设定 C**：折叠两栏时
+     * W 增加 Δ、margin-left 增加 Δ、画布 transform 左移 Δ —— 三者抵消，
+     * 正文列在屏幕坐标系中**纹丝不动**。正文右缘恒在 `100% − P`（面板左缘），
+     * 只依赖 P。C 只决定正文列的**宽度**（`min(C, W)`），不决定位置。
      */
     margin-left: max(
       0px,
-      calc(100% - var(--rail-shift, 0px) - var(--panel-reserve, 0px) - var(--content-max-width))
+      calc(100% - var(--rail-shift, 0px) - var(--panel-reserve, 0px) - var(--narrow-width))
     );
     /*
      * 【第三十一轮】左移必须与画布平移**逐帧同步**。
@@ -1753,7 +1802,29 @@ onBeforeUnmount(() => {
      * 已知取舍：拖动窗口边缘时可用宽连续变化，左移会带 ≤160ms 的缓动跟随
      * （仅在"左移量 > 0"的宽档可见）—— 折叠是刻意且高频的动作，优先保它。
      */
-    transition: margin-left var(--dur-slow, 240ms) var(--ease-standard, ease);
+    /*
+     * 【第十轮 · 性能审查】**不给 margin-left 做过渡**。
+     *
+     * 实测（CDP Performance.getMetrics，1440×900，rAF 逐帧计数，
+     * `tmp/r84-perf.mjs` / `tmp/r84-bisect.mjs`）：折叠第一栏时 LayoutCount
+     * **16 次**、LayoutDuration 2.9ms；把布局属性过渡全部关掉后是 **2 次 /
+     * 0.46ms**；打开属性面板更极端 —— 17 次 / **39.1ms** → 禁掉布局属性过渡后
+     * 4.1ms。逐帧重排 100% 来自 `margin-left` / `width` / `border-radius`
+     * 这三条过渡，`clip-path` 只重绘、不重排（bisect 的 NO_PAINT 组证明）。
+     *
+     * 行业口径（web.dev「Avoid animating layout properties」/ Material 3
+     * motion）：过渡只允许 `transform` 与 `opacity`，二者在合成层执行；
+     * 需要改变布局时应当**一次提交布局，再动画合成层**（FLIP /
+     * View Transitions 都是这个思路），而不是让浏览器在 240ms 里逐帧重排。
+     *
+     * 故这里让位置补偿在状态切换的那一帧一次到位；240ms 的视觉平滑由
+     * `.shell-main` / `.shell-mid` / `.panel-zone` 的 transform（合成层）与
+     * `.shell-side` 的 clip-path（重绘）承担，正文行的宽度一次都不变，
+     * CM6 不重新测量。已知取舍：位置补偿与画布缓动在首帧有一帧错拍，
+     * 这是"零逐帧重排"必须付的代价；不做 JS FLIP 是因为给 `.body-main`
+     * 常驻 transform 会篡夺其内部 CM6 浮层的包含块（见下方 ④ 的注释）。
+     */
+    transition: none;
   }
   /*
    * 铺满态（用户点了宽度缩放按钮 / 双栏模式）：宽度 = 可见宽，**随折叠重排**。
@@ -2061,10 +2132,17 @@ onBeforeUnmount(() => {
  * 给可见宽，而不是给每个视图补一套右缘补偿 —— 后者要把九个视图里所有
  * 贴右元素逐一找出来登记，漏一个就复发一次，而根因始终是同一个。
  *
- * `transition: width` 与盒子的 `transform` 过渡**同曲线、同时长**：
- * 折叠侧栏时右缘始终钉在可见区右缘（宽度 1040→1224 与平移 560→376
- * 同步插值），不会出现"先被裁掉一截、再滑进来"的瞬态。布局代价只有
- * 折叠 / 展开那 160ms（这些视图本就随窗口缩放重排，无 CM6 逐行测量）。
+ * 【第十轮 · 性能审查】宽度**不做过渡**，在状态切换那一帧一次提交。
+ *
+ * 原先这里给 `width` 配了与画布 transform 同曲线、同时长的 240ms 过渡，
+ * 目的是让右缘"始终钉在可见区右缘"。代价是每帧一次布局：这 9 个视图根
+ * 与标签条都是横跨整屏的容器，逐帧重排会连带它们内部的全部子节点。
+ * 实测这部分与 `.body-main` 的 margin-left 过渡合起来，折叠一次产生
+ * 16 次 LayoutCount（其中 14 次是纯动画带来的），打开属性面板 39.1ms。
+ *
+ * 现在去掉过渡后：布局一次到位，右缘在这一帧可能有瞬态，但随后的
+ * 240ms 位移完全由 `.shell-main` 的 transform（合成层）承担。
+ * 见 `.body-main` 处那条长注释里的行业口径与取舍。
  *
  * 只在桌面档给：≤1080px 时 `.shell-main` 是弹性布局里的正常一栏，
  * `--rail-shift` 不参与其宽度（AppShell 的 railShiftState 在窄档置 0，
@@ -2084,7 +2162,8 @@ onBeforeUnmount(() => {
   .shell-main > .att,
   .shell-main > .tr {
     width: calc(100% - var(--rail-shift, 0px));
-    transition: width var(--dur-slow, 240ms) var(--ease-standard, ease);
+    /* 布局一次提交，逐帧位移交给父级 .shell-main 的 transform（第十轮性能审查）。 */
+    transition: none;
   }
   /*
    * 标签条（TabBar）同一条理由：它是 `.shell-main` 的第一个子节点，
@@ -2094,7 +2173,33 @@ onBeforeUnmount(() => {
    */
   .shell-main > .tb {
     width: calc(100% - var(--rail-shift, 0px));
-    transition: width var(--dur-slow, 240ms) var(--ease-standard, ease);
+    /* 布局一次提交，逐帧位移交给父级 .shell-main 的 transform（第十轮性能审查）。 */
+    transition: none;
+  }
+}
+
+/*
+ * 4.13：减动效下把手不做形变过渡（P194 的降级判据钉着这一段）。
+ *
+ * 【第十二轮】块内补 full 覆盖：媒体查询的条件是**系统**偏好，而用户可以在
+ * 设置 → 外观 里选「完整动画」把它覆盖掉。不补这两条时，"系统 reduce + 用户
+ * 明确选了完整动画"下把手仍然硬切 —— 正是用户反复说的"改了还是没动画"。
+ * 主规则的两条 transition 在这里原样复述一遍，数值不另立。
+ */
+@media (prefers-reduced-motion: reduce) {
+  .shell-rail-tab,
+  .shell-rail-ico {
+    transition: none;
+  }
+  :root[data-motion='full'] .shell-rail-tab {
+    transition:
+      clip-path var(--dur-fast, 120ms) var(--ease-standard, ease),
+      background-color var(--dur-fast, 120ms) var(--ease-standard, ease),
+      box-shadow var(--dur-fast, 120ms) var(--ease-standard, ease);
+  }
+  :root[data-motion='full'] .shell-rail-ico {
+    transition:
+      opacity var(--dur-fast, 120ms) var(--ease-standard, ease);
   }
 }
 </style>

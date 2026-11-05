@@ -60,6 +60,13 @@ import { api, downloadFile } from '../api/client'
 import { applyTypography } from '../state/typography'
 import { bindingRows, prettyCombo } from '../composables/useKeybindings'
 import { pushToast } from '../ui/toast'
+// 【第十一轮】界面动效偏好：系统 reduce 时可在本机覆盖，见 state/motion.ts。
+import {
+  motionMode,
+  setMotionMode,
+  systemPrefersReduced,
+  type MotionMode,
+} from '../state/motion'
 import type { BackupInfo, DailyStatItem } from '@shared/types'
 
 const props = defineProps<{
@@ -97,6 +104,30 @@ const CATEGORIES: { id: string; label: string }[] = [
   { id: 'security', label: '安全' },
 ]
 const activeCategory = ref('appearance')
+
+/*
+ * 【第十一轮】界面动效三档。
+ *
+ * 系统偏好只决定 `system` 这一档的默认值；`full` / `reduced` 是用户对本机的
+ * 显式覆盖。行业里 macOS 的「减少动态效果」、VS Code 的
+ * `workbench.reduceMotion`、Notion 的动效开关都是这个形状。
+ */
+const MOTION_MODES: { id: MotionMode; label: string; hint: string }[] = [
+  { id: 'system', label: '跟随系统', hint: '按操作系统的「减少动态效果」设置自动决定' },
+  { id: 'full', label: '完整动画', hint: '始终显示侧栏折叠与面板弹出的位移动画' },
+  { id: 'reduced', label: '减少动画', hint: '只保留淡入淡出，不做位移' },
+]
+const motionHint = computed(() => {
+  const reduced = systemPrefersReduced.value
+  const sys = reduced ? '系统当前要求减少动态效果' : '系统未要求减少动态效果'
+  if (motionMode.value === 'system') {
+    return `${sys}。本档按系统决定，${reduced ? '因此只保留淡入淡出' : '因此显示完整动画'}。`
+  }
+  if (motionMode.value === 'full') {
+    return `${sys}；已按你的选择在本机显示完整动画。`
+  }
+  return '已按你的选择减少动画：只保留淡入淡出，不做位移。'
+})
 const navEl = ref<HTMLElement | null>(null)
 
 /*
@@ -142,6 +173,8 @@ interface Prefs {
   strict_line_breaks?: boolean
   show_line_numbers?: boolean
   spellcheck?: boolean
+  /* 【第十三轮】窄宽模式正文列宽度（640–960）。 */
+  editor_narrow_width?: number
   daily_word_goal?: number
   timezone?: string
   history_enabled?: boolean
@@ -515,6 +548,8 @@ const firstIndent = computed(() => prefs.value.editor_first_line_indent ?? '0')
 const strictBreaks = computed(() => prefs.value.strict_line_breaks === true)
 const showLineNumbers = computed(() => prefs.value.show_line_numbers === true)
 const spellcheck = computed(() => prefs.value.spellcheck === true)
+/** 【第十三轮】窄宽模式正文列宽度（640–960，默认 800）。 */
+const narrowWidth = computed(() => prefs.value.editor_narrow_width ?? 800)
 
 /*
  * 【第六十一轮】排版的档位表。**只列常用档位，不用连续滑杆**：
@@ -523,6 +558,14 @@ const spellcheck = computed(() => prefs.value.spellcheck === true)
  * 行距与行宽同理，三/四档足够覆盖"紧凑 / 标准 / 宽松"的诉求。
  */
 const FONT_SIZES = [14, 16, 18, 20, 22]
+/*
+ * 【第十三轮】窄宽模式正文列宽度的档位。
+ *
+ * 行业标准最佳舒适阅读行宽：Bringhurst 45–75 字符；中文 16px 约 30–45 字/行
+ * ≈ 480–720px；英文 16px 约 600–900px。取 640–960 覆盖中英文舒适区，
+ * 5 档每档差 80px，与字号档位同一粗细。
+ */
+const NARROW_WIDTHS = [640, 720, 800, 880, 960]
 const FONT_FAMILIES = [
   { id: 'sans', label: '无衬线', hint: '系统 UI 字体（默认）：笔画均匀、屏幕可读性最好' },
   { id: 'serif', label: '衬线', hint: '宋体 / 思源宋体：长文阅读更稳，纸感' },
@@ -833,6 +876,34 @@ function goto(path: string): void {
                   </div>
                 </div>
               </template>
+
+              <!--
+                【第十一轮 · 界面动效】
+                系统「减少动态效果」是默认值，不是不可更改的判决。Windows
+                「调整为最佳性能」会让浏览器上报 reduce，而旧实现把全站动画
+                压成 1 帧 —— 用户看到的是硬切，且无从得知原因。这里把系统状态
+                显示出来，并允许在本机覆盖。
+              -->
+              <h3 class="st-h3 st-h3-2">界面动效</h3>
+              <p class="st-desc">
+                控制侧栏折叠、信息面板与属性面板弹出收起时的过渡。减少动画时只保留淡入淡出，不做位移。
+              </p>
+              <div class="st-seg" role="group" aria-label="界面动效">
+                <button
+                  v-for="m in MOTION_MODES"
+                  :key="m.id"
+                  type="button"
+                  class="st-seg-btn"
+                  :class="{ 'is-on': motionMode === m.id }"
+                  :aria-pressed="motionMode === m.id ? 'true' : 'false'"
+                  :aria-label="`界面动效：${m.label}`"
+                  :title="m.hint"
+                  @click="setMotionMode(m.id)"
+                >
+                  {{ m.label }}
+                </button>
+              </div>
+              <p class="st-hint">{{ motionHint }}</p>
             </template>
 
             <!-- ── 编辑器（4.9 / 5.16：打字机 + 排版 + 打开方式）── -->
@@ -972,6 +1043,27 @@ function goto(path: string): void {
               <p class="st-hint">
                 正文列的宽度由<strong>编辑区工具栏的「宽度」按钮</strong>切换（舒适窄栏 / 铺满），
                 选择会被记住并在各设备间同步，因此这里不再重复一份。
+              </p>
+
+              <!-- 【第十三轮】窄宽模式正文列宽度（用户可调，640–960）。 -->
+              <h4 class="st-h4 st-h4-2">窄宽宽度</h4>
+              <div class="st-seg" role="group" aria-label="窄宽宽度">
+                <button
+                  v-for="w in NARROW_WIDTHS"
+                  :key="w"
+                  type="button"
+                  class="st-seg-btn"
+                  :class="{ 'is-on': narrowWidth === w }"
+                  :aria-pressed="narrowWidth === w ? 'true' : 'false'"
+                  :aria-label="`窄宽宽度 ${w} 像素`"
+                  @click="putPref('editor_narrow_width', w)"
+                >
+                  {{ w }}
+                </button>
+              </div>
+              <p class="st-hint">
+                窄宽模式下正文列的宽度。行业标准舒适阅读行宽 640–960px（Bringhurst
+                45–75 字符），默认 800px。可用宽须大于此值才能启用窄宽，否则自动铺满。
               </p>
 
               <h4 class="st-h4 st-h4-2">打字机模式</h4>
@@ -1130,7 +1222,8 @@ function goto(path: string): void {
                     {{ wordGoal > 0 ? `目标 ${wordGoal} 字 · ${goalPct}%` : '未设目标' }}
                   </span>
                   <div v-if="wordGoal > 0" class="st-stat-bar" aria-hidden="true">
-                    <i :style="{ width: goalPct + '%' }" />
+                    <!-- 同 WritingStatsPanel：进度用 scaleX，不动画 width。 -->
+                    <i :style="{ transform: 'scaleX(' + Math.min(1, goalPct / 100) + ')' }" />
                   </div>
                 </div>
                 <div class="st-stat">
@@ -1690,6 +1783,12 @@ function goto(path: string): void {
   font-weight: 600;
   color: var(--c-text);
 }
+/* 【第十一轮】同一栏目里的第二个分区（主题 / 界面动效）用一条发丝线分组。 */
+.st-h3-2 {
+  margin-top: var(--sp-5);
+  padding-top: var(--sp-4);
+  border-top: 1px solid var(--c-border);
+}
 .st-h4 {
   margin: 0 0 10px;
   font-size: var(--fs-12);
@@ -1981,10 +2080,13 @@ function goto(path: string): void {
 }
 .st-stat-bar i {
   display: block;
+  /* 【第十轮】宽度恒定 + scaleX：进度刷新只走合成层，不逐帧重排。 */
+  width: 100%;
   height: 100%;
+  transform-origin: left center;
   border-radius: 999px;
   background: var(--c-accent);
-  transition: width var(--dur-base, 180ms) var(--ease-standard, ease);
+  transition: transform var(--dur-base, 180ms) var(--ease-standard, ease);
 }
 
 /* ── 热图（完整版：按天铺开，7 行 × N 列不如横向自然换行好读）── */

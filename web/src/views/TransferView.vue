@@ -785,7 +785,7 @@ async function doExport(): Promise<void> {
         <label class="tr-field">
           <span class="tr-label">导入到</span>
           <span class="tr-select-wrap">
-            <select v-model="targetFolder" class="tr-select">
+            <select v-model="targetFolder" class="tr-select field-select">
               <option value="">收件箱（默认）</option>
               <option v-for="f in notebookOptions" :key="f.id" :value="String(f.id)">{{ f.name }}</option>
             </select>
@@ -863,7 +863,10 @@ async function doExport(): Promise<void> {
           <span v-if="job.progress.percent !== null" class="tr-percent">{{ job.progress.percent }}%</span>
         </div>
         <div v-if="job.progress.percent !== null" class="tr-bar">
-          <div class="tr-bar-inner" :style="{ width: job.progress.percent + '%' }" />
+          <div
+            class="tr-bar-inner"
+            :style="{ transform: 'scaleX(' + Math.min(1, Math.max(0, job.progress.percent / 100)) + ')' }"
+          />
         </div>
         <div v-if="job.status !== 'done' && job.status !== 'failed' && job.status !== 'cancelled'" class="tr-actions">
           <button type="button" class="tr-btn" @click="cancelImport">取消导入</button>
@@ -939,7 +942,7 @@ async function doExport(): Promise<void> {
         <label class="tr-field">
           <span class="tr-label">范围</span>
           <span class="tr-select-wrap">
-            <select v-model="exportScope" class="tr-select" @change="onExportScopeChange">
+            <select v-model="exportScope" class="tr-select field-select" @change="onExportScopeChange">
               <option value="all">全部笔记</option>
               <option value="inbox">收件箱（未归入文件夹的）</option>
               <option value="archived">已归档</option>
@@ -957,7 +960,7 @@ async function doExport(): Promise<void> {
         <label v-if="exportScope === 'folder'" class="tr-field">
           <span class="tr-label">文件夹</span>
           <span class="tr-select-wrap">
-            <select v-model="scopeId" class="tr-select">
+            <select v-model="scopeId" class="tr-select field-select">
               <option value="">请选择</option>
               <option v-for="f in folders" :key="f.id" :value="String(f.id)">{{ f.name }}</option>
             </select>
@@ -967,7 +970,7 @@ async function doExport(): Promise<void> {
         <label v-else-if="exportScope === 'tag'" class="tr-field">
           <span class="tr-label">标签</span>
           <span class="tr-select-wrap">
-            <select v-model="scopeId" class="tr-select">
+            <select v-model="scopeId" class="tr-select field-select">
               <option value="">请选择</option>
               <option v-for="t in tags" :key="t.id" :value="String(t.id)">{{ t.name }}</option>
             </select>
@@ -977,7 +980,7 @@ async function doExport(): Promise<void> {
         <label class="tr-field">
           <span class="tr-label">打包模式</span>
           <span class="tr-select-wrap">
-            <select v-model="exportMode" class="tr-select">
+            <select v-model="exportMode" class="tr-select field-select">
               <option value="archive">备份包（archive）</option>
               <option value="portable">便携包（portable）</option>
             </select>
@@ -1519,44 +1522,23 @@ async function doExport(): Promise<void> {
   min-width: 0;
 }
 /*
- * 下拉：原生控件只保留交互，外观全部由主题令牌接管。
- * `appearance: none` 去掉系统箭头（Windows 上是一条凸起的灰按钮），
- * 再用同色 chevron 补一个可预期的指示符；`color-scheme` 已由 tokens.css
- * 按主题写死，展开后的原生列表也会跟随深浅色。
+ * 【第十轮 · 下拉框统一】这里不再自己实现一份 `<select>` 外观。
+ *
+ * 全站唯一真源是 `tokens.css` 的 `.field-select`（appearance:none / 主题化
+ * 箭头 / 焦点柔光环 / 禁用态 / tap-min 高度）。此前导入导出页是第三份
+ * 复制品，三份必然漂移：它漏了 `:disabled` 的 cursor、焦点环颜色与
+ * hover 阈值都和另外两处不同。现在模板同时挂 `field-select`，本文件
+ * 只保留两条**有意为之**的差异：
+ *   ① 底色用画布色（卡片本身是 surface，控件再同色就成"白底白框"）；
+ *   ② 箭头用本页已有的 lucide `.tr-chevron` 而不是全局的 CSS 渐变，
+ *      故把 `background-image` 清掉，避免两枚箭头叠在一起。
+ * 响应式由全局接管：<840px 时输入框字号自动升到 16px（防 iOS 缩放），
+ * 宽度本来就是 100%，窄屏无需再写一套。
  */
-.tr-select {
-  width: 100%;
-  min-height: var(--tap-min);
-  padding: 0 36px 0 var(--sp-3);
-  font-size: var(--fs-14);
-  color: var(--c-text);
-  /* 【第七十七轮】底色用画布色而不是卡片色：卡片本身已经是 `--c-surface`，
-   * 控件再用同一个值就只剩一圈边框可认（"白底白框"）。画布色让输入框**陷进去**
-   * 一层，这是表单控件在卡片上的通行做法（GitHub / Linear / Notion 设置页）。 */
-  background: var(--c-bg);
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm);
-  appearance: none;
-  -webkit-appearance: none;
-  text-overflow: ellipsis;
-  cursor: pointer;
-  transition:
-    border-color var(--transition),
-    background-color var(--transition),
-    box-shadow var(--transition);
-}
-.tr-select:hover {
-  border-color: color-mix(in srgb, var(--c-muted) 45%, var(--c-border));
-}
-.tr-select:focus {
-  border-color: var(--c-accent);
-  /* 与全局 `.field-select:focus` 同款环：只用 border-color 变蓝在深色主题上
-   * 几乎看不出焦点，而 `outline` 会在替换元素内缘画出"内框线"（用户报的那个）。 */
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--c-accent) 20%, transparent);
-}
-.tr-select:disabled {
-  opacity: 0.6;
-  cursor: default;
+.tr-select.field-select {
+  background-color: var(--c-bg);
+  background-image: none;
+  padding-right: 36px;
 }
 .tr-chevron {
   position: absolute;
@@ -1742,9 +1724,14 @@ async function doExport(): Promise<void> {
   margin-bottom: var(--sp-3);
 }
 .tr-bar-inner {
+  /* 【第十轮 · 性能审查】进度只动合成层：原 `width: n%` + 200ms 过渡是
+   * 全站最后一处动画布局属性。宽度恒定、用 scaleX 表达百分比，进度刷新
+   * （导入轮询每秒数次）不再逐帧重排。与写作统计 / 设置统计条同一口径。 */
+  width: 100%;
   height: 100%;
+  transform-origin: left center;
   background: var(--c-accent);
-  transition: width 200ms ease-out;
+  transition: transform var(--dur-base, 180ms) var(--ease-standard, ease);
 }
 .tr-error {
   margin: var(--sp-2) 0;
@@ -1805,11 +1792,4 @@ async function doExport(): Promise<void> {
   color: var(--c-warning);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .tr-btn,
-  .tr-select,
-  .tr-bar-inner {
-    transition: none;
-  }
-}
 </style>

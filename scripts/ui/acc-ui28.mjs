@@ -189,8 +189,9 @@ step('单枚按钮是**小圆角**（≤ 8px，不是正圆/胶囊）',
 // 而行业里这个位置就是**一条边**：VS Code 的 sash、Obsidian/Notion hover 才浮出
 // 的小方钮、JetBrains 的 `StripeButton`。第九版的判据因此改成"减法"：
 //
-//   常态 = 6×48 贴边竖条（哑色、右缘 3px 圆角），无模糊、无渐变、无伪元素；
-//   hover = 34×48 页签（右缘 10px 圆角、surface 底、发丝环 + 浅影），
+//   常态 = 恒定 34×48 页签被 `clip-path: inset(0 28px 0 0)` 裁成只露 6px
+//          （第十轮起：宽度不再被动画，避免逐帧重排），无模糊/渐变/伪元素；
+//   hover = 同一张页签放开裁剪到 inset(0 0 0 0)，surface 底、发丝环 + 浅影，
 //           `PanelLeftOpen` 图标淡入；
 //   反向 = 玻璃（backdrop-filter）、弧光（conic）、辉光（::before/::after）、
 //           正圆（50%）、旧类名（shell-rail-pill / grip）全部不许出现。
@@ -222,6 +223,8 @@ step('单枚按钮是**小圆角**（≤ 8px，不是正圆/胶囊）',
       rTL: parseFloat(c.borderTopLeftRadius) || 0,
       rTR: parseFloat(c.borderTopRightRadius) || 0,
       bw: c.borderTopWidth,
+      // 第十轮：常态不再靠 width:6px，而是 34px 页签被 clip-path 裁到只露 6px。
+      clip: c.clipPath || '', tp: c.transitionProperty || '',
       bf: c.backdropFilter || 'none', shadow: c.boxShadow || '',
       hasSvg: !!ico, icoCls: ico ? (ico.getAttribute('class') || '') : '', icoOp: ics ? ics.opacity : '-',
       beforeContent: bf.content, afterContent: af.content,
@@ -229,10 +232,19 @@ step('单枚按钮是**小圆角**（≤ 8px，不是正圆/胶囊）',
       hasGrip: !!document.querySelector('.shell-rail-grip'),
     };
   })()`)
-  step('沉浸把手常态：6×48 贴边竖条（哑色、右缘 3px 圆角、无描边）',
-    rail.exists && rail.zen && rail.w === 6 && rail.h === 48 && rail.left === 0 &&
-    rail.rTL === 0 && rail.rTR === 3 && rail.bw === '0px',
-    JSON.stringify(rail).slice(0, 320))
+  /*
+   * 【第十轮 · 性能改写】常态与 hover 是**同一张 34×48 页签**：宽度恒定，
+   * 靠 `clip-path: inset(0 28px 0 0)` 只露出左边 6px。原来的
+   * `width: 6px ↔ 34px` 是布局属性过渡，hover 一次就逐帧重排
+   * （CDP 实测折叠第一栏 16 次 layout，修后 1~2 次）。
+   * 反向断言：过渡清单里不许再出现布局属性，防止"顺手改回去"。
+   */
+  step('沉浸把手常态：恒定 34×48 页签 + clip-path 只露 6px（无布局属性过渡）',
+    rail.exists && rail.zen && rail.w === 34 && rail.h === 48 && rail.left === 0 &&
+    rail.rTL === 0 && rail.rTR === 10 && rail.bw === '0px' &&
+    /^inset\(/.test(rail.clip) && /28px/.test(rail.clip) &&
+    !/\b(width|height|margin|padding|top|left|right|bottom|border-radius|all)\b/.test(rail.tp),
+    JSON.stringify(rail).slice(0, 360))
   step('沉浸把手常态：没有玻璃、没有渐变、没有光（减法版）',
     rail.exists && (rail.bf === 'none' || rail.bf === '') &&
     rail.bgImage === 'none' &&
@@ -280,29 +292,42 @@ step('单枚按钮是**小圆角**（≤ 8px，不是正圆/胶囊）',
     /lucide-panel-left-open/.test(rh.icoCls) && rh.icoOp === '1',
     `cls=${rh.icoCls} op=${rh.icoOp}`)
   /*
-   * 反向：用户关掉系统动效时，形变**不做过渡**。
+   * 反向：reduce 态下，形变**不做过渡**。
    *
-   * 不能钉 0s。全局 tokens.css 的 reduced-motion 段把 transition-duration 压到
-   * 0.01ms（不是 0）—— 这是业界通行写法：留一个非零时长，transitionend 才会照常
-   * 触发。于是计算值读出来是 1e-05s，用 === 0 判会稳定假红。
-   * 口径改为"有效为零"：每条时长 ≤ 0.1ms 即视为不做过渡。
+   * 【第十一轮同步】旧口径钉「每条时长 ≤ 0.1ms（0.01ms 有效为零）」，那正是
+   * 本轮修掉的 bug：reduce 把全站过渡压成一帧都不播。现行 reduce 契约是
+   * 「剔除几何位移 + 保留 120ms 淡入」，所以判据改为钉**过渡属性白名单**：
+   * 几何属性（transform / clip-path / width…）不得参与过渡，时长落在
+   * 100–200ms 的淡入档；同时形状本身（宽度）与常态一致。
+   *
+   * 【第十二轮】**直接翻根标记，不再依赖"系统 reduce ⇒ 应用 reduce"**。
+   * 默认档位已改成 full（见 web/src/state/motion.ts 文件头：Windows 把
+   * 「最佳性能」的窗口动画开关上报成 prefers-reduced-motion）。偏好解析
+   * （系统 reduce / 用户三档选择 → data-motion）由 acc-ui15 的 ⑫-a/⑫-b
+   * 覆盖；这一条要验的是**CSS 守卫本身**，两件事分开测，互不牵连。
    */
-  await cdp.send('Emulation.setEmulatedMedia', {
-    features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
-  })
+  await cdp.evalJs(`document.documentElement.setAttribute('data-motion','reduce')`)
   await sleep(320)
   const rhReduce = await cdp.evalJs(`(function () {
     var t = document.querySelector('.shell-rail-tab');
     if (!t) return { none: true };
     var c = getComputedStyle(t);
-    return { dur: c.transitionDuration, w: Math.round(t.getBoundingClientRect().width) };
+    // 前置条件写进判据：根标记必须真的是 reduce（否则下面读到的还是 full
+    // 态样式，判据会静默假绿）。
+    return { dur: c.transitionDuration, prop: c.transitionProperty,
+             dm: document.documentElement.getAttribute('data-motion'),
+             w: Math.round(t.getBoundingClientRect().width) };
   })()`)
-  step('沉浸把手：关掉系统动效时不做形变过渡（但形状不变）',
-    String(rhReduce.dur).split(',').every((d) => parseFloat(d) <= 0.0001) && rhReduce.w === rh.w,
+  step('沉浸把手：reduce 态下不做形变过渡（但形状不变，且保留淡入）',
+    rhReduce.none !== true && rhReduce.dm === 'reduce' &&
+    !/transform|clip-path|width|height|margin|padding|top|left|right|bottom|all/.test(String(rhReduce.prop)) &&
+    String(rhReduce.dur).split(',').every((d) => parseFloat(d) > 0 && parseFloat(d) <= 0.2) &&
+    rhReduce.w === rh.w,
     JSON.stringify(rhReduce).slice(0, 200))
   await cdp.send('Emulation.setEmulatedMedia', {
     features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }],
   })
+  await cdp.evalJs(`document.documentElement.setAttribute('data-motion','full')`)
   await sleep(220)
   await clickAt(10, rail.cy)
   await sleep(800)

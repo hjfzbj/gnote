@@ -15,7 +15,8 @@
 //      多标签/最近查看**不进** preferences（纯本地）。
 //   ⑩ 4.9 设置页 8 个分类逐个点开且右侧 Pane 非空（第六十一轮删「数据」后为 8）。
 //   ⑪ 4.13 焦点环：键盘 Tab 聚焦按钮 → outline 2px；文本输入框 → 无环。
-//   ⑫ 4.6 / 4.13 prefers-reduced-motion: reduce → 过渡时长被压到 0.01ms。
+//   ⑫ 4.6 / 4.13 减动效：`<html data-motion>` 驱动；reduce 剔除几何位移但保留
+//      120ms 淡入（【第十一轮】旧口径「压到 0.01ms」正是被修掉的 bug）。
 //   ⑬ 全程 console.error 计数 0。
 //
 // 运行（需 18080 已在服）：node scripts/ui/acc-ui15.mjs [--url=...] [--pw=...]
@@ -278,23 +279,105 @@ else skip('文本输入框不画焦点环', '设置页无输入框')
 await press('Escape', 'Escape', 0, 27)
 await sleep(400)
 
-// ══ ⑫ prefers-reduced-motion（4.6 / 4.13）═════════════════════════════
+// ══ ⑫ 减动效（4.6 / 4.13）════════════════════════════════════════════
+// 【第十一轮】旧判据钉「reduce ⇒ 0.01ms」正是那一轮修掉的 bug 本身：本机
+// Windows「最佳性能」让 Chromium 恒报 reduce，0.01ms 把全站动画压成一帧
+// 都不播（用户连续两轮「感觉不到动画」的真因）。现行契约：
+//   · `<html data-motion>` 是唯一判据；
+//   · reduce = 剔除几何位移，但**保留 120ms 淡入反馈**（reduce ≠ 硬切）。
+// 【第十二轮】**默认档位从 system 改成 full** —— 系统 reduce 不再等于应用
+// 不播动画（Windows 只关了窗口最小化动画，Chromium 却上报成 reduce）。
+// 所以这里必须两段都测：
+//   ⑫-a 无本机偏好 + 系统 reduce ⇒ 仍 full（默认体验是位移动画）
+//   ⑫-b 显式选「跟随系统」⇒ 才进入 reduce（显式选择仍被尊重）
+// 按「前置 → 根标记 → 声明 → 数值轨迹」四层写，避免只验声明的假绿
+// （第十轮教训：声明在不在 ≠ 有没有动）。
 await cdp.send('Emulation.setEmulatedMedia', {
   features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
 })
-await sleep(400)
+await evalJs(`(function(){try{localStorage.removeItem('ui:motion')}catch(e){};return 1})()`)
+await go('/note/' + uidB, 2400) // 重新挂载，确保 installMotionPreference 读到新值
+const rmBoot = await evalJs(`(function(){return {
+  mm: window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+  dm: document.documentElement.getAttribute('data-motion'),
+  ls: localStorage.getItem('ui:motion')
+}})()`)
+step('⑫-a 默认档位 full：系统 reduce 时应用仍播动画',
+  rmBoot.mm === true && rmBoot.dm === 'full' && rmBoot.ls === null, JSON.stringify(rmBoot))
+
+// 显式选「跟随系统」：这才是尊重系统 reduce 的路径。
+await evalJs(`(function(){try{localStorage.setItem('ui:motion','system')}catch(e){};return 1})()`)
+await go('/note/' + uidB, 2400)
+const rmSys = await evalJs(`(function(){return {
+  mm: window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+  dm: document.documentElement.getAttribute('data-motion'),
+  ls: localStorage.getItem('ui:motion')
+}})()`)
+step('⑫-b 选「跟随系统」后 reduce 生效（system 档已持久化）',
+  rmSys.mm === true && rmSys.dm === 'reduce' && rmSys.ls === 'system', JSON.stringify(rmSys))
 const rm = await evalJs(`(function(){
   var b = document.querySelector('button');
   if (!b) return null;
   var cs = getComputedStyle(b);
-  return { dur: cs.transitionDuration, anim: cs.animationDuration };
+  return { dur: cs.transitionDuration, prop: cs.transitionProperty, anim: cs.animationDuration };
 })()`)
-step(
-  'prefers-reduced-motion: reduce 下过渡被压到 0.01ms',
-  rm !== null && parseFloat(rm.dur) <= 0.001,
-  rm ? rm.dur : 'no button',
-)
+step('⑫-c reduce 下保留 120ms 淡入反馈（不再是 0.01ms 硬切）',
+  rm !== null && parseFloat(rm.dur) > 0 && parseFloat(rm.dur) <= 0.2,
+  rm ? `${rm.dur} prop=${rm.prop}` : 'no button')
+step('⑫-d reduce 下过渡属性不含几何位移',
+  rm !== null && !/transform|clip-path|width|height|margin|padding|top|left|right|bottom/.test(rm.prop),
+  rm ? rm.prop : 'no button')
+
+// 数值轨迹：开一次属性面板，一帧一采 transform / opacity。
+const txOf = (m) => {
+  const mm = /matrix\(([^)]+)\)/.exec(m || '')
+  if (!mm) return 0
+  const p = mm[1].split(',').map(Number)
+  return p.length === 6 ? p[4] : 0
+}
+const rmClosePanel = async () => {
+  await evalJs(`(function(){
+    var p=document.querySelector('.panel');
+    if(p && p.classList.contains('panel-pinned')){
+      var d=[].slice.call(document.querySelectorAll('.dock-btn')).filter(function(x){
+        return (x.getAttribute('aria-label')||'').indexOf('属性面板')===0 && x.getClientRects().length>0
+      })[0];
+      if(d) d.click();
+    }
+    return 1
+  })()`)
+  await sleep(780)
+}
+const rmTrackPanel = () => evalJs(`(new Promise(function(resolve){
+  var out=[], t0=performance.now();
+  var b=[].slice.call(document.querySelectorAll('.dock-btn')).filter(function(x){
+    return (x.getAttribute('aria-label')||'').indexOf('属性面板')===0 && x.getClientRects().length>0
+  })[0];
+  if(!b){resolve([]);return}
+  b.click();
+  function step(){
+    var p=document.querySelector('.panel');
+    if(p){var c=getComputedStyle(p);out.push({m:c.transform,o:parseFloat(c.opacity),td:c.transitionDuration})}
+    if(performance.now()-t0<430) requestAnimationFrame(step); else resolve(out);
+  }
+  requestAnimationFrame(step);
+}))`)
+let rmTrack = []
+for (let i = 0; i < 3 && rmTrack.length < 5; i++) {
+  await rmClosePanel()
+  rmTrack = await rmTrackPanel()
+  if (rmTrack.length >= 5) break
+  await sleep(250)
+}
+const rmArr = Array.isArray(rmTrack) ? rmTrack : []
+const rmMidX = rmArr.filter((s) => { const x = txOf(s.m); return x > 0.5 && x < 27.5 }).length
+const rmMidO = rmArr.filter((s) => s.o > 0.02 && s.o < 0.98).length
+step('⑫-e reduce 下开面板：无位移、但有真实淡入轨迹',
+  rmArr.length >= 5 && rmMidX === 0 && rmMidO >= 1,
+  `frames=${rmArr.length} midX=${rmMidX} midO=${rmMidO} td0=${rmArr[0]?.td ?? ''}`)
 await cdp.send('Emulation.setEmulatedMedia', { features: [] })
+// 还原本机偏好，避免把 `system` 带给后面的移动端档。
+await evalJs(`(function(){try{localStorage.removeItem('ui:motion')}catch(e){};return 1})()`)
 
 // ══ ①②③④ 移动端档（390×844）════════════════════════════════════════
 await cdp.setViewport(390, 844)

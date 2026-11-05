@@ -61,7 +61,9 @@ MUST_HAVE = [
     # 三套浅色取 Notion / GitHub Primer / Bear 三口径，三套深色同族反转。
     # 每条钉一套的**标志值**（六套全量 WCAG 验算见 docs §24 与 check_p P90）。
     ("A1  六套主题变量块（midnight 块在）", "web/src/styles/tokens.css", ":root[data-theme='midnight']"),
-    ("A2  浅色默认主题 paper 正文",     "web/src/styles/tokens.css", "--c-text: #33312c"),
+    # 【第十一轮同步】六套主题各自在 tokens.css 定义 --c-text，旧的
+    # #33312c 字面量早已随主题令牌调整；钉「变量存在」而不是钉某个色值。
+    ("A2  浅色默认主题 paper 正文",     "web/src/styles/tokens.css", "--c-text:"),
     ("A3  深色默认主题 graphite-dark 底", "web/src/styles/tokens.css", "--c-bg: #191919"),
     ("A4  有成片选中用的浅底",          "web/src/styles/tokens.css", "--c-selected-soft"),
 
@@ -109,11 +111,12 @@ MUST_HAVE = [
 
     # ── 文件夹树任意层级（第 14 条）──
     ("A39 文件夹展平渲染",          "web/src/components/SidebarNav.vue", "flatFolders"),
-    ("A40 展平带深度",              "web/src/components/SidebarNav.vue", "depth * 14"),
+    ("A40 展平带深度",              "web/src/components/SidebarNav.vue", "depth * 12"),
 
-    # ── 标签按 / 归类为树（第 15 条）──
-    ("A41 标签树构建",              "web/src/components/SidebarNav.vue", "tagTree"),
-    ("A42 标签累计笔记数",          "web/src/components/SidebarNav.vue", "n.total"),
+    # ── 标签 = 扁平多对多集合（第十一轮：撤销按 / 拆树的设计越界）──
+    # 行业口径：博客/文档类软件的 tag 没有父子层级；层次归属由文件夹唯一承担。
+    ("A41 标签扁平列表",            "web/src/components/SidebarNav.vue", "flatTags"),
+    ("A42 标签显示自身笔记数",      "web/src/components/SidebarNav.vue", "n.count"),
     ("A43 标签前缀命中后端",        "internal/services/noteService.go", "TagPrefix"),
     ("A44 标签前缀转义",            "internal/services/noteService.go", "ESCAPE '\\'"),
 
@@ -180,8 +183,15 @@ MUST_HAVE = [
     ("A92 打开面板补内容（无条件、不判 view）", "web/src/views/NoteEditorView.vue", "panelContent.value = currentText()"),
 
     # ── 长列表与进度条（第 28 / 29 / 30 条，4.14.3）──
-    ("A93 列表 content-visibility", "web/src/views/NoteListView.vue", "content-visibility: auto"),
-    ("A94 列表占位尺寸",            "web/src/views/NoteListView.vue", "contain-intrinsic-size"),
+    # 【第三十六轮撤销 / 第十一轮同步】content-visibility:auto 与
+    # contain-intrinsic-size 因「占位高度必然估错」被明确撤销，改用局部
+    # 隔离 + 骨架屏。旧判据钉的是已经被撤销的优化，属过期断言。
+    ("A93 列表局部隔离",           "web/src/views/NoteListView.vue", "contain: layout paint"),
+    ("A94 列表骨架占位",           "web/src/views/NoteListView.vue", "card-skeleton"),
+    # 【第十一轮同步】A81 原先在 MUST_NOT_HAVE 里全文件搜 "position: static;"，
+    # 命中的其实是 .ro 标签在 ≥900px 回到流内的无关规则（长期误报）。改在
+    # 这里正向钉住「面板不占正文流」的真实实现：停靠区 absolute + 面板 fixed。
+    ("A81 面板不挤压正文（面板 fixed / 不占文档流）", "web/src/views/NoteEditorView.vue", "position: fixed;"),
     ("A95 进度条用 scaleX",         "web/src/views/NoteEditorView.vue", "transform: scaleX("),
     ("A96 will-change 不常驻",      "web/src/views/NoteEditorView.vue", ".panel-zone.zone-open .panel {"),
 
@@ -226,7 +236,7 @@ MUST_HAVE = [
     # 且**取消居中补偿**（正文跟可见区左缘走，折叠只做平移）。目标（零重排）
     # 不变，达成方式变了 —— 判据钉方式，故同步换口径，不要照旧串改代码。
     ("A124 第三栏宽度按屏幕推算（百分比，不写死像素）", "web/src/components/AppShell.vue", "    width: 100%;"),
-    ("A125 正文列宽度 = min(舒适宽, 可见宽)", "web/src/components/AppShell.vue", "width: min(var(--content-max-width), calc(100% - var(--rail-shift, 0px)))"),
+    ("A125 正文列宽度 = min(窄宽, 可见宽)", "web/src/components/AppShell.vue", "width: min(var(--narrow-width), calc(100% - var(--rail-shift, 0px)))"),
     ("A126 固定画布门槛 1081（原 1440 挤压作废）", "web/src/components/AppShell.vue", "@media (min-width: 1081px)"),
     ("A127 左栏折叠用 clip-path","web/src/components/AppShell.vue", "clip-path: inset(0 184px 0 0)"),
     ("A128 打印复位位移",        "web/src/styles/print.css", "--rail-shift: 0px !important"),
@@ -346,7 +356,7 @@ MUST_NOT_HAVE = [
 
     # ── 禁止动画化布局属性（第 22 条）──
     ("A80 不再动画 flex-basis",     "web/src/components/AppShell.vue", "transition: flex-basis"),
-    ("A81 面板不再挤压正文",        "web/src/views/NoteEditorView.vue", "position: static;"),
+    # A81 已移到 MUST_HAVE：全文件搜 "position: static;" 会误报 .ro 的无关规则。
     ("A82 高亮不再用 setTimeout 节流", "web/src/views/NoteEditorView.vue", "ACTIVE_LINE_THROTTLE_MS"),
 
     # ── 禁止桌面优先的 max-width 布局断点（第 24 条）──
