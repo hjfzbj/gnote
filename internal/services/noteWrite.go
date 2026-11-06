@@ -367,7 +367,8 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 		// 【第二十轮 · P1】正文 / metadata 重新引用了待清理队列里的附件 ⇒ 就地拉回。
 		// 与 MarkUnusedAttachments 成对：删了又加回来、补插刚上传的附件，都不该
 		// 让那张图在"待清理"里继续倒计时（30 天后它会真的被删）。
-		if err := rebindOrphanAttachments(ctx, conn, id, in.Content, meta); err != nil {
+		if err := rebindOrphanAttachments(ctx, conn, id,
+			in.Content, meta, curContent, curMeta); err != nil {
 			return err
 		}
 		/*
@@ -704,8 +705,8 @@ func markOrphaned(ctx context.Context, conn *sql.Conn, ids []int64, now string) 
 			// 仍被其它笔记引用：重绑到引用者、保持 orphaned_at 为 NULL，
 			// 保证后续不会被定时任务 ① 补记反复当孤儿处理。
 			if _, e := conn.ExecContext(ctx,
-				`UPDATE attachments SET note_id = ?, orphaned_at = NULL WHERE id = ?`,
-				refID, c.id); e != nil {
+				`UPDATE attachments SET note_id = ?, orphaned_at = NULL,
+				        force_deleted_at = NULL WHERE id = ?`, refID, c.id); e != nil {
 				return e
 			}
 			continue
@@ -717,7 +718,8 @@ func markOrphaned(ctx context.Context, conn *sql.Conn, ids []int64, now string) 
 		// 该行回到普通孤儿轨道 —— 30 天内仍可从待清理队列一键恢复关联。
 		if _, e := conn.ExecContext(ctx,
 			`UPDATE attachments
-			    SET note_id = NULL, orphaned_at = COALESCE(orphaned_at, ?), kept_at = NULL
+			    SET note_id = NULL, orphaned_at = COALESCE(orphaned_at, ?),
+			        kept_at = NULL, force_deleted_at = NULL
 			  WHERE id = ?`, now, c.id); e != nil {
 			return e
 		}

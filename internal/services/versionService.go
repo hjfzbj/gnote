@@ -562,7 +562,8 @@ func RestoreVersion(ctx context.Context, d *sql.DB, noteID, vid int64, version i
 		// 恢复了版本，图却还会在某天突然消失。清 orphaned_at 即可，不动物理文件。
 		// 【第二十轮】统一走 rebindOrphanAttachments（与 UpdateNote 同一出口），
 		// 谓词从"只解析正文"扩到正文 + metadata，覆盖 cover / imageSizes 的引用。
-		if err := rebindOrphanAttachments(ctx, conn, noteID, target, alignedMeta); err != nil {
+		if err := rebindOrphanAttachments(ctx, conn, noteID,
+			target, alignedMeta, curContent, curMeta); err != nil {
 			return err
 		}
 		if err := RebuildTasks(ctx, conn, noteID, target, now); err != nil {

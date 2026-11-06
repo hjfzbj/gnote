@@ -95,7 +95,8 @@ func TestKeptImageSizesDoesNotRevive(t *testing.T) {
 	}
 	// 保存一次（正文与 metadata 都没变）→ 不能把附件拉出队列。
 	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
-		return rebindOrphanAttachments(ctx, conn, id, "正文不含该图。", meta)
+		return rebindOrphanAttachments(ctx, conn, id, "正文不含该图。", meta,
+			"正文不含该图。", meta)
 	})
 	if err != nil {
 		t.Fatalf("rebind 失败：%v", err)
@@ -629,7 +630,7 @@ func TestForcedDeleteIsNotRescuedByReferenceCheck(t *testing.T) {
 	}
 
 	// ① 用户显式删除（409 已确认）→ force_deleted_at 非空
-	if err := MarkOrphan(ctx, d, attUID, coverTestNow); err != nil {
+	if err := MarkOrphanForced(ctx, d, attUID, coverTestNow); err != nil {
 		t.Fatalf("标记待清理失败：%v", err)
 	}
 	// ② 另一个孤儿是"误标"形态：已脱离、但正文/封面仍引用它 → 必须被救回

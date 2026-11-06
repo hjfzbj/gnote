@@ -13,6 +13,37 @@ import (
 
 // 笔记重组与批量：复制 / 合并 / 批量操作（5.2）。
 
+// rewriteAttachmentLinks 把正文 / metadata 里的附件链接按 idMap 改写成新 uid。
+//
+// 【第二十四轮】两种形态都认：
+//
+//   - `/api/attachments/<uid>/content`：当前写法；
+//   - `attachment://<uid>`：导出 / 导入侧承认的存量形态
+//     （版本引用索引 extractAttachRefs 也是两种都抽，见 versionService.go）。
+//
+// 只认这两种带形态的写法，不对裸 uid 做全局替换：正文里 uid 也可能只是一段
+// 普通文本，误改会破坏用户内容。裸 uid 出现在 metadata.cover / imageSizes 键里，
+// 由 rewriteCoverUID / rewriteImageSizeKeys / remapImportMetadata 按 key 精确处理。
+//
+// 复制、合并、导入的链接重写必须共用这一个出口 —— 第 16 轮修过"合并后源笔记
+// 附件没迁走"的延迟数据丢失，若这三处各拼一份字符串，新增一种链接形态时
+// 必然又漏一处。
+func rewriteAttachmentLinks(text string, idMap map[string]string) string {
+	if len(idMap) == 0 {
+		return text
+	}
+	for old, neu := range idMap {
+		if old == "" || neu == "" || old == neu {
+			continue
+		}
+		text = strings.ReplaceAll(text,
+			"/api/attachments/"+old+"/content",
+			"/api/attachments/"+neu+"/content")
+		text = strings.ReplaceAll(text, attachScheme+old, attachScheme+neu)
+	}
+	return text
+}
+
 // ── 复制 ─────────────────────────────────────────────────────────────
 
 // DuplicateNote 复制一篇笔记（5.2）。
@@ -107,13 +138,12 @@ func DuplicateNote(ctx context.Context, d *sql.DB, uid, now string) (*Note, erro
 				return err
 			}
 			idMap[a.UID] = nu
-			old := "/api/attachments/" + a.UID + "/content"
-			neu := "/api/attachments/" + nu + "/content"
-			content = strings.ReplaceAll(content, old, neu)
-			meta = strings.ReplaceAll(meta, old, neu)
 		}
 
 		if len(atts) > 0 {
+			// 【第二十四轮】两种链接形态一起改（原来只改 /api/attachments/…）
+			content = rewriteAttachmentLinks(content, idMap)
+			meta = rewriteAttachmentLinks(meta, idMap)
 			// imageSizes 以**附件 uid 为键**，键必须同步重写（5.2）
 			meta = rewriteImageSizeKeys(meta, idMap)
 			// 【第十七轮 · A6】metadata.cover 存的是**裸 uid**（不含 URL 前缀），
@@ -413,10 +443,10 @@ func MergeNotes(ctx context.Context, d *sql.DB, in MergeInput, now string) (*Not
 				return err
 			}
 			attIdMap[a.UID] = nu
-			srcPart = strings.ReplaceAll(srcPart,
-				"/api/attachments/"+a.UID+"/content",
-				"/api/attachments/"+nu+"/content")
 		}
+		// 【第二十四轮】同 DuplicateNote：两种链接形态一起改，缺一种就会在
+		// 源笔记彻底删除 30 天后留下目标笔记里的死链。
+		srcPart = rewriteAttachmentLinks(srcPart, attIdMap)
 		// imageSizes 以附件 uid 为键，也要跟着迁过去（与 rewriteImageSizeKeys 同因）。
 		mergedMeta := mergeImageSizes(tgt.Metadata, src.Metadata, attIdMap)
 

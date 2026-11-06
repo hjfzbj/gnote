@@ -2328,8 +2328,12 @@ func rewriteNoteAssets(ctx context.Context, d *sql.DB, p ImportParams, n *pendin
 		return
 	}
 	n.body = body
+	// 【第二十四轮】导入是**后台任务**，笔记在第一趟就已可见。客户端此刻打开
+	// 编辑器拿到旧 version，一次普通 PUT 会把资源本地化 / uid 改号后的正文
+	// 静默覆盖（CAS 通过、UI 还显示"已保存"）。与项目里其余旁路写同口径：
+	// 改 content 就必须递增 version；updated_at 仍保留导入包内的原时间。
 	if _, err := d.ExecContext(ctx,
-		`UPDATE notes SET content = ?, word_count = ? WHERE id = ?`,
+		`UPDATE notes SET content = ?, word_count = ?, version = version + 1 WHERE id = ?`,
 		body, codePoints(body), n.noteID); err != nil {
 		return
 	}
@@ -2349,20 +2353,23 @@ func truncateForReport(u string) string {
 func rewriteNoteLinks(ctx context.Context, d *sql.DB, n *pendingNote, uidMap map[string]string) error {
 	body := n.body
 	if len(uidMap) > 0 {
+		// 【第二十四轮】附件链接两种形态统一走共用出口：只认 /api/… 时，
+		// 包内正文里的 attachment://<旧uid> 在 uid 冲突改号后仍指向旧附件
+		// （可能是别的笔记的图，或根本不存在）—— 重复导入同一导出包时必现。
+		body = rewriteAttachmentLinks(body, uidMap)
 		for old, neu := range uidMap {
 			if old == "" || neu == "" || old == neu {
 				continue
 			}
 			body = strings.ReplaceAll(body, "/note/"+old, "/note/"+neu)
-			body = strings.ReplaceAll(body, `/api/attachments/`+old+`/content`,
-				`/api/attachments/`+neu+`/content`)
 		}
 	}
 	now := NowISO()
 	return db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
 		if body != n.body {
+			// 同 rewriteNoteAssets：旁路写必须递增 version（防跨设备静默覆盖）。
 			if _, err := conn.ExecContext(ctx,
-				`UPDATE notes SET content = ?, word_count = ? WHERE id = ?`,
+				`UPDATE notes SET content = ?, word_count = ?, version = version + 1 WHERE id = ?`,
 				body, codePoints(body), n.noteID); err != nil {
 				return err
 			}
@@ -2405,8 +2412,11 @@ func remapImportedNoteMetadata(ctx context.Context, conn *sql.Conn, noteID int64
 	if !changed {
 		return nil
 	}
+	// 【第二十四轮】改的是 metadata（cover / imageSizes 的 uid 重映射），
+	// 同样属于"只改旁路字段"的写 —— 不递增 version 会让旧 version 的 PUT
+	// 把封面 / 尺寸偏好静默改回去（第 17 轮 A7 已把其余端点统一过口径）。
 	_, err := conn.ExecContext(ctx,
-		`UPDATE notes SET metadata = ? WHERE id = ?`, next, noteID)
+		`UPDATE notes SET metadata = ?, version = version + 1 WHERE id = ?`, next, noteID)
 	return err
 }
 

@@ -4942,7 +4942,14 @@ checks.push(
     if (i < 0) return false
     const body = bare.slice(i, bare.indexOf('func ', i + 20))
     if (!body.includes('attIdMap[a.UID] = nu')) return false
-    if (!body.includes('strings.ReplaceAll(srcPart,')) return false
+    // 【第二十四轮】链接改写收敛到共用出口：只认 /api/attachments/ 时，
+    // 存量 attachment://<uid> 形态在合并 / 复制 / 导入后仍指向源笔记附件。
+    if (!body.includes('rewriteAttachmentLinks(srcPart, attIdMap)')) return false
+    const ri = bare.indexOf('func rewriteAttachmentLinks(')
+    if (ri < 0) return false
+    const rbody = bare.slice(ri, bare.indexOf('\nfunc ', ri + 10))
+    if (!/strings\.ReplaceAll\(text,\s*"\/api\/attachments\/"/.test(rbody)) return false
+    if (!/attachScheme\+old/.test(rbody) || !/attachScheme\+neu/.test(rbody)) return false
     if (!body.includes('mergeImageSizes(tgt.Metadata, src.Metadata, attIdMap)')) return false
     if (!bare.includes('func mergeImageSizes(')) return false
     return bare.includes('src.Title+"（副本）"')
@@ -5080,10 +5087,17 @@ checks.push(
       'internal/services/coverService.go',
       'internal/services/noteAdvanced.go',
       'internal/services/taskService.go',
+      // 【第二十四轮】导入流水线此前漏了：后台任务第一趟就把笔记写进库，
+      // 后面改写正文 / metadata 却不递增 version ⇒ 客户端拿旧 version
+      // 一次 PUT 就把资源本地化的结果静默覆盖。
+      'internal/services/importService.go',
     ]) {
       const s = read(f)
       if (!s || !/version = version \+ 1/.test(s)) return false
     }
+    const im = read('internal/services/importService.go')
+    // 三处旁路写（资源改写 / 链接重写 / metadata 重映射）一处都不能漏。
+    if ((im.match(/UPDATE notes SET[^\n]*version = version \+ 1/g) || []).length < 3) return false
     return true
   })()],
 
@@ -5114,7 +5128,10 @@ checks.push(
     // 恢复历史版本 → 正文里重新出现的附件必须离开待清理队列。
     // 第二十轮起统一走 rebindOrphanAttachments（正文 + metadata 同一出口，
     // 与保存路径共用），不再在回滚里自写一份逐条 UPDATE。
-    return /rebindOrphanAttachments\(ctx, conn, noteID, target, alignedMeta\)/.test(v)
+    // 【第二十四轮】回滚必须把"保存前"的正文 / metadata 一起传进去：
+    // rebind 只拉回**本次新增**的引用，否则用户刚确认删除的图会被一次
+    // 无关保存偷偷拉回队列外。
+    return /rebindOrphanAttachments\(ctx, conn, noteID,\s*target, alignedMeta, curContent, curMeta\)/.test(v)
   })()],
 
   /*
@@ -5246,10 +5263,11 @@ checks.push(
     if (!/SET note_id = \?, orphaned_at = NULL/.test(body)) return false
     if (!/orphaned_at IS NOT NULL/.test(body)) return false
     if (!/instr\(\?, uid\) > 0/.test(body)) return false
+    // 【第二十四轮】两处调用都必须把"保存前"的正文 / metadata 一起传进去。
     const nw = read('internal/services/noteWrite.go')
-    if (!nw || !/rebindOrphanAttachments\(ctx, conn, id, in\.Content, meta\)/.test(nw)) return false
+    if (!nw || !/rebindOrphanAttachments\(ctx, conn, id,\s*in\.Content, meta, curContent, curMeta\)/.test(nw)) return false
     const vs = read('internal/services/versionService.go')
-    if (!vs || !/rebindOrphanAttachments\(ctx, conn, noteID, target, alignedMeta\)/.test(vs)) return false
+    if (!vs || !/rebindOrphanAttachments\(ctx, conn, noteID,\s*target, alignedMeta, curContent, curMeta\)/.test(vs)) return false
     // 反向：回滚路径不许再自写一份逐条 UPDATE（两处口径正是老毛病）
     const vi = vs.indexOf('func RestoreVersion(')
     if (vi < 0) return false
@@ -5297,11 +5315,12 @@ checks.push(
     if (mi < 0) return false
     const mbody = svc.slice(mi, svc.indexOf('\nfunc ', mi + 10))
     if (!/a\.kept_at IS NULL/.test(mbody)) return false
-    // 显式删除 → 保留意图失效
-    const oi = svc.indexOf('func MarkOrphan(')
+    // 显式删除 → 保留意图失效（第二十四轮起两个入口共用 markOrphanWithIntent）
+    const oi = svc.indexOf('func markOrphanWithIntent(')
     if (oi < 0) return false
     const obody = svc.slice(oi, svc.indexOf('\nfunc ', oi + 10))
     if (!/kept_at = NULL/.test(obody)) return false
+    if (!/func MarkOrphan\(/.test(svc) || !/func MarkOrphanForced\(/.test(svc)) return false
     // 笔记被彻底删除 → 同样清掉（保留的依据已不存在）
     const nw = read('internal/services/noteWrite.go')
     if (!nw) return false
@@ -5409,10 +5428,11 @@ checks.push(
   ['P350 用户显式删除写入 force_deleted_at（并清掉 kept_at 的对立意图）', (() => {
     const svc = read('internal/services/attachmentService.go')
     if (!svc) return false
-    const i = svc.indexOf('func MarkOrphan(')
+    const i = svc.indexOf('func markOrphanWithIntent(')
     if (i < 0) return false
     const body = svc.slice(i, svc.indexOf('\nfunc ', i + 10))
     if (!/force_deleted_at = \?/.test(body)) return false
+    if (!/if forced \{/.test(body) || !/forceVal = now/.test(body)) return false
     // 两个意图不能同时存在：用户删了就不该还带着"我要留着"。
     return /kept_at = NULL/.test(body)
   })()],
@@ -5451,6 +5471,109 @@ checks.push(
     if (i < 0) return false
     const body = h.slice(i, h.indexOf('\nfunc ', i + 10)).replace(/^[\t ]*\/\/.*$/gm, '')
     return /r\.Versions/.test(body) && /历史版本/.test(body)
+  })()],
+
+  /*
+   * 【第二十四轮】四类真实缺陷的静态钉子。这里每一条都同时带**反向断言**：
+   * 旧写法（整篇匹配 / 无条件 force / 只认一种链接形态）一旦回来就红。
+   */
+  ['P354 重新引用只认「本次新增」（不能把用户确认删除的图拉回队列外）', (() => {
+    const a = read('internal/services/attachmentService.go')
+    const w = read('internal/services/noteWrite.go')
+    if (!a || !w) return false
+    const i = a.indexOf('func rebindOrphanAttachments(')
+    if (i < 0) return false
+    const body = a.slice(i, a.indexOf('\nfunc ', i + 10)).replace(/^[\t ]*\/\/.*$/gm, '')
+    if (!/oldContent, oldMeta string/.test(body)) return false
+    if (!/AND instr\(\?, uid\) = 0/.test(body)) return false
+    if (!/force_deleted_at = NULL/.test(body)) return false
+    // 旧写法：整篇新正文匹配，不比较保存前的状态。
+    if (/AND \(instr\(\?, uid\) > 0 OR instr\(\?, uid\) > 0\)/.test(body)) return false
+    return /rebindOrphanAttachments\(ctx, conn, id,\s*in\.Content, meta, curContent, curMeta\)/.test(w)
+  })()],
+
+  ['P355 系统标记一律清掉 force（只有 409 确认才有权跳过复查）', (() => {
+    const a = read('internal/services/attachmentService.go')
+    const w = read('internal/services/noteWrite.go')
+    const h = read('internal/handlers/attachmentHandler.go')
+    if (!a || !w || !h) return false
+    const part = (s, name) => {
+      const i = s.indexOf('func ' + name + '(')
+      if (i < 0) return ''
+      return s.slice(i, s.indexOf('\nfunc ', i + 10))
+    }
+    for (const fn of ['MarkUnusedAttachments', 'PruneOrphanAttachments', 'filterOrphanVictims']) {
+      if (!/force_deleted_at = NULL/.test(part(a, fn))) return false
+    }
+    const mo = part(w, 'markOrphaned')
+    if ((mo.match(/force_deleted_at = NULL/g) || []).length < 2) return false
+    // 系统入口必须走 forced=false，用户入口走 forced=true。
+    if (!/MarkOrphan\([\s\S]{0,400}?markOrphanWithIntent\(ctx, d, uid, now, false\)/.test(a)) return false
+    if (!/MarkOrphanForced\([\s\S]{0,300}?markOrphanWithIntent\(ctx, d, uid, now, true\)/.test(a)) return false
+    if (!/if force \{\s*mark = services\.MarkOrphanForced/.test(h)) return false
+    // 旧写法：无条件下发用户显式删除意图。
+    const di = h.indexOf('func (h *AttachmentHandler) Delete(')
+    const dbody = h.slice(di, h.indexOf('\nfunc ', di + 10))
+    return !/if err := services\.MarkOrphan\(/.test(dbody)
+  })()],
+
+  ['P356 复制 / 合并 / 导入共用两种附件链接形态的改写出口', (() => {
+    const n = read('internal/services/noteAdvanced.go')
+    const im = read('internal/services/importService.go')
+    if (!n || !im) return false
+    const part = (s, name) => {
+      const i = s.indexOf('func ' + name + '(')
+      if (i < 0) return ''
+      return s.slice(i, s.indexOf('\nfunc ', i + 10))
+    }
+    const dup = part(n, 'DuplicateNote')
+    if (!/rewriteAttachmentLinks\(content, idMap\)/.test(dup)) return false
+    if (!/rewriteAttachmentLinks\(meta, idMap\)/.test(dup)) return false
+    if (!/rewriteAttachmentLinks\(srcPart, attIdMap\)/.test(part(n, 'MergeNotes'))) return false
+    const link = part(im, 'rewriteNoteLinks')
+    if (!/rewriteAttachmentLinks\(body, uidMap\)/.test(link)) return false
+    // 旧写法：导入侧自己拼 /api/attachments/ 字符串，漏掉 attachment://。
+    return !/ReplaceAll\(body, `\/api\/attachments\/`/.test(link)
+  })()],
+
+  ['P357 全场景功能测试必须在册（删测试 = 红）', (() => {
+    const t = read('internal/services/attachmentRound24_test.go')
+    if (!t) return false
+    for (const name of [
+      'TestForcedDeleteSurvivesUnrelatedSave',
+      'TestRebindOnNewReferenceClearsForcedIntent',
+      'TestCoverReleaseIsNotAForcedDelete',
+      'TestMarkUnusedClearsForcedIntent',
+      'TestDuplicateRewritesAttachmentSchemeLink',
+      'TestMergeRewritesAttachmentSchemeLink',
+      'TestVersionRefCountIsDistinctNotes',
+    ]) {
+      if (!t.includes('func ' + name + '(')) return false
+    }
+    return true
+  })()],
+
+  ['P358 历史版本引用按「篇数」统计（409 文案不低估后果）', (() => {
+    const a = read('internal/services/attachmentService.go')
+    if (!a) return false
+    const i = a.indexOf('func CountAttachmentRefs(')
+    if (i < 0) return false
+    const body = a.slice(i, a.indexOf('\nfunc ', i + 10))
+    // 旧写法 LIMIT 1 子查询恒返回 0/1，两篇笔记都引用时只报"1 篇"。
+    if (/LIMIT 1\)\)/.test(body)) return false
+    return /COUNT\(DISTINCT note_id\) FROM note_versions/.test(body)
+  })()],
+
+  ['P359 端到端验收探针在册（seed 全场景 + timing 定时任务）', (() => {
+    const p = read('tmp/r24-func.mjs')
+    const db = read('tmp/r24db.py')
+    if (!p || !db) return false
+    for (const key of ["PHASE === 'seed'", "PHASE === 'timing'",
+      'D13 【本轮修复】', 'E11 【本轮修复】', 'F03 【本轮修复】',
+      'B05 仅改标题', 'H05 【本轮修复】', 'T14 队列 count']) {
+      if (!p.includes(key)) return false
+    }
+    return /CREATE|snapshot/.test(db) && /--cmd/.test(db)
   })()],
 )
 

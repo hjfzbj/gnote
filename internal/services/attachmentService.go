@@ -712,8 +712,8 @@ func CountAttachmentRefs(ctx context.Context, d *sql.DB, uid string) (Attachment
 	err := d.QueryRowContext(ctx,
 		`SELECT (SELECT COUNT(*) FROM notes WHERE instr(content, ?) > 0),
 		        (SELECT COUNT(*) FROM notes WHERE instr(`+noteCoverExpr("notes")+`, ?) > 0),
-		        (SELECT COUNT(*) FROM (SELECT 1 FROM note_versions
-		                                WHERE instr(attach_refs, ?) > 0 LIMIT 1))`,
+		        (SELECT COUNT(DISTINCT note_id) FROM note_versions
+		                                WHERE instr(attach_refs, ?) > 0)`,
 		uid, uid, " "+uid+" ").Scan(&r.Notes, &r.Covers, &r.Versions)
 	if err != nil {
 		return r, err
@@ -746,19 +746,44 @@ func CountAttachmentRefsWithVersions(ctx context.Context, d *sql.DB, uid string)
 // 脱离的时刻。若每次删除都写成 now，则"反复删除同一个孤儿"会把 30 天保留期
 // 无限续期 —— 清理任务永远删不掉它，磁盘照样只增不减，而这恰恰是 5.10 设立
 // 保留期要解决的问题。DELETE 语义上幂等（重复删仍返回 204），但保留期必须有起点。
-// 【第二十三轮 · force_deleted_at】这是**用户显式**的删除动作（附件管理页的
-// "移入待清理"，或编辑器里删图后由前端调用），与硬删笔记产生的孤儿不同：
-// 后者可能是误标、需要清理前复查救回；前者已在 409 弹窗里确认过后果
-// （"这些位置将显示不出来"）。写这一列，清理时才敢照删。
+// 【第二十三轮 · force_deleted_at / 第二十四轮 · 收紧作用域】
 //
-// 与 `kept_at` 相反：用户点"恢复关联"会清掉它。
+// `force_deleted_at` 表示"用户看过 409 文案、明知这些位置会裂图，仍然确认删除"。
+// 清理时据此**跳过引用复查**（否则复查会把行重绑回来，队列条目静默消失、
+// 磁盘一点没变）。这是一张"关掉安全网"的许可证，因此**只能由那条确切的
+// 用户动作签发**：
+//
+//   - `MarkOrphanForced`：DELETE /api/attachments/:uid?force=1（409 确认后重发）；
+//   - `MarkOrphan`：系统自动判定零引用后的标记（移除 / 替换封面），以及
+//     未经冲突确认的普通删除 —— 它们必须保留复查这道安全网。
+//
+// 第 23 轮把两者混在同一个函数里，导致"移除封面"这种没有任何弹窗的动作
+// 也拿到了许可证：30 天内若引用以别的方式重新出现（导入、合并），这张图
+// 会被直接删掉，而 coverService 的注释还承诺着"判错代价不对称、复查兜底"。
+//
+// 两个入口都清 `kept_at`（与"恢复关联"相反的意图），并由 `forced` 决定
+// force 列：系统标记**显式清空**残留意图，避免一条被拉回过的行带着旧的
+// 许可证重新入队。
 func MarkOrphan(ctx context.Context, d *sql.DB, uid, now string) error {
+	return markOrphanWithIntent(ctx, d, uid, now, false)
+}
+
+// MarkOrphanForced 是"用户看过 409 文案并确认删除"的唯一入口。
+func MarkOrphanForced(ctx context.Context, d *sql.DB, uid, now string) error {
+	return markOrphanWithIntent(ctx, d, uid, now, true)
+}
+
+func markOrphanWithIntent(ctx context.Context, d *sql.DB, uid, now string, forced bool) error {
 	return db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+		forceVal := interface{}(nil)
+		if forced {
+			forceVal = now
+		}
 		res, err := conn.ExecContext(ctx,
 			`UPDATE attachments
 			    SET note_id = NULL, orphaned_at = COALESCE(orphaned_at, ?),
 			        kept_at = NULL, force_deleted_at = ?
-			  WHERE uid = ?`, now, now, uid)
+			  WHERE uid = ?`, now, forceVal, uid)
 		if err != nil {
 			return err
 		}
@@ -783,20 +808,30 @@ func MarkOrphan(ctx context.Context, d *sql.DB, uid, now string) error {
 // 用 SQL 反向匹配而不是在 Go 里解析正文：`instr(content, uid)` 与
 // CountAttachmentRefs 同一谓词，不出"两处口径"；orphaned 行通常很少
 // （走部分索引 `idx_attach_orphan`），正常状态下这条 UPDATE 命中 0 行。
-func rebindOrphanAttachments(ctx context.Context, conn *sql.Conn, noteID int64, content, meta string) error {
+//
+// 【第二十四轮 · 只拉回"本次新增"的引用】
+//
+// 旧实现对整篇新正文做匹配，无法区分"用户刚把图贴回来"和"这张图一直在
+// 正文里、用户只是改了标题"。后者会把**用户刚在附件页确认删除**的行偷偷拉回
+// 正常轨道（队列条目消失、磁盘没变）—— 与第 23 轮修掉的 GC 复查是同一个
+// "静默违背显式意图"，只是从保存路径进来。而一刀切地"force 行永不 rebind"
+// 又会让用户重新贴回的图 / 从历史版本恢复出的引用 30 天后裂图。
+//
+// 因此传入**保存前**的正文与 metadata，只认"新引用里有、旧引用里没有"的 uid：
+// 新增引用 = 用户此刻的显式动作，旧的删除意图到此作废（同时清 force_deleted_at）。
+func rebindOrphanAttachments(ctx context.Context, conn *sql.Conn, noteID int64,
+	content, meta, oldContent, oldMeta string) error {
 	// 只认正文与**封面**：metadata 里的 imageSizes 键不是引用（见 noteCoverExpr）。
 	// 若这里对整段 metadata 做 instr，正文删掉图之后残留的尺寸键会在**每次保存**
 	// 时把附件从待清理队列里拉回来 —— 与 MarkUnusedAttachments 互相抵消，
 	// 结果是永远标不上、永远不删。
-	// 【第二十三轮】这里**不排除** `force_deleted_at`：保存正文（或恢复历史版本）
-	// 是比"附件页删除"更晚的动作，且正文里明确写着这张图 —— 此刻还把它留在
-	// 待清理队列里，等于让"用户刚写下的正文"指向一张马上会被删的图。
-	// 清理时的引用复查又是另一回事（那一步尊重 force 意图，见 filterOrphanVictims）。
-	cover := coverValue(meta)
+	cover, oldCover := coverValue(meta), coverValue(oldMeta)
 	_, err := conn.ExecContext(ctx,
-		`UPDATE attachments SET note_id = ?, orphaned_at = NULL
+		`UPDATE attachments SET note_id = ?, orphaned_at = NULL, force_deleted_at = NULL
 		  WHERE orphaned_at IS NOT NULL
-		    AND (instr(?, uid) > 0 OR instr(?, uid) > 0)`, noteID, content, cover)
+		    AND ((instr(?, uid) > 0 AND instr(?, uid) = 0)
+		      OR (instr(?, uid) > 0 AND instr(?, uid) = 0))`,
+		noteID, content, oldContent, cover, oldCover)
 	return err
 }
 
@@ -1037,8 +1072,9 @@ func PruneOrphanAttachments(ctx context.Context, d *sql.DB, now string) (*PurgeR
 	var victims []attachRow
 	err = db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
 		// ① 补记
+		// 补记同样是系统动作：清掉残留的显式删除意图，让复查重新生效。
 		m, err := conn.ExecContext(ctx,
-			`UPDATE attachments SET orphaned_at = ?
+			`UPDATE attachments SET orphaned_at = ?, force_deleted_at = NULL
 			  WHERE note_id IS NULL AND orphaned_at IS NULL`, now)
 		if err != nil {
 			return err
@@ -1182,9 +1218,11 @@ func MarkUnusedAttachments(ctx context.Context, conn *sql.Conn, now string, batc
 	// 必须读完并关闭游标再写：SQLite 单写连接上未结束的读游标会挡住后续 UPDATE。
 	_ = rows.Close()
 	for _, id := range ids {
+		// 【第二十四轮】系统补标不是"用户确认过的删除"：显式清掉可能残留的
+		// force_deleted_at，否则这条系统孤儿会在清理时跳过引用复查。
 		if _, err := conn.ExecContext(ctx,
-			`UPDATE attachments SET note_id = NULL, orphaned_at = ? WHERE id = ?`,
-			now, id); err != nil {
+			`UPDATE attachments SET note_id = NULL, orphaned_at = ?, force_deleted_at = NULL
+			  WHERE id = ?`, now, id); err != nil {
 			return 0, err
 		}
 	}
@@ -1270,8 +1308,8 @@ func filterOrphanVictims(ctx context.Context, conn *sql.Conn, victims []attachRo
 		if refID != 0 {
 			// 仍被引用：重绑 + 清脱离标记，避免被定时任务 ① 补记反复标成孤儿。
 			if _, e := conn.ExecContext(ctx,
-				`UPDATE attachments SET note_id = ?, orphaned_at = NULL WHERE id = ?`,
-				refID, v.ID); e != nil {
+				`UPDATE attachments SET note_id = ?, orphaned_at = NULL,
+				        force_deleted_at = NULL WHERE id = ?`, refID, v.ID); e != nil {
 				return nil, e
 			}
 			continue

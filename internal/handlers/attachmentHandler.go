@@ -220,8 +220,15 @@ func (h *AttachmentHandler) Delete(c *gin.Context) {
 			return
 		}
 	}
-	if err := services.MarkOrphan(c.Request.Context(), h.db,
-		uid, services.NowISO()); err != nil {
+	// 【第二十四轮】只有 `?force=1`（用户看过 409 文案后确认）才签发
+	// "清理时跳过引用复查"的许可证。零引用时的普通删除同样是用户点的按钮，
+	// 但没有冲突确认，保留复查安全网：万一 30 天内引用以导入 / 合并的方式
+	// 重新出现，复查仍能把这张图救回来（零引用时复查不影响正常清理）。
+	mark := services.MarkOrphan
+	if force {
+		mark = services.MarkOrphanForced
+	}
+	if err := mark(c.Request.Context(), h.db, uid, services.NowISO()); err != nil {
 		WriteError(c, err)
 		return
 	}
