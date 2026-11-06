@@ -81,6 +81,45 @@ func dropCoverKey(meta string) (string, error) {
 	return string(b), nil
 }
 
+// coverValue 返回 metadata 里 cover 的原始字符串（没有 cover 键或解析失败时为空）。
+//
+// 与 `dropCoverKey` 互补：一个读、一个删。判断"封面是否变了"必须比原始值而不是
+// 比 uid —— 历史数据里存的是整条路径，直接比 uid 会把"同一条路径"误判成没变。
+func coverValue(meta string) string {
+	m, ok := decodeMetaObj(meta)
+	if !ok {
+		return ""
+	}
+	s, _ := m["cover"].(string)
+	return strings.TrimSpace(s)
+}
+
+// ReleaseReplacedCover 在保存成功后处理"封面被替换 / 被清空"（第十七轮 · A11）。
+//
+// 为什么需要：`metadata.cover` 指向的是一个普通附件行，替换封面只是改了这个字段，
+// 旧附件行仍然挂在 `note_id` 上 —— 于是它既不进待清理队列、也不被任何清理任务
+// 看到，只能等这篇笔记被彻底删除才释放。用户反复换封面就会一直涨磁盘，而附件
+// 列表里点删除又会因为"正文没引用"提示 404（用户理解不了这种不一致）。
+//
+// 保守条件：只有**全库零引用**（正文 / metadata / 历史版本三者都算）才标记待清理；
+// 标记后仍有 30 天宽限期与孤儿队列兜底，可从"立即清理"页面恢复关联。
+func ReleaseReplacedCover(ctx context.Context, d *sql.DB, oldMeta, newMeta, now string) {
+	oldRaw, newRaw := coverValue(oldMeta), coverValue(newMeta)
+	if oldRaw == "" || oldRaw == newRaw {
+		return
+	}
+	oldUID := AttachmentUIDFromCover(oldRaw)
+	if oldUID == "" || oldUID == AttachmentUIDFromCover(newRaw) {
+		return
+	}
+	refs, err := CountAttachmentRefsWithVersions(ctx, d, oldUID)
+	if err != nil || refs > 0 {
+		// 复查失败时保守地不动：多留一行只是占磁盘，误删不可恢复。
+		return
+	}
+	_ = MarkOrphan(ctx, d, oldUID, now)
+}
+
 // RemoveNoteCover 移除封面：清 `metadata.cover`，并把不再被引用的附件标为待清理。
 //
 // 为什么必须做成一个端点、而不是"前端清 metadata + 前端删附件"两件事：
@@ -91,11 +130,15 @@ func dropCoverKey(meta string) (string, error) {
 //     正文里的图 404"。一个事务边界之内做完 metadata 部分，附件标记放在提交后，
 //     失败时最坏只是"附件多留一行"，可以靠孤儿清理兜住，不会产生 404。
 //
-// 不加 version：与 `MoveNote` / `SetFlag` 同口径 —— 属性写入不必与正文编辑抢
-// 乐观锁（它不改 content，也就不会覆盖别人的正文）。`updated_at` 照常推进，
-// 与移动同款。
+// 不加 version 会让改动被静默覆盖（见下方 A7 修正）：现在统一递增 version，
+// `updated_at` 同步推进。幂等：没有 cover 键时直接返回当前笔记，不报错
+// （用户连点两次不该看到红字）。
 //
-// 幂等：没有 cover 键时直接返回当前笔记，不报错（用户连点两次不该看到红字）。
+// 【第十七轮 · A7】旁路 metadata 写必须 `version = version + 1`：本端点改了
+// metadata 却不递增 version 的话，设备 B 编辑器持旧 version + 旧 metadata 一次
+// 普通 PUT 就会 CAS 通过、把本端点的改动静默覆盖（UI 还显示"已保存"）。递增后
+// 旧 version 的保存会得到 409，这是正确行为（比静默覆盖好）；由前端三方比较
+// 负责自动合并"仅 metadata 不同"的情形。
 func RemoveNoteCover(ctx context.Context, d *sql.DB, uid, now string) (*Note, error) {
 	var id int64
 	var coverUID string
@@ -129,21 +172,27 @@ func RemoveNoteCover(ctx context.Context, d *sql.DB, uid, now string) (*Note, er
 			return err
 		}
 		_, err = conn.ExecContext(ctx,
-			`UPDATE notes SET metadata = ?, aliases = ?, updated_at = ? WHERE id = ?`,
+			`UPDATE notes SET metadata = ?, aliases = ?, version = version + 1, updated_at = ? WHERE id = ?`,
 			next, aliasesFromMetadata(next), now, id)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	// 提交后：只有"正文里也不再出现这个 uid"时才标记待清理。
+	// 提交后：只有"全库都不再引用这个 uid"时才标记待清理。
 	// 判错的代价不对称 —— 多留一行只是占点磁盘（有 30 天宽限期与孤儿队列兜底），
-	// 误删则是正文里的图直接 404、且不可恢复。
+	// 误删则是别的笔记里的图直接 404、且不可恢复。
+	//
+	// 【第十七轮 · A3】原谓词只查本笔记 content（`WHERE id = ?`），别的笔记仍
+	// 引用该 uid 时会被误判"无引用"→ 误标 orphan → 物理删除 → 别的笔记裂图。
+	// 改为与 CountAttachmentRefs 同源的全库谓词：content + metadata 一起查
+	// （含回收站笔记，其引用算"仍被引用"）。复查出错时保守地不标 orphan。
 	if coverUID != "" {
-		var used int
-		if err := d.QueryRowContext(ctx,
-			`SELECT count(*) FROM notes WHERE id = ? AND instr(content, ?) > 0`,
-			id, coverUID).Scan(&used); err == nil && used == 0 {
+		// 【第十七轮 · A3】全库谓词（content + metadata + 历史版本），只查本笔记
+		// 会把"别的笔记仍引用"误判成无引用 → 误标 orphan → 物理删除 → 裂图。
+		// 复查出错时保守地不标 orphan。
+		refs, err := CountAttachmentRefsWithVersions(ctx, d, coverUID)
+		if err == nil && refs == 0 {
 			// 失败不影响"封面已移除"这个结果，故忽略错误（孤儿清理是兜底路径）。
 			_ = MarkOrphan(ctx, d, coverUID, now)
 		}

@@ -1276,7 +1276,7 @@ watch(tree, (t) => {
         <component :is="collapsed ? PanelLeftOpen : PanelLeftClose" :size="18" />
       </button>
       <button
-        class="side-collapse side-collapse-focus"
+        class="side-collapse side-collapse-focus side-zen"
         type="button"
         :aria-pressed="zen"
         aria-label="沉浸模式：只显示内容区"
@@ -1737,6 +1737,24 @@ watch(tree, (t) => {
 .side-collapse:hover {
   color: var(--c-text);
   border-color: var(--c-border);
+}
+/*
+ * 【第十七轮 · 用户实测修复】沉浸模式入口**所有档位常驻**。
+ *
+ * 折叠按钮按"侧栏是否占位"隐藏（见下方两条 min-width 断点），但沉浸是
+ * **布局动作**：`toggleZen()` 明确全场景可用、进入时主动关抽屉、左缘
+ * `.shell-rail` 常驻保证随时可退出（AppShell.vue 第四十四轮的设计说明）。
+ * 而抽屉档（<840px 手机、840–1080px 未固定侧栏的平板）此前因为共用
+ * `.side-collapse` 的 `display:none` 基础态，连按钮都看不到 —— 用户实测
+ * "平板端没有沉浸模式的按钮，进不了沉浸模式"，注释写着入口在抽屉里、
+ * CSS 却把它藏了，属于自相矛盾的死功能。
+ *
+ * 两个动作必须分开：折叠的对象是"侧栏本身"（抽屉态无意义），沉浸的对象是
+ * "内容区"（抽屉态同样需要）。用 `.side-head .side-zen`（0,2,0）压过
+ * `.side-collapse`（0,1,0）的基础隐藏，且不依赖任何媒体查询。
+ */
+.side-head .side-zen {
+  display: inline-flex;
 }
 /*
  * 4.2 / 4.4.4：≤ 1080px 且**未固定**时侧边栏是抽屉，此时它不占栏位，

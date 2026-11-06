@@ -616,6 +616,16 @@ const railShiftPx = computed<string>(() => {
  * 560px，窄宽判定直接崩掉。
  */
 const desktopNow = ref(false)
+/**
+ * 【第十七轮】平板横屏（840–1080px）档位标记。
+ *
+ * 这一档默认第一栏是抽屉，但 `pinned` 为 true 时它是**占位栏**（`flex: 0 0 240px`），
+ * 此时"折叠成 56px 图标条"与桌面档一样有意义，CSS 也早就为
+ * `.shell-pinned.shell-collapsed` 配套写了 56px 的 flex-basis 规则。
+ * （注释里别写出侧栏选择器的规则体开头：判据按 indexOf 找第一个选择器，
+ *  注释排在真规则前面会被误当成规则体，P304 会假红。）
+ */
+const tabletLandscapeNow = ref(false)
 /** 4.14：resize 每帧至多合并一次（不做逐次响应式更新）。 */
 let vwRaf = 0
 /**
@@ -637,6 +647,10 @@ let winResizeTimer: ReturnType<typeof setTimeout> | 0 = 0
 function syncDesktop(): void {
   const desktop = window.matchMedia('(min-width: 1081px)').matches
   desktopNow.value = desktop
+  // 与 AppShell.css 的 `@media (min-width: 840px) and (max-width: 1080px)` 同边界。
+  tabletLandscapeNow.value = window.matchMedia(
+    '(min-width: 840px) and (max-width: 1080px)',
+  ).matches
   /*
    * 【第六十一轮】回到桌面档必须**收掉抽屉**。
    *
@@ -672,8 +686,22 @@ function onViewportResize(): void {
  *
  * 处置：抽屉档**恒为展开态**，用户的图标条偏好原样留在 localStorage，回到
  * 桌面档自动生效 —— 与 `pinned`（只在平板横屏档生效）同一取舍。
+ *
+ * 【第十七轮 · 用户实测修复】"桌面把宽度缩小后第一栏折叠不了，恢复宽度才折叠"。
+ * 根因：CSS 在 840–1080px **且 pinned** 时显示折叠按钮（`.side-pinned
+ * .side-collapse`），也写了 `.shell-pinned.shell-collapsed .shell-side` 的 56px
+ * 规则；但 JS 判据只认 `desktopNow`（≥1081px）。于是这一档点折叠只改 `collapsed`
+ * 并写 localStorage，视觉纹丝不动，等窗口拉回桌面档才"延迟渲染" ——
+ * **按钮可见性与状态判据不同源**，是典型的假功能（状态记了、界面没动）。
+ *
+ * 修法：判据统一成 `sidebarDocked`（侧栏**确实占位**）= 桌面档 ∨
+ * (平板横屏 ∧ pinned)。抽屉档仍恒展开（第六十一轮取舍不变），平板横屏
+ * 固定档立即生效，与 CSS 完全同源；`pinned` 是 ref，切换"固定"也会立刻重算。
  */
-const collapsedNow = computed(() => collapsed.value && desktopNow.value)
+const sidebarDocked = computed(
+  () => desktopNow.value || (tabletLandscapeNow.value && pinned.value),
+)
+const collapsedNow = computed(() => collapsed.value && sidebarDocked.value)
 
 watch(
   [railShiftPx, desktopNow],

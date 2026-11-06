@@ -23,6 +23,12 @@ import (
 // 但 multipart 解析必须有一个上界，否则一个几十 GB 的上传会直接把磁盘写满
 // （导入包先落盘再解析，这是 5.11.3.4 的既定流程）。512 MB 对"含附件的全量导出包"
 // 有充足余量，同时把异常输入挡在外面。
+//
+// 【第十七轮 · B3】注意它只约束**压缩后 / 上传体**的字节：ZIP 内单个 .md
+// 解压后可以是压缩体的几十倍（解压炸弹），散装 .md 读进内存也无单文件上限。
+// 解压后的单条目 8 MiB 上限与 ZIP 总条目数上限由 services 包在解析阶段兜底
+// （见 importService.go 的 maxImportEntryBytes / maxImportZipEntries），
+// 不要把这里当成"解压后也有界"。
 const MaxImportBytes = 512 << 20
 
 // ImportHandler 是 5.11 的导入端点。

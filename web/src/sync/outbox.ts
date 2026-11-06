@@ -17,16 +17,20 @@ const DRAFT_PREFIX = 'draft:'
 /** 篇数上限（5.17.4）。主约束是字节预算，篇数是副约束。 */
 const MAX_ITEMS = 30
 /**
- * 全局字节预算（按字符数计，5.17.4）。
+ * 全局字节预算（按字符数计，5.17.4）。**只约束内存队列，不约束草稿落盘。**
  *
  * 【第五十九轮】从 2 MB 提到 4 MB：`localStorage` 的常见配额是 5 MB/来源，
- * 原预算只用了一半，而**淘汰等于丢掉另一篇的未保存改动**（evictOldest 会连
- * 草稿键一起删）。多留 2 MB 能显著降低"多篇长文同时离线"时互相淘汰的概率；
+ * 原预算只用了一半，多留 2 MB 能显著降低"多篇长文同时离线"时互相淘汰的概率；
  * 剩下的那点余量留给 preferences / 主题等其它键。
+ *
+ * 【第十七轮 · 数据安全】原先超预算的 LRU 淘汰会连 `localStorage` 草稿键一起
+ * 删掉 —— 草稿是未落库内容的**唯一副本**，删它等于静默丢掉另一篇的全部离线
+ * 改动（用户报的"网络不稳导致笔记丢大片内容"正是这条路径）。现在淘汰只移出
+ * 内存队列，草稿一律保留：下次打开 `scanDrafts()` 仍会读到并提示恢复，一个字
+ * 都不丢。真要清草稿只有两个出口：`dequeue`（服务端已确认落库）与
+ * `purgeDraft`（用户显式丢弃）。
  */
 const MAX_BYTES = 4 * 1024 * 1024
-/** 单篇正文上限：超过则不写草稿，走 quota 告警（5.17.4）。 */
-const MAX_ITEM_BYTES = 512 * 1024
 
 /** outbox 快照。baseContent/baseTitle 是三方比较的基准（5.17.3）。 */
 export interface OutboxItem {
@@ -222,20 +226,55 @@ function totalBytes(): number {
   return n
 }
 
-/** 按 LRU（updatedAt 最旧）淘汰一篇，释放空间。返回被淘汰项。 */
-function evictOldest(): OutboxItem | null {
+/**
+ * 按 LRU（updatedAt 最旧）从**内存队列**淘汰一篇。返回被淘汰项。
+ *
+ * 【第十七轮】**绝不删除 localStorage 草稿键**。淘汰只意味着"本会话不再自动
+ * 补传这一篇"，内容仍完整躺在草稿里，下次打开由 `scanDrafts()` 恢复。
+ * `exceptUid` 排除当前正在写入的那一篇（`updateContent` 时它已在队列中，
+ * 不能被自己淘汰掉）。
+ */
+function evictOldest(exceptUid?: string): OutboxItem | null {
   let oldest: OutboxItem | null = null
   for (const it of outbox.values()) {
+    if (it.uid === exceptUid) continue
     if (!oldest || it.updatedAt < oldest.updatedAt) oldest = it
   }
   if (!oldest) return null
   outbox.delete(oldest.uid)
-  try {
-    localStorage.removeItem(draftKey(oldest.uid))
-  } catch {
-    /* 删除失败不影响内存态 */
-  }
   return oldest
+}
+
+/**
+ * 清掉**同一 uid 下其它标签页留下的旧草稿键**，为当前写入腾出真实配额。
+ *
+ * `scanDrafts()` 按 uid 取 `updatedAt` 最新的一份，所以比当前这份更旧的键是纯
+ * 冗余：删它们既释放空间，又不丢任何未落库内容。键形如
+ * `draft:<clientId>:<uid>`，按结构精确切分（不用 `endsWith`，uid 可互为后缀）。
+ * 解析不了的旧键一律保留 —— 无法证明它冗余时，宁可占空间也不冒丢内容的风险。
+ */
+function pruneStaleDraftsFor(uid: string, keepKey: string, updatedAt: number): void {
+  const dead: string[] = []
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i)
+    if (!k || k === keepKey || !k.startsWith(DRAFT_PREFIX)) continue
+    const rest = k.slice(DRAFT_PREFIX.length)
+    const sep = rest.indexOf(':')
+    if (sep < 0 || rest.slice(sep + 1) !== uid) continue
+    try {
+      const old = JSON.parse(localStorage.getItem(k) ?? '') as DraftRecord
+      if (!old || typeof old.updatedAt !== 'number' || old.updatedAt <= updatedAt) dead.push(k)
+    } catch {
+      /* 保留：无法证明冗余 */
+    }
+  }
+  for (const k of dead) {
+    try {
+      localStorage.removeItem(k)
+    } catch {
+      /* ignore */
+    }
+  }
 }
 
 /**
@@ -244,11 +283,13 @@ function evictOldest(): OutboxItem | null {
  * **必须在 fetch 之前调用**（5.17.4）。失败时按 LRU 淘汰后重试一次，仍失败才
  * 升级为 quota 告警——不得省略"先淘汰再重试"直接告警。
  *
- * @returns false 表示草稿未落盘（单篇超限或配额确实写不进），调用方必须升级告警。
+ * @returns false 表示草稿未落盘（配额确实写不进），调用方必须升级告警。
  */
 export function writeDraft(it: OutboxItem): boolean {
-  if (byteLen(it.content) > MAX_ITEM_BYTES) return false
-
+  // 【第十七轮】删掉 512 KiB 的"预估超限就不写"硬拒绝。服务端接受任意长度正文，
+  // 本地配额才是真瓶颈且每个来源不同；因为一个拍脑袋的常量让 600 KB 的长文
+  // 草稿根本不落盘、内容只剩内存一份，关标签页即丢。正解是让 setItem 自己
+  // 决定，写不进才升级为**可见**告警，绝不假定"大 = 存不下"。
   const rec: DraftRecord = {
     uid: it.uid,
     title: it.title,
@@ -268,10 +309,11 @@ export function writeDraft(it: OutboxItem): boolean {
       localStorage.setItem(key, raw)
       return true
     } catch {
-      // QuotaExceededError：先按 LRU 淘汰后重试一次。
-      const ev = evictOldest()
+      // QuotaExceededError：第一次先清同 uid 的旧标签页冗余草稿（真释放空间、
+      // 不丢内容），再按 LRU 移出内存队列项（**不删草稿**），然后重试一次。
+      if (attempt === 0) pruneStaleDraftsFor(it.uid, key, it.updatedAt)
+      const ev = evictOldest(it.uid)
       if (ev) onEvicted?.(ev.title || ev.uid)
-      else break // 无项可淘汰，配额确实写不进
     }
   }
   onQuotaFatal?.()
@@ -295,10 +337,10 @@ export function enqueue(it: Omit<OutboxItem, 'updatedAt' | 'clientId'>): boolean
   const ok = writeDraft(full)
   outbox.set(full.uid, full)
 
-  // 超预算：LRU 淘汰最旧的，被淘汰者必须提示。
+  // 超预算：只从内存队列 LRU 移出最旧的（**草稿保留**，见 evictOldest 说明）。
   while (outbox.size > MAX_ITEMS || totalBytes() > MAX_BYTES) {
-    const ev = evictOldest()
-    if (!ev || ev.uid === full.uid) break
+    const ev = evictOldest(full.uid)
+    if (!ev) break
     onEvicted?.(ev.title || ev.uid)
   }
   return ok

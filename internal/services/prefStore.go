@@ -70,7 +70,7 @@ var prefKeys = map[string]func(string) (string, error){
 	 * 由工具栏按钮切换；本项是"窄宽模式下正文列有多宽"，由设置窗体调整。
 	 */
 	"editor_narrow_width": intRangePref("editor_narrow_width", 640, 960),
-	"default_open_mode":  enumPref("default_open_mode", "preview", "edit"),
+	"default_open_mode":   enumPref("default_open_mode", "preview", "edit"),
 	/*
 	 * 【第六十三轮】对标行业笔记/写作软件后补齐的编辑器项（010 迁移）。
 	 *

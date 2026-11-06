@@ -116,9 +116,15 @@ func DuplicateNote(ctx context.Context, d *sql.DB, uid, now string) (*Note, erro
 		if len(atts) > 0 {
 			// imageSizes 以**附件 uid 为键**，键必须同步重写（5.2）
 			meta = rewriteImageSizeKeys(meta, idMap)
+			// 【第十七轮 · A6】metadata.cover 存的是**裸 uid**（不含 URL 前缀），
+			// 上面针对 URL 的 strings.ReplaceAll 够不到它；不改的话副本封面仍指向
+			// 源笔记的附件行，源笔记被彻底删除 → markOrphaned → 30 天后副本封面裂图。
+			meta = rewriteCoverUID(meta, idMap)
+			// 【第十七轮 · A7】写 content/metadata 的 UPDATE 统一递增 version
+			// （前端三方比较负责自动合并仅 metadata 不同的情形）。
 			if _, err := conn.ExecContext(ctx,
-				`UPDATE notes SET content = ?, metadata = ? WHERE id = ?`,
-				content, meta, newID); err != nil {
+				`UPDATE notes SET content = ?, metadata = ?, version = version + 1, updated_at = ? WHERE id = ?`,
+				content, meta, now, newID); err != nil {
 				return err
 			}
 		}
@@ -191,6 +197,39 @@ func rewriteImageSizeKeys(meta string, idMap map[string]string) string {
 		return meta
 	}
 	m["imageSizes"] = next
+	out, err := json.Marshal(m)
+	if err != nil {
+		return meta
+	}
+	return string(out)
+}
+
+// rewriteCoverUID 把 metadata.cover 的裸附件 uid 按 idMap 改写成新 uid
+// （第十七轮 · A6）。
+//
+// cover 是**字符串标量**而不是对象键：它存的是附件 uid（见 coverService.go 开头），
+// 不含 `/api/attachments/.../content` 前缀，所以 DuplicateNote 里针对 URL 的
+// strings.ReplaceAll 改不到它。副本若沿用源 uid，源笔记彻底删除后封面会裂图。
+// 兼容历史整条路径写法（AttachmentUIDFromCover 提取 uid），只替换 cover 值里的
+// 旧 uid、保持其原有形态；解析失败或 idMap 未命中一律原样返回，未知字段不丢失。
+func rewriteCoverUID(meta string, idMap map[string]string) string {
+	if len(idMap) == 0 {
+		return meta
+	}
+	var m map[string]interface{}
+	if err := json.Unmarshal([]byte(meta), &m); err != nil || m == nil {
+		return meta
+	}
+	s, ok := m["cover"].(string)
+	if !ok || s == "" {
+		return meta
+	}
+	old := AttachmentUIDFromCover(s)
+	nu, exists := idMap[old]
+	if !exists {
+		return meta
+	}
+	m["cover"] = strings.ReplaceAll(s, old, nu)
 	out, err := json.Marshal(m)
 	if err != nil {
 		return meta
@@ -390,6 +429,27 @@ func MergeNotes(ctx context.Context, d *sql.DB, in MergeInput, now string) (*Not
 		if err := pruneVersions(ctx, conn, tgt.ID, now); err != nil {
 			return err
 		}
+		/*
+		 * 【第十七轮 · A12】标签并集继承。
+		 *
+		 * 标签是 SQLite 里的元数据（1.2 明确"不使用行内 #tag"），不属于正文，
+		 * 因此"合并"这件事对它的正确处理不是什么都不做：源笔记随后进回收站，
+		 * 用户在列表里再也看不到它的分类；目标不继承的话，合并等于把分类信息
+		 * 一起埋了（30 天后彻底删除就真的没了）。
+		 *
+		 * 口径：**并集 + 去重**（INSERT OR IGNORE 依赖 note_tags 的复合主键），
+		 * 源笔记的 note_tags **保持不动** —— 它仍可从回收站恢复，恢复后必须还是
+		 * 原来那篇自洽的笔记。反过来这里若去删源标签，恢复出来的笔记就缺标签。
+		 *
+		 * 注意正文**不插分隔标记**：1.2 把合并正文写死为
+		 * `target.content += "\n\n" + source.content`，插 `---` 之类属于
+		 * "五个明确列举环节之外的正文改写"，且会让 `archive` 导出与库内不一致。
+		 */
+		if _, err := conn.ExecContext(ctx,
+			`INSERT OR IGNORE INTO note_tags(note_id, tag_id)
+			  SELECT ?, tag_id FROM note_tags WHERE note_id = ?`, tgt.ID, src.ID); err != nil {
+			return err
+		}
 		// source：写 mergedInto 后软删除
 		var m map[string]interface{}
 		if err := json.Unmarshal([]byte(src.Metadata), &m); err != nil || m == nil {
@@ -401,8 +461,10 @@ func MergeNotes(ctx context.Context, d *sql.DB, in MergeInput, now string) (*Not
 			return err
 		}
 		if _, err := conn.ExecContext(ctx,
-			`UPDATE notes SET metadata = ?, deleted_at = ? WHERE id = ?`,
-			string(newMeta), now, src.ID); err != nil {
+			// 【第十七轮 · A7】旁路 metadata 写统一递增 version（前端三方比较负责
+			// 自动合并仅 metadata 不同的情形）；deleted_at 是软删状态，仍带 updated_at。
+			`UPDATE notes SET metadata = ?, deleted_at = ?, version = version + 1, updated_at = ? WHERE id = ?`,
+			string(newMeta), now, now, src.ID); err != nil {
 			return err
 		}
 		// 步骤⑥：重建两篇的 note_links / note_mentions / tasks（5.2）。
@@ -426,8 +488,11 @@ func MergeNotes(ctx context.Context, d *sql.DB, in MergeInput, now string) (*Not
 			if err != nil {
 				return err
 			}
+			// 【第十七轮 · A7】旁路 metadata 写统一递增 version（前端三方比较负责
+			// 自动合并仅 metadata 不同的情形）；最终 version 由 GetNoteByID 重读回传。
 			if _, err := conn.ExecContext(ctx,
-				`UPDATE notes SET metadata = ? WHERE id = ?`, nm, tgt.ID); err != nil {
+				`UPDATE notes SET metadata = ?, version = version + 1, updated_at = ? WHERE id = ?`,
+				nm, now, tgt.ID); err != nil {
 				return err
 			}
 		}

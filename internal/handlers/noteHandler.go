@@ -21,6 +21,14 @@ type NoteHandler struct {
 // NewNoteHandler 构造处理器。
 func NewNoteHandler(d *sql.DB) *NoteHandler { return &NoteHandler{db: d} }
 
+// maxNoteUpdateBytes 是 PUT /api/notes/:uid 请求体的服务端上界（B6）。
+//
+// 前端虽有 512 KiB/篇的限制，但那是客户端校验、可绕过；没有服务端上限时，
+// 超大正文会一次性写 notes + note_versions + FTS + tasks，成倍放大写入压力。
+// 取 8 MiB，与导入包单条目解压上限（services.maxImportEntryBytes）同量级，
+// 便于统一口径；超限让 ShouldBindJSON 自然失败、复用现有 400 响应。
+const maxNoteUpdateBytes = 8 << 20
+
 // ── 路由注册顺序（不要调换）─────────────────────────────────────────
 //
 // 6.2 的路径表里 /api/notes/ 这一层同时有静态段与参数段：
@@ -162,6 +170,9 @@ func (h *NoteHandler) Update(c *gin.Context) {
 		Metadata json.RawMessage `json:"metadata"`
 		Version  int             `json:"version"`
 	}
+	// B6：绑定前包裹请求体大小上限。超限由 MaxBytesReader 报错，ShouldBindJSON
+	// 自然失败并走下面现有的 400 响应，不 panic、不吞错。
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxNoteUpdateBytes)
 	if err := c.ShouldBindJSON(&req); err != nil {
 		WriteError(c, apierr.New(apierr.InvalidArgument, "请求体格式错误"))
 		return

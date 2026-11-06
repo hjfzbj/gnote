@@ -290,6 +290,8 @@ type UpdateNoteInput struct {
 func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, now string) (*Note, *ConflictPayload, error) {
 	var conflict *ConflictPayload
 	var id int64
+	// 保存前的 metadata 快照：提交后要拿它比较"封面是否被替换"（A11）。
+	var oldMeta string
 	// 同 CreateNote 的 F6：定向回填在事务内跑，新 key 需先临时登记；
 	// 未提交（含 COMMIT 失败）时靠 undo 撤销。
 	var undoStage func()
@@ -325,6 +327,7 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 			return err
 		}
 		meta := curMeta
+		oldMeta = curMeta
 		if len(in.Metadata) > 0 {
 			meta = string(in.Metadata)
 		}
@@ -359,6 +362,12 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 		}
 		// 5.5.1：链接与提及与正文在同一事务内同步重建
 		if err := RebuildLinks(ctx, conn, id, in.Content, now); err != nil {
+			return err
+		}
+		// 【第二十轮 · P1】正文 / metadata 重新引用了待清理队列里的附件 ⇒ 就地拉回。
+		// 与 MarkUnusedAttachments 成对：删了又加回来、补插刚上传的附件，都不该
+		// 让那张图在"待清理"里继续倒计时（30 天后它会真的被删）。
+		if err := rebindOrphanAttachments(ctx, conn, id, in.Content, meta); err != nil {
 			return err
 		}
 		/*
@@ -413,6 +422,9 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 	// 直接读回可保证与库中一致。
 	UpdateMentionIndex(id, n.UID, n.Title, aliasesFromMetadata(string(n.Metadata)))
 	ClearGraphCache()
+	// 【第十七轮 · A11】封面被替换时，旧附件若全库零引用就立刻进待清理队列。
+	// 放在提交后：标记 orphan 是另一笔写事务，且失败不该回滚这次保存。
+	ReleaseReplacedCover(ctx, d, oldMeta, string(n.Metadata), now)
 	return n, nil, nil
 }
 
@@ -606,17 +618,111 @@ func DeletePermanent(ctx context.Context, d *sql.DB, uid, now string) error {
 
 // markOrphaned 把一批笔记的附件标记为待清理。
 //
-// 孤儿判定**必须排除回收站笔记的附件**（5.2.2）：回收站笔记的附件保持
-// orphaned_at IS NULL，否则"笔记还在回收站、附件已被物理删除"，恢复后图片全失效。
+// 软删到回收站（TrashNote）不走这里：回收站笔记的附件保持 orphaned_at IS NULL，
+// 否则"笔记还在回收站、附件已被物理删除"，恢复后图片全失效（5.2.2）。
+//
+// 【第十七轮 · A2】原实现按 note_id IN (...) 批量标 orphan，不查别的笔记是否
+// 仍引用同一 uid —— 两篇笔记共用一张图时，删掉其中一篇会让另一篇 30 天后裂图。
+// 现在逐条复查"剩余其它笔记"（排除本次待删 ids，含回收站笔记不过滤 deleted_at，
+// 因为回收站可恢复）的 content / metadata：仍被引用则重绑 note_id 并清
+// orphaned_at，零引用才标 orphan。
 func markOrphaned(ctx context.Context, conn *sql.Conn, ids []int64, now string) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	_, err := conn.ExecContext(ctx,
-		fmt.Sprintf(`UPDATE attachments SET note_id = NULL, orphaned_at = ?
+	// 取出这批笔记名下、尚未脱离的附件。
+	rows, err := conn.QueryContext(ctx,
+		fmt.Sprintf(`SELECT id, uid FROM attachments
 		  WHERE note_id IN (%s) AND orphaned_at IS NULL`, placeholders(len(ids))),
-		append([]interface{}{now}, toArgs(ids)...)...)
-	return err
+		toArgs(ids)...)
+	if err != nil {
+		return err
+	}
+	type candidate struct {
+		id  int64
+		uid string
+	}
+	var candidates []candidate
+	for rows.Next() {
+		var c candidate
+		if err := rows.Scan(&c.id, &c.uid); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		candidates = append(candidates, c)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	// 引用复查共用同一批 ids；instr 谓词含 content + metadata，
+	// 且**不加 deleted_at IS NULL**：软删到回收站的笔记仍可恢复，其引用算"仍被引用"。
+	//
+	// 【第十七轮 · A9】`note_versions` 也要查：历史版本快照里的
+	// `/api/attachments/<uid>/content` 同样是"还有人要用这张图"。被删笔记自己的
+	// 版本会随笔记级联删除，故用 `note_id NOT IN (...)` 排除本批 —— 其余笔记的
+	// 版本仍可能引用同一个 uid（两篇笔记粘贴过同一段正文）。
+	// 【第二十三轮】占位符顺序**必须与 SQL 文本逐字对应**。
+	//
+	// 原实现是 `WHERE instr(attach_refs, ?) > 0 AND note_id NOT IN (%s)`，而参数
+	// 传的是 `append(toArgs(ids), " "+c.uid+" ")` —— 先 ids 后 uid 串，与 SQL 里
+	// 的占位符**正好错位**：
+	//   · instr(attach_refs, <被删笔记的数字 id>) —— SQLite 把整数 9 当文本 '9'
+	//     做子串匹配，只要某版本的 attach_refs 里恰好含字符 '9' 就命中；
+	//   · note_id NOT IN (" uid ") —— 字符串转数字为 0，等于不排除任何行。
+	// 后果是硬删笔记时，附件可能被重绑到一篇**毫不相关**的笔记上（真实复现：
+	// 附件本应重绑给正文引用它的 N5，却挂到了 N3 名下，只因 N3 的某个版本快照
+	// 含 `_9vqomz` 这一段）。而真正的引用者被跳过 —— 该笔记再被删除时，
+	// 这个附件就成为孤儿，30 天后被清理。
+	//
+	// 因此把 `note_id NOT IN` 写在前面，让参数顺序（ids…, " uid "）与文本一致。
+	verSQL := fmt.Sprintf(`SELECT note_id FROM note_versions
+		  WHERE note_id NOT IN (%s) AND instr(attach_refs, ?) > 0
+		  LIMIT 1`, placeholders(len(ids)))
+	refSQL := fmt.Sprintf(`SELECT id FROM notes
+		  WHERE id NOT IN (%s)
+		    AND %s
+		  LIMIT 1`, placeholders(len(ids)), noteRefsAttachmentExpr("notes", "?"))
+	for _, c := range candidates {
+		var refID int64
+		verArgs := append(toArgs(ids), " "+c.uid+" ")
+		err := conn.QueryRowContext(ctx, verSQL, verArgs...).Scan(&refID)
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		if err == sql.ErrNoRows {
+			refID = 0
+			bodyArgs := append(toArgs(ids), c.uid, c.uid)
+			err := conn.QueryRowContext(ctx, refSQL, bodyArgs...).Scan(&refID)
+			if err != nil && err != sql.ErrNoRows {
+				return err
+			}
+		}
+		if refID != 0 {
+			// 仍被其它笔记引用：重绑到引用者、保持 orphaned_at 为 NULL，
+			// 保证后续不会被定时任务 ① 补记反复当孤儿处理。
+			if _, e := conn.ExecContext(ctx,
+				`UPDATE attachments SET note_id = ?, orphaned_at = NULL WHERE id = ?`,
+				refID, c.id); e != nil {
+				return e
+			}
+			continue
+		}
+		// 零引用：标 orphan（COALESCE 保留首次脱离时刻，符合 R6 不重置脱离时间）。
+		//
+		// 【第二十一轮】同时清 `kept_at`：它的语义是"用户显式要求保留这篇笔记里的
+		// 这个文件"（恢复关联时写入）。笔记已被彻底删除，保留的依据随之消失，
+		// 该行回到普通孤儿轨道 —— 30 天内仍可从待清理队列一键恢复关联。
+		if _, e := conn.ExecContext(ctx,
+			`UPDATE attachments
+			    SET note_id = NULL, orphaned_at = COALESCE(orphaned_at, ?), kept_at = NULL
+			  WHERE id = ?`, now, c.id); e != nil {
+			return e
+		}
+	}
+	return nil
 }
 
 func toArgs(ids []int64) []interface{} {

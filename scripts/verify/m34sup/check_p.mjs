@@ -1610,7 +1610,10 @@ checks.push(
     // ③ 折叠态必须**保留**沉浸按钮（旧的 display:none 是"先展开"的直接成因），
     //    且**不许**给它单独上底色（第四十六轮口径：图标条里两枚按钮同形），
     //    细节与反向断言的完整版见 P193。
-    if (!sd.includes('class="side-collapse side-collapse-focus"')) return false
+    // 【第十七轮】沉浸按钮多了 side-zen 类（抽屉档常驻入口）。形态判据按前缀
+    // 匹配，不把类名顺序钉死；同时确认这条"所有档位常驻"的规则确实存在。
+    if (!/class="side-collapse side-collapse-focus(?:\s+[\w-]+)*"/.test(sd)) return false
+    if (!/\.side-head \.side-zen \{/.test(sd)) return false
     const idxFocus = sd.indexOf('.side-collapsed .side-collapse-focus {')
     if (idxFocus >= 0) {
       const body = sd.slice(idxFocus, sd.indexOf('}', idxFocus))
@@ -1757,7 +1760,10 @@ checks.push(
     const sd = V39(SIDE)
     if (sd === null) return false
     // ① 按钮本身必须还在模板里（折叠态不能少它）
-    if (!sd.includes('class="side-collapse side-collapse-focus"')) return false
+    // 【第十七轮】沉浸按钮多了 side-zen 类（抽屉档常驻入口）。形态判据按前缀
+    // 匹配，不把类名顺序钉死；同时确认这条"所有档位常驻"的规则确实存在。
+    if (!/class="side-collapse side-collapse-focus(?:\s+[\w-]+)*"/.test(sd)) return false
+    if (!/\.side-head \.side-zen \{/.test(sd)) return false
     // ② 若存在折叠态专用规则，只能是"不隐藏、不上底"的空/几何规则
     const idx = sd.indexOf('.side-collapsed .side-collapse-focus {')
     if (idx >= 0) {
@@ -3045,17 +3051,22 @@ checks.push(
     return /\.shell-side \{[^}]*position: absolute/.test(desk)
   })()],
 
-  ['P239 抽屉档恒为展开态（图标条只在桌面档成立）+ 回桌面收抽屉', (() => {
+  ['P239 折叠只在"侧栏占位档"生效（桌面 ∨ 平板横屏 fixed）+ 回桌面收抽屉', (() => {
     const s = V39('web/src/components/AppShell.vue')
     if (s === null) return false
-    // 折叠状态必须按"桌面档"收窄一次，而不是直接把持久化值透给导航
-    if (!/const collapsedNow = computed\(\(\) => collapsed\.value && desktopNow\.value\)/.test(s)) {
-      return false
-    }
+    // 【第十七轮】判据从"只在桌面档"改成"只在侧栏确实占位的档位"。
+    // CSS 在 840–1080px 且 pinned 时同样显示折叠按钮并提供 56px flex-basis 规则；
+    // 旧判据把"点了折叠只改 localStorage、恢复宽度才渲染"的假功能钉成了规范。
+    // 现在按钮可见性与状态判据必须同源：sidebarDocked。
+    if (!/const sidebarDocked = computed\(/.test(s)) return false
+    if (!/desktopNow\.value \|\| \(tabletLandscapeNow\.value && pinned\.value\)/.test(s)) return false
+    if (!/const collapsedNow = computed\(\(\) => collapsed\.value && sidebarDocked\.value\)/.test(s)) return false
     if (!/:collapsed="collapsedNow"/.test(s)) return false
     if (!/'shell-collapsed': collapsedNow/.test(s)) return false
     // 反向：不许再把裸 collapsed 传给导航（那正是"抽屉里只剩图标"的来源）
     if (/:collapsed="collapsed"/.test(s)) return false
+    // 反向：抽屉档（<840px 或未 fixed 的平板）绝不能因 collapsed 偏好而折叠
+    if (!/tabletLandscapeNow\.value = window\.matchMedia\(/.test(s)) return false
     // 回桌面档收抽屉：在 syncDesktop 里判桌面并清 drawerOpen
     const i = s.indexOf('function syncDesktop()')
     if (i < 0) return false
@@ -3714,9 +3725,16 @@ checks.push(
     if (!rt.includes('notes.DELETE("/:uid/cover", noteH.RemoveCover)')) return false
     if (!/func \(h \*NoteHandler\) RemoveCover/.test(h)) return false
     if (!/func RemoveNoteCover/.test(svc)) return false
-    // 释放附件必须挂在"正文不再出现该 uid"这个判定之后
-    if (!/instr\(content, \?\)/.test(svc)) return false
+    // 释放附件必须挂在"全库都不再引用该 uid"这个判定之后。
+    // 【第十七轮 · A3/A7】谓词从"本笔记 content"升级为全库 content + metadata 判定
+    // （只查本笔记会误删别的笔记仍在用的图），且旁路 metadata 写必须递增 version，
+    // 否则跨设备会被 PUT 静默覆盖。
+    // 【第十七轮 · A9】再升级为 CountAttachmentRefsWithVersions：历史版本里还留着
+    // 这张图时也不能释放（恢复旧版本会裂图）。
+    if (!/CountAttachmentRefsWithVersions\(ctx, d, coverUID\)/.test(svc)) return false
+    if (!/refs == 0/.test(svc)) return false
     if (!/MarkOrphan\(ctx, d, coverUID, now\)/.test(svc)) return false
+    if (!/version = version \+ 1/.test(svc)) return false
     // 幂等：没有 cover 键时直接返回，不报错（连点两次不该看到红字）
     if (!/if !has \{\s*\n\s*return nil/.test(svc)) return false
     // 前端移除按钮走这个端点，而不是本地删 metadata
@@ -4199,10 +4217,12 @@ checks.push(
     if (!/JobNotCancellable, AttachmentInUse:/.test(err)) return false
     const svc = read('internal/services/attachmentService.go') || ''
     if (!svc.includes('func CountAttachmentRefs')) return false
-    // 谓词必须与封面移除同源：正文按 instr(content)、封面按 instr(metadata)。
-    // 只数"note_id 还绑着"会漏掉正文仍在引用的行（那正是会 404 的情形）。
+    // 谓词必须与封面移除同源：正文按 instr(content)、封面按 `$.cover` 取值。
+    // 只数"note_id 还绑着"会漏掉正文仍在引用的行（那正是会 404 的情形）；
+    // 而按整段 metadata 做 instr 又会把 imageSizes 的键当成"用作封面"（误报 409）。
     if (!svc.includes('instr(content, ?) > 0')) return false
-    if (!svc.includes('instr(metadata, ?) > 0')) return false
+    if (!svc.includes('noteCoverExpr("notes")')) return false
+    if (!svc.includes('json_extract(CASE WHEN json_valid(')) return false
     // 前端收到 409 要弹二次确认，并用 force=1 重发 —— 直接吞掉就白拦了
     const view = read('web/src/views/AttachmentsView.vue') || ''
     return view.includes('e.status === 409') && view.includes('?force=1')
@@ -4954,14 +4974,483 @@ checks.push(
    */
   ['P326 合并目标用游标分页取全量，不再只给 20 条', (() => {
     const s = read('web/src/views/NoteEditorView.vue')
-    if (!s) return false
+    const lv = read('web/src/views/NoteListView.vue')
+    const opt = read('web/src/api/noteOptions.ts')
+    if (!s || !lv || !opt) return false
     const bare = s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/<!--[\s\S]*?-->/g, '')
     if (bare.includes('/api/notes?limit=20')) return false
+    /*
+     * 【第十七轮】分页实现抽到 api/noteOptions.ts，两处菜单共用：
+     *  · 编辑器（⋯ 菜单）
+     *  · 第二栏单篇右键菜单 —— 它此前只取 `items.value`（当前视图已加载项），
+     *    大库里目标不在视图中就永远选不到，与"合并至"的语义直接矛盾。
+     */
+    if (!opt.includes("limit: '200'")) return false
+    if (!opt.includes("qs.set('cursor', cur)")) return false
+    if (!opt.includes('all.push(...chunk)')) return false
+    // 双闸门：游标不前进 / 空页必须停（防异常 cursor 死循环）
+    if (!/if \(!next \|\| chunk\.length === 0 \|\| next === cur\) break/.test(opt)) return false
+    if (!/import \{ fetchAllNoteOptions \} from '\.\.\/api\/noteOptions'/.test(bare)) return false
     const i = bare.indexOf("case 'merge': {")
     if (i < 0) return false
     const body = bare.slice(i, bare.indexOf("case 'move'", i))
-    return body.includes('api.getList<') && body.includes("qs.set('cursor', cur)") &&
-      body.includes("limit: '200'") && body.includes('all.push(...chunk)')
+    if (!body.includes('await fetchAllNoteOptions()')) return false
+    // 第二栏同理：不许再拿 items.value 当合并候选。
+    // 反向断言必须先剥注释 —— 说明文字里出现 `items.value` 会变成假红。
+    const li = lv.indexOf("case 'merge': {")
+    if (li < 0) return false
+    const lbody = lv.slice(li, lv.indexOf("case 'move'", li))
+      .replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '')
+    if (lbody.includes('items.value')) return false
+    return lbody.includes('await fetchAllNoteOptions()')
+  })()],
+
+  /* ═══ 第十七轮：响应式折叠 / 沉浸入口 / 数据安全 ═══════════════════════ */
+
+  ['P327 平板/抽屉档沉浸入口常驻（不与折叠按钮共用隐藏基础态）', (() => {
+    const sd = read(SIDE)
+    if (!sd) return false
+    if (!/class="side-collapse side-collapse-focus side-zen"/.test(sd)) return false
+    // 基础态就 inline-flex，且不依赖任何 min-width 断点
+    return /\.side-head \.side-zen \{\s*\n\s*display:\s*inline-flex;/.test(sd)
+  })()],
+
+  ['P328 容量淘汰绝不删未落库草稿（只移出内存队列）', (() => {
+    const ob = read('web/src/sync/outbox.ts')
+    if (!ob) return false
+    const bare = ob.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '')
+    // 512 KiB 的"预估超限就不写草稿"硬拒绝必须消失
+    if (/MAX_ITEM_BYTES/.test(bare)) return false
+    const i = bare.indexOf('function evictOldest(')
+    if (i < 0) return false
+    const body = bare.slice(i, bare.indexOf('\n}', i))
+    if (/removeItem/.test(body)) return false
+    return /pruneStaleDraftsFor/.test(bare) && /dequeueIfUnchanged/.test(bare)
+  })()],
+
+  ['P329 「已保存」锚定服务端确认：时间戳 + 使用 save() 返回值', (() => {
+    const ed = read(ED)
+    if (!ed) return false
+    if (!/const saved = await save\.save\(/.test(ed)) return false
+    if (!/if \(saved && !it\)/.test(ed)) return false
+    if (!/lastSavedAt\.value = Date\.now\(\)/.test(ed)) return false
+    if (!/fmtSavedClock\(lastSavedAt\.value\)/.test(ed)) return false
+    if (!/:title="statusHint"/.test(ed)) return false
+    return /服务端已确认写入/.test(ed)
+  })()],
+
+  ['P330 导入后台任务 panic 兜底 + FTS 开关 defer 恢复 + 解压上限', (() => {
+    const s = read('internal/services/importService.go')
+    if (!s) return false
+    if (!/recover\(\)/.test(s) || !/debug\.Stack\(\)/.test(s)) return false
+    if (!/SetFTSEnabled\(ctx, d, true\)/.test(s)) return false
+    if (!/maxImportEntryBytes/.test(s) || !/maxImportZipEntries/.test(s)) return false
+    if (!/readLimitedEntry/.test(s)) return false
+    const j = s.indexOf('ftsOff := false')
+    return j > 0 && /defer func\(\) \{[\s\S]{0,500}?ftsOff/.test(s.slice(j))
+  })()],
+
+  ['P331 附件清理删前复查全库引用，删笔记不误标共享附件', (() => {
+    const a = read('internal/services/attachmentService.go')
+    const n = read('internal/services/noteWrite.go')
+    if (!a || !n) return false
+    if (!/func filterOrphanVictims/.test(a)) return false
+    if (!/func reinsertOrphanAttachment/.test(a)) return false
+    if (!/trash_retain_days/.test(a)) return false
+    const i = n.indexOf('func markOrphaned(')
+    if (i < 0) return false
+    const body = n.slice(i, n.indexOf('\n}', i))
+    // 【第二十一轮】引用谓词收口到 noteRefsAttachmentExpr：正文 + **封面**。
+    // 原来这里断言的是裸 `instr(metadata`，那会把 imageSizes 的键也当成引用。
+    return /id NOT IN/.test(body) && /noteRefsAttachmentExpr\("notes", "\?"\)/.test(body) &&
+      !/instr\(metadata/.test(body)
+  })()],
+
+  ['P332 冲突「放弃我的修改」先留副本，建不出来就不丢弃', (() => {
+    const ed = read(ED)
+    if (!ed) return false
+    const i = ed.indexOf("if (action === 'theirs')")
+    if (i < 0) return false
+    const body = ed.slice(i, ed.indexOf('save.settleConflict', i))
+    return /api\.post\('\/api\/notes'/.test(body) && /conflict\.value = p/.test(body)
+  })()],
+
+  ['P333 旁路 metadata 写统一递增 version（防跨设备静默覆盖）', (() => {
+    for (const f of [
+      'internal/services/coverService.go',
+      'internal/services/noteAdvanced.go',
+      'internal/services/taskService.go',
+    ]) {
+      const s = read(f)
+      if (!s || !/version = version \+ 1/.test(s)) return false
+    }
+    return true
+  })()],
+
+  /* ═══ 第十七轮（续）：版本快照引用 / 磁盘对账 / 封面回收 / 合并语义 ═══════ */
+
+  /*
+   * 用户报的"已知差异"里最危险的一条：版本快照的正文是 zlib 压缩的 BLOB，
+   * 清理任务只看 notes.content / notes.metadata ⇒ 恢复历史版本后图片裂图，
+   * 且物理文件已不可恢复。判据要钉住三件事：写入时建索引、清理前查版本、
+   * 恢复版本时把已进队列的附件拉回来。
+   */
+  ['P334 版本快照参与附件引用判定（历史版本仍引用 ⇒ 不删物理文件）', (() => {
+    const mig = read('internal/db/migrations/013_version_attach_refs.sql')
+    const v = read('internal/services/versionService.go')
+    const a = read('internal/services/attachmentService.go')
+    if (!mig || !v || !a) return false
+    if (!/ALTER TABLE note_versions ADD COLUMN attach_refs TEXT/.test(mig)) return false
+    if (!/func extractAttachRefs/.test(v)) return false
+    if (!/extractAttachRefs\(content\)/.test(v)) return false
+    if (!/func versionRefNote/.test(a)) return false
+    if (!/FROM note_versions WHERE instr\(attach_refs, \?\) > 0/.test(a)) return false
+    if (!/func versionRefsPending/.test(a)) return false
+    const i = a.indexOf('func filterOrphanVictims(')
+    if (i < 0) return false
+    const body = a.slice(i, a.indexOf('\nfunc ', i + 10))
+    if (!/versionRefNote\(ctx, conn, v\.UID\)/.test(body)) return false
+    if (!/versionRefsPending\(ctx, conn\)/.test(body)) return false
+    // 恢复历史版本 → 正文里重新出现的附件必须离开待清理队列。
+    // 第二十轮起统一走 rebindOrphanAttachments（正文 + metadata 同一出口，
+    // 与保存路径共用），不再在回滚里自写一份逐条 UPDATE。
+    return /rebindOrphanAttachments\(ctx, conn, noteID, target, alignedMeta\)/.test(v)
+  })()],
+
+  /*
+   * 「无磁盘孤儿文件对账 GC」：库内删行有 removeIfUnreferenced 兜底，但反方向
+   * （盘上有文件、库里没行）此前没有任何任务会扫到 —— 上传中途崩溃即永久垃圾。
+   */
+  ['P335 磁盘孤儿文件对账（uploads 下无库内记录的旧文件可回收，且有安全阀）', (() => {
+    const a = read('internal/services/attachmentService.go')
+    const m = read('cmd/server/main.go')
+    if (!a || !m) return false
+    if (!/func SweepOrphanFiles/.test(a)) return false
+    if (!/orphanFileGrace = 24 \* time\.Hour/.test(a)) return false
+    if (!/filepath\.Walk\(uploads/.test(a)) return false
+    // 安全阀：库内 filepath 必须**全部**在当前 uploads 下才允许按"库里没有"删文件。
+    // 只判"一条都不在"会漏掉混合路径写法（相对 + 绝对启动）——那种情况会把相对
+    // 写法的行当成孤儿，删掉仍在用的附件。
+    if (!/under < len\(known\)/.test(a)) return false
+    const i = m.indexOf('孤儿附件清理')
+    if (i < 0) return false
+    const body = m.slice(i, m.indexOf('每日统计清理', i))
+    return /SweepOrphanFiles\(c, store\.TaskDB, cfg\.DataDir\)/.test(body)
+  })()],
+
+  /*
+   * 「封面更换后旧附件延迟到笔记彻底删除才回收」：旧行一直挂在 note_id 上，
+   * 既不进 GC 也删不掉，用户反复换封面就只增不减（5.10 明令要避免）。
+   */
+  ['P336 替换封面后旧附件进待清理队列（零引用时）', (() => {
+    const c = read('internal/services/coverService.go')
+    const n = read('internal/services/noteWrite.go')
+    if (!c || !n) return false
+    if (!/func ReleaseReplacedCover/.test(c)) return false
+    if (!/CountAttachmentRefsWithVersions\(ctx, d, oldUID\)/.test(c)) return false
+    const i = n.indexOf('func UpdateNote(')
+    if (i < 0) return false
+    const body = n.slice(i, n.indexOf('// ── 回收站', i))
+    if (!/ReleaseReplacedCover\(ctx, d, oldMeta, string\(n\.Metadata\), now\)/.test(body)) return false
+    // 必须在提交之后调用（标记 orphan 是另一笔写事务，失败不该回滚保存）
+    return body.indexOf('ReleaseReplacedCover') > body.indexOf('committed = true')
+  })()],
+
+  /*
+   * 「合并未合并源标签」：标签是 SQLite 元数据、不是正文，合并时目标必须继承
+   * 源的标签集合（并集去重），否则源进回收站后分类信息等于被埋掉。
+   * 「合并未插分隔标记」**不是缺陷**：1.2 把合并正文写死为
+   * `content += "\n\n" + source.content`，插 `---` 属于额外的正文改写。
+   */
+  ['P337 合并继承源标签（并集去重），正文不插分隔标记', (() => {
+    const s = read('internal/services/noteAdvanced.go')
+    if (!s) return false
+    const i = s.indexOf('func MergeNotes(')
+    if (i < 0) return false
+    const body = s.slice(i, s.indexOf('\nfunc ', i + 10))
+    if (!/INSERT OR IGNORE INTO note_tags\(note_id, tag_id\)\s+SELECT \?, tag_id FROM note_tags WHERE note_id = \?/.test(body)) {
+      return false
+    }
+    const bare = body.replace(/\/\*[\s\S]*?\*\//g, '')
+    if (!/tgt\.Content \+ "\\n\\n" \+ srcPart/.test(bare)) return false
+    // 反向：拼接里不许出现分隔标记
+    return !/---/.test(bare)
+  })()],
+  ['P338 版本裁剪是全局定时任务（5.9 / 5.12），不是只在保存时按篇', (() => {
+    // 5.9「清理 | 定时任务 | 启动时 + 每 24 h」+ 5.12 后台任务清单都列了版本裁剪。
+    // 只挂在保存路径上时，长期不编辑的笔记版本永不过期（history_retain_days 调小也不生效）。
+    const vs = read('internal/services/versionService.go')
+    if (!vs) return false
+    const i = vs.indexOf('func PruneAllVersions(')
+    if (i < 0) return false
+    const body = vs.slice(i, vs.indexOf('\nfunc ', i + 10))
+    // 按天：全库一条 DELETE（不能带 note_id 条件，否则又变回按篇）
+    if (!/DELETE FROM note_versions WHERE created_at < \?/.test(body)) return false
+    // 按量：先找出确实超限的笔记，再逐篇裁到最近 maxN 条
+    if (!/HAVING COUNT\(\*\) > \?/.test(body)) return false
+    if (!/ORDER BY id DESC LIMIT \?/.test(body)) return false
+    // 两个上限都必须从偏好读，且与 pruneVersions 同源 key
+    if (!/history_retain_days/.test(body) || !/history_max_versions/.test(body)) return false
+
+    const main = read('cmd/server/main.go')
+    if (!main) return false
+    if (!/services\.PruneAllVersions\(c, store\.TaskDB/.test(main)) return false
+    const ai = main.indexOf('Name: "版本历史裁剪')
+    if (ai < 0) return false
+    // 必须排在孤儿附件清理之前：被裁掉的版本会带走附件的"版本引用"保护，
+    // 同一轮里让 GC 看到这批失去引用的附件。顺序反了不会出错，但会白等一天。
+    const gi = main.indexOf('Name: "孤儿附件清理')
+    if (gi < 0 || ai > gi) return false
+    return /Hour: 4/.test(main.slice(ai, gi))
+  })()],
+  ['P339 附件宽限期与回收站解耦（5.2.2），不取两者较大值', (() => {
+    const svc = read('internal/services/attachmentService.go')
+    if (!svc) return false
+    const i = svc.indexOf('func PruneOrphanAttachments(')
+    if (i < 0) return false
+    const body = svc.slice(i, svc.indexOf('\nfunc ', i + 10))
+    if (!/days := prefInt\(ctx, d, "attachment_retain_days", 30\)/.test(body)) return false
+    // 反向断言前先剥注释：本轮的解释性注释里就写着 trash_retain_days。
+    const bare = body.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+    return !/trash_retain_days/.test(bare)
+  })()],
+  ['P340 未使用附件补标：正文+metadata+版本三处零引用才进队列（含宽限与回填闸门）', (() => {
+    const svc = read('internal/services/attachmentService.go')
+    if (!svc) return false
+    const i = svc.indexOf('func MarkUnusedAttachments(')
+    if (i < 0) return false
+    const body = svc.slice(i, svc.indexOf('\nfunc ', i + 10))
+    // 目标恰好是"note_id 还挂着、orphaned_at 还是 NULL"的缝隙
+    if (!/a\.note_id IS NOT NULL/.test(body) || !/a\.orphaned_at IS NULL/.test(body)) return false
+    // 被显式保留的（恢复关联写入 kept_at）不在此列，否则恢复动作第二天就失效
+    if (!/a\.kept_at IS NULL/.test(body)) return false
+    // 引用谓词必须与删除守卫同源：正文 + **封面**（三处齐全，少一处就会出现"在用却被标"）
+    if (!/noteRefsAttachmentExpr\("n", "a\.uid"\)/.test(body)) return false
+    if (!/instr\(v\.attach_refs, ' ' \|\| a\.uid \|\| ' '\) > 0/.test(body)) return false
+    // 宽限：新上传还没插进正文的图不能被判成未使用
+    if (!/unusedAttachGrace/.test(body)) return false
+    // 版本引用索引未回填时保守跳过（与 filterOrphanVictims 同口径）
+    if (!/versionRefsPending\(ctx, conn\)/.test(body)) return false
+    // 必须真的挂在定时任务上，否则是死代码
+    const pi = svc.indexOf('func PruneOrphanAttachments(')
+    if (pi < 0) return false
+    const pbody = svc.slice(pi, svc.indexOf('\nfunc ', pi + 10))
+    return /MarkUnusedAttachments\(ctx, conn, now, \d+\)/.test(pbody)
+  })()],
+  ['P341 重新被引用即拉回队列：保存与版本回滚共用同一出口', (() => {
+    const svc = read('internal/services/attachmentService.go')
+    if (!svc) return false
+    const i = svc.indexOf('func rebindOrphanAttachments(')
+    if (i < 0) return false
+    const body = svc.slice(i, svc.indexOf('\nfunc ', i + 10))
+    if (!/SET note_id = \?, orphaned_at = NULL/.test(body)) return false
+    if (!/orphaned_at IS NOT NULL/.test(body)) return false
+    if (!/instr\(\?, uid\) > 0/.test(body)) return false
+    const nw = read('internal/services/noteWrite.go')
+    if (!nw || !/rebindOrphanAttachments\(ctx, conn, id, in\.Content, meta\)/.test(nw)) return false
+    const vs = read('internal/services/versionService.go')
+    if (!vs || !/rebindOrphanAttachments\(ctx, conn, noteID, target, alignedMeta\)/.test(vs)) return false
+    // 反向：回滚路径不许再自写一份逐条 UPDATE（两处口径正是老毛病）
+    const vi = vs.indexOf('func RestoreVersion(')
+    if (vi < 0) return false
+    const vbody = vs.slice(vi, vs.indexOf('\nfunc ', vi + 10))
+    return !/UPDATE attachments SET note_id = \?, orphaned_at = NULL/.test(vbody)
+  })()],
+
+  /* ═══ 第二十一轮：附件生命周期（引用口径 / 保留意图 / 上传自愈 / 对账安全阀）════ */
+
+  /*
+   * metadata 里除了 cover 还有 imageSizes（以附件 uid 为键的尺寸档位）。
+   * 用 instr(整段 metadata) 判引用会让"正文删了图、尺寸键还在"的附件**永久**既进不了
+   * 待清理队列也不会被删 —— 磁盘只增不减。判据钉住：只有 cover 算引用，且四处调用点
+   * 共用同一个谓词函数（不能各写一套）。
+   */
+  ['P342 附件引用只认正文 + 封面，imageSizes 不算引用（否则永久漏删）', (() => {
+    const svc = read('internal/services/attachmentService.go')
+    if (!svc) return false
+    if (!/func noteCoverExpr\(/.test(svc)) return false
+    // 取 cover 必须走 json_extract + json_valid（坏 JSON 不能让整条 SQL 报错）
+    if (!/json_extract\(CASE WHEN json_valid\(/.test(svc)) return false
+    if (!/\$\.cover/.test(svc)) return false
+    if (!/func noteRefsAttachmentExpr\(/.test(svc)) return false
+    // 三处判定共用谓词
+    if (!/noteCoverExpr\("notes"\)/.test(svc)) return false
+    if (!/noteRefsAttachmentExpr\("notes", "\?"\)/.test(svc)) return false
+    if (!/noteRefsAttachmentExpr\("n", "a\.uid"\)/.test(svc)) return false
+    // 反向：不许再出现对整段 metadata 的 instr（注释里提到不算，先剥注释）
+    const bare = svc.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+    return !/instr\([\w.]*metadata/.test(bare)
+  })()],
+
+  ['P343 「恢复关联」写入 kept_at，未使用补标不再把它推回队列', (() => {
+    const mig = read('internal/db/migrations/014_attachment_kept.sql')
+    if (!mig || !/ADD COLUMN kept_at TEXT/.test(mig)) return false
+    const svc = read('internal/services/attachmentService.go')
+    if (!svc) return false
+    // 恢复关联：清 orphaned_at + 写 kept_at
+    const ri = svc.indexOf('func RestoreAttachment(')
+    if (ri < 0) return false
+    const rbody = svc.slice(ri, svc.indexOf('\nfunc ', ri + 10))
+    if (!/SET note_id = \?, orphaned_at = NULL, kept_at = \?/.test(rbody)) return false
+    // 未使用补标必须跳过被显式保留的行
+    const mi = svc.indexOf('func MarkUnusedAttachments(')
+    if (mi < 0) return false
+    const mbody = svc.slice(mi, svc.indexOf('\nfunc ', mi + 10))
+    if (!/a\.kept_at IS NULL/.test(mbody)) return false
+    // 显式删除 → 保留意图失效
+    const oi = svc.indexOf('func MarkOrphan(')
+    if (oi < 0) return false
+    const obody = svc.slice(oi, svc.indexOf('\nfunc ', oi + 10))
+    if (!/kept_at = NULL/.test(obody)) return false
+    // 笔记被彻底删除 → 同样清掉（保留的依据已不存在）
+    const nw = read('internal/services/noteWrite.go')
+    if (!nw) return false
+    const ni = nw.indexOf('func markOrphaned(')
+    if (ni < 0) return false
+    const nbody = nw.slice(ni, nw.indexOf('\n}', ni))
+    return /kept_at = NULL/.test(nbody)
+  })()],
+
+  /*
+   * 上传时的 sha256 去重只说明"库里有行"，不代表**盘上文件还在**（手工删过 uploads /
+   * 数据目录搬过）。照旧复用那条悬空路径，新附件一出生就 404 —— 而"重新上传同一张图"
+   * 恰恰应该修好它。判据：复用前必须确认文件存在，否则改用自己的新文件并纠正存量行。
+   */
+  ['P344 上传去重先确认文件真的在，否则自愈（新附件不能一出生就 404）', (() => {
+    const svc = read('internal/services/attachmentService.go')
+    if (!svc) return false
+    if (!/func fileExists\(/.test(svc)) return false
+    const ui = svc.indexOf('func Upload(')
+    if (ui < 0) return false
+    const body = svc.slice(ui, svc.indexOf('\n// checkFreeSpace', ui))
+    if (!/case fileExists\(existing\):/.test(body)) return false
+    if (!/UPDATE attachments SET filepath = \? WHERE sha256 = \?/.test(body)) return false
+    // 事务失败要撤掉本次 rename 出来的文件，但**不能**删去重复用到的别人文件
+    if (!/if renamed \{/.test(body)) return false
+    return /os\.Remove\(finalPath\)/.test(body)
+  })()],
+
+  ['P345 磁盘对账基线：库里路径必须**全部**在当前 uploads 下才允许删', (() => {
+    const svc = read('internal/services/attachmentService.go')
+    if (!svc) return false
+    const i = svc.indexOf('func SweepOrphanFiles(')
+    if (i < 0) return false
+    const body = svc.slice(i, svc.indexOf('\nfunc ', i + 10))
+    // 原来只判 under == 0；路径形态不一致时会误删"看起来不在这棵树下"的行
+    if (/under == 0/.test(body)) return false
+    return /under < len\(known\)/.test(body)
+  })()],
+
+  ['P347 磁盘对账两侧路径都先归一成绝对路径（否则安全阀会永久拦住对账）', (() => {
+    const svc = read('internal/services/attachmentService.go')
+    if (!svc) return false
+    // absKey 必须真的解析绝对路径，而不是只做 Clean
+    const ai = svc.indexOf('func absKey(')
+    if (ai < 0) return false
+    const absBody = svc.slice(ai, svc.indexOf('\nfunc ', ai + 10))
+    if (!/filepath\.Abs\(/.test(absBody)) return false
+    const i = svc.indexOf('func SweepOrphanFiles(')
+    if (i < 0) return false
+    const body = svc.slice(i, svc.indexOf('\nfunc ', i + 10))
+    // 库里路径、uploads 基线、Walk 出来的路径三处都要走同一个归一函数：
+    // 混着用 pathKey 会让"相对 vs 绝对"重新变成两棵树，安全阀每轮都拦下，
+    // 结果是**永远不删**（磁盘只增不减），且没有任何报错提示用户。
+    if (/k := pathKey\(p\)/.test(body)) return false
+    if (/pathKey\(uploads\)/.test(body)) return false
+    if (!/absKey\(p\)/.test(body)) return false
+    if (!/absKey\(uploads\)/.test(body)) return false
+    return /known\[absKey\(path\)\]/.test(body)
+  })()],
+
+  ['P348 复用同类去重行时也要纠正悬空 filepath（不能只修自愈那一支）', (() => {
+    const svc = read('internal/services/attachmentService.go')
+    if (!svc) return false
+    const ui = svc.indexOf('func Upload(')
+    if (ui < 0) return false
+    const body = svc.slice(ui, svc.indexOf('\n// checkFreeSpace', ui))
+    // 同 sha256 的另一行文件是好的 ⇒ 走"复用"分支，自愈分支不执行；
+    // 此时本篇那行的 filepath 仍可能是悬空的（上传 200、取图 404）。
+    if (!/!fileExists\(exPath\) && fileExists\(path\)/.test(body)) return false
+    return /UPDATE attachments SET filepath = \? WHERE uid = \?/.test(body)
+  })()],
+
+  ['P346 版本引用索引同时认 /api/attachments/ 与 attachment:// 两种形态', (() => {
+    const vs = read('internal/services/versionService.go')
+    if (!vs) return false
+    if (!/const attachScheme = "attachment:\/\/"/.test(vs)) return false
+    if (!/attachRefPrefixes = \[\]string\{attachRefPrefix, attachScheme\}/.test(vs)) return false
+    const i = vs.indexOf('func extractAttachRefs(')
+    if (i < 0) return false
+    const body = vs.slice(i, vs.indexOf('\nfunc ', i + 10))
+    return /range attachRefPrefixes/.test(body)
+  })()],
+
+  ['P349 硬删笔记的版本引用查询：占位符顺序必须与 SQL 文本一致', (() => {
+    const nw = read('internal/services/noteWrite.go')
+    if (!nw) return false
+    const i = nw.indexOf('func markOrphaned(')
+    if (i < 0) return false
+    // **先剥注释**：上面的说明里逐字引用了错误写法，不剥就会把"解释"当成
+    // "还在用旧写法"，判据必然假红（第 17 轮 P304 同一坑）。
+    const body = nw
+      .slice(i, nw.indexOf('\nfunc ', i + 10))
+      .replace(/^[\t ]*\/\/.*$/gm, '')
+    // 第 23 轮的真缺陷：SQL 写成 instr(...) 在前、NOT IN 在后，而参数是先 ids
+    // 后 uid 串 —— 两个占位符错位。SQLite 把被删笔记的数字 id 当文本做子串
+    // 匹配，于是"某个历史版本的 attach_refs 里恰好含这个数字字符"的**无关
+    // 笔记**被当成引用者，附件被重绑到它名下；真正引用它的笔记被跳过。
+    // 这种错误不报错、不进日志，只能靠"文本顺序与参数顺序同源"钉住。
+    if (/WHERE instr\(attach_refs, \?\) > 0 AND note_id NOT IN/.test(body)) return false
+    if (!/WHERE note_id NOT IN \(%s\) AND instr\(attach_refs, \?\) > 0/.test(body)) return false
+    // 参数仍必须是 [ids…, " uid "]，与上面的文本同序。
+    return /append\(toArgs\(ids\), " "\+c\.uid\+" "\)/.test(body)
+  })()],
+
+  ['P350 用户显式删除写入 force_deleted_at（并清掉 kept_at 的对立意图）', (() => {
+    const svc = read('internal/services/attachmentService.go')
+    if (!svc) return false
+    const i = svc.indexOf('func MarkOrphan(')
+    if (i < 0) return false
+    const body = svc.slice(i, svc.indexOf('\nfunc ', i + 10))
+    if (!/force_deleted_at = \?/.test(body)) return false
+    // 两个意图不能同时存在：用户删了就不该还带着"我要留着"。
+    return /kept_at = NULL/.test(body)
+  })()],
+
+  ['P351 清理时对用户显式删除的行跳过复查（否则队列条目静默消失但磁盘没变）', (() => {
+    const svc = read('internal/services/attachmentService.go')
+    if (!svc) return false
+    const i = svc.indexOf('func filterOrphanVictims(')
+    if (i < 0) return false
+    const body = svc.slice(i, svc.indexOf('\nfunc ', i + 10)).replace(/^[\t ]*\/\/.*$/gm, '')
+    if (!/v\.ForceDeletedAt\.Valid \{/.test(body)) return false
+    // 跳过必须发生在"查引用"之前，否则等于没跳过。
+    const a = body.indexOf('v.ForceDeletedAt.Valid')
+    const b = body.indexOf('versionRefNote(ctx, conn, v.UID)')
+    return a >= 0 && b >= 0 && a < b
+  })()],
+
+  ['P352 CountAttachmentRefs 的 Total 含历史版本（否则 409 不告知版本引用）', (() => {
+    const svc = read('internal/services/attachmentService.go')
+    if (!svc) return false
+    if (!/func \(r AttachmentRefs\) Total\(\) int \{ return r\.Notes \+ r\.Covers \+ r\.Versions \}/.test(svc)) {
+      return false
+    }
+    const i = svc.indexOf('func CountAttachmentRefs(')
+    if (i < 0) return false
+    const body = svc.slice(i, svc.indexOf('\nfunc ', i + 10))
+    if (!/note_versions/.test(body)) return false
+    // 版本匹配必须是 " uid "（两端定界），裸 uid 会把 uid A 误判成 uid B
+    return /" "\+uid\+" "/.test(body) || /, " "\+uid\+" "\)/.test(body)
+  })()],
+
+  ['P353 409 文案把"历史版本"也算进引用（用户才能判断后果）', (() => {
+    const h = read('internal/handlers/attachmentHandler.go')
+    if (!h) return false
+    const i = h.indexOf('func inUseMessage(')
+    if (i < 0) return false
+    const body = h.slice(i, h.indexOf('\nfunc ', i + 10)).replace(/^[\t ]*\/\/.*$/gm, '')
+    return /r\.Versions/.test(body) && /历史版本/.test(body)
   })()],
 )
 

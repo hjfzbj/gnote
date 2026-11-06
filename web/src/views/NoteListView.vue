@@ -25,6 +25,7 @@ import {
   X,
 } from '@lucide/vue'
 import { api, ApiRequestError, downloadFile, exportZipFallbackName } from '../api/client'
+import { fetchAllNoteOptions } from '../api/noteOptions'
 import { noteTitlePatch } from '../state/noteTitle'
 import { inboxFolderId } from '../state/inbox'
 import { ListFilter, ListViewMode, type NoteListItem } from '@shared/types'
@@ -2446,15 +2447,28 @@ async function onMenuSelect(key: string): Promise<void> {
         else reload()
         return
       }
-      case 'merge':
+      case 'merge': {
+        /*
+         * 【第十七轮】候选从"当前视图已加载项"改为**全库**（与编辑器同一份实现）。
+         *
+         * 原实现用 `items.value`：第二栏一页 50 条，且当前可能是某个文件夹 / 标签
+         * 的视图。用户要合并到的那篇往往**不在这个视图里**，PickerDialog 的搜索
+         * 只能过滤已传入的选项 —— 表现就是"明明有那篇笔记，合并至里搜不到"。
+         * 行业口径（Notion「Move to」/ Evernote「合并笔记」）都是全库可选 + 输入即搜。
+         */
+        const all = await fetchAllNoteOptions()
+        const list = all.filter((n) => n.uid !== uid)
+        if (list.length === 0) {
+          notify('没有其他笔记可合并至')
+          return
+        }
         openPicker(
           'merge',
           '合并至…（源笔记并入目标，源进入回收站）',
-          items.value
-            .filter((n) => n.uid !== uid)
-            .map((n) => ({ key: n.uid, text: n.title || '（无标题）' })),
+          list.map((n) => ({ key: n.uid, text: n.title || '（无标题）' })),
         )
         return
+      }
       case 'move':
         /*
          * 【第二十三轮】目标列表加一项「不归入文件夹」（key = `''`）。

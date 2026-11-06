@@ -1,0 +1,25 @@
+-- 013_version_attach_refs.sql
+--
+-- 【第十七轮 · 数据安全】版本快照也必须参与"附件是否还有人用"的判定。
+--
+-- 问题：`note_versions.content` 是 zlib 压缩的 BLOB，而附件清理任务
+-- （PurgeOrphans / PruneOrphanAttachments）复查引用时只能扫 `notes.content` /
+-- `notes.metadata` —— 看不到历史版本里的 `/api/attachments/<uid>/content`。
+-- 于是「用户删掉正文里的图 → 附件进待清理队列 → 30 天后物理删除 → 用户恢复
+-- 到更早的版本」会得到一篇带裂图的笔记，且物理文件已不可恢复。
+--
+-- 做法：在写入版本时把该版正文引用到的附件 uid 抽出来，以空格分隔存进
+-- `attach_refs`（形如 `" uid1 uid2 "`，两端带空格以便用 `instr` 做**整词**
+-- 匹配，不会命中另一个 uid 的子串）。清理前用 `instr(attach_refs, ' uid ')`
+-- 复查，代价是一次字符串扫描，不需要解压任何 BLOB。
+--
+-- 为什么不用独立关联表：一行版本对多行引用会带来成倍的写入与级联维护，而
+-- 这一列的用途只有"GC 时判有没有人引用"，字符串扫描足够且随版本行一起级联
+-- 删除（note_versions 已 `ON DELETE CASCADE`）。
+--
+-- 存量行为 NULL（未回填）。NULL 与空串语义不同：
+--   · NULL  = 该行尚未建立索引，GC 复查时**必须保守地当作"可能被引用"**，
+--             由 BackfillVersionAttachRefs 在后台逐批补齐（见 attachmentService.go）；
+--   · ``    = 该版正文确实不含任何附件引用，可以安全参与清理。
+-- 保留这个区别是为了避免"迁移刚跑完、索引还是空的"这个窗口里误删附件。
+ALTER TABLE note_versions ADD COLUMN attach_refs TEXT;

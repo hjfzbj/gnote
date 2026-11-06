@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -229,18 +230,25 @@ func (h *AttachmentHandler) Delete(c *gin.Context) {
 
 // inUseMessage 把引用处数写成**用户能判断后果**的一句话。
 //
-// 分两种说法而不是合并成"被引用 N 处"：正文引用意味着"打开笔记会看到裂图"，
-// 封面引用意味着"卡片封面变成空白"，用户要据此决定删不删。两个数字都为 0 时
-// 不会走到这里（调用方已判 `Total() > 0`）。
+// 分处数而不是合并成"被引用 N 处"：正文引用意味着"打开笔记会看到裂图"，
+// 封面引用意味着"卡片封面变成空白"，历史版本引用意味着"恢复旧版本时会裂图"
+// —— 三种后果不同，用户要据此决定删不删。
+//
+// 【第二十三轮】补上"历史版本"：清理阶段会按版本引用保留附件，若 409 不提它，
+// 用户删完会发现队列里那条凭空消失（还没真删），既看不懂也删不掉。
 func inUseMessage(r services.AttachmentRefs) string {
-	switch {
-	case r.Notes > 0 && r.Covers > 0:
-		return fmt.Sprintf("该附件仍被 %d 篇笔记的正文引用、%d 处用作封面；删除后这些位置将显示不出来（30 天内可从待清理队列恢复）", r.Notes, r.Covers)
-	case r.Notes > 0:
-		return fmt.Sprintf("该附件仍被 %d 篇笔记的正文引用；删除后这些位置将显示不出来（30 天内可从待清理队列恢复）", r.Notes)
-	default:
-		return fmt.Sprintf("该附件仍被 %d 篇笔记用作封面；删除后封面将显示不出来（30 天内可从待清理队列恢复）", r.Covers)
+	var where []string
+	if r.Notes > 0 {
+		where = append(where, fmt.Sprintf("%d 篇笔记的正文引用", r.Notes))
 	}
+	if r.Covers > 0 {
+		where = append(where, fmt.Sprintf("%d 处封面引用", r.Covers))
+	}
+	if r.Versions > 0 {
+		where = append(where, fmt.Sprintf("%d 篇笔记的历史版本引用", r.Versions))
+	}
+	return fmt.Sprintf("该附件仍被 %s；删除后这些位置将显示不出来（30 天内可从待清理队列恢复）",
+		strings.Join(where, "、"))
 }
 
 // Restore 是 POST /api/attachments/:uid/restore（5.2.2 一键恢复关联）。
@@ -256,7 +264,7 @@ func (h *AttachmentHandler) Restore(c *gin.Context) {
 		WriteError(c, apierr.New(apierr.InvalidArgument, "缺少 noteUid"))
 		return
 	}
-	a, err := services.RestoreAttachment(c.Request.Context(), h.db, c.Param("uid"), req.NoteUID)
+	a, err := services.RestoreAttachment(c.Request.Context(), h.db, c.Param("uid"), req.NoteUID, services.NowISO())
 	if err != nil {
 		WriteError(c, err)
 		return

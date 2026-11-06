@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -98,6 +100,10 @@ type attachRow struct {
 	Sha        string
 	CreatedAt  string
 	OrphanedAt sql.NullString
+	// ForceDeleted 非空 = 用户显式要求删除（409 确认后的 force 删除）。
+	// 清理前**不再复查引用**：复查是给"可能被误标"的行用的安全网，
+	// 而这类行的删除是用户知情的决定（见 migration 015）。
+	ForceDeletedAt sql.NullString
 }
 
 func (r attachRow) toDTO(noteUID *string) *Attachment {
@@ -119,7 +125,7 @@ func (r attachRow) toDTO(noteUID *string) *Attachment {
 }
 
 const attachmentCols = `a.id, a.uid, a.note_id, a.filename, a.filepath, a.mime_type,
-	a.size, a.sha256, a.created_at, a.orphaned_at`
+	a.size, a.sha256, a.created_at, a.orphaned_at, a.force_deleted_at`
 
 // ── 上传 ─────────────────────────────────────────────────────────────
 
@@ -276,6 +282,10 @@ func Upload(ctx context.Context, d *sql.DB, p UploadParams) (*Attachment, error)
 
 	// ── 4) 去重 + 建行（事务内只做数据库操作，文件 IO 已在事务外完成）──
 	var out *Attachment
+	// renamed 记录"本次是否把临时文件 rename 成了正式文件"：
+	// 事务回滚时只有这种文件才是**本次产生的垃圾**，可以安全删除；
+	// 命中去重复用的是别人的文件，绝不能删（那是误删别的笔记的附件）。
+	renamed := false
 	err = db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
 		var noteID int64
 		if err := conn.QueryRowContext(ctx,
@@ -293,11 +303,34 @@ func Upload(ctx context.Context, d *sql.DB, p UploadParams) (*Attachment, error)
 			return err
 		}
 		path := finalPath
-		if existing != "" {
+		switch {
+		case existing == "":
+			if err := os.Rename(tmpPath, finalPath); err != nil {
+				return err
+			}
+			renamed = true
+		case fileExists(existing):
 			path = existing
 			_ = os.Remove(tmpPath)
-		} else if err := os.Rename(tmpPath, finalPath); err != nil {
-			return err
+		default:
+			/*
+			 * 【第二十一轮】库里有行、盘上没有文件（手工删过 uploads、数据目录
+			 * 搬过、早期版本留下的悬空 path）。
+			 *
+			 * 这条 sha256 的存量行已经是裂图状态。若仍复用它的 filepath，
+			 * 新上传的附件会**一出生就 404** —— 而这正是"重新上传同一张图
+			 * 应该能修好"的场景。改用自己的新文件，并把同 sha256 的存量行
+			 * 一并纠正到新路径：字节完全相同（按 sha256 命中），不是猜路径，
+			 * 而是把同一个 blob 的悬空引用接回去（自愈）。
+			 */
+			if err := os.Rename(tmpPath, finalPath); err != nil {
+				return err
+			}
+			renamed = true
+			if _, err := conn.ExecContext(ctx,
+				`UPDATE attachments SET filepath = ? WHERE sha256 = ?`, finalPath, sum); err != nil {
+				return err
+			}
 		}
 		/*
 		 * 第六十八轮：**同一篇笔记 + 同一份内容 = 同一行**。
@@ -320,6 +353,18 @@ func Upload(ctx context.Context, d *sql.DB, p UploadParams) (*Attachment, error)
 				   FROM attachments WHERE note_id = ? AND sha256 = ? ORDER BY id LIMIT 1`,
 				noteID, sum).Scan(&exUID, &exName, &exMime, &exPath, &exSize, &exCreated)
 			if err == nil {
+				// 【第二十二轮】复用行自己的 filepath 也可能是悬空的：同 sha256 的
+				// 另一行（别的笔记）路径是好的，于是上面走的是"复用"分支，自愈没
+				// 被触发；而这篇笔记自己那行可能指向早已不存在的文件。若直接回它，
+				// 新上传的附件**一出生就 404**，而上面刚确认 `path` 上有同字节的
+				// 文件，就地纠正即可（同一 sha256 ⇒ 同一 blob，不是猜路径）。
+				if !fileExists(exPath) && fileExists(path) {
+					if _, e := conn.ExecContext(ctx,
+						`UPDATE attachments SET filepath = ? WHERE uid = ?`, path, exUID); e != nil {
+						return e
+					}
+					exPath = path
+				}
 				// 临时文件已在上面按 sha256 命中删掉；这里只回已有行。
 				noteUID := p.NoteUID
 				out = (&attachRow{
@@ -354,6 +399,11 @@ func Upload(ctx context.Context, d *sql.DB, p UploadParams) (*Attachment, error)
 	if err != nil {
 		// 事务失败时临时文件可能还在（去重/改名都没走到），清掉避免留垃圾。
 		_ = os.Remove(tmpPath)
+		// 已经 rename 到正式路径的（新文件或自愈路径）随事务回滚一起作废：
+		// 库里没有任何行指向它，留着只能等 24h 后的磁盘对账扫走。
+		if renamed {
+			_ = os.Remove(finalPath)
+		}
 		return nil, err
 	}
 	return out, nil
@@ -391,6 +441,16 @@ func dateDirOf(now string) string {
 		return filepath.Join(now[:4], now[5:7])
 	}
 	return filepath.Join("0000", "00")
+}
+
+// fileExists 判断路径上是否真有一个普通文件。
+//
+// 用于 sha256 去重：库里的 filepath 只是"应该在这里"，磁盘才是事实。
+// 只用 os.Stat 的 err==nil 不够 —— 目录同名也算存在，会让去重把附件指到一个
+// 目录上（打开即 500）。
+func fileExists(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.Mode().IsRegular()
 }
 
 // cleanFilename 把用户文件名收敛成**仅用于展示**的安全串。
@@ -436,7 +496,7 @@ func GetAttachmentFile(ctx context.Context, d *sql.DB, uid string) (*Attachment,
 		   FROM attachments a LEFT JOIN notes n ON n.id = a.note_id
 		  WHERE a.uid = ?`, uid).
 		Scan(&r.ID, &r.UID, &r.NoteID, &r.Filename, &r.Filepath, &r.Mime, &r.Size,
-			&r.Sha, &r.CreatedAt, &r.OrphanedAt, &noteUID)
+			&r.Sha, &r.CreatedAt, &r.OrphanedAt, &r.ForceDeletedAt, &noteUID)
 	if err == sql.ErrNoRows {
 		return nil, "", apierr.New(apierr.NotFound, "附件不存在")
 	}
@@ -520,7 +580,7 @@ func ListAttachments(ctx context.Context, d *sql.DB, p ListAttachmentsParams) ([
 		var sc scanned
 		if err := rows.Scan(&sc.r.ID, &sc.r.UID, &sc.r.NoteID, &sc.r.Filename, &sc.r.Filepath,
 			&sc.r.Mime, &sc.r.Size, &sc.r.Sha, &sc.r.CreatedAt, &sc.r.OrphanedAt,
-			&sc.noteUID); err != nil {
+			&sc.r.ForceDeletedAt, &sc.noteUID); err != nil {
 			return nil, nil, err
 		}
 		got = append(got, sc)
@@ -584,13 +644,46 @@ func GetAttachmentStats(ctx context.Context, d *sql.DB) (*AttachmentStats, error
 	return &out, nil
 }
 
+// noteCoverExpr 返回"某篇笔记的封面值"这个 SQL 表达式（缺省空串）。
+//
+// 【第二十一轮】引用判定必须**只认 cover 这一个键**，不能对整段 metadata 做
+// `instr(metadata, uid)`。原因：metadata 里还有一个 `imageSizes`，它以附件 uid
+// 为**键**记录图片显示档位（5.14）；那是渲染记账，不是"还在用这张图"。
+//
+// 用整段匹配的后果是**永久漏删**：用户把图从正文里删掉后，`imageSizes` 里那条键
+// 没人清（前端只在改尺寸时写入、从不删除），于是这篇笔记永远"引用"着它 ——
+// 附件既进不了待清理队列、也永远不会被删，正是 5.10「避免磁盘只增不减」要消除的
+// 状态；同时 `CountAttachmentRefs` 会把它算成"1 处用作封面"，删除时的 409 文案
+// 也跟着说错（"仍被 1 篇笔记用作封面"，其实正文引用）。
+//
+// `json_valid` 兜底：metadata 是用户可写的自由 JSON，坏 JSON 不能让整条 SQL 报错
+// （那会让清理任务整轮失败）。历史写法 `/api/attachments/<uid>/content` 里含 uid，
+// 用 `instr` 仍然命中，新旧两种 cover 形态都照顾到。
+func noteCoverExpr(alias string) string {
+	return `COALESCE(json_extract(CASE WHEN json_valid(` + alias + `.metadata)
+	                               THEN ` + alias + `.metadata ELSE '{}' END, '$.cover'), '')`
+}
+
+// noteRefsAttachmentExpr 是"这篇笔记是否引用了该附件"的**唯一** SQL 谓词。
+//
+// `uidExpr` 是 uid 的 SQL 写法：主查询里传 `"?"`（两处占位符各填一次 uid），
+// 关联子查询里传 `"a.uid"`（直接引用外层列，不必重复传参）。所有需要判引用的
+// 地方 —— 删除前的 409 守卫、孤儿复查、未使用补标、笔记硬删时的重绑 —— 必须
+// 共用它，否则又是"两处口径"（同一张图在一处算引用、在另一处不算）。
+func noteRefsAttachmentExpr(alias, uidExpr string) string {
+	return `(instr(` + alias + `.content, ` + uidExpr + `) > 0
+	         OR instr(` + noteCoverExpr(alias) + `, ` + uidExpr + `) > 0)`
+}
+
 // AttachmentRefs 是"这个附件还被哪些地方引用"的只读统计（第七十三轮）。
 //
 // 两处引用形态不同，必须分开数：
 //   - **正文**：内容里出现 `/api/attachments/<uid>/content`（`instr` 命中 uid 即算，
 //     uid 是随机串，误命中概率可忽略）；
 //   - **封面**：`metadata.cover` 存的是附件 uid（见 AttachmentUIDFromCover），
-//     所以 `instr(metadata, uid)` 即可。
+//     取 `$.cover` 后 `instr` 命中即算。
+//
+// `metadata.imageSizes` **不算引用**（见 noteCoverExpr 的注释）。
 //
 // 统计**包含回收站里的笔记**：回收站里的笔记随时可能被恢复，此时它的图片必须
 // 还在（5.2.2 的"回收站笔记的附件保持可用"）。只数未删除的笔记会给出一个
@@ -598,12 +691,19 @@ func GetAttachmentStats(ctx context.Context, d *sql.DB) (*AttachmentStats, error
 type AttachmentRefs struct {
 	Notes  int `json:"notes"`
 	Covers int `json:"covers"`
+	// Versions 是"历史版本快照里还留着这张图"的篇数（第二十三轮）。
+	//
+	// 必须计入 409 判定：否则用户在附件页删掉一张"正文已删、旧版本还有"的图时
+	// 不会收到任何提示，而清理时的版本复查又会把它救回来 —— 队列里的条目消失、
+	// 磁盘一点没变，用户既看不懂也删不掉。把它算进引用，409 文案才能如实说
+	// "历史版本仍引用"，用户确认后（force）清理才敢真删。
+	Versions int `json:"versions"`
 }
 
 // Total 是总引用处数（0 表示可以安全地移入待清理队列）。
-func (r AttachmentRefs) Total() int { return r.Notes + r.Covers }
+func (r AttachmentRefs) Total() int { return r.Notes + r.Covers + r.Versions }
 
-// CountAttachmentRefs 统计某个附件仍被多少篇笔记引用（正文 / 封面分开）。
+// CountAttachmentRefs 统计某个附件仍被多少篇笔记引用（正文 / 封面 / 历史版本分开）。
 func CountAttachmentRefs(ctx context.Context, d *sql.DB, uid string) (AttachmentRefs, error) {
 	var r AttachmentRefs
 	if uid == "" {
@@ -611,12 +711,30 @@ func CountAttachmentRefs(ctx context.Context, d *sql.DB, uid string) (Attachment
 	}
 	err := d.QueryRowContext(ctx,
 		`SELECT (SELECT COUNT(*) FROM notes WHERE instr(content, ?) > 0),
-		        (SELECT COUNT(*) FROM notes WHERE metadata IS NOT NULL AND instr(metadata, ?) > 0)`,
-		uid, uid).Scan(&r.Notes, &r.Covers)
+		        (SELECT COUNT(*) FROM notes WHERE instr(`+noteCoverExpr("notes")+`, ?) > 0),
+		        (SELECT COUNT(*) FROM (SELECT 1 FROM note_versions
+		                                WHERE instr(attach_refs, ?) > 0 LIMIT 1))`,
+		uid, uid, " "+uid+" ").Scan(&r.Notes, &r.Covers, &r.Versions)
 	if err != nil {
 		return r, err
 	}
 	return r, nil
+}
+
+// CountAttachmentRefsWithVersions 在 CountAttachmentRefs 之上把**历史版本**也算进来。
+//
+// 用在"要不要把某个附件立刻送进待清理队列"这类决定上（移除封面、替换封面）：
+// 只看现行正文会得到一个偏小的结论 —— 用户可能刚从历史版本里恢复了引用，
+// 或者版本里还留着这张图。返回 0 才允许 MarkOrphan。
+//
+// 【第二十三轮】`CountAttachmentRefs` 已经把版本算进 Total 了，这里是同一口径的
+// 薄封装（保留函数名以免调用点散成两套语义）。
+func CountAttachmentRefsWithVersions(ctx context.Context, d *sql.DB, uid string) (int, error) {
+	refs, err := CountAttachmentRefs(ctx, d, uid)
+	if err != nil {
+		return 0, err
+	}
+	return refs.Total(), nil
 }
 
 // MarkOrphan 删除附件 = 标记待清理（6.5 / 5.2.2）。
@@ -628,12 +746,19 @@ func CountAttachmentRefs(ctx context.Context, d *sql.DB, uid string) (Attachment
 // 脱离的时刻。若每次删除都写成 now，则"反复删除同一个孤儿"会把 30 天保留期
 // 无限续期 —— 清理任务永远删不掉它，磁盘照样只增不减，而这恰恰是 5.10 设立
 // 保留期要解决的问题。DELETE 语义上幂等（重复删仍返回 204），但保留期必须有起点。
+// 【第二十三轮 · force_deleted_at】这是**用户显式**的删除动作（附件管理页的
+// "移入待清理"，或编辑器里删图后由前端调用），与硬删笔记产生的孤儿不同：
+// 后者可能是误标、需要清理前复查救回；前者已在 409 弹窗里确认过后果
+// （"这些位置将显示不出来"）。写这一列，清理时才敢照删。
+//
+// 与 `kept_at` 相反：用户点"恢复关联"会清掉它。
 func MarkOrphan(ctx context.Context, d *sql.DB, uid, now string) error {
 	return db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx,
 			`UPDATE attachments
-			    SET note_id = NULL, orphaned_at = COALESCE(orphaned_at, ?)
-			  WHERE uid = ?`, now, uid)
+			    SET note_id = NULL, orphaned_at = COALESCE(orphaned_at, ?),
+			        kept_at = NULL, force_deleted_at = ?
+			  WHERE uid = ?`, now, now, uid)
 		if err != nil {
 			return err
 		}
@@ -648,8 +773,42 @@ func MarkOrphan(ctx context.Context, d *sql.DB, uid, now string) error {
 	})
 }
 
+// rebindOrphanAttachments 保存 / 回滚笔记后，把"正文或 metadata 现在引用了、
+// 却还在待清理队列里"的附件就地拉回（第二十轮 · P1 的自愈方向）。
+//
+// 与 MarkUnusedAttachments 是一对：一边把不再被引用的送进队列，一边把重新被
+// 引用的拉出来。没有这一步，用户在正文里删了图又加回来（或补插刚上传的附件），
+// 附件管理里那张图仍在"待清理"、倒计时还在走 —— 明明此刻它就在正文里。
+//
+// 用 SQL 反向匹配而不是在 Go 里解析正文：`instr(content, uid)` 与
+// CountAttachmentRefs 同一谓词，不出"两处口径"；orphaned 行通常很少
+// （走部分索引 `idx_attach_orphan`），正常状态下这条 UPDATE 命中 0 行。
+func rebindOrphanAttachments(ctx context.Context, conn *sql.Conn, noteID int64, content, meta string) error {
+	// 只认正文与**封面**：metadata 里的 imageSizes 键不是引用（见 noteCoverExpr）。
+	// 若这里对整段 metadata 做 instr，正文删掉图之后残留的尺寸键会在**每次保存**
+	// 时把附件从待清理队列里拉回来 —— 与 MarkUnusedAttachments 互相抵消，
+	// 结果是永远标不上、永远不删。
+	// 【第二十三轮】这里**不排除** `force_deleted_at`：保存正文（或恢复历史版本）
+	// 是比"附件页删除"更晚的动作，且正文里明确写着这张图 —— 此刻还把它留在
+	// 待清理队列里，等于让"用户刚写下的正文"指向一张马上会被删的图。
+	// 清理时的引用复查又是另一回事（那一步尊重 force 意图，见 filterOrphanVictims）。
+	cover := coverValue(meta)
+	_, err := conn.ExecContext(ctx,
+		`UPDATE attachments SET note_id = ?, orphaned_at = NULL
+		  WHERE orphaned_at IS NOT NULL
+		    AND (instr(?, uid) > 0 OR instr(?, uid) > 0)`, noteID, content, cover)
+	return err
+}
+
 // RestoreAttachment 一键恢复关联（5.2.2）：清 orphaned_at 并绑定笔记。
-func RestoreAttachment(ctx context.Context, d *sql.DB, uid, noteUID string) (*Attachment, error) {
+//
+// 【第二十一轮】同时写 `kept_at`：这个动作是用户**显式**声明"这个文件我要留着"，
+// 而绑定本身不足以表达意图 —— 正文里并没有引用它，`MarkUnusedAttachments`
+// 第二天 04:00 就会以"绑着但零引用"为由把它重新标回待清理队列，
+// 30 天后物理删除。用户点了"恢复关联"却在一个月后收到文件消失，属于
+// **静默违背显式意图**。kept_at 非空的行不参与未使用补标，直到用户再次
+// 显式删除（`MarkOrphan` 会清掉它）或所属笔记被彻底删除（`markOrphaned` 同样清）。
+func RestoreAttachment(ctx context.Context, d *sql.DB, uid, noteUID, now string) (*Attachment, error) {
 	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
 		var noteID int64
 		if err := conn.QueryRowContext(ctx,
@@ -660,8 +819,9 @@ func RestoreAttachment(ctx context.Context, d *sql.DB, uid, noteUID string) (*At
 			return err
 		}
 		res, err := conn.ExecContext(ctx,
-			`UPDATE attachments SET note_id = ?, orphaned_at = NULL
-			  WHERE uid = ? AND orphaned_at IS NOT NULL`, noteID, uid)
+			`UPDATE attachments
+			    SET note_id = ?, orphaned_at = NULL, kept_at = ?, force_deleted_at = NULL
+			  WHERE uid = ? AND orphaned_at IS NOT NULL`, noteID, now, uid)
 		if err != nil {
 			return err
 		}
@@ -717,7 +877,7 @@ func ListOrphans(ctx context.Context, d *sql.DB, limit int) (*OrphanQueue, error
 		var r attachRow
 		var noteUID sql.NullString
 		if err := rows.Scan(&r.ID, &r.UID, &r.NoteID, &r.Filename, &r.Filepath, &r.Mime,
-			&r.Size, &r.Sha, &r.CreatedAt, &r.OrphanedAt, &noteUID); err != nil {
+			&r.Size, &r.Sha, &r.CreatedAt, &r.OrphanedAt, &r.ForceDeletedAt, &noteUID); err != nil {
 			return nil, err
 		}
 		// 计数与体积**必须遍历全部行**，不能因为 items 够了就 break ——
@@ -757,6 +917,12 @@ type PurgeResult struct {
 // 而他在列表里明明看见那些条目。30 天保留期的本意是防误删（对**自动**行为），
 // 用户显式点按钮时不适用。
 func PurgeOrphans(ctx context.Context, d *sql.DB) (*PurgeResult, error) {
+	// 【第十七轮 · A9】先把存量版本行的附件引用索引补上（migration 013 之前写入
+	// 的版本行 attach_refs 是 NULL）。补不完时 filterOrphanVictims 会保守跳过，
+	// 用户点"立即清理"不会删掉任何东西 —— 这比误删安全得多。
+	if _, err := BackfillVersionAttachRefs(ctx, d, 200, 100, 20*time.Second); err != nil {
+		return nil, err
+	}
 	var victims []attachRow
 	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
 		rows, err := conn.QueryContext(ctx,
@@ -767,7 +933,7 @@ func PurgeOrphans(ctx context.Context, d *sql.DB) (*PurgeResult, error) {
 		for rows.Next() {
 			var r attachRow
 			if err := rows.Scan(&r.ID, &r.UID, &r.NoteID, &r.Filename, &r.Filepath, &r.Mime,
-				&r.Size, &r.Sha, &r.CreatedAt, &r.OrphanedAt); err != nil {
+				&r.Size, &r.Sha, &r.CreatedAt, &r.OrphanedAt, &r.ForceDeletedAt); err != nil {
 				_ = rows.Close()
 				return err
 			}
@@ -781,8 +947,22 @@ func PurgeOrphans(ctx context.Context, d *sql.DB) (*PurgeResult, error) {
 		if len(victims) == 0 {
 			return nil
 		}
-		_, err = conn.ExecContext(ctx, `DELETE FROM attachments WHERE orphaned_at IS NOT NULL`)
-		return err
+		// 【第十七轮 · A1】删行前复查全库引用：force=1 删掉的附件可能仍被
+		// 正文 / metadata 引用，直接删行会留下"正文仍引用但图片已删"的裂图。
+		// 仍被引用的行不删、清 orphaned_at 并重新绑定到引用它的笔记。
+		deletable, err := filterOrphanVictims(ctx, conn, victims)
+		if err != nil {
+			return err
+		}
+		// 只删确认零引用的行（按 id 逐条，避免把复查中重绑的行一并删掉）。
+		for _, v := range deletable {
+			if _, err := conn.ExecContext(ctx,
+				`DELETE FROM attachments WHERE id = ?`, v.ID); err != nil {
+				return err
+			}
+		}
+		victims = deletable // 事务外只对真正删掉的行做物理删除
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -791,7 +971,14 @@ func PurgeOrphans(ctx context.Context, d *sql.DB) (*PurgeResult, error) {
 	for _, v := range victims {
 		freed, err := removeIfUnreferenced(ctx, d, v.Sha, v.Filepath)
 		if err != nil {
-			continue // 单个文件删不掉不应让整批结果失败
+			// 【第十七轮 · A4】物理删除失败时把该数据库行原样补回（保留原
+			// orphaned_at，下一轮 GC 按原起点重试），绝不留下"库里无行、盘上
+			// 有文件"这种没有任何对账任务会再扫到的永久垃圾；补行也失败则
+			// 整批返回错误，不再静默吞掉。
+			if rerr := reinsertOrphanAttachment(ctx, d, v); rerr != nil {
+				return nil, rerr
+			}
+			continue
 		}
 		res.Deleted++
 		res.Freed += freed
@@ -805,12 +992,39 @@ func PurgeOrphans(ctx context.Context, d *sql.DB) (*PurgeResult, error) {
 //
 //	① 先补记：把 `note_id IS NULL AND orphaned_at IS NULL` 的行统一设为
 //	   `orphaned_at = now()`（兜底 ON DELETE SET NULL 造成的漏标）；
-//	② 再删除 `orphaned_at < now() - attachment_retain_days` 的行与磁盘文件
+//	② 再补标"未使用"：`note_id` 还在、但正文 / metadata / 历史版本三处都零引用
+//	   的行（见 MarkUnusedAttachments）—— 用户把正文里的图删掉后就落在这个缝隙里；
+//	③ 再删除 `orphaned_at < now() - attachment_retain_days` 的行与磁盘文件
 //	   （删除前确认无其他行引用同一 sha256）。
 //
 // 调度（每天 04:00 用户时区）与 5.8.2 / 5.9 的两处清理同属一个尚未落地的能力，
 // 统一收口时一并处理；本批只在启动时调用一次，与 PruneDailyStats 同口径。
 func PruneOrphanAttachments(ctx context.Context, d *sql.DB, now string) (*PurgeResult, error) {
+	// 【第十七轮 · A9】与 PurgeOrphans 同一顺序：先补版本引用索引，再清理。
+	// 这里不把回填失败升级为任务失败 —— 下一轮（30 min 后）会重试，而清理本身
+	// 因为有保守分支不会误删。
+	if n, err := BackfillVersionAttachRefs(ctx, d, 200, 200, 30*time.Second); err != nil {
+		log.Printf("WARN: 版本附件引用索引回填失败: %v", err)
+	} else if n > 0 {
+		log.Printf("已补建 %d 个历史版本的附件引用索引", n)
+	}
+	// 【第十九轮 · P1】保留期严格按 `attachment_retain_days`，**不**与
+	// `trash_retain_days` 取较大值。
+	//
+	// 第十七轮曾在这里取 max，理由是"回收站笔记可恢复，附件不该先于它被释放"。
+	// 那个理由在 A1/A2/A3 落地后已经不成立，而且与 5.2.2 的明文
+	// 「宽限期固定 `attachment_retain_days`，与 `trash_retain_days` **解耦**」相违：
+	//
+	//   - 软删到回收站**不标记** `orphaned_at`（5.2.2），回收站笔记的附件本来就
+	//     不在待清理队列里，不存在"比笔记先被释放"；
+	//   - 真正可能被误标 orphan 的异常行，`filterOrphanVictims` 删前会复查
+	//     全库正文 + metadata + 历史版本快照（含回收站笔记），仍被引用就重绑并
+	//     清掉 `orphaned_at`。安全由**复查**保证，不靠把窗口拉长；
+	//   - 取 max 的实际后果是"附件保留期设成 1 天却不生效"—— 一个与设置页
+	//     承诺不符、可被用户直接感知的偏差。
+	//
+	// 设计上的串行关系（5.2.2 时间线）仍然成立：笔记进回收站 → trash 天后被
+	// PruneTrash 物理删除并标记附件 → 再过 attachment 天物理删附件。
 	days := prefInt(ctx, d, "attachment_retain_days", 30)
 	today := todayDate(ctx, d, now)
 	base, err := time.Parse("2006-01-02", today)
@@ -835,6 +1049,15 @@ func PruneOrphanAttachments(ctx context.Context, d *sql.DB, now string) (*PurgeR
 		}
 		res.Marked = int(n)
 
+		// ② 未使用补标（第二十轮 · P1）：见 MarkUnusedAttachments 的注释。
+		// 必须在 ③ 之前 —— 本轮新标出来的行 orphaned_at = now()，离 30 天 cutoff
+		// 还远，不会在同一轮被删掉。顺序在这里只是让"队列与统计"当轮就如实反映。
+		if u, err := MarkUnusedAttachments(ctx, conn, now, 200); err != nil {
+			return err
+		} else {
+			res.Marked += u
+		}
+
 		rows, err := conn.QueryContext(ctx,
 			`SELECT `+attachmentCols+` FROM attachments a WHERE a.orphaned_at < ?`, cutoff)
 		if err != nil {
@@ -843,7 +1066,7 @@ func PruneOrphanAttachments(ctx context.Context, d *sql.DB, now string) (*PurgeR
 		for rows.Next() {
 			var r attachRow
 			if err := rows.Scan(&r.ID, &r.UID, &r.NoteID, &r.Filename, &r.Filepath, &r.Mime,
-				&r.Size, &r.Sha, &r.CreatedAt, &r.OrphanedAt); err != nil {
+				&r.Size, &r.Sha, &r.CreatedAt, &r.OrphanedAt, &r.ForceDeletedAt); err != nil {
 				_ = rows.Close()
 				return err
 			}
@@ -857,9 +1080,20 @@ func PruneOrphanAttachments(ctx context.Context, d *sql.DB, now string) (*PurgeR
 		if len(victims) == 0 {
 			return nil
 		}
-		_, err = conn.ExecContext(ctx,
-			`DELETE FROM attachments WHERE orphaned_at < ?`, cutoff)
-		return err
+		// 【第十七轮 · A1】同 PurgeOrphans：删行前复查全库引用，仍被引用的
+		// 行不删、重绑并清脱离标记。
+		deletable, err := filterOrphanVictims(ctx, conn, victims)
+		if err != nil {
+			return err
+		}
+		for _, v := range deletable {
+			if _, err := conn.ExecContext(ctx,
+				`DELETE FROM attachments WHERE id = ?`, v.ID); err != nil {
+				return err
+			}
+		}
+		victims = deletable
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -867,12 +1101,94 @@ func PruneOrphanAttachments(ctx context.Context, d *sql.DB, now string) (*PurgeR
 	for _, v := range victims {
 		freed, err := removeIfUnreferenced(ctx, d, v.Sha, v.Filepath)
 		if err != nil {
+			// 【第十七轮 · A4】同 PurgeOrphans：物理删除失败则补回行让 GC 重试。
+			if rerr := reinsertOrphanAttachment(ctx, d, v); rerr != nil {
+				return nil, rerr
+			}
 			continue
 		}
 		res.Deleted++
 		res.Freed += freed
 	}
 	return res, nil
+}
+
+// unusedAttachGrace 是"刚上传、还没写进正文"的宽限窗口。
+//
+// 与磁盘对账的 `orphanFileGrace` 同量级、同理由 —— 一个概念只用一个数：上传后
+// 编辑器把 `![](/api/attachments/<uid>/content)` 插进正文、1.5 s 防抖后才 PUT
+// 到服务端；24 h 让"上传完就离开、第二天接着写"也不至于被判成未使用。
+const unusedAttachGrace = 24 * time.Hour
+
+// MarkUnusedAttachments 把"事实上已脱离笔记、但 note_id 还挂着"的附件补标进
+// 待清理队列（第二十轮 · P1）。
+//
+// 【为什么必须有这一步】`attachments.note_id` 只表示"上传时绑定过"，设计 5.2.2
+// 的引用判据表已经明确它**不能单独**作为"仍被引用"的依据。用户在正文里删掉一张
+// 图之后：行仍挂着 `note_id` ⇒ 不满足 ① 的 `note_id IS NULL`；`orphaned_at` 仍是
+// NULL ⇒ 不满足 ③ 的 `orphaned_at < cutoff`。于是它既不进待清理队列、也永不被
+// 删除 —— 磁盘只增不减，正是 5.10「避免磁盘只增不减」要消除的状态。
+//
+// 【判据与清理同源】正文 + metadata + 历史版本三处（与 CountAttachmentRefs /
+// filterOrphanVictims 完全一致），且**不加 `deleted_at IS NULL`**：回收站笔记仍
+// 可恢复，它引用的附件必须算"仍被引用"。
+//
+// 【为什么不需要游标】标记后 `orphaned_at` 非空，下一轮自然不再入选；单轮取前
+// batch 条，攒量大时多轮推进即可，不会卡在同一批"跳过"上。
+//
+// 【误标的两个安全网】24 h 宽限避开"刚上传还没插进正文"；即使误标也只是进队列
+// （30 天内可一键恢复），而真正删除前 filterOrphanVictims 会再复查一次，届时
+// 正文已引用就重绑并清标记 —— 不会出现"在用却被删"。
+func MarkUnusedAttachments(ctx context.Context, conn *sql.Conn, now string, batch int) (int, error) {
+	if batch <= 0 {
+		batch = 200
+	}
+	// 存量版本行还没回填 attach_refs 时"历史版本是否引用"无法判断。
+	// 与 filterOrphanVictims 同口径：宁可这一轮不标，也不制造假孤儿。
+	if pending, err := versionRefsPending(ctx, conn); err != nil {
+		return 0, err
+	} else if pending {
+		log.Printf("WARN: note_versions.attach_refs 尚未回填完成，本轮跳过未使用附件补标")
+		return 0, nil
+	}
+	graceBefore := parseTS(now).Add(-unusedAttachGrace).UTC().Format("2006-01-02T15:04:05Z")
+	rows, err := conn.QueryContext(ctx,
+		`SELECT a.id FROM attachments a
+		  WHERE a.orphaned_at IS NULL
+		    AND a.kept_at IS NULL
+		    AND a.note_id IS NOT NULL
+		    AND a.created_at < ?
+		    AND NOT EXISTS (SELECT 1 FROM notes n WHERE `+noteRefsAttachmentExpr("n", "a.uid")+`)
+		    AND NOT EXISTS (SELECT 1 FROM note_versions v
+		                     WHERE instr(v.attach_refs, ' ' || a.uid || ' ') > 0)
+		  ORDER BY a.id
+		  LIMIT ?`, graceBefore, batch)
+	if err != nil {
+		return 0, err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, err
+	}
+	// 必须读完并关闭游标再写：SQLite 单写连接上未结束的读游标会挡住后续 UPDATE。
+	_ = rows.Close()
+	for _, id := range ids {
+		if _, err := conn.ExecContext(ctx,
+			`UPDATE attachments SET note_id = NULL, orphaned_at = ? WHERE id = ?`,
+			now, id); err != nil {
+			return 0, err
+		}
+	}
+	return len(ids), nil
 }
 
 // removeIfUnreferenced 无其他行引用同一 sha256 时才删物理文件（5.10）。
@@ -898,4 +1214,315 @@ func removeIfUnreferenced(ctx context.Context, d *sql.DB, sha, path string) (int
 		return 0, err
 	}
 	return st.Size(), nil
+}
+
+// filterOrphanVictims 删行前复查附件是否仍被任何笔记的 content / metadata 引用
+// （第十七轮 · A1），以及是否仍被任何**历史版本**引用（第十七轮 A9）。
+//
+// 谓词与 CountAttachmentRefs 同源：全库、含回收站笔记（回收站可恢复，其引用必须
+// 算"仍被引用"）。仍被引用的行**不删**：清掉 orphaned_at 并把 note_id 重新绑定到
+// 引用它的某篇笔记，保证后续不再被反复当孤儿补记；只有零引用的行才返回给调用方删除。
+//
+// 版本快照这一条是必须的：`note_versions.content` 是 zlib 压缩的 BLOB，
+// 库内的 content 扫描看不到它。用户删掉正文里的图之后点"恢复历史版本"，
+// 恢复出来的正文里那张图的 uid 还在，而物理文件已经没了 —— 裂图且不可恢复。
+func filterOrphanVictims(ctx context.Context, conn *sql.Conn, victims []attachRow) ([]attachRow, error) {
+	if len(victims) == 0 {
+		return nil, nil
+	}
+	// 【第十七轮 · A9】存量版本行（migration 013 之前的）还没有 attach_refs。
+	// 此时"历史版本是否引用"无法判断，宁可这一轮不删 —— 附件已经等了 30 天，
+	// 再多等一天没有任何损失；反过来误删是不可恢复的。
+	if pending, err := versionRefsPending(ctx, conn); err != nil {
+		return nil, err
+	} else if pending {
+		log.Printf("WARN: note_versions.attach_refs 尚未回填完成，本轮跳过附件清理")
+		return nil, nil
+	}
+	var deletable []attachRow
+	for _, v := range victims {
+		// 【第二十三轮】用户显式删除的行**跳过复查**。
+		//
+		// 复查（版本 + 正文/封面）是给"可能被误标"的孤儿用的安全网：那些行由
+		// 硬删笔记 / 补记产生，判错就等于误删用户的图。但 `force_deleted_at`
+		// 非空意味着用户在 409 弹窗里看过"这些位置将显示不出来"并确认 ——
+		// 再回头把它救回来，是**静默违背显式意图**：队列里的条目消失，
+		// 用户以为删掉了，磁盘却一点没变。
+		if v.ForceDeletedAt.Valid {
+			deletable = append(deletable, v)
+			continue
+		}
+		refID, err := versionRefNote(ctx, conn, v.UID)
+		if err != nil {
+			return nil, err
+		}
+		if refID == 0 {
+			err = conn.QueryRowContext(ctx,
+				`SELECT id FROM notes WHERE `+noteRefsAttachmentExpr("notes", "?")+` LIMIT 1`,
+				v.UID, v.UID).Scan(&refID)
+			if err != nil && err != sql.ErrNoRows {
+				return nil, err
+			}
+			if err == sql.ErrNoRows {
+				refID = 0
+			}
+		}
+		if refID != 0 {
+			// 仍被引用：重绑 + 清脱离标记，避免被定时任务 ① 补记反复标成孤儿。
+			if _, e := conn.ExecContext(ctx,
+				`UPDATE attachments SET note_id = ?, orphaned_at = NULL WHERE id = ?`,
+				refID, v.ID); e != nil {
+				return nil, e
+			}
+			continue
+		}
+		deletable = append(deletable, v)
+	}
+	return deletable, nil
+}
+
+// rowQuerier 让同一段"查一行"的逻辑既能跑在事务连接（*sql.Conn）上，
+// 也能跑在池（*sql.DB）上 —— 事务内必须用 conn（见 db.WithWriteTx 注释），
+// 事务外只能用池，两处判据必须同源，否则又是一份"两处口径"。
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// versionRefNote 返回仍在**历史版本**里引用该附件的笔记 id（0 表示没有）。
+//
+// 匹配用 `" uid "`（两端定界）而不是裸 uid：extractAttachRefs 写出的就是这种形态，
+// 定界后不会把 uid A 误判成 uid B。
+func versionRefNote(ctx context.Context, q rowQuerier, uid string) (int64, error) {
+	if uid == "" {
+		return 0, nil
+	}
+	var noteID int64
+	err := q.QueryRowContext(ctx,
+		`SELECT note_id FROM note_versions WHERE instr(attach_refs, ?) > 0 LIMIT 1`,
+		" "+uid+" ").Scan(&noteID)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	return noteID, err
+}
+
+// versionRefsPending 判断是否还有未回填 attach_refs 的存量版本行。
+func versionRefsPending(ctx context.Context, conn *sql.Conn) (bool, error) {
+	var n int
+	if err := conn.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM (SELECT 1 FROM note_versions WHERE attach_refs IS NULL LIMIT 1)`).
+		Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// BackfillVersionAttachRefs 给存量版本行补建附件引用索引（migration 013）。
+//
+// 迁移只能加列，"解压 BLOB 抽 uid"必须在 Go 侧做，因此放在定时任务里**逐批**进行：
+// 每批 batch 行、最多 maxBatches 批、整体不超过 budget，避免把 04:00 的清理窗口
+// 拖长。返回本次补建的行数。
+//
+// 必须在 PruneOrphanAttachments 之前跑：两者同在一个每日任务里，顺序反了会让那一轮
+// 清理因为"索引未建好"而空转（见 filterOrphanVictims 的保守分支）。
+func BackfillVersionAttachRefs(ctx context.Context, d *sql.DB, batch, maxBatches int, budget time.Duration) (int, error) {
+	if batch <= 0 {
+		batch = 200
+	}
+	if maxBatches <= 0 {
+		maxBatches = 200
+	}
+	deadline := time.Now().Add(budget)
+	type pendingRow struct {
+		id   int64
+		blob []byte
+	}
+	total := 0
+	for i := 0; i < maxBatches; i++ {
+		if budget > 0 && time.Now().After(deadline) {
+			break
+		}
+		var rows []pendingRow
+		rs, err := d.QueryContext(ctx,
+			`SELECT id, content FROM note_versions WHERE attach_refs IS NULL LIMIT ?`, batch)
+		if err != nil {
+			return total, err
+		}
+		for rs.Next() {
+			var r pendingRow
+			if err := rs.Scan(&r.id, &r.blob); err != nil {
+				_ = rs.Close()
+				return total, err
+			}
+			rows = append(rows, r)
+		}
+		if err := rs.Err(); err != nil {
+			_ = rs.Close()
+			return total, err
+		}
+		_ = rs.Close()
+		if len(rows) == 0 {
+			break
+		}
+		// 读完一批再写：不要在同一批里"边读游标边写同一张表"。
+		for _, r := range rows {
+			// 解压失败（历史坏数据）也要落一个空串，否则这一行会永远卡在
+			// NULL 上、让每次清理都走保守分支 —— 那等于孤儿清理永久失效。
+			text, derr := decompress(r.blob)
+			if derr != nil {
+				text = ""
+			}
+			if _, err := d.ExecContext(ctx,
+				`UPDATE note_versions SET attach_refs = ? WHERE id = ?`,
+				extractAttachRefs(text), r.id); err != nil {
+				return total, err
+			}
+			total++
+		}
+	}
+	return total, nil
+}
+
+// ── 磁盘对账（第十七轮 · A10）────────────────────────────────────────
+
+// SweepResult 是磁盘对账的结果。
+type SweepResult struct {
+	Deleted int   `json:"deleted"`
+	Freed   int64 `json:"freedBytes"`
+	// Skipped 是落在宽限期内、本轮暂不处理的文件数（可能是正在上传的半成品）。
+	Skipped int `json:"skipped"`
+}
+
+// orphanFileGrace 是磁盘对账的宽限期。
+//
+// 上传是"先写 `<uid>.<ext>.part` → 再 rename → 再 INSERT 行"，中间任何一步崩溃
+// 都会留下"盘上有、库里没有"的文件。24 h 足以覆盖任何正常上传，也不会把用户
+// 手动放进 uploads 目录的东西立刻删掉。
+const orphanFileGrace = 24 * time.Hour
+
+// pathKey 把路径归一成可比较的键（Windows 盘符与路径大小写不敏感）。
+func pathKey(p string) string {
+	k := filepath.Clean(p)
+	if runtime.GOOS == "windows" {
+		k = strings.ToLower(k)
+	}
+	return k
+}
+
+// absKey 在 pathKey 之上再把相对路径解析成绝对路径。
+//
+// 正常路径不会走到这里：`config.Load` 会把 `DATA_DIR` 按可执行文件所在目录解析成
+// **绝对路径**（resolvePath），所以本服务自己写库的 `filepath` 一直是绝对的。
+// 相对写法的行只来自三种存量来源：早期版本写的库、外部工具/脚本直接改过的行、
+// 以及从别处导入的数据。
+//
+// 为什么不能不处理：这类行与 Walk 出来的绝对路径永远匹配不上，会被当成"库里没有
+// 这个文件"。上一轮的修法是"只要有一条库内路径不在 uploads 前缀下就整轮放弃"，
+// 挡住了误删，代价是**对账从此永远跳过** —— 盘上的垃圾一个都清不掉，正是 5.10
+// 要消除的"磁盘只增不减"，只是从"删错"换成了"不删"。归一成绝对路径后两种写法
+// 合流，对账恢复正常；数据目录真的被搬走那种情况（文件确实不在这里）仍由安全阀
+// 挡下 —— 那里的路径本来就是绝对的，absKey 不会把它们"救"回来。
+func absKey(p string) string {
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	return pathKey(p)
+}
+
+// SweepOrphanFiles 把 uploads/ 下"库里没有任何行指向它"的物理文件删掉（A10）。
+//
+// 为什么需要：库内删行有 removeIfUnreferenced 兜底（失败还会把行补回），但反过来
+// "盘上有文件、库里没有行"没有任何任务会扫到 —— 上传中途崩溃、进程被强杀、
+// 早期实现的遗留都会造成永久磁盘垃圾，用户看到的是"占用越来越大，附件列表里却
+// 找不到对应项"。5.10 的"避免磁盘只增不减"正是这条要求。
+//
+// 三条安全阀（缺一条都可能误删真实附件）：
+//  1. **路径基线校验**：库里应该全部是「当前 DATA_DIR/uploads 之下」的路径。只要
+//     有一条不在（数据目录被搬走、换过机器），直接放弃本轮 —— 否则旧根路径的行
+//     与本次 Walk 的路径匹配不上，会把全部文件当成孤儿删光。比较前先用 absKey
+//     归一，免得"同一批文件、两种写法"把安全阀变成永久拦截（对账永远不跑）。
+//  2. **24 h 宽限期**：避免与正在进行的上传竞争（.part 与刚 rename 的文件）。
+//  3. **删除失败不中断**：单个文件删不掉只记日志，不影响其余；错误不冒泡成
+//     任务失败（下一轮会重试）。
+func SweepOrphanFiles(ctx context.Context, d *sql.DB, dataDir string) (*SweepResult, error) {
+	res := &SweepResult{}
+	uploads := filepath.Join(dataDir, "uploads")
+	if st, err := os.Stat(uploads); err != nil || !st.IsDir() {
+		return res, nil // 还没有任何附件
+	}
+	rows, err := d.QueryContext(ctx, `SELECT DISTINCT filepath FROM attachments`)
+	if err != nil {
+		return res, err
+	}
+	known := make(map[string]struct{}, 256)
+	uploadsKey := absKey(uploads)
+	under := 0
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			_ = rows.Close()
+			return res, err
+		}
+		k := absKey(p)
+		known[k] = struct{}{}
+		if strings.HasPrefix(k, uploadsKey+string(os.PathSeparator)) {
+			under++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return res, err
+	}
+	_ = rows.Close()
+	if len(known) > 0 && under < len(known) {
+		// 安全阀 1：**只要有一条**库内路径不在本次扫描的 uploads 之下，就整轮放弃。
+		//
+		// 为什么是"全部都在"而不是"至少一条在"：真正会触发这个分支的是**数据目录
+		// 被搬走 / 换机器**——库里存的是上一次写库时的绝对根路径，与本次扫描的
+		// uploads 完全是两棵树。按"至少一条在"放行时，那些旧根路径的行与 Walk
+		// 出来的新路径匹配不上，会被当成"库里没有这个文件"**误删** —— 而它们
+		// 正被笔记引用。宁可这一轮什么都不删，也不能靠猜路径去删用户的图。
+		//
+		// 形态上的"同一批文件、两种写法"（相对 vs 绝对）不归这里管：那由 absKey
+		// 归一 —— 否则混合形态会让安全阀**每轮都拦下**，对账永远不执行。
+		return res, fmt.Errorf("磁盘对账已跳过：库内附件路径与当前数据目录 %s 的基线不一致（数据目录是否被移动 / 换过机器？）", uploads)
+	}
+	walkErr := filepath.Walk(uploads, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info == nil || info.IsDir() || !info.Mode().IsRegular() {
+			return nil
+		}
+		if _, ok := known[absKey(path)]; ok {
+			return nil
+		}
+		if time.Since(info.ModTime()) < orphanFileGrace {
+			res.Skipped++
+			return nil
+		}
+		size := info.Size()
+		if rerr := os.Remove(path); rerr != nil {
+			log.Printf("WARN: 清理孤儿文件失败 %s: %v", path, rerr)
+			return nil
+		}
+		res.Deleted++
+		res.Freed += size
+		return nil
+	})
+	if walkErr != nil {
+		return res, walkErr
+	}
+	return res, nil
+}
+
+// reinsertOrphanAttachment 物理删除失败时把刚删掉的行原样补回（第十七轮 · A4）。
+//
+// 保留原 orphaned_at（不重置脱离时间，符合 R6），下一轮 GC 会按原起点重试，
+// 不会出现"库里无行、盘上有文件"这种没有任何对账任务会再扫到的永久垃圾。
+func reinsertOrphanAttachment(ctx context.Context, d *sql.DB, v attachRow) error {
+	_, err := d.ExecContext(ctx,
+		`INSERT INTO attachments(uid, note_id, filename, filepath, mime_type,
+		                         size, sha256, created_at, orphaned_at, force_deleted_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		v.UID, v.NoteID, v.Filename, v.Filepath, v.Mime, v.Size, v.Sha,
+		v.CreatedAt, v.OrphanedAt, v.ForceDeletedAt)
+	return err
 }

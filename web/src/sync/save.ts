@@ -628,8 +628,30 @@ export function flushOnHide(): void {
       credentials: 'same-origin',
       keepalive: true,
       body: keepaliveBody,
-    }).catch(() => {
-      /* 页面正在销毁，失败由下次打开时的草稿恢复兜底 */
     })
+      .then(async (resp) => {
+        if (!resp.ok) return // 失败：草稿原样保留，下次打开提示恢复（正确路径）
+        /*
+         * 【第十七轮】成功路径必须清草稿。
+         *
+         * 旧实现 `void fetch(...).catch(() => {})` 完全不看成败：请求其实已经
+         * 落库，草稿却还在 ⇒ 下次打开必弹"检测到未保存的草稿"，用户以为上次
+         * 没保存（虚报）；真失败时又没有任何即时反馈。现在只在 2xx 之后推进
+         * 基准并按内容判定出队（`dequeueIfUnchanged` 会保住在途期间的新输入），
+         * 既消除误报，也不会误删更新过的内容。
+         */
+        let version = it.baseVersion
+        try {
+          const raw = (await resp.json()) as { data?: { version?: number }; version?: number }
+          version = raw?.data?.version ?? raw?.version ?? version
+        } catch {
+          // 页面已销毁、响应体读不到：仍按内容判定清理，version 由下次加载重取。
+        }
+        outbox.advanceBase(it.uid, version, it.content, it.title)
+        outbox.dequeueIfUnchanged(it.uid, it.content, it.title)
+      })
+      .catch(() => {
+        /* 页面正在销毁，失败由下次打开时的草稿恢复兜底 */
+      })
   }
 }

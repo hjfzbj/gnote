@@ -84,6 +84,10 @@ var wantPreferences = map[string]string{
 	"show_line_numbers":        "false",
 	"spellcheck":               "false",
 	"timezone":                 "Asia/Shanghai",
+	// 【第十三轮】012_editor_narrow_width.sql 新增的默认值。
+	// 迁移加了这一行却没同步本表，测试会报"preferences 行数 = 31, want 30"——
+	// 属于判据滞后，不是迁移写错。新增偏好四件套时这张表必须同批更新。
+	"editor_narrow_width": "800",
 }
 
 func TestOpenWithMigrationsOnEmptyDir(t *testing.T) {

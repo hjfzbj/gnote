@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -58,6 +60,19 @@ const MaxImportFiles = 2000
 
 // MaxImportAssets 单次导入的资源数上限（3.3 / 5.11.3.4）。
 const MaxImportAssets = 2000
+
+// 【第十七轮 · B3】导入条目的体积 / 数量上限。
+//
+// handlers 包的 MaxImportBytes 只约束**压缩后**的上传体：ZIP 内单个 .md
+// 解压后可能是压缩体的几十倍（解压炸弹），散装 .md 的 os.ReadFile 同样无上限。
+// 两处都改成"多读 1 字节判定超限"——恰好等于上限不算超限，超限则整篇跳过，
+// 绝不静默截断成半篇笔记。
+const maxImportEntryBytes = 8 << 20 // 单个 .md / metadata.json 解压或读取上限 8 MiB
+
+// maxImportZipEntries 限制 ZIP 总条目数：MaxImportFiles 只数成功解析的 .md，
+// 海量非 .md 条目会造成 loadImportSource 的无界遍历，以及 Open / openByBase
+// 的全包 O(n) 扫描。超过直接报错终止整包，不静默跳过。
+const maxImportZipEntries = 20000
 
 // ── 报告结构（5.11.3.6）──────────────────────────────────────────────
 
@@ -362,6 +377,21 @@ func StartImport(ctx context.Context, d *sql.DB, p ImportParams) string {
 
 	go func() {
 		// 用 Background：导入不属于任何一个 HTTP 请求，请求被取消不应让它半途而废。
+		//
+		// 【第十七轮 · B1】后台 goroutine 不受 gin.Recovery() 保护（后者只护住
+		// HTTP handler 的 goroutine）。畸形 ZIP / 编码转换 / 异常输入一旦 panic，
+		// 逃出这个 goroutine 就会终止整个进程。这里在 goroutine 顶层兜底 recover，
+		// 把 panic 转成"导入失败"终态 + 一条含 panic 摘要的告警，绝不让 panic 逃逸。
+		// run 内的 defer（FTS 恢复、临时目录清理）在展开过程中先执行，再轮到本 recover。
+		defer func() {
+			if r := recover(); r != nil {
+				// 完整堆栈只进日志（报告里的告警保持简短可读，不回显内部细节）。
+				log.Printf("[import] 后台任务 panic，jobId=%s：%v\n%s", j.ID, r, debug.Stack())
+				j.fail(fmt.Sprintf("导入任务内部错误（panic）：%v", r))
+				j.warn(fmt.Sprintf(
+					"导入任务因内部错误中断（panic 摘要：%v）：已写入的笔记不会回滚，请检查源文件（如畸形 ZIP、异常编码）后重试", r))
+			}
+		}()
 		j.run(context.Background(), d, p)
 	}()
 	return id
@@ -491,6 +521,21 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 	if err := db.SetFTSEnabled(ctx, d, false); err == nil {
 		ftsOff = true
 	}
+	// 【第十七轮 · B2】用 defer 兜底恢复 FTS 开关。
+	//
+	// 只靠 finish() 显式恢复时，run 中途 panic 或提前 return 都会让 fts_enabled
+	// 永久停在 0 —— 之后所有新建笔记都搜不到、且毫无表面征兆。defer 在 panic
+	// 展开过程中也会执行（早于外层 goroutine 的 recover），保证任何出口都恢复。
+	// 正常路径由 finish() 先恢复并把 ftsOff 置 false，本兜底随之变成空操作。
+	defer func() {
+		if !ftsOff {
+			return
+		}
+		// 先无条件打开开关：即使下面的 RebuildFTS 异常，fts_enabled 也绝不停在 0。
+		_ = db.SetFTSEnabled(ctx, d, true)
+		ftsOff = false
+		_ = db.RebuildFTS(ctx, d)
+	}()
 	finish := func(status, errMsg string) {
 		if ftsOff {
 			j.setStatus(ImportIndexing)
@@ -564,6 +609,13 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 		j.warn(fmt.Sprintf(
 			"有 %d 个文件无法读取，未计入本次导入（%s）：可能已损坏或读取中断，请检查源文件后单独重试",
 			len(src.unreadable), strings.Join(src.unreadable, "、")))
+	}
+	// 【第十七轮 · B3】超限被跳过的条目单独汇总：它们不是损坏，而是为避免
+	// 超大正文耗尽内存被主动限流。必须点名并给出"拆分后重导"的下一步。
+	if len(src.oversized) > 0 {
+		j.warn(fmt.Sprintf(
+			"有 %d 个文件解压/读取后超过单文件 %d MiB 上限，已整篇跳过、未导入（%s）：为避免超大正文耗尽内存，请拆分后分别重导（不会静默截断成半篇）",
+			len(src.oversized), maxImportEntryBytes>>20, strings.Join(src.oversized, "、")))
 	}
 	// metadata.json 坏掉丢的是**结构**不是正文，所以更要明说丢了什么，
 	// 否则用户看到"全部导入成功"却发现自己精心整理的目录树变成了平铺。
@@ -681,6 +733,17 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 	}
 	j.Notes = &ImportNoteStats{Total: len(src.notes), Created: created,
 		Skipped: len(src.notes) - created}
+	/*
+	 * 【第十七轮】报告里 Total/Created/Skipped 三个数字已经在，但 status=done
+	 * 时用户仍容易当成"全量成功"。部分成功时补一条**人话汇总**：写没写全、
+	 * 失败几篇、以及怎么处理（已写入的不回滚、只重导失败那几篇即可）。
+	 * 逐篇失败原因已由上面的告警给出，这里不重复罗列。
+	 */
+	if !j.cancelled() && created > 0 && created < len(src.notes) {
+		j.warn(fmt.Sprintf(
+			"部分成功：共 %d 篇，已写入 %d 篇、失败 %d 篇（逐篇原因见其它告警）。已写入的笔记不会回滚；请按告警里的原因修正源文件后，单独重导失败的那几篇即可，无需整包重来",
+			len(src.notes), created, len(src.notes)-created))
+	}
 
 	if j.cancelled() {
 		/*
@@ -748,6 +811,10 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 	// ── 第二趟：正文资源（5.11.3）─────────────────────────────────────
 	j.setStatus(ImportAssets)
 	res := collectResources(imported, src, p.Source)
+	// B4：HTML 资源引用的本地化范围与 html:false 渲染限制写入报告，不再静默。
+	for _, w := range htmlResourceWarnings(imported) {
+		j.warn(w)
+	}
 	assetStats.Total = len(res)
 	if len(res) > MaxImportAssets {
 		// 先导入笔记正文（已完成），资源保留原链接并提示分批（5.11.3.4）
@@ -824,6 +891,21 @@ func (j *ImportJob) warn(s string) {
 	importMu.Unlock()
 }
 
+// fail 把任务置为失败终态（并发安全，B1 的 panic 兜底用）。
+//
+// 状态 / 进度 / Error 的写法与 run 内 finish() 收尾保持一致，复用现有的
+// ImportFailed 终态与字段，不新造状态机。
+func (j *ImportJob) fail(errMsg string) {
+	importMu.Lock()
+	j.Status = ImportFailed
+	j.Error = errMsg
+	j.Progress.Phase = ImportFailed
+	j.Progress.Current = nil
+	j.Progress.Total = nil
+	j.Progress.Percent = nil
+	importMu.Unlock()
+}
+
 // resolveMapped 按映射表解析最终 uid。
 func resolveMapped(m map[string]string, uid string) (string, bool) {
 	if uid == "" {
@@ -880,6 +962,11 @@ type importSource struct {
 	// 它们 —— 报告会显示 100% 成功，而用户少了几篇。run() 必须把它们单独
 	// 汇总成一条告警，让"少掉的篇数"有一个可见的落点。
 	unreadable []string
+
+	// oversized 是【第十七轮 · B3】解压 / 读取后超过单条目上限、被主动跳过的
+	// 条目名。与 unreadable 分开：它们不是损坏，而是限流，告警文案要说清
+	// "为避免超大正文耗尽内存"，不能并进"文件已损坏"里误导用户。
+	oversized []string
 
 	// metaBroken 表示 metadata.json **存在但不可用**（读中断或 JSON 解析失败）。
 	//
@@ -1114,14 +1201,25 @@ func loadImportSource(p ImportParams) (*importSource, error) {
 			return nil, fmt.Errorf("导入包不是合法的 ZIP")
 		}
 		src.zr, src.zf = zr, f
+		// B3：ZIP 总条目数上限。MaxImportFiles 只数成功解析的 .md，海量非 .md
+		// 条目会让下面的遍历、Open / openByBase 的全包 O(n) 扫描无界增长。
+		// 超过直接报错终止整包（不是静默跳过），错误由 run 写入报告 Error。
+		if len(zr.File) > maxImportZipEntries {
+			_ = f.Close()
+			return nil, apierr.New(apierr.InvalidArgument,
+				fmt.Sprintf("导入包条目数 %d 超过上限 %d，请精简后分批导入",
+					len(zr.File), maxImportZipEntries))
+		}
 
 		var meta *ExportMeta
 		if mrc, _, err := src.Open("metadata.json"); err == nil {
-			raw, rerr := io.ReadAll(mrc)
+			// B3：metadata.json 同样是解压炸弹入口，走同一个 8 MiB 上限。
+			raw, over, rerr := readLimitedEntry(mrc)
 			_ = mrc.Close()
-			if rerr != nil {
-				// 【第五十九轮】读得开但读不完：目录结构、时间戳、置顶/收藏/归档、
-				// uid 复用全部拿不到。**必须报出来**，否则报告全绿而结果是"结构全丢"。
+			if rerr != nil || over {
+				// 【第五十九轮】读得开但读不完（或超限）：目录结构、时间戳、
+				// 置顶/收藏/归档、uid 复用全部拿不到。**必须报出来**，否则报告
+				// 全绿而结果是"结构全丢"。
 				src.metaBroken = true
 			} else {
 				var m ExportMeta
@@ -1166,8 +1264,15 @@ func loadImportSource(p ImportParams) (*importSource, error) {
 				 * `len(src.notes)` —— 跳过的条目**根本不在报告里**，于是
 				 * `total == created`，用户看到 100% 成功，实际少了几篇。
 				 * 记入 unreadable，由 run 汇总成一条明确的告警。
+				 *
+				 * 【第十七轮 · B3】解压后超限是可区分的另一种跳过：记入 oversized，
+				 * 由 run 给出"为避免 OOM 主动跳过、请拆分"的专门告警。
 				 */
-				src.unreadable = append(src.unreadable, name)
+				if errors.Is(err, errImportEntryTooLarge) {
+					src.oversized = append(src.oversized, name)
+				} else {
+					src.unreadable = append(src.unreadable, name)
+				}
 				continue
 			}
 			src.notes = append(src.notes, pn)
@@ -1210,10 +1315,22 @@ func appendLooseFiles(src *importSource, loose []ImportFileRef, keepFM bool) {
 		if !isMarkdownName(f.Name) {
 			continue
 		}
-		raw, err := os.ReadFile(f.Path)
+		// B3：散装 .md 的 os.ReadFile 同样无单文件上限，改走 8 MiB 带上限读法。
+		fh, err := os.Open(f.Path)
 		if err != nil {
 			// 读不出来也是"静默少一篇"，同样要报。
 			src.unreadable = append(src.unreadable, f.Name)
+			continue
+		}
+		raw, over, rerr := readLimitedEntry(fh)
+		_ = fh.Close()
+		if rerr != nil {
+			src.unreadable = append(src.unreadable, f.Name)
+			continue
+		}
+		if over {
+			// 超限整篇跳过、不静默截断，由 run 汇总进报告 warnings。
+			src.oversized = append(src.oversized, f.Name)
 			continue
 		}
 		// decodeText：GBK/UTF-16 的 .md 归一成 UTF-8（第七十轮，与 ZIP 分支同源）。
@@ -1249,6 +1366,26 @@ func appendLooseFiles(src *importSource, loose []ImportFileRef, keepFM bool) {
 	}
 }
 
+// errImportEntryTooLarge 标记"解压后超过单条目上限"这一可区分的跳过原因
+// （B3）：它不是读取错误，调用方据此把条目记入 oversized 而非 unreadable。
+var errImportEntryTooLarge = errors.New("导入条目解压后超过单文件大小上限")
+
+// readLimitedEntry 以 maxImportEntryBytes 为上限读取一个导入条目（B3）。
+//
+// 多读 1 字节判定超限：恰好等于上限时 LimitReader 先遇到 EOF、返回 len==上限，
+// 不算超限；超过上限才会读满 上限+1 字节，返回 over=true。这样能明确区分
+// "恰好等于上限"与"超限"，超限一律整篇跳过、绝不静默截断成半篇笔记。
+func readLimitedEntry(r io.Reader) (data []byte, over bool, err error) {
+	data, err = io.ReadAll(io.LimitReader(r, maxImportEntryBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(data)) > maxImportEntryBytes {
+		return nil, true, nil
+	}
+	return data, false, nil
+}
+
 func buildPendingFromZip(zr *zip.Reader, name string, metaByUID map[string]ExportNoteMeta,
 	keepFM bool) (*pendingNote, error) {
 	var e *zip.File
@@ -1265,10 +1402,14 @@ func buildPendingFromZip(zr *zip.Reader, name string, metaByUID map[string]Expor
 	if err != nil {
 		return nil, err
 	}
-	raw, err := io.ReadAll(rc)
+	// B3：解压后字节上限，超限整篇跳过（由 loadImportSource 记入 oversized）。
+	raw, over, err := readLimitedEntry(rc)
 	_ = rc.Close()
 	if err != nil {
 		return nil, err
+	}
+	if over {
+		return nil, errImportEntryTooLarge
 	}
 	// 包内 uid = notes/<uid>.md 的文件名主干
 	base := trimMarkdownExt(path.Base(name))
@@ -1744,6 +1885,56 @@ func scanMarkdownURLs(content string) []mdURL {
 	return out
 }
 
+// 【第十七轮 · B4】HTML 资源引用扫描。
+//
+// scanMarkdownURLs 只认 GFM ](...)；而前端渲染 html:false，正文里的
+// <img src> / <a href> 既不本地化、也不渲染，只剩一行源码文本且报告不提示。
+// 这里把 HTML 里的 URL 段找出来，交给 collectResources 走与 ![]() 相同的
+// classifyURL → 本地化 → 改写为 /api/attachments/<uid>/content 路径。
+// 改写只替换 URL 本身（偏移指向属性值内部），其余 HTML 结构原样保留。
+var htmlTagRe = regexp.MustCompile(`(?i)<(?:img|a)\b[^>]*>`)
+
+// htmlAttrRe 在标签内找 src= / href= 的值：引号可单可双、也可不带引号，
+// 属性顺序任意。捕获组用于定位"值"的字节偏移（而非整段标签）。
+var htmlAttrRe = regexp.MustCompile(`(?i)(?:^|\s)(src|href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
+
+// scanHTMLURLs 提取 HTML <img src> / <a href> 的资源 URL 段（**先剔除代码**）。
+//
+// 与 scanMarkdownURLs 同口径：src 视为嵌入（同 ![]()，一律尝试本地化），
+// href 视为普通链接（同 []()，只有指向包内资源文件的才落盘）—— 网页超链接
+// 是正文、原样保留，避免被改成附件文件。stripCode 的 blankOut 是等长替换，
+// 因此这里得到的偏移与原正文一致，可直接用于只替换 URL 的回写。
+func scanHTMLURLs(content string) []mdURL {
+	scan := stripCode(content)
+	var out []mdURL
+	for _, tag := range htmlTagRe.FindAllStringIndex(scan, -1) {
+		tagBody := scan[tag[0]:tag[1]]
+		base := tag[0]
+		for _, a := range htmlAttrRe.FindAllStringSubmatchIndex(tagBody, -1) {
+			name := strings.ToLower(tagBody[a[2]:a[3]])
+			var vs, ve int
+			switch {
+			case a[4] >= 0: // 双引号值
+				vs, ve = a[4], a[5]
+			case a[6] >= 0: // 单引号值
+				vs, ve = a[6], a[7]
+			case a[8] >= 0: // 无引号值
+				vs, ve = a[8], a[9]
+			default:
+				continue
+			}
+			if ve <= vs {
+				continue
+			}
+			out = append(out, mdURL{
+				start: base + vs, end: base + ve,
+				url: tagBody[vs:ve], embedded: name == "src",
+			})
+		}
+	}
+	return out
+}
+
 // isEmbedPrefix 判断 `]` 前的链接是否带 `!`（即 `![alt](url)` 嵌入语法）。
 //
 // 往前找最近的 `[`：若它前面紧邻 `!` 就是嵌入。找不到对应 `[` 时按普通链接处理
@@ -1862,7 +2053,10 @@ func normalizeAssetPath(u, source string) string {
 func collectResources(notes []*pendingNote, src *importSource, source string) []resource {
 	var out []resource
 	for _, n := range notes {
-		for _, u := range scanMarkdownURLs(n.body) {
+		// B4：Markdown 与 HTML 两类资源引用一并扫描，共用下面同一套分类 / 本地化。
+		urls := scanMarkdownURLs(n.body)
+		urls = append(urls, scanHTMLURLs(n.body)...)
+		for _, u := range urls {
 			k := classifyURL(u.url)
 			if k == resOther || k == resInternal {
 				continue
@@ -1883,6 +2077,50 @@ func collectResources(notes []*pendingNote, src *importSource, source string) []
 		}
 	}
 	return out
+}
+
+// 【第十七轮 · B4】未被本地化的 HTML 资源引用告警。
+//
+// srcset 与参考式 [a]: url 这两类形态本次未纳入本地化，实现代价高，但绝不能
+// 静默：报告里必须点明"检测到未被本地化的 HTML 资源引用"。
+var (
+	htmlSrcsetRe = regexp.MustCompile(`(?i)\bsrcset\s*=`)
+	htmlRefDefRe = regexp.MustCompile(`(?im)^[ \t]{0,3}\[[^\]\n]+\]:[ \t]*(\S+)`)
+)
+
+// htmlResourceWarnings 汇总正文里 HTML 资源引用相关的告警，由 run 写入报告。
+//
+// 两条口径刻意都保守、不夸大效果：
+//  1. <img src>/<a href> 已按 ![]() 同一套规则**尝试**本地化，能本地化的附件
+//     已吸入、URL 改写为 /api/attachments/…；但前端 html:false，<img> 仍不
+//     会渲染成图片（呈现为源码文本）—— 数据不丢、但不承诺"图片显示正常"。
+//  2. srcset / 参考式资源链接未纳入本地化，URL 不改写也不渲染，需手动改写法。
+func htmlResourceWarnings(notes []*pendingNote) []string {
+	localized, leftover := 0, 0
+	for _, n := range notes {
+		scan := stripCode(n.body)
+		localized += len(scanHTMLURLs(n.body))
+		leftover += len(htmlSrcsetRe.FindAllStringIndex(scan, -1))
+		// 参考式链接定义里，只有指向资源文件（带资源扩展名）的才提示，
+		// 避免把 [ref]: https://… 这类普通网页链接也误报成"资源引用"。
+		for _, m := range htmlRefDefRe.FindAllStringSubmatch(scan, -1) {
+			if hasAssetExt(strings.Trim(m[1], "<>")) {
+				leftover++
+			}
+		}
+	}
+	var warnings []string
+	if localized > 0 {
+		warnings = append(warnings, fmt.Sprintf(
+			"检测到 %d 处 HTML 资源引用（<img src> / <a href>）：已按与 ![]() 相同的规则尝试本地化，能本地化的附件已吸入、URL 改写为 /api/attachments/…；注意前端渲染 html:false，这些 <img> 仍不会显示为图片（以源码文本呈现），数据未丢失但不要期待图片直接显示。需要正常显示请改写为 Markdown 图片语法 ![]()",
+			localized))
+	}
+	if leftover > 0 {
+		warnings = append(warnings, fmt.Sprintf(
+			"检测到 %d 处未被本地化的 HTML 资源引用（srcset / 参考式 [a]: url 等）：这些形态本次未纳入本地化，URL 既不改写、也不会渲染，请手动改为 ![]() 或 <img src=\"…\"> 后重导",
+			leftover))
+	}
+	return warnings
 }
 
 // saveImportAsset 把一个已就绪的字节流落盘为附件。
@@ -2130,6 +2368,12 @@ func rewriteNoteLinks(ctx context.Context, d *sql.DB, n *pendingNote, uidMap map
 			}
 			n.body = body
 		}
+		// 【第十七轮 · B5】uid 冲突改号时，同一事务里同步重映射 metadata：
+		// cover 存裸附件 uid、imageSizes 以附件 uid 为键，只改 content 会让
+		// 封面与尺寸偏好失效。uidMap（本函数参数）同时含笔记与附件 uid 映射。
+		if err := remapImportedNoteMetadata(ctx, conn, n.noteID, uidMap); err != nil {
+			return err
+		}
 		// 5.11.5：只对**导入的笔记**逐篇重建，不做全库重扫。
 		if err := RebuildLinks(ctx, conn, n.noteID, n.body, now); err != nil {
 			return err
@@ -2140,4 +2384,92 @@ func rewriteNoteLinks(ctx context.Context, d *sql.DB, n *pendingNote, uidMap map
 		}
 		return RebuildTasks(ctx, conn, n.noteID, n.body, now)
 	})
+}
+
+// remapImportedNoteMetadata 在链接重写事务内读取并按需回写 metadata（B5）。
+//
+// 只有 remapImportMetadata 判定"确实发生变化"时才 UPDATE，避免每篇都做一次
+// 无谓写；解析失败 / 无映射一律不动，未知字段不丢失。
+func remapImportedNoteMetadata(ctx context.Context, conn *sql.Conn, noteID int64,
+	uidMap map[string]string) error {
+	if len(uidMap) == 0 {
+		return nil
+	}
+	var meta string
+	if err := conn.QueryRowContext(ctx,
+		`SELECT COALESCE(metadata, '{}') FROM notes WHERE id = ?`, noteID).
+		Scan(&meta); err != nil {
+		return err
+	}
+	next, changed := remapImportMetadata(meta, uidMap)
+	if !changed {
+		return nil
+	}
+	_, err := conn.ExecContext(ctx,
+		`UPDATE notes SET metadata = ? WHERE id = ?`, next, noteID)
+	return err
+}
+
+// remapImportMetadata 按 uidMap 重映射 metadata 里的附件 uid（B5）：
+//   - cover：字符串标量，存**裸 uid**（兼容历史整条路径写法），换成新 uid；
+//   - imageSizes：以附件 uid 为**键**，键换成新 uid、值不动。
+//
+// 用 map[string]any 解码，保证 icon / frontmatterRaw / 自定义字段等未知字段
+// 不丢失；changed=false 时不回写，避免全表无谓写。解析失败一律原样返回，
+// metadata 非法不应让整篇链接重写失败。
+func remapImportMetadata(meta string, uidMap map[string]string) (string, bool) {
+	if len(uidMap) == 0 {
+		return meta, false
+	}
+	if s := strings.TrimSpace(meta); s == "" || s == "null" {
+		return meta, false
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(meta), &m); err != nil || m == nil {
+		return meta, false
+	}
+	changed := false
+	// cover：取其中的附件 uid 再替换，保持值原有的形态（裸 uid 或整条路径）。
+	if s, ok := m["cover"].(string); ok && s != "" {
+		old := s
+		if i := strings.Index(s, "/api/attachments/"); i >= 0 {
+			rest := s[i+len("/api/attachments/"):]
+			if j := strings.IndexByte(rest, '/'); j >= 0 {
+				rest = rest[:j]
+			}
+			old = rest
+		}
+		// 外链 / 带结构的值不是附件 uid，不动（与 coverService 的判定一致）。
+		if !strings.ContainsAny(old, "/:?#") {
+			if nu, exists := uidMap[old]; exists && nu != old {
+				m["cover"] = strings.ReplaceAll(s, old, nu)
+				changed = true
+			}
+		}
+	}
+	// imageSizes：以附件 uid 为键，键改新 uid、值原样搬。
+	if obj, ok := m["imageSizes"].(map[string]any); ok {
+		next := make(map[string]any, len(obj))
+		sizeChanged := false
+		for k, v := range obj {
+			if nu, exists := uidMap[k]; exists && nu != k {
+				next[nu] = v
+				sizeChanged = true
+			} else {
+				next[k] = v
+			}
+		}
+		if sizeChanged {
+			m["imageSizes"] = next
+			changed = true
+		}
+	}
+	if !changed {
+		return meta, false
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		return meta, false
+	}
+	return string(out), true
 }

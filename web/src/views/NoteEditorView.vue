@@ -19,6 +19,7 @@ import { EditorView, keymap, lineNumbers, type KeyBinding, type ViewUpdate } fro
 import { history, historyKeymap, defaultKeymap } from '@codemirror/commands'
 import { markdown } from '@codemirror/lang-markdown'
 import { api, ApiRequestError, classifyFetchError, downloadFile } from '../api/client'
+import { fetchAllNoteOptions } from '../api/noteOptions'
 import { ErrorCode } from '@shared/types'
 import * as save from '../sync/save'
 import * as outbox from '../sync/outbox'
@@ -1020,7 +1021,7 @@ async function doSaveOnce(manual: boolean, target: string): Promise<void> {
   const sentMeta = { ...(metadataObj.value ?? {}) }
   const sent = { content: currentText(), title: title.value, meta: metaKeyOf(sentMeta) }
   lastSubmitted = sent
-  await save.save(
+  const saved = await save.save(
     {
       uid: target,
       title: sent.title,
@@ -1039,7 +1040,10 @@ async function doSaveOnce(manual: boolean, target: string): Promise<void> {
     { manual },
   )
   const it = outbox.get(target)
-  if (!it) {
+  // 【第十七轮】两个条件都要成立：`save.save()` 返回 true 表示这一发被服务端
+  // 确认，队列里该 uid 的快照已出队表示没有更新的输入在等。旧实现丢掉了返回值、
+  // 只看后者这个间接信号 —— 出队语义一旦变化就可能"虚报已保存"。
+  if (saved && !it) {
     /*
      * 服务端已确认这一发。**第二栏要立刻知道**（第六十七轮）。
      *
@@ -1067,6 +1071,9 @@ async function doSaveOnce(manual: boolean, target: string): Promise<void> {
     // `load()` 用 GET 的结果整体重设，这里什么都不做才是对的。
     if (target === uid.value) {
       adoptBaseline()
+      // 服务端确认落库的时刻（与上面的 2xx 同一拍）。状态栏的"已保存"从此
+      // 锚在一次真实的服务端确认上，而不是"请求发出去了"或"本地 state 改了"。
+      lastSavedAt.value = Date.now()
       /*
        * 【第五十九轮 · 真丢内容的一处】只有**当前内容仍等于这次提交的内容**
        * 才允许清脏标记。
@@ -1325,6 +1332,34 @@ async function onConflictAction(action: 'mine' | 'copy' | 'theirs'): Promise<voi
     baseVersion.value = p.serverVersion
     await doSave(true)
     return
+  }
+  /*
+   * 【第十七轮 · 数据安全】"放弃我的修改"不再是无痕的永久丢失。
+   *
+   * 版本历史只记录**已成功落库过的旧内容**（`recordVersion` 在每次改动前插入
+   * 旧正文），而冲突里"我的"这一侧从未 PUT 成功过 ⇒ 它既不在版本历史、也不在
+   * 服务端。原实现直接 `settleConflict`（清队列 + 删草稿）+ 采用服务端内容，
+   * 这段输入连一份副本都不剩，是彻底的、不可恢复的丢失 —— `ConflictDialog`
+   * 顶部注释第 4–6 行自己点明了这个风险，却只靠"用户可以选择另存副本"来兜，
+   * 一旦选了"放弃"就等于放弃兜底。
+   *
+   * 行业口径（Google Docs 版本历史 / Notion 页面历史 / VS Code 冲突编辑器）
+   * 是任何被丢弃的分支都可追溯。故清草稿之前先把本地内容建一篇副本笔记；
+   * 副本没建出来就**不允许丢弃**（保住队列与草稿、把弹窗还回去让用户改选），
+   * 绝不做"点了没反应还把内容删了"的事。
+   */
+  if (action === 'theirs') {
+    try {
+      await api.post('/api/notes', {
+        title: `${p.localTitle || p.title}（冲突前本地副本）`,
+        content: p.localContent,
+      })
+      pushToast('已把放弃的本地内容另存为一篇副本笔记，可在全部笔记中找到', 'info')
+    } catch {
+      pushToast('无法创建本地副本，已取消「放弃我的修改」，请改选其它出口', 'error')
+      conflict.value = p
+      return
+    }
   }
   //
   // 另存为副本 / 放弃我的修改：本地内容已另有归宿，**必须**清掉队列快照与草稿。
@@ -3962,9 +3997,38 @@ onBeforeUnmount(() => {
   }
 })
 
+/**
+ * 【第十七轮】最后一次**服务端确认落库**的时刻。
+ *
+ * 用户问："浏览器提示已保存时，是真实反映了服务器数据保存情况吗？还是虚报？"
+ * 现有链路只在 2xx 之后才出队 + `setState('synced')`（第五十九轮修掉了历史上
+ * `return true` 的虚报），所以状态本身不虚报；但状态栏只有一个 2 s 就淡出的
+ * "已保存"，既没有时间锚点、也没说明依据什么，用户完全无从核对。
+ *
+ * 行业口径（Notion 的 Saved / Apple Notes 的"上次编辑时间" / Google Docs 的
+ * "所有更改已保存"）都给可核对的时间。这里把时间戳绑在 `save.save()` 返回
+ * true 且快照已出队的同一拍（即服务端 2xx），不做任何本地猜测。
+ */
+const lastSavedAt = ref<number | null>(null)
+
+/** HH:MM 绝对时刻：相对时间会随渲染漂移，不方便与版本历史的时间戳核对。 */
+function fmtSavedClock(ts: number): string {
+  const d = new Date(ts)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+/** hover 可读完整时间；"已保存"淡出后它仍在 DOM，仍是唯一的常驻核对入口。 */
+const statusHint = computed(() => {
+  if (status.value.state !== 'synced' || !lastSavedAt.value) return '保存状态'
+  const full = new Date(lastSavedAt.value).toLocaleString('zh-CN')
+  return `服务端已确认写入 · ${full}（点版本号可查看服务端版本历史）`
+})
+
 function statusText(): string {
   const s = status.value
-  if (s.state === 'synced') return '已保存'
+  if (s.state === 'synced') {
+    return lastSavedAt.value ? `已保存 · ${fmtSavedClock(lastSavedAt.value)}` : '已保存'
+  }
   if (s.state === 'saving') return '正在保存…'
   // 常驻，不淡出：这是"有改动没落库"的告警，必须一直可见。
   if (s.state === 'dirty') return '未保存'
@@ -4290,22 +4354,12 @@ async function onMoreSelect(key: string): Promise<void> {
          * 3.3 的 limit 硬上限是 200，故用 cursor 分页拉全（只取 uid / title，
          * 几千篇也就几十 KB，且只在点开菜单时拉一次）；页数与"游标不再前进"
          * 双闸门防止异常 cursor 造成死循环。
+         *
+         * 【第十七轮】分页逻辑抽到 `api/noteOptions.ts` 的 `fetchAllNoteOptions()`：
+         * 第二栏右键菜单的「合并至…」也走同一份实现（此前它只拿当前视图已加载
+         * 的条目，在大库里目标不在视图中就永远选不到）。
          */
-        const all: { uid: string; title: string }[] = []
-        let cur = ''
-        for (let page = 0; page < 50; page++) {
-          const qs = new URLSearchParams({ limit: '200' })
-          if (cur) qs.set('cursor', cur)
-          const r = await api.getList<{ uid: string; title: string }[]>(
-            `/api/notes?${qs.toString()}`,
-          )
-          const chunk = (r as { data?: { uid: string; title: string }[] }).data ?? []
-          all.push(...chunk)
-          const next = (r as { cursor?: string | null }).cursor ?? ''
-          if (!next || chunk.length === 0 || next === cur) break
-          cur = next
-        }
-        const list = all.filter((n) => n.uid !== uid)
+        const list = (await fetchAllNoteOptions()).filter((n) => n.uid !== uid)
         if (list.length === 0) {
           pushToast('没有其他笔记可合并至', 'info')
           return
@@ -6093,6 +6147,7 @@ watch(
         class="edm-save"
         role="status"
         aria-live="polite"
+        :title="statusHint"
         :class="[`is-${status.state}`, { 'is-dim': stDim }]"
       >
         {{ statusText() }}
@@ -6642,6 +6697,7 @@ watch(
         class="st"
         role="status"
         aria-live="polite"
+        :title="statusHint"
         :class="[status.state, { dim: stDim, clickable: status.state === 'conflict' }]"
         @click="status.state === 'conflict' ? openConflict() : null"
       >

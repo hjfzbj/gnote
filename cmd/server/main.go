@@ -239,6 +239,28 @@ func run() error {
 	// Start 同步跑一轮（等同 5.12 的"启动时补一次"），再起 30 min 判定循环。
 	sched := jobs.New(
 		func(c context.Context) *time.Location { return services.UserLocation(c, store.TaskDB) },
+		// 【第十九轮 · P2】版本历史裁剪（5.9「启动时 + 每 24 h」，5.12 任务清单亦列）。
+		//
+		// 此前**只有**保存 / 恢复时的按篇裁剪（`pruneVersions`），长期不编辑的笔记
+		// 再也等不到保存动作 ⇒ 版本行永不过期，`history_retain_days` 调小也不生效。
+		//
+		// 排在整组清理的最前面：被裁掉的版本会带走一部分"附件仍被历史版本引用"的
+		// 保护，紧随其后的孤儿附件清理（同一轮 30 min 判定内未必重跑，但下次 04:00
+		// 会）才能看到这批失去引用的附件。与 PruneTrash → 孤儿清理 是同一条约束。
+		&jobs.DailyJob{
+			Name: "版本历史裁剪（5.9，04:00）",
+			Hour: 4,
+			Run: func(c context.Context) error {
+				res, err := services.PruneAllVersions(c, store.TaskDB, services.NowISO())
+				if err != nil {
+					return err
+				}
+				if res.ByAge > 0 || res.ByMax > 0 {
+					log.Printf("版本裁剪：过期 %d 条、超量 %d 条", res.ByAge, res.ByMax)
+				}
+				return nil
+			},
+		},
 		// 【第六十五轮 · 补缺】回收站到期清理。**必须排在孤儿附件清理之前**：
 		// 它会给"超过保留期"的笔记打上 `orphaned_at`（然后把笔记删掉），
 		// 紧接着跑的附件清理才可能在同一轮里看到这批新孤儿。顺序反了不会出错
@@ -271,6 +293,26 @@ func run() error {
 				if res.Deleted > 0 || res.Marked > 0 {
 					log.Printf("已清理 %d 个孤儿附件（释放 %d 字节），补记 %d 条漏标",
 						res.Deleted, res.Freed, res.Marked)
+				}
+				/*
+				 * 【第十七轮 · A10】磁盘对账：删掉 uploads/ 下"库里没有任何行
+				 * 指向它"的物理文件。
+				 *
+				 * 库内删行已经有 removeIfUnreferenced 兜底（失败还会把行补回），
+				 * 但反过来"盘上有文件、库里没行"没有任何任务会扫到 —— 上传中途
+				 * 崩溃、进程被强杀、早期实现的遗留都会留下永久垃圾，用户看到的
+				 * 是"占用越来越大、附件列表里却找不到"。
+				 *
+				 * 放在清理之后：同一轮里刚被删的行对应的文件应该已经不在，
+				 * 即使还在也会被这次对账顺带扫掉（有 24h 宽限期兜底）。
+				 */
+				sw, serr := services.SweepOrphanFiles(c, store.TaskDB, cfg.DataDir)
+				if serr != nil {
+					// 不升级为任务失败：路径基线不符时宁可跳过（见函数内的安全阀）。
+					log.Printf("WARN: 磁盘孤儿文件对账未执行: %v", serr)
+				} else if sw.Deleted > 0 {
+					log.Printf("已清理 %d 个无库内记录的磁盘文件（释放 %d 字节，跳过 %d 个宽限期内文件）",
+						sw.Deleted, sw.Freed, sw.Skipped)
 				}
 				return nil
 			},

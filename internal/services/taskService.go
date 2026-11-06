@@ -824,8 +824,11 @@ func SetTaskStatus(ctx context.Context, d *sql.DB, uid string, in TaskStatusInpu
 			if meta, err = SetMentionTruncated(meta, true); err != nil {
 				return err
 			}
+			// 【第十七轮 · A7】旁路 metadata 写统一递增 version（前端三方比较负责
+			// 自动合并仅 metadata 不同的情形）。
 			if _, err := conn.ExecContext(ctx,
-				`UPDATE notes SET metadata = ? WHERE id = ?`, meta, id); err != nil {
+				`UPDATE notes SET metadata = ?, version = version + 1, updated_at = ? WHERE id = ?`,
+				meta, now, id); err != nil {
 				return err
 			}
 		}
@@ -838,7 +841,15 @@ func SetTaskStatus(ctx context.Context, d *sql.DB, uid string, in TaskStatusInpu
 		if err := recordDailyStat(ctx, conn, id, content, newContent, now); err != nil {
 			return err
 		}
-		res.Version = version + 1
+		// 【第十七轮 · A7】上面的 truncated 分支会再递增一次 version，重读以保证
+		// 返回给前端的 res.Version 与库中真实值一致；否则客户端下次带着偏小的
+		// version 保存会拿到一次误报的 409。
+		var finalVersion int
+		if err := conn.QueryRowContext(ctx,
+			`SELECT version FROM notes WHERE id = ?`, id).Scan(&finalVersion); err != nil {
+			return err
+		}
+		res.Version = finalVersion
 		res.UpdatedAt = now
 		return pruneVersions(ctx, conn, id, now)
 	})
