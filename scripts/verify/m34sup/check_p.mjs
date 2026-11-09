@@ -4947,7 +4947,7 @@ checks.push(
     if (!body.includes('attIdMap[a.UID] = nu')) return false
     // 【第二十四轮】链接改写收敛到共用出口：只认 /api/attachments/ 时，
     // 存量 attachment://<uid> 形态在合并 / 复制 / 导入后仍指向源笔记附件。
-    if (!body.includes('rewriteAttachmentLinks(srcPart, attIdMap)')) return false
+    if (!body.includes('rewriteBodyAttachmentLinks(srcPart, attIdMap)')) return false
     const ri = bare.indexOf('func rewriteAttachmentLinks(')
     if (ri < 0) return false
     const rbody = bare.slice(ri, bare.indexOf('\nfunc ', ri + 10))
@@ -5534,11 +5534,18 @@ checks.push(
       return s.slice(i, s.indexOf('\nfunc ', i + 10))
     }
     const dup = part(n, 'DuplicateNote')
-    if (!/rewriteAttachmentLinks\(content, idMap\)/.test(dup)) return false
+    // 【第 29 轮】正文改号收口到 URL 段专用出口；metadata 是结构化 JSON，
+    // 仍走底层 rewriteAttachmentLinks。三处正文调用点必须**都**用新出口，
+    // 漏一处就会在复制 / 合并 / 导入时改坏代码区与裸文本示例。
+    if (!/rewriteBodyAttachmentLinks\(content, idMap\)/.test(dup)) return false
     if (!/rewriteAttachmentLinks\(meta, idMap\)/.test(dup)) return false
-    if (!/rewriteAttachmentLinks\(srcPart, attIdMap\)/.test(part(n, 'MergeNotes'))) return false
+    if (!/rewriteBodyAttachmentLinks\(srcPart, attIdMap\)/.test(part(n, 'MergeNotes'))) return false
     const link = part(im, 'rewriteNoteLinks')
-    if (!/rewriteAttachmentLinks\(body, uidMap\)/.test(link)) return false
+    if (!/rewriteBodyAttachmentLinks\(body, uidMap\)/.test(link)) return false
+    const rb = part(n, 'rewriteBodyAttachmentLinks')
+    if (!/scanMarkdownURLs\(body\)/.test(rb) || !/scanHTMLURLs\(body\)/.test(rb) ||
+      !/scanRefDefURLs\(body\)/.test(rb) ||
+      !/rewriteAttachmentLinks\(body\[u\.start:u\.end\], idMap\)/.test(rb)) return false
     // 旧写法：导入侧自己拼 /api/attachments/ 字符串，漏掉 attachment://。
     return !/ReplaceAll\(body, `\/api\/attachments\/`/.test(link)
   })()],
@@ -5842,6 +5849,165 @@ checks.push(
     // 单测必须覆盖"两种口径不串味"这条主线，否则改回 noteUid 也不会变红。
     return t27.includes('TestReferencedByIsNotUploadSource')
       && t27.includes('TestReferencedByHonoursCover')
+  })()],
+
+  /*
+   * 【第 28 轮 · 大纲点击】大纲快照挂在 200ms 节流上，改动正文后立刻点目录
+   * 携带的是旧行号。旧实现按「离旧行号最近的同名标题」猜，重复标题会跳错章
+   * （CDP 实测：开头插 100 行后点第 3 个，落到第 1 个）。改为出现序号解析。
+   * 反向断言钉在**代码块**上（先剥注释），避免说明文字里引用旧写法造成假红。
+   */
+  ['P375 大纲点击按出现序号解析当前行号，不再用「最近同名标题」猜', (() => {
+    const ol = read('web/src/editor/outline.ts')
+    const ip = read(IP)
+    const ed = read(ED)
+    const t = read('web/tests/outline.test.ts')
+    if (!ol || !ip || !ed || !t) return false
+    if (!ol.includes('export function resolveOutlineTargetLine(')) return false
+    const rb = block('web/src/editor/outline.ts', 'export function resolveOutlineTargetLine(')
+    if (!rb.includes('buildOutline(md)') || !rb.includes('seen === occurrence')) return false
+    // 面板要把稳定序号传给父级；只传 line/text/level 的旧签名必须消失。
+    if (!ip.includes(':data-occ="outlineOccurrences[i]"')) return false
+    if (!ip.includes("emit('goto-line', o.line, o.text, o.level, outlineOccurrences[i])")) return false
+    if (!/occurrence: number\): void/.test(ip)) return false
+    // 编辑态取 live doc、预览态取渲染正文；两者缺一就会有一半形态仍用旧行号。
+    if (!ed.includes("import { buildOutline, resolveOutlineTargetLine }")) return false
+    const rl = block(ED, 'function resolveOutlineLine(')
+    if (!rl.includes('view.state.doc.toString()') || !rl.includes('contentRef.value')) return false
+    if (!rl.includes('resolveOutlineTargetLine(md, text, occurrence, n)')) return false
+    if (!/function gotoLine\([^)]*occurrence\?: number\)/.test(ed)) return false
+    // 反向：旧的「最近距离」启发式不许还留在函数体里。
+    const code = stripComments(ED)
+    if (!code) return false
+    const ci = code.indexOf('function resolveOutlineLine(')
+    const cbody = code.slice(ci, code.indexOf('\n}', ci) + 2)
+    if (cbody.includes('bestDist') || cbody.includes('Math.abs(ln - target)')) return false
+    return t.includes('resolveOutlineTargetLine') && t.includes('第 3 个')
+  })()],
+
+  /*
+   * 【第 28 轮 · 尺寸变化后大纲监听自愈】CDP 实测：1600→1120 后预览容器重建，
+   * `outlineVisible` 真值没变 ⇒ 没有任何 watch 补挂滚动监听，三档滚动高亮恒
+   * 停在第 0 项；切一次标签才恢复。修法：容器没就绪时有限次 rAF 补挂 + 在
+   * resize / 预览重渲染 / 模式切换后核对容器，换了就重挂。
+   */
+  ['P376 大纲滚动监听可自愈：重试补挂 + resize/重渲染后核对容器', (() => {
+    const ed = read(ED)
+    const p = read('tmp/r28-ui.mjs')
+    if (!ed || !p) return false
+    const attach = block(ED, 'function attachOutlineTracking(')
+    if (!attach.includes('outlineAttachTries') || !attach.includes('requestAnimationFrame')) return false
+    const ensure = block(ED, 'function ensureOutlineTracking(')
+    if (!ensure.includes('outlineScroller === sc')) return false
+    if (!ensure.includes('detachOutlineTracking()') || !ensure.includes('attachOutlineTracking()')) return false
+    const resize = block(ED, 'function doResize(')
+    if (!resize.includes('ensureOutlineTracking()')) return false
+    const rendered = block(ED, 'function onPreviewRendered(')
+    if (!rendered.includes('ensureOutlineTracking()')) return false
+    // 三处调用 + 定义处，少一处就有一条形态仍会静默失效。
+    const calls = (ed.match(/ensureOutlineTracking\(\)/g) || []).length
+    if (calls < 3) return false
+    // 运行时判据必须同时钉住 C（尺寸变化）与 D（重复标题竞态）两条真实缺陷。
+    return p.includes('VERIFY_R28_UI') && p.includes('C2 ') && p.includes('D4 ')
+  })()],
+
+  /*
+   * 【第 29 轮 · 导入导出全面审查】实测暴露的六个真缺陷，逐条钉死。
+   * 共同主题：改写必须只落在「链接语法的 URL 段」，元数据 / 结构 / 策略
+   * 必须无损往返。判据用函数体切片，避免被注释里的旧写法假红。
+   */
+  ['P377 portable 导出只改链接 URL 段：代码块 / 裸文本 / 参考式定义三态正确', (() => {
+    const s = read('internal/services/exportService.go')
+    if (!s) return false
+    const i = s.indexOf('func rewriteAttachLinks(')
+    if (i < 0) return false
+    const b = s.slice(i, s.indexOf('\nfunc ', i + 10)).replace(/\/\/[^\n]*/g, '')
+    for (const k of ['stripCode(content)', 'allow := make([]bool, len(content))',
+      'scanMarkdownURLs(content)', 'scanHTMLURLs(content)', 'scanRefDefURLs(content)',
+      'inLink(abs, len(prefix))', '../attachments/']) {
+      if (!b.includes(k)) return false
+    }
+    // 反向：不许退回「只判断在不在代码区、不判断是不是链接」的旧条件。
+    return !b.includes('if inCode || !isUIDLike(uid)')
+  })()],
+
+  ['P378 正文附件 uid 改号只落在 URL 段，复制/合并/导入共用同一出口', (() => {
+    const n = read('internal/services/noteAdvanced.go')
+    const im = read('internal/services/importService.go')
+    if (!n || !im) return false
+    const part = (s, name) => {
+      const i = s.indexOf('func ' + name + '(')
+      if (i < 0) return ''
+      return s.slice(i, s.indexOf('\nfunc ', i + 10)).replace(/\/\/[^\n]*/g, '')
+    }
+    const rb = part(n, 'rewriteBodyAttachmentLinks')
+    if (!rb) return false
+    for (const k of ['scanMarkdownURLs(body)', 'scanHTMLURLs(body)', 'scanRefDefURLs(body)',
+      'rewriteAttachmentLinks(body[u.start:u.end], idMap)', 'sort.SliceStable']) {
+      if (!rb.includes(k)) return false
+    }
+    if (!part(n, 'DuplicateNote').includes('rewriteBodyAttachmentLinks(content, idMap)')) return false
+    if (!part(n, 'MergeNotes').includes('rewriteBodyAttachmentLinks(srcPart, attIdMap)')) return false
+    const link = part(im, 'rewriteNoteLinks')
+    if (!link.includes('rewriteBodyAttachmentLinks(body, uidMap)')) return false
+    if (link.includes('rewriteAttachmentLinks(body, uidMap)')) return false
+    // uid 前缀冲突：长 uid 必须先替换，否则短的会把长的改坏。
+    return part(n, 'rewriteAttachmentLinks').includes('len(keys[i]) > len(keys[j])')
+  })()],
+
+  ['P379 导出 metadata 保留标签颜色与文件夹，导入侧还原空文件夹/颜色', (() => {
+    const e = read('internal/services/exportService.go')
+    const im = read('internal/services/importService.go')
+    if (!e || !im) return false
+    if (!e.includes(`SELECT nt.note_id, t.name, COALESCE(t.color, '')`)) return false
+    if (!e.includes('usedTags[t.Name] = t.Color')) return false
+    if (!im.includes('restoreExportStructure(ctx, d, src.exportMeta, NowISO())')) return false
+    const k = im.indexOf('func restoreExportStructure(')
+    const b = im.slice(k, im.indexOf('\nfunc ', k + 10))
+    return b.includes('ensureFolderPath') && b.includes('UPDATE tags SET color')
+  })()],
+
+  ['P380 assetPolicy=local/keep 绝不联网下载外链', (() => {
+    const s = read('internal/services/importService.go')
+    if (!s) return false
+    if (!s.includes('collectRemoteURLs(res, p.AssetPolicy)')) return false
+    const k = s.indexOf('func collectRemoteURLs(')
+    const b = s.slice(k, s.indexOf('\nfunc ', k + 10)).replace(/\/\/[^\n]*/g, '')
+    if (!b.includes('case resData:') || !b.includes('if policy == "import"')) return false
+    // 反向：不许把所有资源（含 resHTTP）原样交给 downloadAll。
+    if (s.includes('downloadAll(ctx, p.TempDir, res)')) return false
+    const t = read('internal/services/transferRound29_test.go')
+    return !!t && t.includes('TestCollectRemoteURLsRespectsPolicy')
+  })()],
+
+  ['P381 空 noteUid 的跨笔记引用附件必须落库，报告总数守恒', (() => {
+    const s = read('internal/services/importService.go')
+    if (!s) return false
+    for (const k of ['func attachmentOwnerUID(', 'fallbackNoteUID',
+      'attachmentOwnerUID(am.NoteUID, uidMap, fallbackNoteUID)',
+      'assetStats.Total = len(res) + len(src.attachments)']) {
+      if (!s.includes(k)) return false
+    }
+    const t = read('internal/services/transferRound29_test.go')
+    return !!t && t.includes('TestAttachmentOwnerUIDAllowsEmptyNoteUID')
+  })()],
+
+  ['P382 第 29 轮导入导出实测脚本与专项单测在册（删测试 = 红）', (() => {
+    const a = read('tmp/r29-import.mjs')
+    const b = read('tmp/r29-export.mjs')
+    const p = read('tmp/r29-perf.mjs')
+    const t = read('internal/services/transferRound29_test.go')
+    if (!a || !b || !p || !t) return false
+    if (!a.includes("done('R29_IMPORT')") || !b.includes("done('R29_EXPORT')")) return false
+    if (!p.includes("done('R29_PERF')") || !p.includes('Q4 30 篇 600KB')) return false
+    for (const k of ['TestRewriteAttachLinksSkipsCodeSpans',
+      'TestRewriteAttachLinksSkipsBareText', 'TestBuildExportMetaKeepsTagColor',
+      'TestCollectRemoteURLsRespectsPolicy', 'TestAttachmentOwnerUIDAllowsEmptyNoteUID',
+      'TestRewriteBodyAttachmentLinksOnlyLinkSegments',
+      'TestScanRefDefURLsOnlyLinkDefinitions']) {
+      if (!t.includes(k)) return false
+    }
+    return b.includes('W6 portable') && b.includes('X3b') && b.includes('W4b portable')
   })()],
 )
 

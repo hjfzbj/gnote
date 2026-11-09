@@ -542,9 +542,14 @@ func loadExportNotes(ctx context.Context, d *sql.DB, ids []int64) ([]exportNoteR
 	return out, rows.Err()
 }
 
-// loadNoteTags 返回 noteId → 标签名列表。
-func loadNoteTags(ctx context.Context, d *sql.DB, ids []int64) (map[int64][]string, error) {
-	out := map[int64][]string{}
+// loadNoteTags 返回 noteId → 标签（名 + 颜色）列表。
+//
+// 【第 29 轮】颜色必须一并取出：5.11.1 的 metadata.json schema 明确
+// `tags: [{ name, color }]`，而旧实现只 SELECT t.name、buildExportMeta 里
+// `ExportTagMeta{Name: name}` 把 color 永远留空 —— 导出的包回导后所有标签
+// 颜色丢失，且报告里看不出丢过东西。一次 JOIN 取齐，不增加查询次数。
+func loadNoteTags(ctx context.Context, d *sql.DB, ids []int64) (map[int64][]ExportTagMeta, error) {
+	out := map[int64][]ExportTagMeta{}
 	if len(ids) == 0 {
 		return out, nil
 	}
@@ -554,7 +559,7 @@ func loadNoteTags(ctx context.Context, d *sql.DB, ids []int64) (map[int64][]stri
 		ph[i] = "?"
 		args[i] = id
 	}
-	rows, err := d.QueryContext(ctx, `SELECT nt.note_id, t.name FROM note_tags nt
+	rows, err := d.QueryContext(ctx, `SELECT nt.note_id, t.name, COALESCE(t.color, '') FROM note_tags nt
 		JOIN tags t ON t.id = nt.tag_id
 		WHERE nt.note_id IN (`+strings.Join(ph, ",")+`) ORDER BY t.name`, args...)
 	if err != nil {
@@ -563,11 +568,11 @@ func loadNoteTags(ctx context.Context, d *sql.DB, ids []int64) (map[int64][]stri
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var nid int64
-		var name string
-		if err := rows.Scan(&nid, &name); err != nil {
+		var t ExportTagMeta
+		if err := rows.Scan(&nid, &t.Name, &t.Color); err != nil {
 			return nil, err
 		}
-		out[nid] = append(out[nid], name)
+		out[nid] = append(out[nid], t)
 	}
 	return out, rows.Err()
 }
@@ -656,20 +661,39 @@ func loadExportAttachments(ctx context.Context, d *sql.DB, ids []int64) ([]expor
 		ph[i] = "?"
 		args[i] = id
 	}
-	rows, err := d.QueryContext(ctx, `SELECT a.uid, a.note_id, COALESCE(n.uid,''),
-			a.filename, a.filepath, a.mime_type, a.size, a.sha256
+	inIDs := strings.Join(ph, ",")
+	// 【第 28 轮修复】附件可能由**别的笔记**上传、却被本次导出的笔记正文/封面引用
+	// （跨笔记引用是方案书承认的形态）。只按 `a.note_id IN (...)` 收集会漏掉这些
+	// 文件，portable 包里的链接指向包内不存在的附件 —— 导出后离线打开或迁移回导
+	// 必裂图。引用判定复用唯一谓词 noteRefsAttachmentExpr，与删除守卫同源。
+	//
+	// 两处 IN 占位符各要一份参数；第二份用副本，避免 append 复用底层数组时被覆盖。
+	qargs := append(append([]interface{}{}, args...), args...)
+	rows, err := d.QueryContext(ctx, `SELECT a.uid, COALESCE(a.note_id, 0), COALESCE(n.uid,''),
+		  a.filename, a.filepath, a.mime_type, a.size, a.sha256
 		  FROM attachments a LEFT JOIN notes n ON n.id = a.note_id
-		  WHERE a.note_id IN (`+strings.Join(ph, ",")+`)
-		  ORDER BY a.id`, args...)
+		  WHERE a.note_id IN (`+inIDs+`)
+		     OR EXISTS (SELECT 1 FROM notes nx WHERE nx.id IN (`+inIDs+`)
+		                AND `+noteRefsAttachmentExpr("nx", "a.uid")+`)
+		  ORDER BY a.id`, qargs...)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
+	idSet := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		idSet[id] = true
+	}
 	for rows.Next() {
 		var r exportAttachRow
 		if err := rows.Scan(&r.UID, &r.NoteID, &r.NoteUID, &r.Filename,
 			&r.Filepath, &r.Mime, &r.Size, &r.Sha); err != nil {
 			return nil, err
+		}
+		// 归属笔记不在导出范围时不要写外部笔记的 uid：导入侧按 NoteUID 重建归属，
+		// 指向包里不存在的笔记会失败。空值表示「仅被引用，归属在包外」。
+		if !idSet[r.NoteID] {
+			r.NoteUID = ""
 		}
 		out = append(out, r)
 	}
@@ -678,18 +702,17 @@ func loadExportAttachments(ctx context.Context, d *sql.DB, ids []int64) ([]expor
 
 // ── metadata 组装 ────────────────────────────────────────────────────
 
-func buildExportMeta(notes []exportNoteRow, tagsOf map[int64][]string,
+func buildExportMeta(notes []exportNoteRow, tagsOf map[int64][]ExportTagMeta,
 	folders []ExportFolderMeta, atts []exportAttachRow,
 	folderPath map[int64]string) (*ExportMeta, error) {
-	usedTags := map[string]bool{}
+	usedTags := map[string]string{}
 	ns := make([]ExportNoteMeta, 0, len(notes))
 	for _, n := range notes {
-		tags := tagsOf[n.ID]
-		if tags == nil {
-			tags = []string{}
-		}
-		for _, t := range tags {
-			usedTags[t] = true
+		rowTags := tagsOf[n.ID]
+		tags := make([]string, 0, len(rowTags))
+		for _, t := range rowTags {
+			tags = append(tags, t.Name)
+			usedTags[t.Name] = t.Color
 		}
 		folder := ""
 		if n.FolderID.Valid {
@@ -715,8 +738,8 @@ func buildExportMeta(notes []exportNoteRow, tagsOf map[int64][]string,
 	}
 	// 只导出被用到的标签：导入侧按名字复用/新建，多导出无害但会凭空造标签。
 	tms := make([]ExportTagMeta, 0, len(usedTags))
-	for name := range usedTags {
-		tms = append(tms, ExportTagMeta{Name: name})
+	for name, color := range usedTags {
+		tms = append(tms, ExportTagMeta{Name: name, Color: color})
 	}
 	sortTagMetas(tms)
 
@@ -877,46 +900,122 @@ func SafeExportFileName(title string) string {
 
 // ── portable 模式的链接重写（5.11.1）────────────────────────────────
 
-// rewriteAttachLinks 把 `/api/attachments/<uid>/content` 重写为 `../attachments/<uid>.<ext>`。
+// rewriteAttachLinks 把**两种**附件链接形态统一重写为 `../attachments/<uid>.<ext>`：
+//
+//   - `/api/attachments/<uid>/content`（编辑器插入的标准形态）
+//   - `attachment://<uid>`（方案书 portable 之外的内部形态，复制/导入会产生）
 //
 // **相对基准必须上跳一级**：md 在包内的 notes/ 子目录，附件在包根的 attachments/。
 // 写成 `attachments/...`（不上跳）的话，Typora / Obsidian 会到 `notes/attachments/`
 // 去找，图片**必然全部失效** —— portable 模式的核心卖点直接落空。
+//
+// 【第 28 轮修复】两个实测缺陷：
+//  1. 原来只截到 uid 就把 `rest` 从分隔符继续，`/content` 后缀被原样留在输出里，
+//     产出 `../attachments/<uid>.png/content` —— 包内根本没有这个路径，
+//     回导报告「未找到该资源」，离线打开也裂图。必须把 `/content` 一并消费。
+//  2. 原来只认 `/api/attachments/`，`attachment://` 形态原样带进包里，
+//     离线/回导同样失效。两种形态共用本函数，与 noteAdvanced.rewriteAttachmentLinks
+//     的口径保持一致。
 func rewriteAttachLinks(content string, extOf map[string]string) string {
 	scan := stripCode(content)
-	if !strings.Contains(scan, "/api/attachments/") {
+	hasAPI := strings.Contains(scan, "/api/attachments/")
+	hasScheme := strings.Contains(scan, attachScheme)
+	if !hasAPI && !hasScheme {
 		return content
 	}
 	var b strings.Builder
 	rest := content
+	// pos 是 rest[0] 在**原正文**中的绝对字节偏移。stripCode 是等长空白替换，
+	// 因此 scan 与 content 同下标可比：命中位置在 scan 里已被抹成空格 ⇒ 它位于
+	// 围栏代码块 / 行内代码内，只是一段示例文本，不是真正的附件链接。
+	//
+	// 【第 29 轮】旧实现只拿 stripCode 判断"整篇有没有链接"，循环却扫**原正文**，
+	// 于是 ```` ```txt 里写 /api/attachments/<uid>/content ```` 这种代码示例也
+	// 被改写成 ../attachments/<uid>.png。导出包的正文因此与 content 不再等价
+	// （示例文本被改），回导时它既不会被资源管线识别、又指向一个已不存在的包内
+	// 相对路径，用户看到的是一行坏掉的示例。导入侧 5.11.3 明确"先剔除代码块与
+	// 行内代码再匹配"，导出侧必须同口径。
+	// 只允许改写**链接语法里的 URL 段**，不碰正文里的裸文本。
+	//
+	// 复用导入侧的 scanMarkdownURLs / scanHTMLURLs（同源口径：先剔代码、只取
+	// URL 段）。旧实现把正文里任何长得像附件链接的字符串都换掉，例如一句
+	// "示例见 attachment://<uid>" 会被改成 "../attachments/<uid>.png" —— 它
+	// 不是链接，回导时也没有任何语法能识别并还原，最终留下一行坏掉的文本。
+	// 位图换 O(1) 查询，避免长文里"链接数 × 命中数"的二次扫描。
+	allow := make([]bool, len(content))
+	markSpan := func(s, e int) {
+		if s < 0 {
+			s = 0
+		}
+		if e > len(content) {
+			e = len(content)
+		}
+		for i := s; i < e; i++ {
+			allow[i] = true
+		}
+	}
+	for _, u := range scanMarkdownURLs(content) {
+		markSpan(u.start, u.end)
+	}
+	for _, u := range scanHTMLURLs(content) {
+		markSpan(u.start, u.end)
+	}
+	// GFM 参考式定义 `[pic]: /api/attachments/<uid>/content` 同样是链接 URL 段，
+	// portable 包里必须改写成 ../attachments/<uid>.<ext>，否则离线打开就裂图。
+	for _, u := range scanRefDefURLs(content) {
+		markSpan(u.start, u.end)
+	}
+	inLink := func(abs, n int) bool {
+		return abs >= 0 && abs+n <= len(allow) && allow[abs] && allow[abs+n-1]
+	}
+	pos := 0
 	for {
-		i := strings.Index(rest, "/api/attachments/")
-		if i < 0 {
+		iAPI, iScheme := -1, -1
+		if hasAPI {
+			iAPI = strings.Index(rest, "/api/attachments/")
+		}
+		if hasScheme {
+			iScheme = strings.Index(rest, attachScheme)
+		}
+		i, prefix := -1, ""
+		switch {
+		case iAPI >= 0 && (iScheme < 0 || iAPI <= iScheme):
+			i, prefix = iAPI, "/api/attachments/"
+		case iScheme >= 0:
+			i, prefix = iScheme, attachScheme
+		default:
 			b.WriteString(rest)
-			break
+			return b.String()
 		}
 		b.WriteString(rest[:i])
-		tail := rest[i+len("/api/attachments/"):]
+		abs := pos + i
+		tail := rest[i+len(prefix):]
 		end := strings.IndexAny(tail, "/\"')> \t\r\n")
-		if end < 0 {
-			// 结尾没有分隔符：原样保留（不是标准的附件链接形态，宁可不改）
-			b.WriteString(rest[i:])
-			break
+		uid, remain := tail, ""
+		if end >= 0 {
+			uid, remain = tail[:end], tail[end:]
 		}
-		uid := tail[:end]
-		if isUIDLike(uid) {
-			ext := extOf[uid]
-			if ext == "" {
-				ext = "bin"
-			}
-			b.WriteString("../attachments/" + uid + "." + ext)
-			rest = tail[end:]
+		inCode := abs+len(prefix) > len(scan) ||
+			scan[abs:abs+len(prefix)] != rest[i:i+len(prefix)]
+		if inCode || !inLink(abs, len(prefix)) || !isUIDLike(uid) {
+			// 代码区示例 / 裸文本 / 不是标准 uid：原样保留前缀，从后面继续找，避免死循环。
+			b.WriteString(rest[i : i+len(prefix)])
+			rest = tail
+			pos = abs + len(prefix)
 			continue
 		}
-		b.WriteString(rest[i : i+len("/api/attachments/")])
-		rest = tail
+		ext := extOf[uid]
+		if ext == "" {
+			ext = "bin"
+		}
+		b.WriteString("../attachments/" + uid + "." + ext)
+		// `/content` 是服务端内容端点的路径后缀，包内文件没有这一层。
+		if prefix == "/api/attachments/" && strings.HasPrefix(remain, "/content") {
+			remain = remain[len("/content"):]
+		}
+		rest = remain
+		pos = abs + len(prefix) + (len(tail) - len(remain))
 	}
-	return b.String()
 }
 
 // isUIDLike 粗筛 uid 形态（base64url），避免把路径里的其它内容当 uid。

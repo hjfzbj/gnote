@@ -100,7 +100,7 @@ import { completionSources, invalidateTitles } from '../editor/completion'
 import { wikiHighlight } from '../editor/wikiHighlight'
 // 5.6：锚点滚动与预览区内部锚点链接**共用**这一个实现。
 import { scrollToAnchor } from '../markdown/anchor'
-import { buildOutline } from '../editor/outline'
+import { buildOutline, resolveOutlineTargetLine } from '../editor/outline'
 import {
   FILE_ACCEPT,
   IMAGE_ACCEPT,
@@ -3463,6 +3463,13 @@ function doResize(): void {
     return
   }
   checkSplitWidth()
+  /*
+   * 【第二十八轮 · CDP 实测缺陷】视口/断点一变，预览容器可能整体重建，而
+   * `outlineVisible` 仍是 true ⇒ 没有 watch 会去补挂滚动监听，高亮从此定住
+   * 不动（实测：1600→1120 后三档滚动恒停在第 0 项，切一次标签才恢复）。
+   * 等这一帧 DOM 落定后核对一次容器，换了就重挂。
+   */
+  window.requestAnimationFrame(() => ensureOutlineTracking())
 }
 
 function onDividerDown(e: PointerEvent): void {
@@ -5095,40 +5102,29 @@ function onPanelSaved(msg: string): void {
 const JUMP_MARGIN_PX = 0
 
 /**
- * 点击大纲时的行号校正。
+ * 点击大纲时的行号解析（第二十八轮重写）。
  *
  * 大纲由 `panelContent` 驱动，而它挂在 **200 ms 的字数节流**上（4.4.2.4 口径）。
- * 于是在"刚敲完字 / 刚回车"的 200 ms 内点击大纲，条目携带的仍是**旧行号**：
- *   · 行号已越过文档末尾时 `view.state.doc.line(ln)` 直接抛异常（旧实现被
- *     `catch` 吞掉 → 表现为"点了完全没反应，再点一次才行"）；
- *   · 行号还合法但已偏移时，跳到的是上一段/下一段（"偶尔跳偏"）。
+ * 于是"刚粘贴/删掉一大段 → 立刻点大纲"时，条目携带的仍是**改动前的行号**。
  *
- * 用条目的**标题文本**校正到最近的同名 ATX 标题：行号对得上就不做任何事
- * （零成本），对不上才扫一遍（点击是低频事件，O(n) 可接受）。
+ * 旧实现用「标题文本 + 离旧行号最近」猜位置，有两个真缺陷（CDP 实测）：
+ *   · 同名标题不止一个时，行号整体漂移会猜中**另一个**同名章节 —— 在开头
+ *     插入 100 行后点第 3 个「重复章节」，实际跳到了第 1 个；
+ *   · 手写 ATX 正则不跳围栏，Python/Shell 代码块里的 `# comment` 会被当成标题。
+ *
+ * 现在用条目的**出现序号**（同名标题第几次出现）作稳定标识，在同一份
+ * `buildOutline` 上解析到当前正文的真实行号：行号怎么漂都不受影响，围栏
+ * 口径与大纲面板完全一致。点击是低频事件，一次 O(n) 扫描完全划算；
+ * 滚动高亮路径不受影响。
+ *
+ * `?line=` 这类不带标题文本的跳转仍直接返回原行号（由调用方 clamp）。
  */
-function resolveOutlineLine(line: number, text?: string): number {
-  const v = view
-  if (!v) return line
-  const total = v.state.doc.lines
-  const target = Math.min(Math.max(1, line), total)
-  if (!text) return target
-  const headingText = (ln: number): string | null => {
-    const m = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$/.exec(v.state.doc.line(ln).text)
-    if (!m) return null
-    return (m[2] ?? '').trim().replace(/[ \t]+#+[ \t]*$/, '')
-  }
-  if (headingText(target) === text) return target
-  let best = -1
-  let bestDist = Number.POSITIVE_INFINITY
-  for (let ln = 1; ln <= total; ln++) {
-    if (headingText(ln) !== text) continue
-    const d = Math.abs(ln - target)
-    if (d < bestDist) {
-      best = ln
-      bestDist = d
-    }
-  }
-  return best > 0 ? best : target
+function resolveOutlineLine(line: number, text?: string, occurrence?: number): number {
+  const n = Math.max(1, line)
+  if (!text || occurrence === undefined || occurrence < 0) return n
+  // 编辑 / 分屏取 CM6 的 live doc（刚敲的字一定在里面）；预览取渲染用的正文。
+  const md = view ? view.state.doc.toString() : contentRef.value
+  return Math.max(1, resolveOutlineTargetLine(md, text, occurrence, n))
 }
 
 /**
@@ -5143,8 +5139,8 @@ function resolveOutlineLine(line: number, text?: string): number {
  * "点了没反应，滚一下才亮"。点击是明确的用户意图，应当立即反馈；
  * 随后滚动监听会按真实位置重算，值一致时高亮不变（跟实际位置走）。
  */
-function gotoLine(line: number, text?: string): void {
-  const n = resolveOutlineLine(Math.max(1, line), text)
+function gotoLine(line: number, text?: string, _level?: number, occurrence?: number): void {
+  const n = resolveOutlineLine(Math.max(1, line), text, occurrence)
   activeLine.value = n
   // 立即高亮之后开一道抑制窗：挡住跳转重排中间态把高亮改掉（问题 3）。
   jumpSuppressUntil = performance.now() + 300
@@ -5446,6 +5442,8 @@ function onPreviewRendered(): void {
    */
   invalidatePreviewGeom()
   attachSync()
+  // v-html 重建可能换掉滚动容器；核对一次，别让大纲监听挂在旧节点上。
+  ensureOutlineTracking()
   if (pendingPreviewJump !== null) {
     const n = pendingPreviewJump
     pendingPreviewJump = null
@@ -5768,14 +5766,52 @@ function onOutlineVisible(v: boolean): void {
   outlineTabOn.value = v
 }
 
+/**
+ * 容器还没挂载时不能静默放弃：有限次 rAF 重试补挂。
+ *
+ * `outlineVisible` 一旦从 false→true，watch 只会在那一拍调一次
+ * `attachOutlineTracking`；若此刻预览组件还没建好（`previewRef.value === null`），
+ * 旧实现直接 return，此后再没有任何时机补挂 —— 高亮永久失效且不报错。
+ */
+let outlineAttachTries = 0
+
 function attachOutlineTracking(): void {
   if (outlineListening) return
   const sc = pickOutlineScroller()
-  if (!sc) return
+  if (!sc) {
+    if (outlineAttachTries < 10) {
+      outlineAttachTries += 1
+      window.requestAnimationFrame(() => {
+        if (outlineVisible.value && !outlineListening) attachOutlineTracking()
+      })
+    }
+    return
+  }
+  outlineAttachTries = 0
   outlineScroller = sc
   sc.addEventListener('scroll', onOutlineScroll, { passive: true })
   outlineListening = true
   refreshActiveLine()
+}
+
+/**
+ * **自愈入口**：容器换了就重挂，没换就什么都不做。
+ *
+ * resize / 断点切换 / 预览重渲染都可能替换 `.np-body` 或让 InfoPanel 重新挂载，
+ * 而 `outlineVisible` 的真值没变 ⇒ 没有任何 watch 会被触发。此时旧监听要么
+ * 挂在已脱离文档的节点上，要么压根没挂上：两种都表现为"滚动时大纲不动"。
+ * 这是低频路径，一次比较 + 一次重挂的成本可以忽略。
+ */
+function ensureOutlineTracking(): void {
+  if (!outlineVisible.value) return
+  const sc = pickOutlineScroller()
+  if (!sc) {
+    if (!outlineListening) attachOutlineTracking()
+    return
+  }
+  if (outlineListening && outlineScroller === sc) return
+  detachOutlineTracking()
+  attachOutlineTracking()
 }
 
 function detachOutlineTracking(): void {
@@ -5789,6 +5825,7 @@ function detachOutlineTracking(): void {
    */
   if (!outlineListening) return
   outlineListening = false
+  outlineAttachTries = 0
   outlineScroller?.removeEventListener('scroll', onOutlineScroll)
   outlineScroller = null
   // 预览态的几何缓存与信任边界一并作废：重新挂上时容器 / 内容可能已经换了，
@@ -5852,9 +5889,7 @@ watch(
  * 摘挂一次监听。顶边缓存自己带失效键，不需要靠重挂来保证新鲜。
  */
 watch([() => mode.value, viewSeq], () => {
-  if (!outlineVisible.value) return
-  detachOutlineTracking()
-  attachOutlineTracking()
+  ensureOutlineTracking()
 }, { flush: 'post' })
 
 onBeforeUnmount(() => {

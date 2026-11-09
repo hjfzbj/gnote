@@ -10,7 +10,7 @@
 //   · 尾部闭合的 `#` 没剥 → 大纲里出现 "标题 ###"，用户以为标题就叫这个名字。
 
 import { describe, expect, it } from 'vitest'
-import { buildOutline } from '../src/editor/outline'
+import { buildOutline, resolveOutlineTargetLine } from '../src/editor/outline'
 
 describe('大纲抽取：ATX 标题', () => {
   it('抽取一到六级标题，行号 1-based', () => {
@@ -69,6 +69,47 @@ describe('大纲抽取：代码块内的 # 不算标题', () => {
     // 变成几十条假标题。
     const md = ['```', '# 注释', '# 还是注释'].join('\n')
     expect(buildOutline(md)).toEqual([])
+  })
+})
+
+// 第二十八轮 CDP 实测缺陷：200ms 节流窗口内大段改正文后点大纲，条目携带
+// 旧行号；按「最近的同名标题」猜位置会跳到错误章节。这里钉死稳定序号口径。
+describe('大纲点击：按出现序号解析当前行号', () => {
+  const dup = ['## 重复章节', '正文', '## 重复章节', '正文', '## 重复章节', '正文'].join('\n')
+
+  it('同名标题按 occurrence 精确命中第 1 / 2 / 3 个', () => {
+    expect(resolveOutlineTargetLine(dup, '重复章节', 0, 1)).toBe(1)
+    expect(resolveOutlineTargetLine(dup, '重复章节', 1, 3)).toBe(3)
+    expect(resolveOutlineTargetLine(dup, '重复章节', 2, 5)).toBe(5)
+  })
+
+  it('在开头插入 100 行后，旧行号仍不能把第 3 个解析成第 1 个', () => {
+    const shifted = Array.from({ length: 100 }, (_, i) => `插入 ${i}`).join('\n') + '\n' + dup
+    // 旧实现的「离 staleLine 最近」会命中 101 行（第 1 个），正确值是 105（第 3 个）。
+    expect(resolveOutlineTargetLine(shifted, '重复章节', 2, 5)).toBe(105)
+    expect(resolveOutlineTargetLine(shifted, '重复章节', 1, 3)).toBe(103)
+  })
+
+  it('围栏代码块里的同名 # 不参与计数（与 buildOutline 同源）', () => {
+    const md = ['## 目标', '```python', '# 目标', '```', '## 目标'].join('\n')
+    expect(resolveOutlineTargetLine(md, '目标', 1, 5)).toBe(5)
+    expect(resolveOutlineTargetLine(md, '目标', 0, 1)).toBe(1)
+  })
+
+  it('标题已被删除/改名时退回旧行号，不抛异常', () => {
+    expect(resolveOutlineTargetLine('# 别的标题', '重复章节', 2, 5)).toBe(5)
+    expect(resolveOutlineTargetLine('', '重复章节', 2, 5)).toBe(5)
+  })
+
+  it('缺 text / occurrence 非法时一律用旧行号（?line= 跳转路径）', () => {
+    expect(resolveOutlineTargetLine(dup, '', 2, 7)).toBe(7)
+    expect(resolveOutlineTargetLine(dup, '重复章节', -1, 7)).toBe(7)
+    expect(resolveOutlineTargetLine(dup, '重复章节', Number.NaN, 7)).toBe(7)
+  })
+
+  it('闭合 # 与 CRLF 的文本归一化与大纲一致', () => {
+    const md = '# 章节 ##\r\n正文\r\n# 章节 ##\r\n'
+    expect(resolveOutlineTargetLine(md, '章节', 1, 1)).toBe(3)
   })
 })
 

@@ -68,3 +68,41 @@ export function buildOutline(md: string): OutlineItem[] {
   }
   return out
 }
+
+/**
+ * 把「大纲快照里的一个条目」解析成**当前正文**里的真实行号。
+ *
+ * 【第二十八轮 · 真实缺陷】大纲由 `panelContent` 驱动，而它挂在 200 ms 的
+ * 字数节流上。于是"刚粘贴/删掉一大段 → 立刻点大纲"时，条目携带的 `line`
+ * 是**改动前**的行号。旧实现按"离旧行号最近的同名标题"猜位置：同名标题
+ * 有多个时，行号整体漂移几十行就会猜中另一个同名章节（实测：在开头插入
+ * 100 行后点第 3 个「重复章节」，实际跳到了第 1 个）。
+ *
+ * 正确口径是用**稳定标识**而不是行号：`occurrence` = 该标题文本在全文中
+ * 第几次出现（0-based）。插入/删除普通段落不会改变这个序号，因此无论行号
+ * 漂移多少都能落到用户点的那一节。解析复用同一份 `buildOutline`，围栏内
+ * 的 `# comment` 不会被误当成标题（旧的手写正则会）。
+ *
+ * 点击是低频事件，这里一次 O(n) 扫描完全划算；滚动路径不受影响。
+ *
+ * @param md 当前正文（编辑态取 CM6 的 live doc，预览态取渲染用的 contentRef）。
+ * @param text 大纲条目的标题文本。
+ * @param occurrence 同名标题的出现序号（0-based）。
+ * @param staleLine 大纲快照里的行号，仅在该标题已被删除/改名时兜底。
+ */
+export function resolveOutlineTargetLine(
+  md: string,
+  text: string,
+  occurrence: number,
+  staleLine: number,
+): number {
+  if (!text || !Number.isFinite(occurrence) || occurrence < 0) return staleLine
+  let seen = 0
+  for (const item of buildOutline(md)) {
+    if (item.text !== text) continue
+    if (seen === occurrence) return item.line
+    seen += 1
+  }
+  // 该标题在快照之后被删掉/改名了：没有稳定标识可用，退回旧行号由调用方 clamp。
+  return staleLine
+}

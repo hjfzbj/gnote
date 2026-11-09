@@ -54,11 +54,12 @@ const emit = defineEmits<{
   /**
    * 跳到本篇第 N 行（1-based，与 data-line 同基准）。
    *
-   * `text` / `level` 一并回传：大纲比正文晚一拍（`content` 走 200 ms 防抖），
-   * 点击时行号可能已经偏了。父级用标题文本把行号校正到最近的同名标题，
-   * 否则会"点了没反应 / 跳到上一段"（第二十九轮）。
+   * 大纲比正文晚一拍（`content` 走 200 ms 节流），点击时 `line` 可能已经偏了。
+   * 故一并回传 `text` 与 `occurrence`（同名标题第几次出现，0-based）：这是
+   * **不随行号漂移**的稳定标识，父级据此在当前正文里重新解析行号。
+   * 只靠"最近的同名标题"会在重复标题上跳错章节（第二十八轮实测）。
    */
-  (e: 'goto-line', line: number, text: string, level: number): void
+  (e: 'goto-line', line: number, text: string, level: number, occurrence: number): void
   /**
    * 打开另一篇笔记。`line` 可选 —— **只有反链上下文能带**：
    * 反链的 contexts[].line 命中行就在被打开的那篇里（5.6 跳转协议）；
@@ -123,6 +124,24 @@ watch(
 const outline = computed<OutlineItem[]>(() =>
   tab.value === 'outline' ? buildOutline(props.content) : [],
 )
+
+/**
+ * 与 `outline` 同序：该标题文本在全文里的**第几次出现**（0-based）。
+ *
+ * 这是大纲条目的稳定标识 —— 行号会因为在前面插入/删除一段而整体漂移，
+ * 出现序号不会。父级点击时用它在当前正文里重新解析行号，避免"点了第 3 个
+ * 同名章节却跳到第 1 个"（第二十八轮 CDP 实测缺陷）。与 `outline` 一样门控
+ * 在大纲标签上，停在别的标签时连这个 O(n) 的 Map 都不建。
+ */
+const outlineOccurrences = computed<number[]>(() => {
+  if (tab.value !== 'outline') return []
+  const seen = new Map<string, number>()
+  return outline.value.map((o) => {
+    const n = seen.get(o.text) ?? 0
+    seen.set(o.text, n + 1)
+    return n
+  })
+})
 
 /**
  * 5.6：当前所在的标题索引 —— **最后一个行号 ≤ activeLine 的标题**。
@@ -469,8 +488,9 @@ onBeforeUnmount(destroyMindmap)
             :class="{ 'is-active': i === activeOutlineIndex }"
             :style="{ paddingLeft: `${(o.level - 1) * 12 + 8}px` }"
             :data-line="o.line"
+            :data-occ="outlineOccurrences[i]"
             :aria-current="i === activeOutlineIndex ? 'true' : undefined"
-            @click="emit('goto-line', o.line, o.text, o.level)"
+            @click="emit('goto-line', o.line, o.text, o.level, outlineOccurrences[i])"
           >
             <span class="ip-tx">{{ o.text || '（无标题文本）' }}</span>
           </button>

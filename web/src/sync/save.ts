@@ -49,11 +49,16 @@ export class NoteGoneError extends Error {
  * （"笔记在回收站中，请先恢复再编辑"），彻底删除后回 **404 NOT_FOUND**。
  * 只认 404 会漏掉前一种 —— 而"移入回收站"恰恰是最常用的删除方式。
  */
-function isTerminalClientError(e: unknown): boolean {
+export function isTerminalClientError(e: unknown): boolean {
   if (!(e instanceof ApiRequestError)) return false
-  const s = e.status
-  if (s < 400 || s > 499) return false
-  return s !== 401 && s !== 409 && s !== 429
+  if (e.status === 404 || e.status === 410) return true
+  // 【第 28 轮】400 里只有「笔记在回收站 / 已删除」才是真的存不回原处。
+  // 其余 400（请求体格式错误、正文超过服务端 8 MiB 上界、version < 1）
+  // 是**请求本身**不合格，原来一律按 note_gone 处理：贴 orphan 标签、
+  // 状态条写「笔记已在别处删除」、引导「另存为副本」，用户会以为笔记丢了，
+  // 而另存副本还会丢掉原笔记的版本历史 / 标签 / 文件夹关联。
+  if (e.status === 400 && /回收站|已删除|不可编辑/.test(e.message)) return true
+  return false
 }
 
 /** 冲突请求：由 flush 抛出，交给 UI 弹 3.1 的冲突弹窗。 */
@@ -149,12 +154,15 @@ export function setSaveHandlers(h: SaveHandlers): SaveHandlers {
 }
 
 /** 5.17.1：把失败归为暂缓 reason。507 DISK_FULL 单独处理（不重试、不进暂缓）。 */
-function reasonOf(e: unknown): DeferReason {
+export function reasonOf(e: unknown): DeferReason {
   if (e instanceof ApiRequestError) {
     if (e.status === 401) return 'auth_expired'
     if (e.status === 507 || e.code === ErrorCode.DISK_FULL) return 'disk_full'
     if (e.status === 503) return e.code === ErrorCode.DB_BUSY ? 'db_busy' : 'server_busy'
     if (e.status >= 500 || e.status === 429) return 'server_busy'
+    // 400 / 403 / 422 既不是网络故障也不是笔记消失：说「离线」会把用户
+    // 引向错误的排查方向。409 保留原路径（由 resolveAndPut 做三方比较消歧）。
+    if (e.status === 400 || e.status === 403 || e.status === 422) return 'request_rejected'
   }
   return 'offline'
 }

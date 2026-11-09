@@ -713,6 +713,11 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 
 	// ── 第一趟：创建笔记 / 文件夹 / 标签（5.11.2 第 2 步）─────────────
 	j.setStatus(ImportImporting)
+	// 5.11.2 第 2 步：metadata.json 里的目录树与标签颜色都要还原。
+	// 正文永远比结构重要，这一步失败只告警、不阻断导入。
+	if err := restoreExportStructure(ctx, d, src.exportMeta, NowISO()); err != nil {
+		j.warn(fmt.Sprintf("导出包里的文件夹 / 标签颜色未能完整还原：%v（笔记正文不受影响）", err))
+	}
 	created := 0
 	imported := []*pendingNote{}
 	for i, n := range src.notes {
@@ -778,6 +783,16 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 	if p.AssetPolicy == "keep" {
 		assetStats.KeptOriginal += len(src.attachments)
 	}
+	// 【第 29 轮】`noteUid` 为空表示「附件归属笔记不在导出范围」—— 导出侧
+	// 为跨笔记引用打包时就是这么写的（loadExportAttachments）。旧实现
+	// `resolveMapped("")` 直接返回 false ⇒ continue，于是**包里明明有这个文件，
+	// 库里却一行都不落**：把这样的归档包迁到新库时，正文里的
+	// `/api/attachments/<旧uid>/content` 全部裂图，且报告一片绿。
+	// 归属挂到本次导入的第一篇笔记；正文链接由第三趟的 uidMap 统一改号。
+	fallbackNoteUID := ""
+	if len(imported) > 0 {
+		fallbackNoteUID = imported[0].uid
+	}
 	for _, am := range src.attachments {
 		if p.AssetPolicy == "keep" {
 			break
@@ -785,8 +800,9 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 		if j.cancelled() {
 			break
 		}
-		noteUID, ok := resolveMapped(uidMap, am.NoteUID)
+		noteUID, ok := attachmentOwnerUID(am.NoteUID, uidMap, fallbackNoteUID)
 		if !ok {
+			assetStats.KeptOriginal++
 			continue
 		}
 		rc, size, err := src.Open(am.File)
@@ -815,7 +831,10 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 	for _, w := range htmlResourceWarnings(imported) {
 		j.warn(w)
 	}
-	assetStats.Total = len(res)
+	// total 必须把「包内 metadata 声明的附件」一并计入：它们同样走
+	// FromPackage / KeptOriginal 分支，只统计正文资源会出现
+	// "total=1, fromPackage=2" 这种自相矛盾的报告（5.11.3.6 的守恒口径）。
+	assetStats.Total = len(res) + len(src.attachments)
 	if len(res) > MaxImportAssets {
 		// 先导入笔记正文（已完成），资源保留原链接并提示分批（5.11.3.4）
 		j.warn(fmt.Sprintf("资源数 %d 超过单次上限 %d，本次未导入任何资源，请分批导入",
@@ -829,14 +848,12 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 	}
 
 	if len(res) > 0 {
-		// 外链与 data URI：并发下载（含 SSRF 防护）
-		var remote []string
-		for _, r := range res {
-			if r.kind == resHTTP || r.kind == resData {
-				remote = append(remote, r.url)
-			}
-		}
-		got := downloadAll(ctx, p.TempDir, remote)
+		// 外链与 data URI：并发下载（含 SSRF 防护）。
+		// 【第 29 轮】local / keep 档**绝不联网**：旧实现无条件把所有外链塞进
+		// downloadAll，rewriteNoteAssets 里虽然按策略跳过了改写，但 HTTP 请求
+		// 早已发出 —— 既违背 5.11.3「local：不联网」的承诺，也白白消耗带宽、
+		// 把一次离线导入拖成 N 个 15 s 超时。
+		got := downloadAll(ctx, p.TempDir, collectRemoteURLs(res, p.AssetPolicy))
 
 		byNote := map[*pendingNote][]resource{}
 		for _, r := range res {
@@ -917,6 +934,19 @@ func resolveMapped(m map[string]string, uid string) (string, bool) {
 	return uid, true
 }
 
+// attachmentOwnerUID 决定包内附件落库时绑定到哪篇笔记（5.11.2 第 2 步）。
+//
+// `noteUID` 为空是**合法形态**：导出侧为「被引用但归属笔记不在导出范围」的
+// 附件刻意留空（跨笔记引用打包）。旧实现把它交给 resolveMapped → false →
+// 整条跳过，归档包迁到新库时附件文件在包里、库里却一行都没有。现在回落到
+// 本次导入的第一篇笔记；正文链接仍由第三趟的 uidMap 统一改号。
+func attachmentOwnerUID(noteUID string, uidMap map[string]string, fallback string) (string, bool) {
+	if noteUID == "" {
+		return fallback, fallback != ""
+	}
+	return resolveMapped(uidMap, noteUID)
+}
+
 // ── 来源解析 ─────────────────────────────────────────────────────────
 
 // pendingNote 是一篇待导入的笔记。
@@ -943,8 +973,15 @@ type pendingNote struct {
 type importSource struct {
 	notes       []*pendingNote
 	attachments []ExportAttachMeta
-	zr          *zip.Reader
-	zf          *os.File
+	// exportMeta 是包内 metadata.json 的完整解析结果（散装导入为 nil）。
+	//
+	// 【第 29 轮】旧实现只把 m.Notes / m.Attachments 摘出来就丢掉了整个对象，
+	// 于是 schema 里的 folders（空文件夹）与 tags[].color 在导入侧**完全没有
+	// 消费方**：导出包能写出这些字段，回导却静默丢失。5.11.2 第 2 步明文要求
+	// "读取 metadata.json → 创建/复用 folders 与 tags"，这里把它留到第一趟用。
+	exportMeta *ExportMeta
+	zr         *zip.Reader
+	zf         *os.File
 	// loose 是【第四十轮】散装上传时的**附带资源**索引：条目名（`/` 归一化、
 	// path.Clean 之后）→ 磁盘临时路径。
 	//
@@ -1170,6 +1207,20 @@ func trimMarkdownExt(name string) string {
 	return name
 }
 
+// noImportableNotesError 区分「压根没有文本文件」与「有文件但全被跳过」。
+//
+// 【第 28 轮】二进制误命名为 .md 时会在 decodeTextOK 处整篇跳过并记入
+// unreadable。若仍只回一句「没有找到可导入的 .md 文件」，用户会以为自己选错了
+// 文件，而真相是内容无法识别为文本 —— 诊断方向完全错了。
+func noImportableNotesError(src *importSource) *apierr.Error {
+	if len(src.unreadable) > 0 || len(src.oversized) > 0 {
+		return apierr.New(apierr.InvalidArgument, fmt.Sprintf(
+			"没有可导入的文本文件：%d 个条目无法识别为文本（可能是二进制文件伪装的 .md，或已损坏），%d 个条目超过单文件大小上限",
+			len(src.unreadable), len(src.oversized)))
+	}
+	return apierr.New(apierr.InvalidArgument, "没有找到可导入的 .md 文件")
+}
+
 func loadImportSource(p ImportParams) (*importSource, error) {
 	src := &importSource{}
 	// ZIP 判定：恰好一个 .zip 结尾的文件。
@@ -1226,6 +1277,7 @@ func loadImportSource(p ImportParams) (*importSource, error) {
 				if json.Unmarshal(raw, &m) == nil {
 					meta = &m
 					src.attachments = m.Attachments
+					src.exportMeta = meta
 				} else {
 					src.metaBroken = true
 				}
@@ -1287,14 +1339,14 @@ func loadImportSource(p ImportParams) (*importSource, error) {
 		 */
 		appendLooseFiles(src, loose, p.KeepFrontmatter)
 		if len(src.notes) == 0 {
-			return nil, apierr.New(apierr.InvalidArgument, "没有找到可导入的 .md 文件")
+			return nil, noImportableNotesError(src)
 		}
 		return src, nil
 	}
 
 	appendLooseFiles(src, loose, p.KeepFrontmatter)
 	if len(src.notes) == 0 {
-		return nil, apierr.New(apierr.InvalidArgument, "没有找到可导入的 .md 文件")
+		return nil, noImportableNotesError(src)
 	}
 	return src, nil
 }
@@ -1333,8 +1385,14 @@ func appendLooseFiles(src *importSource, loose []ImportFileRef, keepFM bool) {
 			src.oversized = append(src.oversized, f.Name)
 			continue
 		}
-		// decodeText：GBK/UTF-16 的 .md 归一成 UTF-8（第七十轮，与 ZIP 分支同源）。
-		pn := buildPendingLoose(f.Name, decodeText(raw), f.ModTime, keepFM)
+		// decodeTextOK：GBK/UTF-16 的 .md 归一成 UTF-8（第七十轮，与 ZIP 分支同源）；
+		// 识别不出文本的二进制文件整篇跳过并记入报告，不造乱码笔记。
+		text, sane := decodeTextOK(raw)
+		if !sane {
+			src.unreadable = append(src.unreadable, f.Name)
+			continue
+		}
+		pn := buildPendingLoose(f.Name, text, f.ModTime, keepFM)
 		src.notes = append(src.notes, pn)
 	}
 	for _, f := range loose {
@@ -1369,6 +1427,11 @@ func appendLooseFiles(src *importSource, loose []ImportFileRef, keepFM bool) {
 // errImportEntryTooLarge 标记"解压后超过单条目上限"这一可区分的跳过原因
 // （B3）：它不是读取错误，调用方据此把条目记入 oversized 而非 unreadable。
 var errImportEntryTooLarge = errors.New("导入条目解压后超过单文件大小上限")
+
+// errImportBinaryFile：正文条目既非 UTF-8、也非带 BOM 的 UTF-16，GB18030 解码结果
+// 又满是控制字符/替换符 —— 几乎必然是把二进制文件误命名为 .md。整篇跳过，
+// 由 loadImportSource 记入 unreadable，避免写入一篇乱码笔记却报告成功。
+var errImportBinaryFile = errors.New("条目不是可识别的文本文件（疑似二进制）")
 
 // readLimitedEntry 以 maxImportEntryBytes 为上限读取一个导入条目（B3）。
 //
@@ -1414,8 +1477,14 @@ func buildPendingFromZip(zr *zip.Reader, name string, metaByUID map[string]Expor
 	// 包内 uid = notes/<uid>.md 的文件名主干
 	base := trimMarkdownExt(path.Base(name))
 	n := &pendingNote{path: name, uidMap: map[string]string{}, meta: map[string]interface{}{}}
-	// decodeText：GBK/UTF-16 的 .md 归一成 UTF-8，避免整篇乱码入库（第七十轮）。
-	body := stripBOM(decodeText(raw))
+	// decodeTextOK：GBK/UTF-16 的 .md 归一成 UTF-8，避免整篇乱码入库（第七十轮）。
+	// 识别不出文本时返回可区分的 error，由 loadImportSource 记入 unreadable 并跳过，
+	// 报告不会谎报「创建成功」。
+	text, sane := decodeTextOK(raw)
+	if !sane {
+		return nil, errImportBinaryFile
+	}
+	body := stripBOM(text)
 	fm, rest := splitFrontmatter(body)
 	if fm != nil {
 		n.title = fm.Title
@@ -1578,12 +1647,17 @@ func stripBOM(s string) string {
 //   - 合法 UTF-8 → 原样返回（BOM 交给 stripBOM，不做二次处理）；
 //   - UTF-16 LE/BE（带 BOM）→ 按 BOM 解码（Windows"Unicode"保存的文档）；
 //   - 其余（非法 UTF-8）→ 按 GB18030（GBK/GB2312 的超集）转 UTF-8；
-//     仍失败则按原始字节返回 —— 宁可留乱码也不丢字节，且报告不报"成功转换"。
+//     结果仍不像文本则**判为二进制、跳过该文件**并记入导入报告。
+//
+// 【第 28 轮修复】原兜底是 `return string(raw)`。GB18030 解码器对任意字节几乎
+// 都返回 err == nil，把 .png/.exe 误当成 .md 拖进来时会解出一片控制字符与
+// 替换符，写入一篇**乱码笔记**，报告却显示「创建 1 篇、全部成功」。行业口径
+// （Obsidian / Joplin / Notion 导入）是识别不出文本就跳过并明确告知，不留假笔记。
 //
 // 只作用于**正文文件**（.md）；附件是二进制，不经这里。
-func decodeText(raw []byte) string {
+func decodeTextOK(raw []byte) (string, bool) {
 	if utf8.Valid(raw) {
-		return string(raw)
+		return string(raw), true
 	}
 	// UTF-16 带 BOM：FF FE / FE FF 开头，且整体多半不是合法 UTF-8。
 	if len(raw) >= 2 {
@@ -1595,16 +1669,40 @@ func decodeText(raw []byte) string {
 			enc = xunicode.UTF16(xunicode.BigEndian, xunicode.UseBOM)
 		}
 		if enc != nil {
-			if out, err := enc.NewDecoder().Bytes(raw); err == nil {
-				return string(out)
+			if out, err := enc.NewDecoder().Bytes(raw); err == nil && textLooksSane(string(out)) {
+				return string(out), true
 			}
 		}
 	}
 	// GB18030 是 GBK/GB2312 的超集：中文 Windows 的"ANSI"文档基本都在其内。
-	if out, err := simplifiedchinese.GB18030.NewDecoder().Bytes(raw); err == nil {
-		return string(out)
+	if out, err := simplifiedchinese.GB18030.NewDecoder().Bytes(raw); err == nil && textLooksSane(string(out)) {
+		return string(out), true
 	}
-	return string(raw)
+	return "", false
+}
+
+// textLooksSane 判定解码结果是否像人写的文本：NUL / 替换符 / 非换行控制符
+// 占比超过 5% 就认为这是二进制被误解码。合法 UTF-8 分支不走这里，绝不会把
+// 用户正文里偶发的 U+FFFD 当成二进制。
+func textLooksSane(s string) bool {
+	if s == "" {
+		return true
+	}
+	bad, total := 0, 0
+	for _, r := range s {
+		total++
+		if r == 0 || r == utf8.RuneError || (r < 0x20 && r != '\n' && r != '\r' && r != '\t') {
+			bad++
+		}
+	}
+	return bad*20 <= total+1
+}
+
+// decodeText 保留单测与内部调用的字符串形态；**导入正文一律改用 decodeTextOK**，
+// 以便把「识别不出文本」与「空笔记」区分开。
+func decodeText(raw []byte) string {
+	s, _ := decodeTextOK(raw)
+	return s
 }
 
 // compactSpace 把连续空白压成一个空格并去掉首尾空白。
@@ -1800,6 +1898,46 @@ func ensureTag(ctx context.Context, conn *sql.Conn, name, now string) (int64, er
 	return r.LastInsertId()
 }
 
+// restoreExportStructure 按 metadata.json 补齐目录树与标签颜色（5.11.2 第 2 步）。
+//
+// 导出侧 5.11.1 会把**全部**文件夹（含空文件夹）与标签颜色写进包，导入侧旧实现
+// 却只按每篇笔记的 folder 路径逐级建夹、ensureTag 一律写 NULL 颜色 —— 于是
+// 「没有笔记的空文件夹」与「标签颜色」在导出 → 回导往返里静默消失。
+//
+// 颜色只补空值：本地用户手工设过的颜色优先，不被导入包覆盖（个人软件里
+// 本地偏好应当胜过来历不明的旧包）。整个过程一个短事务，与 fts 开关无关。
+func restoreExportStructure(ctx context.Context, d *sql.DB, meta *ExportMeta, now string) error {
+	if meta == nil {
+		return nil
+	}
+	return db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+		for _, f := range meta.Folders {
+			if strings.TrimSpace(f.Path) == "" {
+				continue
+			}
+			if _, err := ensureFolderPath(ctx, conn, f.Path, now); err != nil {
+				return err
+			}
+		}
+		for _, t := range meta.Tags {
+			name := strings.TrimSpace(t.Name)
+			if name == "" || t.Color == "" {
+				continue
+			}
+			id, err := ensureTag(ctx, conn, name, now)
+			if err != nil {
+				continue
+			}
+			if _, err := conn.ExecContext(ctx,
+				`UPDATE tags SET color = ? WHERE id = ? AND (color IS NULL OR color = '')`,
+				t.Color, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 func boolInt(b bool) int {
 	if b {
 		return 1
@@ -1935,6 +2073,42 @@ func scanHTMLURLs(content string) []mdURL {
 	return out
 }
 
+// 【第 29 轮】GFM 参考式链接定义的 URL 段。
+//
+// `[pic]: ../attachments/<uid>.png` + `![图][pic]` 是标准 GFM，本系统 portable
+// 导出会把内联链接改写成 ../attachments/…，但旧扫描器只认 `](`，于是：
+//
+//	· 导出侧：定义行里的 /api/attachments/<uid>/content 原样带进包 → 离线必裂；
+//	· 导入侧：包内 ../attachments/<uid>.png 也不本地化 → 回导必裂。
+//
+// 两端必须共用同一个扫描器，口径与 scanMarkdownURLs / scanHTMLURLs 一致：
+// 先剔代码、只返回 URL 段的等长偏移，由调用方决定改写或本地化。
+//
+// 保守边界：定义行一律按「普通链接」处理（embedded=false），因此 collectResources
+// 只搬带资源扩展名的包内相对路径；网页超链接、/api/… 内部端点都不碰。
+var refDefRe = regexp.MustCompile(`(?m)^[ \t]{0,3}\[([^\]\n]+)\]:[ \t]*(<[^>\n]*>|[^\s]+)`)
+
+func scanRefDefURLs(content string) []mdURL {
+	scan := stripCode(content)
+	var out []mdURL
+	for _, m := range refDefRe.FindAllStringSubmatchIndex(scan, -1) {
+		if strings.TrimSpace(scan[m[2]:m[3]]) == "" {
+			continue
+		}
+		vs, ve := m[4], m[5]
+		raw := scan[vs:ve]
+		if len(raw) >= 2 && raw[0] == '<' && raw[len(raw)-1] == '>' {
+			vs, ve = vs+1, ve-1
+			raw = raw[1 : len(raw)-1]
+		}
+		if ve <= vs {
+			continue
+		}
+		out = append(out, mdURL{start: vs, end: ve, url: raw, embedded: false})
+	}
+	return out
+}
+
 // isEmbedPrefix 判断 `]` 前的链接是否带 `!`（即 `![alt](url)` 嵌入语法）。
 //
 // 往前找最近的 `[`：若它前面紧邻 `!` 就是嵌入。找不到对应 `[` 时按普通链接处理
@@ -2056,6 +2230,9 @@ func collectResources(notes []*pendingNote, src *importSource, source string) []
 		// B4：Markdown 与 HTML 两类资源引用一并扫描，共用下面同一套分类 / 本地化。
 		urls := scanMarkdownURLs(n.body)
 		urls = append(urls, scanHTMLURLs(n.body)...)
+		// 第 29 轮：参考式定义 `[pic]: ../attachments/<uid>.png` 也是链接 URL 段，
+		// portable 包回导时必须和内联链接一样本地化，否则留下一条死链。
+		urls = append(urls, scanRefDefURLs(n.body)...)
 		for _, u := range urls {
 			k := classifyURL(u.url)
 			if k == resOther || k == resInternal {
@@ -2079,10 +2256,33 @@ func collectResources(notes []*pendingNote, src *importSource, source string) []
 	return out
 }
 
-// 【第十七轮 · B4】未被本地化的 HTML 资源引用告警。
+// collectRemoteURLs 挑出需要**联网下载或解码**的资源 URL（5.11.3）。
 //
-// srcset 与参考式 [a]: url 这两类形态本次未纳入本地化，实现代价高，但绝不能
-// 静默：报告里必须点明"检测到未被本地化的 HTML 资源引用"。
+// 策略语义是三档干预强度的阶梯：`local` 只处理随包 / 随选资源与 `data:` URI，
+// **外链保持不动、不联网**；只有 `import` 才额外下载外链。旧实现把 resHTTP
+// 无条件塞给 downloadAll，于是选了「不联网」的用户仍会发出 N 个 HTTP 请求
+// （每项最长 15 s），而报告里完全看不出来。过滤放在**编排入口**，让
+// "不联网"成为可单测断言的客观事实，而不是靠下游分支碰巧跳过。
+func collectRemoteURLs(res []resource, policy string) []string {
+	out := make([]string, 0)
+	for _, r := range res {
+		switch r.kind {
+		case resData:
+			out = append(out, r.url)
+		case resHTTP:
+			if policy == "import" {
+				out = append(out, r.url)
+			}
+		}
+	}
+	return out
+}
+
+// 【第十七轮 · B4 / 第 29 轮修订】未能本地化的资源引用告警。
+//
+// srcset 仍不纳入本地化；参考式 `[a]: url` 自第 29 轮起已由 scanRefDefURLs
+// 交给 collectResources 按普通链接规则处理（指向包内资源文件才搬）。
+// 这里只统计**最终正文里仍然指向资源文件**的残留，绝不静默。
 var (
 	htmlSrcsetRe = regexp.MustCompile(`(?i)\bsrcset\s*=`)
 	htmlRefDefRe = regexp.MustCompile(`(?im)^[ \t]{0,3}\[[^\]\n]+\]:[ \t]*(\S+)`)
@@ -2094,15 +2294,17 @@ var (
 //  1. <img src>/<a href> 已按 ![]() 同一套规则**尝试**本地化，能本地化的附件
 //     已吸入、URL 改写为 /api/attachments/…；但前端 html:false，<img> 仍不
 //     会渲染成图片（呈现为源码文本）—— 数据不丢、但不承诺"图片显示正常"。
-//  2. srcset / 参考式资源链接未纳入本地化，URL 不改写也不渲染，需手动改写法。
+//  2. srcset，以及因策略 / 包内缺文件而未能本地化的参考式链接：URL 保持原样，
+//     需手动改写后重导。
 func htmlResourceWarnings(notes []*pendingNote) []string {
 	localized, leftover := 0, 0
 	for _, n := range notes {
 		scan := stripCode(n.body)
 		localized += len(scanHTMLURLs(n.body))
 		leftover += len(htmlSrcsetRe.FindAllStringIndex(scan, -1))
-		// 参考式链接定义里，只有指向资源文件（带资源扩展名）的才提示，
-		// 避免把 [ref]: https://… 这类普通网页链接也误报成"资源引用"。
+		// 统计最终正文里**仍指向资源文件**的参考式定义：本地化成功后它已变成
+		// /api/attachments/<uid>/content（无资源扩展名），不应再告警。
+		// 也避免把 [ref]: https://… 这类普通网页链接误报成"资源引用"。
 		for _, m := range htmlRefDefRe.FindAllStringSubmatch(scan, -1) {
 			if hasAssetExt(strings.Trim(m[1], "<>")) {
 				leftover++
@@ -2117,7 +2319,7 @@ func htmlResourceWarnings(notes []*pendingNote) []string {
 	}
 	if leftover > 0 {
 		warnings = append(warnings, fmt.Sprintf(
-			"检测到 %d 处未被本地化的 HTML 资源引用（srcset / 参考式 [a]: url 等）：这些形态本次未纳入本地化，URL 既不改写、也不会渲染，请手动改为 ![]() 或 <img src=\"…\"> 后重导",
+			"检测到 %d 处未能本地化的资源引用（srcset / 参考式 [a]: url 等）：这些引用仍保持原 URL，可能无法正常访问，请手动改为 ![]() 或 <img src=\"…\"> 后重导",
 			leftover))
 	}
 	return warnings
@@ -2356,7 +2558,7 @@ func rewriteNoteLinks(ctx context.Context, d *sql.DB, n *pendingNote, uidMap map
 		// 【第二十四轮】附件链接两种形态统一走共用出口：只认 /api/… 时，
 		// 包内正文里的 attachment://<旧uid> 在 uid 冲突改号后仍指向旧附件
 		// （可能是别的笔记的图，或根本不存在）—— 重复导入同一导出包时必现。
-		body = rewriteAttachmentLinks(body, uidMap)
+		body = rewriteBodyAttachmentLinks(body, uidMap)
 		for old, neu := range uidMap {
 			if old == "" || neu == "" || old == neu {
 				continue

@@ -24,6 +24,7 @@ const REASON_TEXT: Record<string, string> = {
   auth_expired: '登录已失效，草稿已保存，请重新登录',
   disk_full: '服务器磁盘已满，内容无法保存',
   quota: '本地草稿空间已满，改动只存在于内存中',
+  request_rejected: '保存请求被服务端拒绝（请检查正文大小与格式），草稿已保留',
   orphan: '有改动存不回原处（笔记已在别处删除或移入回收站），内容已保留',
 }
 

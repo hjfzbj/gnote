@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"notes/internal/apierr"
@@ -32,7 +33,15 @@ func rewriteAttachmentLinks(text string, idMap map[string]string) string {
 	if len(idMap) == 0 {
 		return text
 	}
-	for old, neu := range idMap {
+	// 长 uid 先替换：否则 `attachment://abc` 会把 `attachment://abcdef` 的前缀
+	// 改掉，留下 `attachment://<新uid>def` 这种既不是链接又不是原文的字符串。
+	keys := make([]string, 0, len(idMap))
+	for old := range idMap {
+		keys = append(keys, old)
+	}
+	sort.Slice(keys, func(i, j int) bool { return len(keys[i]) > len(keys[j]) })
+	for _, old := range keys {
+		neu := idMap[old]
 		if old == "" || neu == "" || old == neu {
 			continue
 		}
@@ -42,6 +51,40 @@ func rewriteAttachmentLinks(text string, idMap map[string]string) string {
 		text = strings.ReplaceAll(text, attachScheme+old, attachScheme+neu)
 	}
 	return text
+}
+
+// rewriteBodyAttachmentLinks 是**正文专用**的改号出口（第 29 轮）。
+//
+// 方案书 5.11.3 明确"只替换 URL，语法形态一律不动"：代码块里的示例 URL、
+// 行内代码、以及"示例见 attachment://<uid>"这类裸文本都属于用户正文，改了
+// 就再也还原不回来。旧实现在复制 / 合并 / 导入三处直接全文 ReplaceAll，
+// 于是 portable 包回导时连代码块示例都被换号（W4b 实测打脸）。
+//
+// 与导出侧 rewriteAttachLinks、导入侧 collectResources 共用同一套 URL 段扫描器
+// （Markdown / HTML / GFM 参考式定义），改号本身仍委托给唯一底层出口
+// rewriteAttachmentLinks —— 两种链接形态只在这一处定义，新增形态不会漏改。
+func rewriteBodyAttachmentLinks(body string, idMap map[string]string) string {
+	if len(idMap) == 0 {
+		return body
+	}
+	spans := append(scanMarkdownURLs(body), scanHTMLURLs(body)...)
+	spans = append(spans, scanRefDefURLs(body)...)
+	if len(spans) == 0 {
+		return body
+	}
+	sort.SliceStable(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
+	var b strings.Builder
+	last := 0
+	for _, u := range spans {
+		if u.start < last || u.start >= u.end || u.end > len(body) {
+			continue // 重叠段：前一段已消费，跳过避免回写错位
+		}
+		b.WriteString(body[last:u.start])
+		b.WriteString(rewriteAttachmentLinks(body[u.start:u.end], idMap))
+		last = u.end
+	}
+	b.WriteString(body[last:])
+	return b.String()
 }
 
 // ── 复制 ─────────────────────────────────────────────────────────────
@@ -142,7 +185,9 @@ func DuplicateNote(ctx context.Context, d *sql.DB, uid, now string) (*Note, erro
 
 		if len(atts) > 0 {
 			// 【第二十四轮】两种链接形态一起改（原来只改 /api/attachments/…）
-			content = rewriteAttachmentLinks(content, idMap)
+			content = rewriteBodyAttachmentLinks(content, idMap)
+			// metadata 是结构化 JSON，不是 Markdown；这里仍走全文形态改号，
+			// 裸 uid 的 cover / imageSizes 键另由下面两个函数按 key 精确处理。
 			meta = rewriteAttachmentLinks(meta, idMap)
 			// imageSizes 以**附件 uid 为键**，键必须同步重写（5.2）
 			meta = rewriteImageSizeKeys(meta, idMap)
@@ -446,7 +491,7 @@ func MergeNotes(ctx context.Context, d *sql.DB, in MergeInput, now string) (*Not
 		}
 		// 【第二十四轮】同 DuplicateNote：两种链接形态一起改，缺一种就会在
 		// 源笔记彻底删除 30 天后留下目标笔记里的死链。
-		srcPart = rewriteAttachmentLinks(srcPart, attIdMap)
+		srcPart = rewriteBodyAttachmentLinks(srcPart, attIdMap)
 		// imageSizes 以附件 uid 为键，也要跟着迁过去（与 rewriteImageSizeKeys 同因）。
 		mergedMeta := mergeImageSizes(tgt.Metadata, src.Metadata, attIdMap)
 
