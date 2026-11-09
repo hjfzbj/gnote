@@ -104,7 +104,12 @@ func TestVersionRefProtectsAttachment(t *testing.T) {
 		t.Fatalf("造误标行失败：%v", err)
 	}
 
-	// 90 天后跑定时清理：版本仍引用它，必须留下并重新绑定。
+	// 90 天后跑定时清理：版本仍引用它，**绝不物理删除**。
+	//
+	// 【第二十六轮反转判据】旧实现在这里还会"重绑 + 清 orphaned_at"：队列里的
+	// 条目静默消失、磁盘一点没变、附件管理又写回"已被笔记引用" —— 用户既看不懂
+	// 也删不掉。新口径是**保留在待清理队列**（不删、不重绑），如实呈现
+	// "现行没人用、但历史版本还在用"，等版本被裁剪后下一轮自然释放。
 	res, err := PruneOrphanAttachments(ctx, d, "2027-01-01T04:00:00Z")
 	if err != nil {
 		t.Fatalf("清理失败：%v", err)
@@ -112,12 +117,15 @@ func TestVersionRefProtectsAttachment(t *testing.T) {
 	if res.Deleted != 0 {
 		t.Fatalf("被历史版本引用的附件被删了 %d 个（恢复旧版本会裂图）", res.Deleted)
 	}
-	orp, nid := orphanedAt(t, d, att)
-	if orp != "" {
-		t.Fatalf("附件仍在待清理队列（orphaned_at=%s），下一轮会被删", orp)
+	if res.Skipped != 1 {
+		t.Fatalf("被历史版本引用而保留的行数应回报 1，实际 %d（用户点立即清理看不到解释）", res.Skipped)
 	}
-	if nid == nil || *nid != noteID {
-		t.Fatalf("附件未重新绑定到引用它的笔记，note_id=%v", nid)
+	orp, nid := orphanedAt(t, d, att)
+	if orp == "" {
+		t.Fatalf("版本保护把队列标记清掉了：条目静默消失、磁盘没变")
+	}
+	if nid != nil {
+		t.Fatalf("仅历史版本引用不该重绑 note_id（会伪装成'仍在被引用'），实际 %d", *nid)
 	}
 }
 
@@ -178,7 +186,8 @@ func TestReleaseReplacedCover(t *testing.T) {
 	seedAttachment(t, d, noteID, newUID)
 
 	// 真实顺序：PUT 已把新 metadata 写进库，提交后才调用本函数 —— 所以此刻
-	// 库里的 cover 已经是新的，旧 uid 只能靠"正文 / 历史版本"仍被找到。
+	// 库里的 cover 已经是新的；旧 uid 若仍被别的笔记正文引用才不许释放。
+	// 历史版本引用不再挡"进队列"（第二十六轮，它只挡物理删除）。
 	if _, err := d.Exec(`UPDATE notes SET metadata = ? WHERE id = ?`,
 		`{"cover":"`+newUID+`"}`, noteID); err != nil {
 		t.Fatalf("改 metadata 失败：%v", err)

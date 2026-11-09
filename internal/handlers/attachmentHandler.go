@@ -115,7 +115,14 @@ func (h *AttachmentHandler) List(c *gin.Context) {
 		WriteError(c, ae)
 		return
 	}
-	p := services.ListAttachmentsParams{Cursor: c.Query("cursor"), Limit: limit, NoteUID: c.Query("noteUid")}
+	p := services.ListAttachmentsParams{
+		Cursor: c.Query("cursor"),
+		Limit:  limit,
+		// `noteUid` = 上传时绑定过哪篇（来源）；`referencedBy` = 本篇正文 / 封面
+		// 真的在用它（引用）。两者**不可互换**：属性面板与预览区要的是后者。
+		NoteUID:      c.Query("noteUid"),
+		ReferencedBy: c.Query("referencedBy"),
+	}
 	switch c.Query("orphaned") {
 	case "true":
 		t := true
@@ -301,14 +308,18 @@ func (h *AttachmentHandler) ListOrphans(c *gin.Context) {
 //
 // 返回的是**实际结果**而非固定值：deleted / freedBytes 来自真实的删除动作，
 // 便于前端显示"已释放 X MB"。
+//
+// 【第二十七轮】`skipped` 必须透传：`filterOrphanVictims` 会把「现行零引用、
+// 但历史版本仍引用」的行保留在待清理队列，前端靠 `r.skipped` 才能说出
+// "N 个仍被历史版本引用，已保留在待清理队列"。此前这里手工拼 map 只写了
+// deleted / freedBytes，service 与 UI 都改了、HTTP 层却截断 —— 单测与静态
+// 判据全绿，用户点「立即清理」看到的仍是"已清理 0 个"且条目莫名其妙还在。
+// 响应契约与 PurgeResult 保持同源，别再手写第二份字段清单。
 func (h *AttachmentHandler) PurgeOrphans(c *gin.Context) {
 	res, err := services.PurgeOrphans(c.Request.Context(), h.db)
 	if err != nil {
 		WriteError(c, err)
 		return
 	}
-	WriteData(c, map[string]interface{}{
-		"deleted":    res.Deleted,
-		"freedBytes": res.Freed,
-	})
+	WriteData(c, res)
 }

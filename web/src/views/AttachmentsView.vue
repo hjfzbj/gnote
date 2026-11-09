@@ -81,6 +81,20 @@ const headLine = computed(() => {
   return q ? `${base}；待清理 ${q.count} 个（${fmtSize(q.totalBytes)}）` : base
 })
 
+/**
+ * 【第二十六轮】附件状态文案。
+ *
+ * 旧写法 `a.noteUid ? '已被笔记引用' : '未关联'` 把「上传时绑定过哪篇笔记」
+ * 直接说成「仍在被引用」—— 用户把正文里的图片 markdown 整段删掉之后，界面
+ * 依然写着"已被笔记引用"，而实际谁都不引用它了。状态一律以服务端给的
+ * `referenced`（现行正文 / 封面）为准；`noteUid` 只用于"打开来源笔记"。
+ */
+function stateLabel(a: Attachment): string {
+  if (a.orphanedAt) return '待清理'
+  if (a.referenced) return '使用中'
+  return '未被引用'
+}
+
 /** 恢复关联：选择目标笔记（5.2.2：需选择目标笔记）。 */
 const restoreTarget = ref<{ attachment: Attachment; noteUid: string } | null>(null)
 const noteQuery = ref('')
@@ -185,8 +199,16 @@ const loadedCount = computed(() => all.value.length)
 async function purge(): Promise<void> {
   pending.value = null
   try {
-    const r = await api.del<{ deleted: number; freedBytes: number }>('/api/attachments/orphans')
-    pushToast(`已清理 ${r.deleted} 个附件，释放 ${fmtSize(r.freedBytes)}`, 'info')
+    const r = await api.del<{ deleted: number; freedBytes: number; marked?: number; skipped: number }>(
+      '/api/attachments/orphans',
+    )
+    // 【第二十六轮】「仅历史版本引用」的行会保留在队列里（物理删除会让恢复
+    // 旧版本裂图）。必须说清楚，否则用户点"立即清理"看到条目还在，只当功能坏了。
+    // 【第二十七轮】`skipped` 此前只在 service / UI 两端改了，HTTP handler 手工
+    // 拼 map 时漏掉 ⇒ 这里的 `r.skipped` 恒为 undefined，提示永远不出现。
+    // handler 已改为直接透传 PurgeResult，字段不会再被中间层截断。
+    const held = r.skipped > 0 ? `；${r.skipped} 个仍被历史版本引用，已保留在待清理队列` : ''
+    pushToast(`已清理 ${r.deleted} 个附件，释放 ${fmtSize(r.freedBytes)}${held}`, 'info')
     await load()
   } catch (e) {
     pushToast(`清理失败：${e instanceof Error ? e.message : '未知错误'}`, 'error')
@@ -403,11 +425,11 @@ onBeforeUnmount(() => {
             <span class="at-info">
               <span class="at-name" :title="a.filename">{{ a.filename }}</span>
               <span class="at-meta">
-                {{ fmtSize(a.size) }} · {{ a.noteUid ? '已被笔记引用' : '未关联' }}
-                <span v-if="a.orphanedAt"> · 待清理</span>
+                {{ fmtSize(a.size) }} · {{ stateLabel(a) }}
+                <span v-if="a.noteUid"> · 来源笔记</span>
               </span>
             </span>
-            <!-- 【第二十五轮】定位回引用笔记（附件管理不是孤岛）。 -->
+            <!-- 【第二十五轮】打开上传时绑定的来源笔记（不是"引用它的笔记"，见 stateLabel）。 -->
             <button v-if="a.noteUid" type="button" class="at-act" @click="openNote(a.noteUid!)">
               <ExternalLink :size="14" aria-hidden="true" />打开
             </button>

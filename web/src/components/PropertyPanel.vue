@@ -89,11 +89,16 @@ const attachments = ref<Attachment[]>([])
 const loadingRefs = ref(true)
 
 /**
- * 4.4.2.5：**必须加 `noteUid` 查询参数，不能前端本地过滤**。
+ * 4.4.2.5：**必须服务端过滤，不能前端本地过滤**。
  *
  * 全局列表是游标分页，单篇附件完全可能不在第一页；若前端拉前 N 页再本地筛，
- * 用户有几千附件时要么拉很久、要么漏掉本篇的附件。服务端过滤只在 SQL 上多一个
- * JOIN 条件，成本可忽略。
+ * 用户有几千附件时要么拉很久、要么漏掉本篇的附件。
+ *
+ * 【第二十六轮】参数从 `noteUid` 换成 **`referencedBy`**：前者是"上传时绑过
+ * 本篇"（`attachments.note_id`），解除引用后就清空了，而别的笔记把这条
+ * `![](...)` 复制过去用又不会改 `note_id`。拿它当"本篇附件"，跨笔记引用时
+ * 这里会显示"本篇还没有附件"—— 界面在说反话。`referencedBy` 走
+ * `noteRefsAttachmentExpr`（正文 + 封面），与删除守卫 / 待清理队列同源。
  */
 const ATTACHMENT_LIMIT = 50
 
@@ -116,7 +121,7 @@ async function loadRefs(): Promise<void> {
   }
   try {
     const at = await api.getList<Attachment[]>(
-      `/api/attachments?noteUid=${encodeURIComponent(props.uid)}&limit=${ATTACHMENT_LIMIT}`,
+      `/api/attachments?referencedBy=${encodeURIComponent(props.uid)}&limit=${ATTACHMENT_LIMIT}`,
     )
     attachments.value = at.data ?? []
   } catch {

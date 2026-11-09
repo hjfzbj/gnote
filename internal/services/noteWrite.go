@@ -292,6 +292,9 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 	var id int64
 	// 保存前的 metadata 快照：提交后要拿它比较"封面是否被替换"（A11）。
 	var oldMeta string
+	// 【第二十六轮】保存前的正文快照：提交后要拿它算出"本次被删掉的附件引用"。
+	// curContent 是事务闭包内的局部变量，必须提升出来才能跨提交边界使用。
+	var oldContent string
 	// 同 CreateNote 的 F6：定向回填在事务内跑，新 key 需先临时登记；
 	// 未提交（含 COMMIT 失败）时靠 undo 撤销。
 	var undoStage func()
@@ -328,6 +331,7 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 		}
 		meta := curMeta
 		oldMeta = curMeta
+		oldContent = curContent
 		if len(in.Metadata) > 0 {
 			meta = string(in.Metadata)
 		}
@@ -426,6 +430,10 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 	// 【第十七轮 · A11】封面被替换时，旧附件若全库零引用就立刻进待清理队列。
 	// 放在提交后：标记 orphan 是另一笔写事务，且失败不该回滚这次保存。
 	ReleaseReplacedCover(ctx, d, oldMeta, string(n.Metadata), now)
+	// 【第二十六轮】正文里被整段删掉的图片 markdown 同理：用户已经保存，
+	// 这张图就必须立刻出现在待清理队列，而不是等次日 04:00 的补标（还被
+	// 24 h 宽限与版本闸门卡住）。只处理"旧有、新无"的 uid，不动一直在用的图。
+	ReleaseRemovedBodyAttachments(ctx, d, oldContent, in.Content, now)
 	return n, nil, nil
 }
 

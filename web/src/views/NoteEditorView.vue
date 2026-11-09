@@ -101,7 +101,16 @@ import { wikiHighlight } from '../editor/wikiHighlight'
 // 5.6：锚点滚动与预览区内部锚点链接**共用**这一个实现。
 import { scrollToAnchor } from '../markdown/anchor'
 import { buildOutline } from '../editor/outline'
-import { htmlToMarkdown, markupFor, PLACEHOLDER, remoteImages, uploadFile } from '../composables/useImageUpload'
+import {
+  FILE_ACCEPT,
+  IMAGE_ACCEPT,
+  filterPickedFiles,
+  htmlToMarkdown,
+  markupFor,
+  placeholderFor,
+  remoteImages,
+  uploadFile,
+} from '../composables/useImageUpload'
 import FloatingToolbar from '../components/FloatingToolbar.vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import {
@@ -124,6 +133,9 @@ import {
   Link as LinkIcon,
   Image as ImageIcon,
   Table as TableIcon,
+  // 【第二十五轮】「插入附件」用回形针、「网络图片」用链接图示，三者图标互不重复。
+  Paperclip,
+  Link2,
   Star,
   Pin,
   Columns2,
@@ -1597,7 +1609,7 @@ const MOBILE_TOOLS: { name: CommandName; label: string; icon: unknown }[] = [
  * + `title` 是移动端工具条的标准做法（iA Writer / Obsidian Mobile / 语雀）。
  */
 const MOBILE_MORE: {
-  name: CommandName | 'copyAll' | 'tableAddColumn' | 'tableRemoveRow'
+  name: SheetToolName
   label: string
   icon: unknown
 }[] = [
@@ -1611,7 +1623,7 @@ const MOBILE_MORE: {
   { name: 'heading3', label: '三级标题', icon: Heading3 },
   { name: 'heading4', label: '四级标题', icon: Heading4 },
   /*
-   * 【第六十轮】补回「图片」。
+   * 【第六十轮】补回「图片」；【第二十五轮】改成真正唤起文件选择器。
    *
    * 桌面端这一项在下拉形的 MORE_BUTTONS 里，而移动/平板的第二行图标条
    * （MOBILE_MORE）是从桌面那 14 项里挑的，**漏了它** —— 于是导出资源单选
@@ -1621,7 +1633,10 @@ const MOBILE_MORE: {
    * 位置：排在模板类之前、正文字这一类之后 —— 图片要唤起文件选择器，属于
    * "打断式"动作，不宜夹在纯文本命令中间（放在最后一组之前即可）。
    */
-  { name: 'image', label: '插入图片', icon: ImageIcon },
+  { name: 'pickImage', label: '插入图片', icon: ImageIcon },
+  // 【第二十五轮】触屏同样要有附件入口：手机拍的 PDF / 文本不能只靠桌面下拉。
+  { name: 'pickAttachment', label: '插入附件', icon: Paperclip },
+  { name: 'image', label: '网络图片', icon: Link2 },
   { name: 'table', label: '表格', icon: TableIcon },
   /*
    * 5.13「表格内编辑增强」：命令面板提供「新增列 / 删除行」。
@@ -1723,9 +1738,7 @@ function onStripImmersive(): void {
   toggleImmersive()
 }
 
-function onSheetTool(
-  c: { name: CommandName | 'copyAll' | 'tableAddColumn' | 'tableRemoveRow' },
-): void {
+function onSheetTool(c: { name: SheetToolName }): void {
   if (c.name === 'copyAll') {
     void onCopyBody()
     return
@@ -2008,15 +2021,73 @@ const uploadDone = ref(0)
  * 带 `attempt` 时补一句"第 N 次重试"，与 4.4.2.4 的 deferred 文案同一口径 ——
  * 用户此刻最想知道的是"系统在重试，不是彻底没救"。
  */
-function deferredUploadToast(): string {
+function deferredUploadToast(noun: '图片' | '附件' = '图片'): string {
   const n = status.value.attempt
   return n > 0
-    ? `当前离线，图片无法上传（第 ${n} 次重试），请恢复网络后再插入`
-    : '当前离线，图片无法上传，请恢复网络后再插入'
+    ? `当前离线，${noun}无法上传（第 ${n} 次重试），请恢复网络后再插入`
+    : `当前离线，${noun}无法上传，请恢复网络后再插入`
 }
 
 /** 5.10.2：单图 > 5 MB 时提示（但**不阻止**上传）。 */
 const BIG_IMAGE_BYTES = 5 * 1024 * 1024
+
+/**
+ * 【第二十五轮】工具栏「插入图片 / 插入附件」的两个原生 file input。
+ *
+ * 用两个而不是一个动态改 accept 的 input：Vue 的属性更新要等一帧，用户点按钮
+ * 与 `input.click()` 在同一拍里发生时可能拿到**上一次**的 accept（上一轮选附件、
+ * 这一轮点图片，对话框却仍按附件过滤）。两个 input 各自静态绑定，零时序风险。
+ *
+ * 隐藏方式沿 `PropertyPanel.vue` 的 `.pp-file`：1px + opacity:0 + 不出 tab 序，
+ * 而不是 `display:none` —— 部分浏览器对 display:none 的 input 不派发 click。
+ * 键盘可达性由工具栏按钮承担（`@mousedown.prevent` 保住编辑器选区）。
+ */
+const imageFileInput = ref<HTMLInputElement | null>(null)
+const attachFileInput = ref<HTMLInputElement | null>(null)
+
+/** 唤起系统文件选择对话框（不插入任何文本；选完由 `onPickedFiles` 接管）。 */
+function openFilePicker(kind: 'image' | 'file'): void {
+  // 预览态 `view === null`，命令无处施力 —— 4.12 要求给明确反馈，不静默无反应。
+  if (!view) {
+    pushToast('请先切到编辑模式再插入文件', 'info')
+    return
+  }
+  if (readOnly.value) {
+    pushToast('回收站中的笔记只读', 'info')
+    return
+  }
+  // 5.10.2 同 paste / drop：deferred 态提前拦截，不插入占位、不发起必失败的上传。
+  if (status.value.state === 'deferred') {
+    pushToast(deferredUploadToast(kind === 'image' ? '图片' : '附件'), 'error')
+    return
+  }
+  const input = kind === 'image' ? imageFileInput.value : attachFileInput.value
+  if (!input) return
+  // 连续两次选同一个文件也要重新触发 change，否则第二次毫无反应。
+  input.value = ''
+  input.click()
+}
+
+/** 选中文件后复用 paste / drop 的同一条上传链路（占位 → 上传 → 替换 → 失败回滚）。 */
+async function onPickedFiles(e: Event, kind: 'image' | 'file'): Promise<void> {
+  const input = e.target as HTMLInputElement
+  const files = Array.from(input.files ?? [])
+  input.value = ''
+  if (!view || files.length === 0 || readOnly.value) return
+  if (status.value.state === 'deferred') {
+    pushToast(deferredUploadToast(kind === 'image' ? '图片' : '附件'), 'error')
+    return
+  }
+  const picked = filterPickedFiles(files, kind)
+  if (kind === 'image' && picked.length !== files.length) {
+    pushToast('已跳过非图片文件；PDF / 文本请改用「插入附件」', 'info')
+  }
+  if (picked.length === 0) return
+  const pos = view.state.selection.main.head
+  await insertUploads(picked, pos)
+  // 原生文件对话框一定会让编辑器失焦；选完把光标送回去，用户可以直接继续写。
+  view.focus()
+}
 
 async function insertUploads(files: File[], atPos: number): Promise<void> {
   if (!view || readOnly.value) return
@@ -2031,9 +2102,18 @@ async function insertUploads(files: File[], atPos: number): Promise<void> {
       pushToast(`《${file.name}》${(file.size / 1024 / 1024).toFixed(1)} MB，文件较大，上传可能需要一些时间`, 'info')
     }
     const insertAt = view.state.doc.length >= atPos ? atPos : view.state.doc.length
-    view.dispatch({ changes: { from: insertAt, insert: `${PLACEHOLDER}\n` } })
+    // 【第二十五轮】占位是**程序性写入**，不是用户内容：打 annotation 让
+    // updateListener 不把它当成一次编辑去自动保存。否则上传耗时超过 1.5 s
+    // 防抖（大图 / 慢网），服务端就会存下一句 `![图片上传中…]()`；用户此刻
+    // 关页面，那句占位就永久留在笔记里。成功的替换才是真正的内容变更，
+    // 保持不带标记，由它触发落库。失败时回滚同样打标记（正文没变，无需存）。
+    const ph = placeholderFor(file)
+    view.dispatch({
+      changes: { from: insertAt, insert: `${ph}\n` },
+      annotations: programmaticChange.of(true),
+    })
     const from = insertAt
-    const to = from + PLACEHOLDER.length
+    const to = from + ph.length
     atPos = to + 1
     try {
       const a = await uploadFile(file, uid.value)
@@ -2050,7 +2130,12 @@ async function insertUploads(files: File[], atPos: number): Promise<void> {
       // 失败本身由 Toast 提示（4.12：失败态常驻 5 s 并带重试按钮）。
       uploadDone.value += 1
       const end = Math.min(to, view.state.doc.length)
-      if (end > from) view.dispatch({ changes: { from, to: end, insert: '' } })
+      if (end > from) {
+        view.dispatch({
+          changes: { from, to: end, insert: '' },
+          annotations: programmaticChange.of(true),
+        })
+      }
       pushToast(`《${file.name}》上传失败：${e instanceof Error ? e.message : '未知错误'}`, 'error')
     }
   }
@@ -2940,9 +3025,20 @@ onBeforeUnmount(() => {
 // 桌面端常驻 12 个（4.4.2.2 原文顺序），图片与表格进"更多"下拉。
 // 按钮**只复用命令**，不新增渲染逻辑。
 
+/**
+ * 【第二十五轮】工具栏「动作」**不是编辑器命令**：它们要唤起系统文件对话框、
+ * 发起网络请求，而 `runCommand` 是纯 CM6 命令（单测里用无 DOM 的假 view）。
+ * 单独成一族名字，`onTool` 在分发给 `runCommand` 之前先处理它们 ——
+ * 混进 `CommandName` 会让"某个入口漏了拦截"变成静默无反应的假按钮。
+ */
+type ToolbarAction = 'pickImage' | 'pickAttachment'
+
+/** 底部第二行图标条的名字域 = 编辑器命令 + 工具栏动作 + 两个非命令动作。 */
+type SheetToolName = CommandName | ToolbarAction | 'copyAll' | 'tableAddColumn' | 'tableRemoveRow'
+
 interface CmdButton {
   kind: 'cmd'
-  name: CommandName
+  name: CommandName | ToolbarAction
   label: string
   icon: unknown
   /**
@@ -3040,10 +3136,25 @@ function showSep(i: number): boolean {
   return MAIN_BUTTONS.slice(0, i).some(btnShown) && MAIN_BUTTONS.slice(i).some(btnShown)
 }
 
-/** 4.4.2.2：进"更多"下拉的两项（使用频率显著低于前 12 个）。 */
+/**
+ * 【第二十五轮】「更多」下拉：**插入图片 / 插入附件 / 表格 / 网络图片**。
+ *
+ * 用户实测："点击工具栏⋯里的图片，没有弹出选择图片的对话框，而是插入了图片
+ * markdown 语法" —— 旧实现把「图片」当成纯文本命令（`runCommand('image')` 写
+ * `![图片描述](https://)`），项目里其实早有 `useImageUpload` 的上传链路，却只接了
+ * paste / drop，没有任何按钮能唤起它；非图片附件更是完全没有入口。
+ *
+ * 行业口径（Typora / Obsidian / Notion / 语雀）：「插入图片」直接唤起**本地文件
+ * 选择对话框**，多图可选，上传后正文写内置附件 URL；「插入附件」唤同一对话框但
+ * 接受任意受支持类型（PDF / 文本 / 图片），非图片写成 GFM 链接。外链图片仍要有
+ * 入口，故单列「网络图片」，保留原来的 `runCommand('image')` 占位行为 —— 加本地
+ * 能力不能把已有的 URL 图片能力删掉。
+ */
 const MORE_BUTTONS: CmdButton[] = [
-  { kind: 'cmd', name: 'image', label: '图片', icon: ImageIcon },
+  { kind: 'cmd', name: 'pickImage', label: '插入图片', icon: ImageIcon },
+  { kind: 'cmd', name: 'pickAttachment', label: '插入附件', icon: Paperclip },
   { kind: 'cmd', name: 'table', label: '表格', icon: TableIcon },
+  { kind: 'cmd', name: 'image', label: '网络图片', icon: Link2 },
 ]
 
 
@@ -3061,8 +3172,14 @@ function toggleMenu(m: 'heading' | 'more'): void {
 
 const toolbarDisabled = computed(() => readOnly.value || mode.value === 'preview')
 
-function onTool(name: CommandName): void {
+function onTool(name: CommandName | ToolbarAction): void {
   openMenu.value = 'none'
+  // 【第二十五轮】文件选择动作不碰编辑器文档，直接分派；只有真正的 CM6 命令
+  // 才走 runCommand。TS 在此把 name 收窄成 CommandName，漏拦截会在编译期暴露。
+  if (name === 'pickImage' || name === 'pickAttachment') {
+    openFilePicker(name === 'pickImage' ? 'image' : 'file')
+    return
+  }
   if (!view) return
   runCommand(view, name)
   syncPreview()
@@ -4572,9 +4689,13 @@ function onOpenVersions(): void {
 // ── 5.10.1：PDF 附件内联预览所需的 uid → MIME 映射 ─────────────────────
 //
 // 【第六轮代码审查补录】预览区要把 PDF 附件链接换成 `<iframe sandbox>`，前提是
-// 知道哪个 uid 是 PDF。由本页一次性取 `GET /api/attachments?noteUid=` 建好映射
-// 再传给预览组件 —— 预览区每次渲染都会跑一遍替换，让它自己去取会放大成
+// 知道哪个 uid 是 PDF。由本页一次性取 `GET /api/attachments?referencedBy=` 建好
+// 映射再传给预览组件 —— 预览区每次渲染都会跑一遍替换，让它自己去取会放大成
 // 几十个请求。
+//
+// 【第二十六轮】参数由 `noteUid` 改为 `referencedBy`：正文里出现的可能是
+// **别的笔记上传**的附件（复制粘贴 markdown 就成立），按"上传来源"取会拿不到
+// 它的 MIME，那个 PDF 就被降级成普通链接、不内联预览。
 const attachmentMimes = ref<Record<string, string>>({})
 
 async function loadAttachmentMimes(): Promise<void> {
@@ -4591,7 +4712,7 @@ async function loadAttachmentMimes(): Promise<void> {
      * "普通链接"降级渲染（不裂、不报错，只是退化 —— 最难发现的那种）。
      */
     const rows = await api.get<{ uid?: string; mimeType?: string }[]>(
-      `/api/attachments?noteUid=${encodeURIComponent(uid)}`,
+      `/api/attachments?referencedBy=${encodeURIComponent(uid)}&limit=200`,
     )
     const map: Record<string, string> = {}
     for (const it of rows ?? []) {
@@ -5871,6 +5992,34 @@ watch(
       'editor-immersive-read': immersive && mode === 'preview',
     }"
   >
+    <!--
+      5.10.2 /【第二十五轮】：工具栏「插入图片」「插入附件」的原生文件选择器。
+
+      挂在 `.editor` 根部而不是 `.toolbar` 内：工具栏那层有 overflow / contain
+      上下文，隐藏节点被裁剪后，部分浏览器不会为它弹出系统文件对话框。
+      两个 input 静态绑定各自的 accept，避免"点按钮与改 accept 在同一拍"的时序坑。
+    -->
+    <input
+      ref="imageFileInput"
+      class="ed-file-input"
+      type="file"
+      :accept="IMAGE_ACCEPT"
+      multiple
+      aria-label="选择本地图片"
+      tabindex="-1"
+      @change="onPickedFiles($event, 'image')"
+    />
+    <input
+      ref="attachFileInput"
+      class="ed-file-input"
+      type="file"
+      :accept="FILE_ACCEPT"
+      multiple
+      aria-label="选择本地附件"
+      tabindex="-1"
+      @change="onPickedFiles($event, 'file')"
+    />
+
     <!-- 4.4.2.1 标题栏 -->
     <header class="titlebar">
       <!--
@@ -6996,6 +7145,23 @@ watch(
 </template>
 
 <style scoped>
+/*
+ * 【第二十五轮】工具栏唤起系统文件对话框用的隐藏 input。
+ * 沿 PropertyPanel.vue `.pp-file` 的口径（1px + opacity:0 + 不出 tab 序），
+ * 不用 `display:none`：部分浏览器对 display:none 的 file input 不派发 click。
+ * 键盘可达性由工具栏按钮承担，故 tabindex="-1"。
+ */
+.ed-file-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
 .editor {
   display: flex;
   flex-direction: column;

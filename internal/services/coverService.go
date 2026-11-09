@@ -101,8 +101,12 @@ func coverValue(meta string) string {
 // 看到，只能等这篇笔记被彻底删除才释放。用户反复换封面就会一直涨磁盘，而附件
 // 列表里点删除又会因为"正文没引用"提示 404（用户理解不了这种不一致）。
 //
-// 保守条件：只有**全库零引用**（正文 / metadata / 历史版本三者都算）才标记待清理；
+// 保守条件：只有**全库现行零引用**（正文 / 封面，不含历史版本）才标记待清理；
 // 标记后仍有 30 天宽限期与孤儿队列兜底，可从"立即清理"页面恢复关联。
+//
+// 【第二十六轮】与 ReleaseRemovedBodyAttachments 共用 `currentAttachmentRefNote`：
+// 历史版本里还留着这张图不该让它一直挂在 note_id 上、界面显示"已被笔记引用"。
+// 版本引用只阻止**物理删除**（filterOrphanVictims），不阻止进队列。
 func ReleaseReplacedCover(ctx context.Context, d *sql.DB, oldMeta, newMeta, now string) {
 	oldRaw, newRaw := coverValue(oldMeta), coverValue(newMeta)
 	if oldRaw == "" || oldRaw == newRaw {
@@ -112,9 +116,9 @@ func ReleaseReplacedCover(ctx context.Context, d *sql.DB, oldMeta, newMeta, now 
 	if oldUID == "" || oldUID == AttachmentUIDFromCover(newRaw) {
 		return
 	}
-	refs, err := CountAttachmentRefsWithVersions(ctx, d, oldUID)
-	if err != nil || refs > 0 {
-		// 复查失败时保守地不动：多留一行只是占磁盘，误删不可恢复。
+	if id, err := currentAttachmentRefNote(ctx, d, oldUID); err != nil || id != 0 {
+		// 别的笔记 / 正文仍在用，或复查失败：保守地不动（多留一行只是占磁盘，
+		// 误删不可恢复）。
 		return
 	}
 	_ = MarkOrphan(ctx, d, oldUID, now)
@@ -188,11 +192,12 @@ func RemoveNoteCover(ctx context.Context, d *sql.DB, uid, now string) (*Note, er
 	// 改为与 CountAttachmentRefs 同源的全库谓词：content + metadata 一起查
 	// （含回收站笔记，其引用算"仍被引用"）。复查出错时保守地不标 orphan。
 	if coverUID != "" {
-		// 【第十七轮 · A3】全库谓词（content + metadata + 历史版本），只查本笔记
+		// 【第十七轮 · A3 / 第二十六轮】全库**现行**谓词（正文 + 封面），只查本笔记
 		// 会把"别的笔记仍引用"误判成无引用 → 误标 orphan → 物理删除 → 裂图。
+		// 历史版本引用不在这里挡：它只阻止物理删除（filterOrphanVictims 会保留
+		// 这类行在待清理队列里），不该让"封面已移除"这个事实看不见。
 		// 复查出错时保守地不标 orphan。
-		refs, err := CountAttachmentRefsWithVersions(ctx, d, coverUID)
-		if err == nil && refs == 0 {
+		if id, err := currentAttachmentRefNote(ctx, d, coverUID); err == nil && id == 0 {
 			// 失败不影响"封面已移除"这个结果，故忽略错误（孤儿清理是兜底路径）。
 			_ = MarkOrphan(ctx, d, coverUID, now)
 		}

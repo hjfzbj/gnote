@@ -10,9 +10,12 @@ package services
 //
 // 于是它既不进待清理队列、也永不被删除 —— 磁盘只增不减。
 //
-// 本文件钉住三件事：
-//  1. 补标只命中"正文 / metadata / 历史版本三处都零引用"的行；
-//  2. 补标之后，宽限期一过，清理任务真的会把它删掉（缝隙被堵上）；
+// 本文件钉住三件事（第二十六轮更新判据）：
+//  1. 补标只命中"现行正文 / 封面零引用"的行；**历史版本引用不挡补标** ——
+//     旧口径把它也算进"在用"，于是用户删掉正文里的图后，保存动作留下的旧版本
+//     会让这张图永远挂着 note_id、永远不进队列、界面还写"已被笔记引用"。
+//     版本引用只阻止物理删除，见 filterOrphanVictims。
+//  2. 补标之后，宽限期一过，零引用的行真的会被删掉（缝隙被堵上）；
 //  3. 反向：正文重新引用时（保存 / 回滚）立刻把它从队列里拉回来。
 
 import (
@@ -48,16 +51,16 @@ func markUnused(t *testing.T, ctx context.Context, d *sql.DB, now string) int {
 }
 
 // TestMarkUnusedAttachmentsMarksOnlyUnreferenced 钉住判据的四个方向：
-// 正文引用、封面引用、历史版本引用都算"在用"；只有全都零引用才补标。
-// 另外"刚上传不到 24 h"的行必须原样留着 —— 那是还没插进正文的图。
+// 正文引用、封面引用算"在用"；历史版本引用**只挡物理删除，不挡进队列**；
+// 刚上传不到 24 h 的行必须原样留着 —— 那是还没插进正文的图。
 func TestMarkUnusedAttachmentsMarksOnlyUnreferenced(t *testing.T) {
 	ctx, d := newCoverTestDB(t)
 
 	const (
 		inUse       = "attUnusedInUse0000001" // 正文引用
-		gone        = "attUnusedGone00000001" // 三处都零引用 ⇒ 本轮唯一该被标的
+		gone        = "attUnusedGone00000001" // 现行零引用 ⇒ 该被标
 		coverOnly   = "attUnusedCover0000001" // 只被 metadata.cover 引用
-		versionOnly = "attUnusedVer000000001" // 只被历史版本引用
+		versionOnly = "attUnusedVer000000001" // 只被历史版本引用 ⇒ 也要进队列
 		fresh       = "attUnusedFresh0000001" // 零引用，但刚上传（宽限期内）
 	)
 	noteID := seedNote(t, d, "noteUnusedScan000001",
@@ -78,21 +81,51 @@ func TestMarkUnusedAttachmentsMarksOnlyUnreferenced(t *testing.T) {
 		t.Fatalf("写版本附件引用失败：%v", err)
 	}
 
-	if n := markUnused(t, ctx, d, coverTestNow); n != 1 {
-		t.Fatalf("补标了 %d 条，期望恰好 1 条（%s）", n, gone)
+	// gone（零引用）与 versionOnly（仅历史版本引用）都应进队列；后者不进队列
+	// 就是第二十六轮修掉的"删了图片却永远看不见"缺陷。
+	if n := markUnused(t, ctx, d, coverTestNow); n != 2 {
+		t.Fatalf("补标了 %d 条，期望恰好 2 条（%s 与 %s）", n, gone, versionOnly)
 	}
 
-	for _, uid := range []string{inUse, coverOnly, versionOnly, fresh} {
+	for _, uid := range []string{inUse, coverOnly, fresh} {
 		if orp, _ := orphanedAt(t, d, uid); orp != "" {
-			t.Fatalf("%s 仍在使用（正文 / 封面 / 历史版本 / 宽限期内），不应进待清理队列，实际 orphaned_at=%s", uid, orp)
+			t.Fatalf("%s 仍在使用（正文 / 封面 / 宽限期内），不应进待清理队列，实际 orphaned_at=%s", uid, orp)
 		}
 	}
-	orp, nid := orphanedAt(t, d, gone)
-	if orp == "" {
-		t.Fatalf("%s 三处都零引用，应被补标进待清理队列", gone)
+	for _, uid := range []string{gone, versionOnly} {
+		orp, nid := orphanedAt(t, d, uid)
+		if orp == "" {
+			t.Fatalf("%s 现行零引用，应被补标进待清理队列", uid)
+		}
+		if nid != nil {
+			t.Fatalf("%s 已脱离笔记，note_id 应为 NULL，实际仍指向 %d", uid, *nid)
+		}
 	}
-	if nid != nil {
-		t.Fatalf("%s 已脱离笔记，note_id 应为 NULL，实际仍指向 %d", gone, *nid)
+	// 仅历史版本引用的行进了队列，但**绝不能被物理删除**：恢复旧版本会裂图。
+	// filterOrphanVictims 必须把它留在队列里（held），而不是重绑清标记。
+	if err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+		var victim attachRow
+		if err := conn.QueryRowContext(ctx,
+			`SELECT `+attachmentCols+` FROM attachments a WHERE a.uid = ?`, versionOnly).
+			Scan(&victim.ID, &victim.UID, &victim.NoteID, &victim.Filename, &victim.Filepath,
+				&victim.Mime, &victim.Size, &victim.Sha, &victim.CreatedAt,
+				&victim.OrphanedAt, &victim.ForceDeletedAt); err != nil {
+			return err
+		}
+		deletable, held, e := filterOrphanVictims(ctx, conn, []attachRow{victim})
+		if e != nil {
+			return e
+		}
+		if len(deletable) != 0 || held != 1 {
+			t.Fatalf("仅历史版本引用的行必须保留在队列：deletable=%d held=%d（期望 0/1）",
+				len(deletable), held)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("复查失败：%v", err)
+	}
+	if orp, _ := orphanedAt(t, d, versionOnly); orp == "" {
+		t.Fatalf("版本保护把队列标记清掉了：条目静默消失、磁盘没变")
 	}
 }
 
@@ -179,9 +212,13 @@ func TestUpdateNoteRebindsAttachmentBackFromQueue(t *testing.T) {
 	}
 }
 
-// TestMarkUnusedAttachmentsSkipsPendingVersionRefs 与 filterOrphanVictims 同口径：
-// 存量版本行还没回填 attach_refs 时，"历史版本是否引用"无法判断，宁可这一轮不标。
-func TestMarkUnusedAttachmentsSkipsPendingVersionRefs(t *testing.T) {
+// TestVersionRefsPendingStillMarksButNeverDeletes（第二十六轮反转判据）。
+//
+// 旧实现把 `versionRefsPending` 同时当成"补标闸门"和"删除闸门"：只要有一条
+// 存量版本行没回填 attach_refs，整轮补标就被跳过。可"现行正文/封面有没有引用"
+// 根本不需要版本索引 —— 结果是用户删完图，队列里什么也没有，界面还写
+// "已被笔记引用"。现在：补标照做，**物理删除**仍由 filterOrphanVictims 保守跳过。
+func TestVersionRefsPendingStillMarksButNeverDeletes(t *testing.T) {
 	ctx, d := newCoverTestDB(t)
 
 	const att = "attUnusedPending00001"
@@ -197,10 +234,35 @@ func TestMarkUnusedAttachmentsSkipsPendingVersionRefs(t *testing.T) {
 		t.Fatalf("构造未回填版本行失败：%v", err)
 	}
 
-	if n := markUnused(t, ctx, d, coverTestNow); n != 0 {
-		t.Fatalf("回填未完成时不应补标任何行，实际标了 %d 条", n)
+	if n := markUnused(t, ctx, d, coverTestNow); n != 1 {
+		t.Fatalf("现行零引用是确定的，回填未完成也应补标 1 条，实际 %d 条", n)
 	}
-	if orp, _ := orphanedAt(t, d, att); orp != "" {
-		t.Fatalf("%s 被误标进队列（orphaned_at=%s）", att, orp)
+	if orp, _ := orphanedAt(t, d, att); orp == "" {
+		t.Fatalf("%s 应进待清理队列（只是暂时不能物理删除）", att)
+	}
+	// 删除闸门没松：未回填时一律不删，且不许把队列标记清掉。
+	if err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+		var victim attachRow
+		if err := conn.QueryRowContext(ctx,
+			`SELECT `+attachmentCols+` FROM attachments a WHERE a.uid = ?`, att).
+			Scan(&victim.ID, &victim.UID, &victim.NoteID, &victim.Filename, &victim.Filepath,
+				&victim.Mime, &victim.Size, &victim.Sha, &victim.CreatedAt,
+				&victim.OrphanedAt, &victim.ForceDeletedAt); err != nil {
+			return err
+		}
+		deletable, held, e := filterOrphanVictims(ctx, conn, []attachRow{victim})
+		if e != nil {
+			return e
+		}
+		if len(deletable) != 0 || held != 1 {
+			t.Fatalf("回填未完成时必须整批保留：deletable=%d held=%d（期望 0/1）",
+				len(deletable), held)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("复查失败：%v", err)
+	}
+	if orp, _ := orphanedAt(t, d, att); orp == "" {
+		t.Fatalf("保守跳过删除时把队列标记也清了：条目静默消失")
 	}
 }

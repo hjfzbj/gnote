@@ -262,8 +262,17 @@ export interface MentionsResult {
 /**
  * 6.5 附件（对应 services.Attachment）。
  *
- * `noteUid` **必须存在**（未绑定时为 `null`）—— 属性面板的"本篇附件列表"
- * 与附件管理页的"仍被引用"判定都依赖它。
+ * `noteUid` **必须存在**（未绑定时为 `null`）—— 它是"上传时绑定过哪篇笔记"的
+ * 来源信息（附件管理页的"打开来源笔记"用它）。
+ *
+ * 属性面板的"本篇附件列表"、预览区 PDF 内联所需的 uid→MIME 映射，都改用
+ * `GET /api/attachments?referencedBy=<uid>`（按正文 + 封面实际引用过滤），
+ * 不能拿 `noteUid` 顶替 —— 跨笔记引用时它会漏，解除引用后它会空。
+ *
+ * 【第二十六轮】`noteUid` 只表示"上传时绑定过哪篇笔记"，**不是引用状态**：
+ * 用户在正文里把图片 markdown 整段删掉后，服务端会清掉 note_id，但在此之前
+ * 以及"仅历史版本引用"的状态下它都可能非空。附件管理页的「使用中 / 未被引用」
+ * 一律以 `referenced` 为准，不许拿 noteUid 冒充"已被笔记引用"。
  */
 export interface Attachment {
   uid: string
@@ -274,6 +283,8 @@ export interface Attachment {
   sha256: string
   createdAt: string
   orphanedAt: string | null
+  /** 现行正文 / 封面是否仍在引用（不含历史版本；历史版本只阻止物理删除）。 */
+  referenced: boolean
 }
 
 /**

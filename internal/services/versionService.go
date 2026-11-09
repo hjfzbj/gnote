@@ -488,6 +488,9 @@ func DiffVersions(ctx context.Context, d *sql.DB, noteID, vid, against int64) (*
 // 返回 (*Note, 冲突载荷, error)：冲突时前者为 nil。
 func RestoreVersion(ctx context.Context, d *sql.DB, noteID, vid int64, version int, now string) (*Note, *ConflictPayload, error) {
 	var conflict *ConflictPayload
+	// 【第二十六轮】回滚同样可能把正文里的图片引用整段抹掉（恢复到更早的无图版本）。
+	// 与 UpdateNote 对称，提交后也要即时释放这些附件，否则它们会一直挂在 note_id 上。
+	var oldContent string
 	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
 		var curTitle, curContent, curUID, curMeta string
 		var curVersion int
@@ -506,6 +509,7 @@ func RestoreVersion(ctx context.Context, d *sql.DB, noteID, vid int64, version i
 			}
 			return apierr.New(apierr.VersionConflict, "笔记已在其他设备被修改")
 		}
+		oldContent = curContent
 		var vTitle string
 		var blob []byte
 		err = conn.QueryRowContext(ctx,
@@ -581,6 +585,7 @@ func RestoreVersion(ctx context.Context, d *sql.DB, noteID, vid int64, version i
 	if err != nil {
 		return nil, nil, err
 	}
+	ReleaseRemovedBodyAttachments(ctx, d, oldContent, n.Content, now)
 	return n, nil, nil
 }
 

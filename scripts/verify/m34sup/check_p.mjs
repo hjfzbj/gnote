@@ -3729,10 +3729,13 @@ checks.push(
     // 【第十七轮 · A3/A7】谓词从"本笔记 content"升级为全库 content + metadata 判定
     // （只查本笔记会误删别的笔记仍在用的图），且旁路 metadata 写必须递增 version，
     // 否则跨设备会被 PUT 静默覆盖。
-    // 【第十七轮 · A9】再升级为 CountAttachmentRefsWithVersions：历史版本里还留着
-    // 这张图时也不能释放（恢复旧版本会裂图）。
-    if (!/CountAttachmentRefsWithVersions\(ctx, d, coverUID\)/.test(svc)) return false
-    if (!/refs == 0/.test(svc)) return false
+    // 【第二十六轮】统一改用「现行正文 / 封面」谓词：历史版本引用只阻止物理
+    // 删除（filterOrphanVictims），不该让"封面已移除"的附件永远挂着 note_id、
+    // 界面还写"已被笔记引用"。反向钉死旧的含版本总数函数不得回来。
+    if (!/currentAttachmentRefNote\(ctx, d, coverUID\)/.test(svc)) return false
+    if (!/id == 0/.test(svc)) return false
+    const bareSvc = svc.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+    if (/CountAttachmentRefsWithVersions/.test(bareSvc)) return false
     if (!/MarkOrphan\(ctx, d, coverUID, now\)/.test(svc)) return false
     if (!/version = version \+ 1/.test(svc)) return false
     // 幂等：没有 cover 键时直接返回，不报错（连点两次不该看到红字）
@@ -5164,7 +5167,10 @@ checks.push(
     const n = read('internal/services/noteWrite.go')
     if (!c || !n) return false
     if (!/func ReleaseReplacedCover/.test(c)) return false
-    if (!/CountAttachmentRefsWithVersions\(ctx, d, oldUID\)/.test(c)) return false
+    // 【第二十六轮】与 ReleaseRemovedBodyAttachments 同源：现行零引用即可进队列。
+    if (!/currentAttachmentRefNote\(ctx, d, oldUID\)/.test(c)) return false
+    const bareC = c.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+    if (/CountAttachmentRefsWithVersions/.test(bareC)) return false
     const i = n.indexOf('func UpdateNote(')
     if (i < 0) return false
     const body = n.slice(i, n.indexOf('// ── 回收站', i))
@@ -5231,23 +5237,24 @@ checks.push(
     const bare = body.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
     return !/trash_retain_days/.test(bare)
   })()],
-  ['P340 未使用附件补标：正文+metadata+版本三处零引用才进队列（含宽限与回填闸门）', (() => {
+  ['P340 未使用附件补标只看现行引用（版本引用不挡进队列，只挡物理删除）', (() => {
     const svc = read('internal/services/attachmentService.go')
     if (!svc) return false
     const i = svc.indexOf('func MarkUnusedAttachments(')
     if (i < 0) return false
     const body = svc.slice(i, svc.indexOf('\nfunc ', i + 10))
+    const bare = body.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
     // 目标恰好是"note_id 还挂着、orphaned_at 还是 NULL"的缝隙
     if (!/a\.note_id IS NOT NULL/.test(body) || !/a\.orphaned_at IS NULL/.test(body)) return false
     // 被显式保留的（恢复关联写入 kept_at）不在此列，否则恢复动作第二天就失效
     if (!/a\.kept_at IS NULL/.test(body)) return false
-    // 引用谓词必须与删除守卫同源：正文 + **封面**（三处齐全，少一处就会出现"在用却被标"）
+    // 引用谓词必须与删除守卫同源：正文 + **封面**（少一处就会出现"在用却被标"）
     if (!/noteRefsAttachmentExpr\("n", "a\.uid"\)/.test(body)) return false
-    if (!/instr\(v\.attach_refs, ' ' \|\| a\.uid \|\| ' '\) > 0/.test(body)) return false
     // 宽限：新上传还没插进正文的图不能被判成未使用
     if (!/unusedAttachGrace/.test(body)) return false
-    // 版本引用索引未回填时保守跳过（与 filterOrphanVictims 同口径）
-    if (!/versionRefsPending\(ctx, conn\)/.test(body)) return false
+    // 【第二十六轮】旧口径把历史版本引用也当成"在用" ⇒ 用户删掉正文里的图后，
+    // 保存动作留下的旧版本会让这张图永远不进队列。剥注释后不许出现版本闸门。
+    if (/note_versions/.test(bare) || /versionRefsPending/.test(bare)) return false
     // 必须真的挂在定时任务上，否则是死代码
     const pi = svc.indexOf('func PruneOrphanAttachments(')
     if (pi < 0) return false
@@ -5574,6 +5581,267 @@ checks.push(
       if (!p.includes(key)) return false
     }
     return /CREATE|snapshot/.test(db) && /--cmd/.test(db)
+  })()],
+
+  // ── 第二十五轮：编辑器工具栏「插入本地图片 / 附件」────────────────────
+  ['P360 工具栏「插入图片」必须唤起本地文件选择（不再只插 markdown 占位）', (() => {
+    const s = read(ED)
+    if (!s) return false
+    return s.includes("name: 'pickImage', label: '插入图片'")
+      && s.includes("openFilePicker(name === 'pickImage' ? 'image' : 'file')")
+      && s.includes('input.click()')
+      && s.includes('ref="imageFileInput"')
+      && /@change="onPickedFiles\(\$event, 'image'\)"/.test(s)
+      // 动作不是 CM6 命令：漏拦截会变成"点了没反应"的假按钮。
+      && !s.includes("runCommand(view, 'pickImage')")
+  })()],
+
+  ['P361 「插入附件」在桌面下拉与移动第二行都在册（触屏不缺能力）', (() => {
+    const s = read(ED)
+    if (!s) return false
+    const hits = (s.match(/name: 'pickAttachment', label: '插入附件'/g) ?? []).length
+    return hits >= 2
+      && s.includes('ref="attachFileInput"')
+      && /@change="onPickedFiles\(\$event, 'file'\)"/.test(s)
+      && s.includes('multiple')
+  })()],
+
+  ['P362 两种 accept 与服务端白名单同源，上传只复用既有 insertUploads 一条链路', (() => {
+    const s = read(ED)
+    const UP = 'web/src/composables/useImageUpload.ts'
+    const u = read(UP)
+    if (!s || !u) return false
+    if (!s.includes(':accept="IMAGE_ACCEPT"') || !s.includes(':accept="FILE_ACCEPT"')) return false
+    if (!u.includes('export const IMAGE_ACCEPT') || !u.includes('export const FILE_ACCEPT')) return false
+    if (!u.includes('export function filterPickedFiles')) return false
+    // 「反向断言先剥注释」：本轮注释里逐字写了被禁掉的 image/* 通配。
+    if (!hasntCode(UP, 'image/*')) return false
+    // 不许为工具栏再写第二份上传实现（paste / drop / 按钮共用一条）。
+    if (((s.match(/uploadFile\(/g) ?? []).length) !== 1) return false
+    return s.includes('insertUploads(picked, pos)') && s.includes('markupFor(a, file.name)')
+  })()],
+
+  ['P363 加本地能力不得删掉网络图片入口（URL 图片仍是独立命令）', (() => {
+    const s = read(ED)
+    const c = read('web/src/editor/commands.ts')
+    const t = read('web/tests/toolbar-selection.test.ts')
+    if (!s || !c || !t) return false
+    return s.includes("name: 'image', label: '网络图片'")
+      && c.includes("case 'image':") && c.includes('insertImage(view)')
+      && t.includes('![图片描述](https://)')
+  })()],
+
+  ['P364 第 25 轮前端单测在册（accept / 兜底过滤 / markdown 三种契约）', (() => {
+    const t = read('web/tests/editor-insert-file.test.ts')
+    if (!t) return false
+    for (const k of ['IMAGE_ACCEPT', 'FILE_ACCEPT', 'filterPickedFiles', 'markupFor',
+      '![p.png](/api/attachments/']) {
+      if (!t.includes(k)) return false
+    }
+    return true
+  })()],
+
+  ['P365 方案书 4.4.2.2 与真实点击验收探针同步在册', (() => {
+    const d = read('笔记软件设计方案书v69.md')
+    const p = read('tmp/r25-ui.mjs')
+    if (!d || !p) return false
+    return d.includes('插入附件') && d.includes('网络图片')
+      && p.includes('插入图片') && p.includes('setFileInputFiles')
+  })()],
+
+  ['P366 上传占位是程序性写入（不把"上传中"存进笔记），且附件占位不冒充图片', (() => {
+    const s = read(ED)
+    const u = read('web/src/composables/useImageUpload.ts')
+    const t = read('web/tests/editor-insert-file.test.ts')
+    if (!s || !u || !t) return false
+    // 占位插入与失败回滚两处都必须打 annotation；成功替换不带标记才触发落库。
+    if (((s.match(/annotations: programmaticChange\.of\(true\)/g) ?? []).length) < 2) return false
+    if (!s.includes('placeholderFor(file)')) return false
+    return u.includes('export function placeholderFor') && u.includes('export const FILE_PLACEHOLDER')
+      && t.includes('placeholderFor') && t.includes('FILE_PLACEHOLDER')
+  })()],
+
+  ['P367 慢上传不落库必须有「自证非假绿」的运行时判据', (() => {
+    const p = read('tmp/r25-ui.mjs')
+    if (!p) return false
+    // 只断言「服务端没出现上传中」会假绿：如果延迟压根没命中，上传瞬间完成，
+    // 占位早已被替换，服务端本来就不会有占位。故探针必须同时自证三件事：
+    //   ① 上传请求确实被拖慢；② 检查时编辑器里仍显示占位（上传还在跑）；
+    //   ③ 延迟结束后仍落库为真实附件语法（不是干脆没保存）。
+    return p.includes("u.includes('/api/attachments?noteUid=')")
+      && p.includes('window.__slowed')
+      && p.includes('F02b') && p.includes('F02c')
+      && p.includes('F03') && p.includes('F04') && p.includes('F05')
+      && p.includes("!during.includes('上传中')")
+  })()],
+
+  /*
+   * 【第二十六轮】用户实测："在编辑模式把图片的 markdown 语法整个删除 → 附件
+   * 管理里既没进待清理、属性面板还列着、界面还说已被笔记引用"。
+   * 根因：保存链路只有"重新引用 → 拉回"，没有"移除引用 → 释放"，反向动作完全
+   * 押在次日 04:00 的补标上（还被 24h 宽限与旧版本闸门卡住）。
+   */
+  ['P368 保存 / 回滚时即时释放「本次移除」的附件引用（只认差集，不误伤在用）', (() => {
+    const a = read('internal/services/attachmentService.go')
+    const n = read('internal/services/noteWrite.go')
+    const v = read('internal/services/versionService.go')
+    if (!a || !n || !v) return false
+    const part = (s, name) => {
+      const k = s.indexOf('func ' + name + '(')
+      if (k < 0) return ''
+      return s.slice(k, s.indexOf('\nfunc ', k + 10))
+    }
+    const rel = part(a, 'ReleaseRemovedBodyAttachments')
+    if (!rel) return false
+    // 只处理"旧有 AND 新无"：对整篇新正文匹配会把仅改标题当成删除。
+    if (!/removedAttachUIDs\(oldContent, newContent\)/.test(rel)) return false
+    const diff = part(a, 'removedAttachUIDs')
+    if (!/extractAttachRefs/.test(diff) || !/oldSet, newSet/.test(diff)) return false
+    if (!/, still := newSet\[u\]; !still/.test(diff)) return false
+    // 全库现行复查 + 系统标记（不许签发 force 许可证）+ 不重写用户显式意图。
+    if (!/currentAttachmentRefNote\(ctx, d, uid\)/.test(rel)) return false
+    if (!/orphaned_at IS NULL AND kept_at IS NULL/.test(rel)) return false
+    if (!/MarkOrphan\(ctx, d, uid, now\)/.test(rel) || /MarkOrphanForced/.test(rel)) return false
+    // UpdateNote：保存前正文快照必须跨提交边界带出来，且在提交后调用。
+    const un = n.slice(n.indexOf('func UpdateNote('), n.indexOf('// ── 回收站'))
+    if (!/var oldContent string/.test(un) || !/oldContent = curContent/.test(un)) return false
+    if (!/ReleaseRemovedBodyAttachments\(ctx, d, oldContent, in\.Content, now\)/.test(un)) return false
+    if (un.indexOf('ReleaseRemovedBodyAttachments') <= un.indexOf('committed = true')) return false
+    // RestoreVersion 同样是一次"正文被改写"，不能只让 UpdateNote 有。
+    const rv = v.slice(v.indexOf('func RestoreVersion('), v.indexOf('// alignRestoredMetadata'))
+    if (!/oldContent = curContent/.test(rv)) return false
+    return /ReleaseRemovedBodyAttachments\(ctx, d, oldContent, n\.Content, now\)/.test(rv)
+  })()],
+
+  ['P369 附件管理不许拿 noteUid 冒充「已被笔记引用」（服务端给真实引用状态）', (() => {
+    const a = read('internal/services/attachmentService.go')
+    const t = read('shared/types.ts')
+    const ui = read('web/src/views/AttachmentsView.vue')
+    if (!a || !t || !ui) return false
+    if (!/Referenced bool `json:"referenced"`/.test(a)) return false
+    const li = a.indexOf('func ListAttachments(')
+    if (li < 0) return false
+    const body = a.slice(li, a.indexOf('\nfunc ', li + 10))
+    if (!/EXISTS\(SELECT 1 FROM notes rn WHERE/.test(body)) return false
+    if (!/noteRefsAttachmentExpr\("rn", "a\.uid"\)/.test(body)) return false
+    if (!/dto\.Referenced = sc\.referenced > 0/.test(body)) return false
+    if (!/referenced: boolean/.test(t)) return false
+    if (!/function stateLabel\(a: Attachment\)/.test(ui)) return false
+    // 反向断言先剥注释：本轮注释里逐字写了被禁掉的旧文案。
+    const bare = ui.replace(/\/\*[\s\S]*?\*\//g, '').replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/^\s*\/\/.*$/gm, '')
+    if (/已被笔记引用/.test(bare)) return false
+    return /stateLabel\(a\)/.test(bare)
+  })()],
+
+  ['P370 历史版本引用只挡物理删除：保留队列标记、不重绑、并回报 skipped', (() => {
+    const a = read('internal/services/attachmentService.go')
+    const ui = read('web/src/views/AttachmentsView.vue')
+    if (!a || !ui) return false
+    const i = a.indexOf('func filterOrphanVictims(')
+    if (i < 0) return false
+    const body = a.slice(i, a.indexOf('\nfunc ', i + 10))
+    if (!/\(\[\]attachRow, int, error\)/.test(body)) return false
+    if (!/curID, err := currentAttachmentRefNote/.test(body)) return false
+    if (!/verID, err := versionRefNote/.test(body)) return false
+    // 现行引用 ⇒ 重绑自愈；仅版本引用 ⇒ held++ 且不重绑。
+    if (!/held\+\+/.test(body)) return false
+    const verIdx = body.indexOf('verID, err := versionRefNote')
+    const heldPart = body.slice(verIdx, body.indexOf('deletable = append', verIdx))
+    if (/orphaned_at = NULL/.test(heldPart)) return false
+    if (!/PurgeResult struct/.test(a) || !/Skipped int/.test(a)) return false
+    if ((a.match(/res\.Skipped \+= h/g) ?? []).length < 1) return false
+    return /r\.skipped/.test(ui) && /历史版本引用/.test(ui)
+  })()],
+
+  ['P371 第 26 轮单测与真实点击探针同步在册（删除图片 markdown 的用户路径）', (() => {
+    const g = read('internal/services/attachmentRound26_test.go')
+    const p = read('tmp/r26-ui.mjs')
+    if (!g || !p) return false
+    for (const k of ['TestDeleteImageMarkdownEntersQueueImmediately',
+      'TestUnrelatedSaveDoesNotReleaseImage', 'TestOtherNoteStillUsesImage',
+      'TestVersionRefStillEntersQueue', 'TestAttachmentSchemeAlsoReleased',
+      'TestRestoreVersionReleasesRemovedImage']) {
+      if (!g.includes(k)) return false
+    }
+    // 真实点击探针必须"回读服务端"，不许只查按钮 / DOM 文案。
+    return p.includes('setFileInputFiles') && p.includes('orphans')
+      && p.includes("'已被笔记引用'") && p.includes('referenced')
+  })()],
+
+  ['P372 立即清理响应必须回报 skipped：service → handler → UI 全链路同源', (() => {
+    const h = read('internal/handlers/attachmentHandler.go')
+    const ui = read('web/src/views/AttachmentsView.vue')
+    const p = read('tmp/r27-industry.mjs')
+    if (!h || !ui || !p) return false
+    const i = h.indexOf('func (h *AttachmentHandler) PurgeOrphans(')
+    if (i < 0) return false
+    const body = h.slice(i, h.indexOf('\nfunc ', i + 10))
+    // 手写 map 是第 26 轮修复静默失效的根因：service 与 UI 都改了，
+    // HTTP 层只透传 deleted / freedBytes，skipped 永远到不了前端。
+    // 直接透传 PurgeResult 才能保证以后加字段不会再漏一次。
+    if (!/WriteData\(c, res\)/.test(body)) return false
+    if (/map\[string\]interface\{\}/.test(body)) return false
+    if (!/r\.skipped/.test(ui) || !/skipped: number/.test(ui)) return false
+    // 端到端探针必须真的断言这个字段存在且 > 0（不是只看代码里有没有这个字）。
+    return p.includes("Object.hasOwn(pr ?? {}, 'skipped')") && p.includes('S4-08')
+  })()],
+
+  ['P373 添加/删除附件的行业对照探针在册（上传≠引用、跨笔记、版本保护、不内联执行）', (() => {
+    const p = read('tmp/r27-industry.mjs')
+    if (!p) return false
+    for (const k of ['S1-03 正文没有引用时 referenced=false',
+      'S3-03 第二篇仍引用 ⇒ 不进待清理队列',
+      'S4-11 内容端点仍 200 且字节一致',
+      'S2-06 带 X-Content-Type-Options: nosniff',
+      'S4-08 版本引用被如实回报为 skipped',
+      // 「本篇附件」两种口径的运行时对照（P374 钉的是代码结构，这里钉行为）。
+      'S5-03 referencedBy=B 命中这张图',
+      'S5-04 noteUid=B 不命中',
+      'S5-07 A 篇不再列出它']) {
+      if (!p.includes(k)) return false
+    }
+    return p.includes('R27-INDUSTRY PASS=')
+  })()],
+
+  /*
+   * 「本篇附件」≠「本篇上传过」。
+   *
+   * `?noteUid=` 过滤的是 `attachments.note_id`（上传来源）：解除引用会把它清空，
+   * 而别的笔记把 `![](...)` 复制过去用又不会改它。拿它当"本篇附件"，引用方会
+   * 看到"本篇还没有附件"（正文里明明有图），跨笔记的 PDF 也拿不到 MIME、被
+   * 降级成普通链接。判据四向钉住，缺一条就会静默回退：
+   *   ① 服务端有 `referencedBy`，且谓词复用 noteRefsAttachmentExpr（唯一出口）；
+   *   ② 两个读端（属性面板 / 预览 MIME 映射）都改用它；
+   *   ③ 反向：这两处不许再用 `noteUid=` 顶替；
+   *   ④ `noteUid` 的来源语义不许被改坏（上传绑定、"打开来源笔记"仍靠它）。
+   */
+  ['P374 「本篇附件」按实际引用过滤（referencedBy），不拿上传来源冒充', (() => {
+    const svc = read('internal/services/attachmentService.go')
+    const h = read('internal/handlers/attachmentHandler.go')
+    const t27 = read('internal/services/attachmentRound27_test.go')
+    if (!svc || !h || !t27) return false
+    if (!/ReferencedBy string/.test(svc)) return false
+    const i = svc.indexOf('func ListAttachments(')
+    if (i < 0) return false
+    const body = svc.slice(i, svc.indexOf('\nfunc ', i + 10))
+    if (!/p\.ReferencedBy != ""/.test(body)) return false
+    // 引用谓词只许有一个出口；另写一套"正文 + 封面"的字符串拼接必然漂移。
+    if (!/noteRefsAttachmentExpr\("rn", "a\.uid"\)/.test(body)) return false
+    // 来源语义必须原样保留（P 组别处的"打开来源笔记"与老验收都依赖它）。
+    if (!/p\.NoteUID != ""/.test(body)) return false
+    if (!/ReferencedBy: c\.Query\("referencedBy"\)/.test(h)) return false
+    // 读端：属性面板的「本篇附件（N）」。
+    const lr = block('web/src/components/PropertyPanel.vue', 'async function loadRefs(')
+    if (!lr || !lr.includes('referencedBy=')) return false
+    if (lr.includes('noteUid=')) return false
+    // 读端：预览区 PDF 内联所需的 uid→MIME 映射。
+    const lm = block('web/src/views/NoteEditorView.vue', 'async function loadAttachmentMimes(')
+    if (!lm || !lm.includes('referencedBy=')) return false
+    if (lm.includes('noteUid=')) return false
+    // 单测必须覆盖"两种口径不串味"这条主线，否则改回 noteUid 也不会变红。
+    return t27.includes('TestReferencedByIsNotUploadSource')
+      && t27.includes('TestReferencedByHonoursCover')
   })()],
 )
 

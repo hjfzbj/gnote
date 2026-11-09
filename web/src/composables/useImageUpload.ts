@@ -18,6 +18,8 @@
 const MAX_CONCURRENT = 3
 /** 占位符：上传中先插它，成功后原地替换 src。 */
 const PLACEHOLDER = '![图片上传中…]()'
+/** 【第二十五轮】非图片附件的占位文案：不能把 PDF 说成"图片上传中"。 */
+export const FILE_PLACEHOLDER = '[文件上传中…]()'
 
 interface AttachmentDTO {
   uid: string
@@ -53,6 +55,58 @@ export function markupFor(a: AttachmentDTO, fallbackName: string): string {
   const name = a.filename || fallbackName
   if (a.mimeType.startsWith('image/')) return `![${name}](${url})`
   return `[${name}](${url})`
+}
+
+/**
+ * 【第二十五轮】工具栏「插入图片 / 插入附件」的原生 file input `accept`。
+ *
+ * 与服务端 MIME 白名单（`internal/util/mime.go`）**同源且逐项列出**，不写 `image/*`：
+ * 通配会把 `image/svg+xml` 也放进来，而 SVG 可内嵌脚本、服务端必然拒绝 ——
+ * 让用户先选到再被拒，比一开始就不给选更糟（4.12：失败必须可预期）。
+ * 同时列扩展名，覆盖部分浏览器对 `file.type` 为空的本地文件。
+ */
+export const IMAGE_ACCEPT = [
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'image/avif',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.avif',
+].join(',')
+
+/** 附件入口 = 图片 + PDF + 纯文本（服务端白名单的三类）。 */
+export const FILE_ACCEPT = [IMAGE_ACCEPT, 'application/pdf', 'text/plain', '.pdf', '.txt'].join(',')
+
+const IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif)$/i
+
+/**
+ * `file.type` 为空时按扩展名认（某些系统对本地文件不给 MIME）。
+ * 图片入口的兜底过滤与占位文案共用这一个判定，避免两处口径漂移。
+ */
+export function isImageFile(f: { type: string; name?: string }): boolean {
+  return f.type.startsWith('image/') || (f.type === '' && IMAGE_EXT.test(f.name ?? ''))
+}
+
+/**
+ * 图片入口的兜底过滤：浏览器允许用户在文件对话框里把 accept 切成「所有文件」。
+ * 非图片交给「插入附件」，不在图片入口里悄悄当链接插入。
+ */
+export function filterPickedFiles<T extends { type: string; name?: string }>(
+  files: T[],
+  kind: 'image' | 'file',
+): T[] {
+  if (kind === 'file') return files
+  return files.filter(isImageFile)
+}
+
+/** 按文件类型给上传中的占位文案：PDF / 文本不该显示"图片上传中"。 */
+export function placeholderFor(f: { type: string; name?: string }): string {
+  return isImageFile(f) ? PLACEHOLDER : FILE_PLACEHOLDER
 }
 
 /**
