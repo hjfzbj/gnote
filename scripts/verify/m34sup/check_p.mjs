@@ -500,8 +500,22 @@ const checks = [
   ['P104 回收站只读提示条',      has(ED, 'ro-bar')],
   // 4.10 硬性：只读态**不得启动自动保存**，否则回收站笔记被无意义地刷新版本。
   ['P105 只读不触发自动保存',    has(ED, 'readOnly') && read(ED).includes('if (readOnly')],
-  // 4.11：版本历史顶部固定提示 + 恢复二次确认。
-  ['P106 版本历史 30 版本提示',  has('web/src/components/VersionHistoryDialog.vue', '保留最近 30 个版本')],
+  // 4.11：版本历史顶部保留策略提示 + 恢复二次确认。
+  //
+  // 【第 32 轮 · 同批反转】原来这条钉的是**字面量**「保留最近 30 个版本」——
+  // 它恰好把"写死 30"这个缺陷钉成了正确行为。用户可以在设置里把上限改成 200、
+  // 去重改成 0，那句提示却不动，属于"界面描述一个不存在的配置"。
+  // 现在钉的是**绑定关系**：模板渲染 `retainText`，且该 computed 读三个真实偏好。
+  ['P106 版本历史保留策略提示按配置渲染（不写死 30）', (() => {
+    const p = 'web/src/components/VersionHistoryDialog.vue'
+    if (!has(p, '{{ retainText }}')) return false
+    if (!hasntCode(p, '保留最近 30 个版本')) return false
+    const s = read(p) || ''
+    return s.includes('/api/preferences') &&
+      s.includes('history_max_versions') &&
+      s.includes('history_retain_days') &&
+      s.includes('history_dedup_minutes')
+  })()],
   // 4.11 + 4.7：导出 PDF 必须有菜单/命令入口（Ctrl+P 已被命令面板占用）。
   ['P107 导出 PDF 双入口',       has('web/src/components/CommandPalette.vue', 'editor.exportPdf') &&
                                   has(ED, "onMoreSelect('pdf')")],
@@ -563,7 +577,7 @@ const checks = [
    * 「导入导出」指向同一个 `/transfer`，**一个偏好项都没有**。设置应当是偏好
    * 清单，不是功能入口索引（VS Code / Obsidian / Notion / Bear 均无此栏）。
    */
-  ['P123 设置页八分类（数据栏已删）', (() => {
+  ['P123 设置页九分类（数据栏已删，预览版新增「关于」）', (() => {
     const s = read('web/src/components/SettingsDialog.vue') || ''
     const i = s.indexOf('const CATEGORIES')
     if (i < 0) return false
@@ -572,7 +586,10 @@ const checks = [
     const eq = s.indexOf('= [', i)
     if (eq < 0) return false
     const body = s.slice(eq, s.indexOf(']', eq))
-    return (body.match(/\{ id: '/g) || []).length === 8
+    // 【第 30 轮】预览版发布新增「关于」分类（展示 /api/version 的版本号），
+    // 8 → 9。这条判据真正要守的是「数据栏已删且不许回潮」，不是一个永恒数字。
+    const n = (body.match(/\{ id: '/g) || []).length
+    return n === 9 && body.includes("{ id: 'about'") && !body.includes("{ id: 'data'")
   })()],
   // 4.9：即时生效无保存栏（改一项写一项）。
   ['P124 设置即时生效',          has('web/src/components/SettingsDialog.vue', 'async function putPref')],
@@ -1880,7 +1897,9 @@ checks.push(
     if (!/clip-path:\s*inset\(0 0 0 0\)/.test(hover)) return false
     if (!/background:\s*var\(--c-surface\)/.test(hover)) return false
     if (!/inset 0 0 0 1px var\(--c-border\)/.test(hover)) return false
-    if (!/rgb\(0 0 0 \/ \d+%\)/.test(hover)) return false
+    // 【第 30 轮】阴影已收口到 --shadow-* 令牌（深色族由 :root.dark 覆盖）。
+    // 判据跟着形态走：要求用令牌，而不是要求把 rgba 写死在 hover 块里。
+    if (!/var\(--shadow-1\)/.test(hover)) return false
     // 反向：hover 终态不许再改宽度 / 圆角（那会把布局属性带回过渡链）
     if (/\b(width|border-radius)\s*:/.test(hover)) return false
     if (/border-radius:\s*50%/.test(hover)) return false
@@ -4974,8 +4993,10 @@ checks.push(
     if (!bare.includes('@click="setAgainst(v)"')) return false
     if (!bare.includes('class="vh-full-text"') || !bare.includes('copyFullText()')) return false
     if (/\.vh-confirm\b|\.vh-mask\.inner/.test(bare)) return false
-    // 既有回归契约：页脚恰好两枚按钮、保留期文案不许改
-    return bare.includes('保留最近 30 个版本') && bare.includes('恢复此版本')
+    /* 既有回归契约：页脚恰好两枚按钮 + 保留期文案由配置渲染。
+     * 【第 32 轮】后半句原来钉的是字面量「保留最近 30 个版本」—— 那恰好把
+     * "写死 30、改设置不生效"钉成了正确行为。改为钉绑定（见 P106）。 */
+    return bare.includes('{{ retainText }}') && bare.includes('恢复此版本')
   })()],
 
   /*
@@ -6008,6 +6029,408 @@ checks.push(
       if (!t.includes(k)) return false
     }
     return b.includes('W6 portable') && b.includes('X3b') && b.includes('W4b portable')
+  })()],
+
+  // ── 第 30 轮：预览版发布（信息泄露 / 版本号 / 主题死角）──────────────
+
+  ['P383 认证页零部署结构（登录/注册/改密页不暴露可执行文件名、CLI、数据目录）', (() => {
+    const files = ['web/src/views/LoginView.vue', 'web/src/views/SetupView.vue',
+      'web/src/views/ChangePasswordView.vue']
+    const leaks = ['reset-password', 'notes-server-', 'linux-amd64', 'windows-amd64',
+      '.exe', '可执行文件', '重启服务', 'DATA_DIR', 'notes.db', 'uploads/', 'JWT_SECRET']
+    for (const f of files) {
+      const s = read(f)
+      if (!s) return false
+      // 只查模板段：源码注释里允许解释这段历史，否则反向判据会假红。
+      const i = s.indexOf('<template>')
+      const tpl = i >= 0 ? s.slice(i) : s
+      for (const k of leaks) if (tpl.includes(k)) return false
+    }
+    const set = read('web/src/components/SettingsDialog.vue') || ''
+    const j = set.indexOf('<template>')
+    const stpl = j >= 0 ? set.slice(j) : set
+    return !stpl.includes('reset-password') && !stpl.includes('notes-server-') &&
+      !stpl.includes('可执行文件')
+  })()],
+
+  ['P384 应用版本号单一真源（SemVer RC / 四处元数据一致 / 鉴权端点 / 关于页）', (() => {
+    const v = read('internal/version/version.go')
+    if (!v) return false
+    const m = v.match(/var Version = "([^"]+)"/)
+    if (!m) return false
+    const ver = m[1]
+    // 本项目只允许 X.Y.Z 或 X.Y.Z-rc.N；RC 阶段必须有预发布序号。
+    if (!/^\d+\.\d+\.\d+-rc\.\d+$/.test(ver)) return false
+    const pj = JSON.parse(read('web/package.json') || '{}')
+    const pl = JSON.parse(read('web/package-lock.json') || '{}')
+    const mf = JSON.parse(read('web/public/manifest.json') || '{}')
+    if (pj.version !== ver || pl.version !== ver) return false
+    if (!pl.packages || pl.packages['']?.version !== ver) return false
+    if (mf.version !== ver) return false
+    // 备份清单读真源，不许留第二份硬编码版本号。
+    const bak = read('internal/services/backupService.go') || ''
+    if (!bak.includes('var AppVersion = version.Version')) return false
+    if (/AppVersion\s*=\s*"\d/.test(bak)) return false
+    // 端点挂鉴权组内（顺序即证明），设置页「关于」真的读它。
+    const rt = read('internal/routes/router.go') || ''
+    const at = rt.indexOf('api.GET("/version", appInfoH.Info)')
+    const au = rt.indexOf('api.Use(middleware.Auth')
+    if (at < 0 || au < 0 || at < au) return false
+    const sd = read('web/src/components/SettingsDialog.vue') || ''
+    if (!(sd.includes("api.get<{ version: string") && sd.includes("'/api/version'") &&
+      sd.includes("{ id: 'about'") && sd.includes('appInfo.version'))) return false
+    // README 与 version.go 都要求「每次递增同步写 CHANGELOG」，文件必须真的存在，
+    // 且当前版本在册 —— 否则那条规则只是一句没人执行的注释。
+    const cl = read('CHANGELOG.md') || ''
+    return cl.includes('Keep a Changelog') && cl.includes(`[${ver}]`)
+  })()],
+
+  ['P385 六套主题关键文字组合全部达到 WCAG 2.1 AA（4.5:1）', (() => {
+    const css = read('web/src/styles/tokens.css')
+    if (!css) return false
+    const ids = new Set(['paper', 'graphite', 'sand', 'graphite-dark', 'midnight', 'espresso'])
+    const re = /:root(?:\[data-theme='([^']+)'\])?\s*\{([^}]*)\}/g
+    const blocks = []
+    let m
+    while ((m = re.exec(css))) {
+      const id = m[1] || 'paper'
+      if (!ids.has(id)) continue // 文件头注释里的示意块
+      const vars = {}
+      const vr = /--(c-[a-z0-9-]+)\s*:\s*([^;]+);/gi
+      let x
+      while ((x = vr.exec(m[2]))) vars[x[1]] = x[2].trim()
+      if (Object.keys(vars).length < 10) continue // 变量很少的辅助块
+      blocks.push({ id, vars })
+    }
+    if (blocks.length !== 6) return false
+    const rgb = (s) => {
+      let h = (s || '').replace(/^#/, '')
+      if (/^[0-9a-f]{3}$/i.test(h)) h = h.split('').map((c) => c + c).join('')
+      if (!/^[0-9a-f]{6}$/i.test(h)) return null
+      return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)]
+    }
+    const lum = (c) => {
+      const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4) }
+      return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2])
+    }
+    const ratio = (a, b) => {
+      if (!a || !b) return 0
+      const l1 = lum(a), l2 = lum(b)
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)
+    }
+    const pairs = [
+      ['c-text', 'c-bg'], ['c-text', 'c-surface'], ['c-text', 'c-surface-2'],
+      ['c-muted', 'c-bg'], ['c-muted', 'c-surface'], ['c-muted', 'c-surface-2'],
+      ['c-accent', 'c-surface'], ['c-on-accent', 'c-accent'],
+      ['c-on-danger', 'c-danger'], ['c-on-warning', 'c-warning'],
+      ['c-success', 'c-surface'], ['c-warning', 'c-surface'], ['c-danger', 'c-surface'],
+      ['c-selected-text', 'c-selected'], ['c-outline', 'c-bg'],
+      ['c-outline-active', 'c-bg'], ['c-nav-active-fg', 'c-bg'],
+    ]
+    for (const b of blocks) {
+      for (const [fg, bg] of pairs) {
+        if (ratio(rgb(b.vars[fg]), rgb(b.vars[bg])) < 4.5) return false
+      }
+    }
+    return true
+  })()],
+
+  ['P386 主题死角收口：阴影/灯箱控件零硬编码 + 深色族层次覆盖', (() => {
+    const css = read('web/src/styles/tokens.css') || ''
+    // 叠在图片上的固定语义色，故意不用 --c-* 前缀（否则 P90 会要求六套覆盖）。
+    for (const k of ['--scrim-ctrl-fg:', '--scrim-ctrl-bg:', '--scrim-ctrl-border:']) {
+      if (!css.includes(k)) return false
+    }
+    const di = css.lastIndexOf(':root.dark {')
+    if (di < 0) return false
+    const dk = css.slice(di, css.indexOf('}', di))
+    for (const k of ['--scrim:', '--shadow-1:', '--shadow-2:', '--shadow-3:']) {
+      if (!dk.includes(k)) return false
+    }
+    const comps = [
+      'web/src/components/CommandPalette.vue', 'web/src/components/ShortcutsDialog.vue',
+      'web/src/components/MobileTabBar.vue', 'web/src/views/GraphView.vue',
+      'web/src/views/NoteEditorView.vue', 'web/src/components/AppShell.vue',
+      'web/src/components/SettingsDialog.vue', 'web/src/styles/markdown.css',
+    ]
+    for (const f of comps) {
+      const s = read(f) || ''
+      for (const line of s.split('\n')) {
+        const t = line.trim()
+        if (t.startsWith('*') || t.startsWith('//') || t.startsWith('/*')) continue
+        if (!/box-shadow|background:|color:|border:/.test(line)) continue
+        if (!/rgba?\(0[, ]/.test(line)) continue
+        // var(--x, fallback) 是允许的防御写法；真正写死的才算死角。
+        if (line.includes('var(--')) continue
+        return false
+      }
+    }
+    return true
+  })()],
+
+  ['P387 回收站只读由统一守卫收口（禁止任何写入口绕过）', (() => {
+    const g = read('internal/services/noteEditGuard.go') || ''
+    if (!g) return false
+    // 守卫本体：错误文案必须点明「回收站」，前端才能给出可理解提示。
+    if (!g.includes('回收站')) return false
+    if (!/deleted_at IS NOT NULL/.test(g)) return false
+    // 单条与批量两个入口都要在。
+    for (const fn of ['requireEditable', 'requireAllEditable']) {
+      if (!g.includes('func ' + fn)) return false
+    }
+    // 每个写入口都必须真的调到守卫：漏一处就是一个静默后门。
+    // 注意 TrashNote **不在此列**：对已在回收站的笔记重复软删必须幂等成功，
+    // 守卫会把它变成 400，属于误伤（trashRound30_test 有反向断言）。
+    const guardCall = /requireEditableUID\(|requireEditableID\(|requireAllEditable\(/
+    const sites = [
+      ['internal/services/noteWrite.go', ['func SetFlag', 'func MoveNote', 'func SetNoteTags']],
+      ['internal/services/noteAdvanced.go', ['func DuplicateNote', 'func MergeNotes', 'func BatchNotes']],
+      ['internal/services/versionService.go', ['func RestoreVersion']],
+    ]
+    for (const [file, fns] of sites) {
+      const src = read(file) || ''
+      if (!src) return false
+      for (const fn of fns) {
+        const i = src.indexOf(fn)
+        if (i < 0) return false
+        // 取函数体（到下一个顶层 func 或文件尾），在里面找守卫调用。
+        const rest = src.slice(i + fn.length)
+        const next = rest.indexOf('\nfunc ')
+        const body = next < 0 ? rest : rest.slice(0, next)
+        if (!guardCall.test(body)) return false
+      }
+    }
+    // 三个以 deleted_at 为条件的动作必须放行，不能被守卫误伤。
+    const adv = read('internal/services/noteAdvanced.go') || ''
+    if (!/case "trash"|case "restore"/.test(adv)) return false
+    return true
+  })()],
+
+  ['P388 单字 CJK 查询有界回退（索引侧 bigram 无法表达单字）', (() => {
+    const s = read('internal/services/searchSingleCJK.go') || ''
+    if (!s) return false
+    for (const k of ['func singleCJKQuery', 'func searchSingleCJK', 'func singleCJKExcerpt']) {
+      if (!s.includes(k)) return false
+    }
+    // 回退必须与 FTS 路径同一套过滤语义，否则单字搜索会泄露回收站内容。
+    for (const k of ['deleted_at IS NULL', 'SearchTotalCap', 'note_tags', 'is_archived']) {
+      if (!s.includes(k)) return false
+    }
+    // 必须在 BuildMatchExpr 之前分流：生成 `"笔"` 再判已经无法补救。
+    const q = read('internal/services/searchQuery.go') || ''
+    const iCall = q.indexOf('singleCJKQuery(p.Q)')
+    const iExpr = q.indexOf('expr := BuildMatchExpr(p.Q)')
+    if (iCall < 0 || iExpr < 0 || iCall > iExpr) return false
+    // 摘要仍只返回纯文本 + 偏移量，不得拼 HTML。
+    if (s.includes('<mark>')) return false
+    const t = read('internal/services/searchPerfRound30_test.go') || ''
+    if (!t.includes('TestSearchSingleCJKRecall') || !t.includes('TestSearchPerfBaseline')) return false
+    return true
+  })()],
+
+  ['P389 第三方渲染器的配色死角收口（Shiki token / mermaid 标签达到 AA）', (() => {
+    // ① Shiki：github 配色自带低于 AA 的 token 色，必须在校正器里过一遍。
+    const c = read('web/src/markdown/contrast.ts') || ''
+    if (!c) return false
+    for (const k of ['export function ensureContrast', 'export function transformerColorContrast',
+      'AA_TEXT', '--shiki-light', '--shiki-dark']) {
+      if (!c.includes(k)) return false
+    }
+    // 达标必须原样返回（恒等变换），否则等于偷偷换掉整套配色。
+    if (!/if \(contrastRatio\(f, b\) >= min\) return fg/.test(c)) return false
+
+    // ② 必须真的挂进高亮管线；写成声明但没人调用 = 静默失效。
+    const p = read('web/src/markdown/phase2.ts') || ''
+    if (!p.includes("from './contrast'")) return false
+    if (!/transformerColorContrast\(hl, shikiThemes\)/.test(p)) return false
+    // transformers 数组必须真的包含它。
+    // 注意 `ShikiTransformer[]` 的类型注解里就有 `]`，按第一个 `]` 切片会切空，
+    // 必须从等号之后取一段。
+    const ti = p.indexOf('const transformers: ShikiTransformer[]')
+    if (ti < 0) return false
+    const eq = p.indexOf('=', ti)
+    if (eq < 0) return false
+    const tail = p.slice(eq, eq + 400)
+    if (!/\bcontrast\b/.test(tail)) return false
+
+    // ③ mermaid 连线标签：行内样式写死 #585858 / #cccccc，只能用令牌 + !important 接管。
+    const css = read('web/src/styles/markdown.css') || ''
+    if (!/\.labelBkg\s*\{[^}]*background-color:\s*var\(--c-surface-2\)\s*!important/.test(css)) return false
+    if (!/\.edgeLabel[\s\S]{0,240}color:\s*var\(--c-text\)\s*!important/.test(css)) return false
+
+    // ④ 校正器必须有单测钉住"两个真实色值"（防止被顺手简化掉）。
+    const t = read('web/tests/contrast.test.ts') || ''
+    if (!t.includes('#e36209') || !t.includes('#6a737d')) return false
+    return true
+  })()],
+  ['P390 回收站「原位置」的记录与恢复只有一份实现（批量不得走裸 UPDATE）', (() => {
+    const nw = read('internal/services/noteWrite.go') || ''
+    if (!nw) return false
+    // ① 记录原位置必须收成一个出口：单篇与批量共用同一段 CTE + 同一组列。
+    if (!nw.includes('const trashKeepOriginCTE')) return false
+    if (!nw.includes('func trashOriginSQL')) return false
+    for (const col of ['trashed_folder_path', 'trashed_daily_date']) {
+      if (!nw.includes(col)) return false
+    }
+    // ② 恢复必须收成一个函数：批量与单篇都走它，否则两条支路迟早分裂。
+    if (!nw.includes('func restoreOneNoteTx')) return false
+    const rn = nw.indexOf('func RestoreNote(')
+    const ro = nw.indexOf('func restoreOneNoteTx(')
+    if (rn < 0 || ro < 0) return false
+    const rnBody = nw.slice(rn, ro)
+    if (!rnBody.includes('restoreOneNoteTx(')) return false
+
+    const adv = read('internal/services/noteAdvanced.go') || ''
+    if (!adv) return false
+    const ib = adv.indexOf('func BatchNotes(')
+    if (ib < 0) return false
+    const body = adv.slice(ib)
+    // ③ 批量软删必须用同一个记录出口…
+    if (!body.includes('trashOriginSQL()')) return false
+    // ④ 批量恢复必须逐篇走恢复函数…
+    if (!body.includes('restoreOneNoteTx(')) return false
+    // ⑤ …且不得再有"一条 SQL 打天下"的旧写法（写回这两条即红）。
+    if (body.includes('UPDATE notes SET deleted_at = ? WHERE id IN')) return false
+    if (body.includes('UPDATE notes SET deleted_at = NULL WHERE id IN')) return false
+    return true
+  })()],
+
+  ['P391 每日笔记的日期身份在删除/恢复中不丢（016 迁移 + 恢复写回映射）', (() => {
+    const mig = read('internal/db/migrations/016_trashed_daily_date.sql') || ''
+    if (!mig.includes('ADD COLUMN trashed_daily_date')) return false
+    const nw = read('internal/services/noteWrite.go') || ''
+    // 恢复时必须把映射写回去，且不能抢占已被新笔记占用的日期。
+    if (!/INSERT OR IGNORE INTO daily_notes\(date, note_id\)/.test(nw)) return false
+    // 清标记：不清的话下一次删除会复活陈旧日期。
+    if (!/trashed_daily_date = NULL/.test(nw)) return false
+    // "删文件夹"这条路径同样要记（笔记可能被用户移进文件夹）。
+    const fs = read('internal/services/folderService.go') || ''
+    if (!fs.includes('trashed_daily_date')) return false
+    const t = read('internal/services/trashRestoreRound31_test.go') || ''
+    return t.includes('TestDailyNoteRestoredToItsDate')
+  })()],
+
+  ['P392 批量软删/恢复维护提及倒排表（否则 [[ 补全里已删笔记仍在列）', (() => {
+    const adv = read('internal/services/noteAdvanced.go') || ''
+    const i = adv.indexOf('func BatchNotes(')
+    if (i < 0) return false
+    const body = adv.slice(i)
+    if (!body.includes('DropMentionIndex(')) return false
+    if (!body.includes('UpdateMentionIndex(')) return false
+    const t = read('internal/services/trashRestoreRound31_test.go') || ''
+    return t.includes('TestBatchTrashDropsMentionIndex')
+  })()],
+
+  ['P393 备份轮换不得用好备份的名额容纳失败目录', (() => {
+    const s = read('internal/services/backupService.go') || ''
+    const i = s.indexOf('func rotate(')
+    if (i < 0) return false
+    const j = s.indexOf('\nfunc ', i + 1)
+    const body = j < 0 ? s.slice(i) : s.slice(i, j)
+    // 必须按 verified 分流，并把失败现场单独限额。
+    if (!body.includes('verified')) return false
+    if (!/keptFailed/.test(body)) return false
+    // 旧的"按时间删到只剩 retain 个"写法不许回来。
+    if (/list\[:len\(list\)-retain\]/.test(body)) return false
+    const t = read('internal/services/backupRound31_test.go') || ''
+    return t.includes('TestRotateNeverEvictsGoodBackupForFailedOnes')
+  })()],
+
+  ['P394 附件绝对路径在启动时重定位到当前数据目录（迁移不裂图/对账不卡死）', (() => {
+    const s = read('internal/services/attachmentService.go') || ''
+    if (!s.includes('func RebaseAttachmentPaths')) return false
+    if (!s.includes('func uploadsRelOf')) return false
+    // 只改"目标位置真的有文件"的行：路径是定位信息，猜错等于删数据。
+    if (!/if !fileExists\(want\)/.test(s)) return false
+    // 必须在启动时真的调用（写成函数没人调用 = 迁移依旧裂图）。
+    const m = read('cmd/server/main.go') || ''
+    if (!m.includes('services.RebaseAttachmentPaths(')) return false
+    const t = read('internal/services/backupRound31_test.go') || ''
+    if (!t.includes('TestRebaseAttachmentPathsOnDataDirMove')) return false
+    // 反向：重定位前对账被安全阀拦下、之后恢复正常，这条链路要有判据。
+    return t.includes('TestRebaseUnblocksOrphanSweep')
+  })()],
+
+  ['P395 退出登录有唯一出口，且设置与命令面板都能到达', (() => {
+    const s = read('web/src/state/session.ts') || ''
+    if (!s) return false
+    if (!s.includes("api.post('/api/auth/logout')")) return false
+    // 必须整页跳转：SPA 路由丢弃不了模块作用域里的订阅与缓存。
+    if (!s.includes("window.location.replace('/login')")) return false
+    const sd = read('web/src/components/SettingsDialog.vue') || ''
+    if (!sd.includes("from '../state/session'")) return false
+    if (!sd.includes('退出登录')) return false
+    const cp = read('web/src/components/CommandPalette.vue') || ''
+    if (!cp.includes("id: 'security.logout'")) return false
+    if (!cp.includes('logoutNow(')) return false
+    return true
+  })()],
+
+  ['P396 备份/恢复/迁移在文档里可执行（含 restore 命令与 .jwt-secret 例外）', (() => {
+    const rm = read('README.md') || ''
+    if (!rm.includes('restore --from')) return false
+    if (!rm.includes('.jwt-secret')) return false
+    // 备份判据：不能只备份数据库文件（那是"图片全裂"的成因）。
+    if (!rm.includes('uploads/')) return false
+    // `-wal` / `-shm` 必须写明，否则用户手工还原会踩 WAL 重放。
+    if (!rm.includes('-wal') || !rm.includes('-shm')) return false
+    // 设置页也要能看见恢复路径，不能只写在 README 里。
+    const sd = read('web/src/components/SettingsDialog.vue') || ''
+    return sd.includes('restore --from')
+  })()],
+
+  /* ══ 第 32 轮：历史版本收尾（5.9 / 5.9.1）══════════════════════════════
+   *
+   * 这一轮把"版本历史"从数据层到界面讲的话对齐了一遍。四条判据对应四个真实缺陷：
+   *   P397 关闭开关后界面仍在承诺"继续编辑会自动记录"（假话）；
+   *   P398 关闭开关后"恢复前自动入历史"失效 ⇒ 恢复永久不可撤销（安全网被开关关掉）；
+   *   P399 只改封面 / 标签也占一个版本名额 ⇒ 反复换封面能把真实历史挤光；
+   *   P400 上面三条只靠"代码里写了"不算数，必须有单测钉住行为。
+   */
+  ['P397 关闭历史版本时界面不撒谎（顶部提示与空态都改口）', (() => {
+    const p = 'web/src/components/VersionHistoryDialog.vue'
+    const s = read(p)
+    if (!s) return false
+    // 关闭态必须有自己的分支，且模板用的是计算属性而不是再写一句固定文案。
+    if (!s.includes('history_enabled === false')) return false
+    if (!s.includes('{{ emptyText }}')) return false
+    if (!s.includes('历史版本已关闭')) return false
+    // 「暂无历史版本，继续编辑会自动记录」只能**出现一次**（在 emptyText 的三元里）：
+    // 出现两次说明模板里还留着一句无条件的旧文案，关闭态下就是假话。
+    return s.split('暂无历史版本，继续编辑会自动记录').length - 1 === 1
+  })()],
+
+  ['P398 恢复 / 合并的必留快照不受 history_enabled 开关约束', (() => {
+    const vs = read('internal/services/versionService.go')
+    if (!vs) return false
+    const i = vs.indexOf('func recordVersion(')
+    if (i < 0) return false
+    const body = vs.slice(i, vs.indexOf('\nfunc ', i + 10))
+    // force 必须**同时**绕开"开关"和"去重窗口"；单绕去重就是本轮修掉的那个缺陷。
+    if (!/if !force && !prefBool\(ctx, conn, "history_enabled", true\)/.test(body)) return false
+    if (!/if !force && dedupMin > 0/.test(body)) return false
+    // 反向：不得再出现裸的开关判断（那正是"恢复不可撤销"的写法）。
+    return !/\n\tif !prefBool\(ctx, conn, "history_enabled", true\) \{/.test(body)
+  })()],
+
+  ['P399 正文与标题都没变的保存不占版本名额（只改属性不落空快照）', (() => {
+    const w = read('internal/services/noteWrite.go')
+    if (!w) return false
+    const i = w.indexOf('func UpdateNote(')
+    if (i < 0) return false
+    const body = w.slice(i, w.indexOf('\nfunc ', i + 10))
+    const gi = body.indexOf('if in.Title != curTitle || in.Content != curContent {')
+    const ri = body.indexOf('recordVersion(ctx, conn, id, curTitle, curContent, now, false)')
+    // 记录调用必须落在那条 if 里（在下一条语句之前），否则等于没加守卫。
+    return gi >= 0 && ri > gi && ri - gi < 400
+  })()],
+
+  ['P400 上述三条由单测钉住行为，不靠"代码里写了"', (() => {
+    const t = read('internal/services/versionRound32_test.go')
+    if (!t) return false
+    return t.includes('func TestNoOpSaveDoesNotRecordVersion') &&
+      t.includes('func TestRestoreKeepsSnapshotWhenHistoryDisabled') &&
+      t.includes('func TestForcedSnapshotIgnoresHistorySwitch')
   })()],
 )
 

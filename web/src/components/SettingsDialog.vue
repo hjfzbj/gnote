@@ -30,6 +30,7 @@ import {
   Database,
   Download,
   HardDriveDownload,
+  Info,
   Keyboard,
   Palette,
   Paperclip,
@@ -60,6 +61,8 @@ import { api, downloadFile } from '../api/client'
 import { applyTypography } from '../state/typography'
 import { bindingRows, prettyCombo } from '../composables/useKeybindings'
 import { pushToast } from '../ui/toast'
+// 【第 31 轮】退出登录的唯一出口（服务端清 Cookie + 整页跳转丢弃内存态）。
+import { logoutNow } from '../state/session'
 // 【第十一轮】界面动效偏好：系统 reduce 时可在本机覆盖，见 state/motion.ts。
 import {
   motionMode,
@@ -102,6 +105,8 @@ const CATEGORIES: { id: string; label: string }[] = [
   { id: 'attachments', label: '附件' },
   { id: 'shortcuts', label: '快捷键' },
   { id: 'security', label: '安全' },
+  // 预览版发布：用户与测试者要能直接确认自己跑的是哪个 RC。
+  { id: 'about', label: '关于' },
 ]
 const activeCategory = ref('appearance')
 
@@ -188,6 +193,23 @@ interface Prefs {
 }
 
 const prefs = ref<Prefs>({})
+
+/**
+ * 应用版本元数据（设置 → 关于）。
+ *
+ * 版本号由服务端 /api/version 单一真源提供，前端不硬编码第二份；读不到时
+ * 显示占位而不是编一个数字 —— 编出来的版本号比没有更危险。
+ */
+const appInfo = ref<{ version?: string; channel?: string; prerelease?: boolean }>({})
+async function loadAppInfo(): Promise<void> {
+  try {
+    appInfo.value = (await api.get<{ version: string; channel: string; prerelease: boolean }>(
+      '/api/version',
+    )) ?? {}
+  } catch {
+    appInfo.value = {}
+  }
+}
 
 async function loadPrefs(): Promise<void> {
   try {
@@ -458,6 +480,7 @@ function onOpen(): void {
   void loadPrefs()
   void loadHeat()
   void loadOrphans()
+  void loadAppInfo()
   window.requestAnimationFrame(() => {
     switchEl.value?.focus()
     // 窄屏横滑导航：让当前分类（可能是外部指定的落点）落在可视区内。
@@ -739,6 +762,40 @@ function goto(path: string): void {
   emit('close')
   void router.push({ path })
 }
+
+// ── 退出登录（第 31 轮）──────────────────────────────────────────────
+//
+// 两步确认而不是直接退：本产品没有"恢复会话"这回事，误点一次就得重新输密码；
+// 而 inline 二次确认（点一次变"确认退出"）是这一栏已有的形态（删除备份同款），
+// 不额外叠一层模态。4 秒不确认自动收起，避免一直停在危险态。
+const logoutConfirm = ref(false)
+const logoutBusy = ref(false)
+let logoutTimer: number | undefined
+
+function armLogout(): void {
+  logoutConfirm.value = true
+  if (logoutTimer !== undefined) window.clearTimeout(logoutTimer)
+  logoutTimer = window.setTimeout(() => {
+    logoutConfirm.value = false
+  }, 4000)
+}
+
+async function doLogout(): Promise<void> {
+  if (logoutBusy.value) return
+  logoutBusy.value = true
+  try {
+    // 成功时 `logoutNow` 会整页跳转，不会回到这里。
+    await logoutNow()
+  } catch (e) {
+    pushToast(e instanceof Error ? e.message : '退出登录失败，请重试', 'error')
+    logoutBusy.value = false
+    logoutConfirm.value = false
+  }
+}
+
+onBeforeUnmount(() => {
+  if (logoutTimer !== undefined) window.clearTimeout(logoutTimer)
+})
 </script>
 
 <template>
@@ -788,6 +845,7 @@ function goto(path: string): void {
               <Paperclip v-else-if="c.id === 'attachments'" :size="15" class="st-nav-ico" />
               <Keyboard v-else-if="c.id === 'shortcuts'" :size="15" class="st-nav-ico" />
               <ShieldCheck v-else-if="c.id === 'security'" :size="15" class="st-nav-ico" />
+              <Info v-else-if="c.id === 'about'" :size="15" class="st-nav-ico" />
               <ArrowLeftRight v-else :size="15" class="st-nav-ico" />
               <span>{{ c.label }}</span>
             </button>
@@ -922,6 +980,15 @@ function goto(path: string): void {
               <div class="st-type-sample" aria-hidden="true">
                 字体的选择应当服务于阅读：正文要稳，标题要有层次。
               </div>
+
+              <!--
+                【第 31 轮 · 分组】九个条目平铺在一列里，"排版"（字号/字体/行距/
+                段距/缩进/行宽）与"编辑行为"（打字机/严格换行/行号/拼写）混在
+                一起，用户翻到底也不知道哪几项是互相影响的。行业设置页（Obsidian
+                Editor、VS Code Text Editor、Ulysses Typography）都按"排版 /
+                行为"分节 —— 这不是装饰：同一节内的项会互相叠加，跨节不会。
+              -->
+              <h4 class="st-group">排版</h4>
 
               <h4 class="st-h4 st-h4-2">正文字号</h4>
               <div class="st-seg" role="group" aria-label="正文字号">
@@ -1066,6 +1133,8 @@ function goto(path: string): void {
                 45–75 字符），默认 800px。可用宽须大于此值才能启用窄宽，否则自动铺满。
               </p>
 
+              <h4 class="st-group">编辑行为</h4>
+
               <h4 class="st-h4 st-h4-2">打字机模式</h4>
               <div class="st-row">
                 <div class="st-row-text">
@@ -1144,6 +1213,8 @@ function goto(path: string): void {
                   <span class="st-switch-dot" />
                 </button>
               </div>
+
+              <h4 class="st-group">打开方式</h4>
 
               <h4 class="st-h4 st-h4-2">打开笔记时</h4>
               <div class="st-seg" role="group" aria-label="打开笔记时的默认模式">
@@ -1344,9 +1415,23 @@ function goto(path: string): void {
             <!-- ── 数据库备份（4.9 / 5.12）── -->
             <template v-else-if="activeCategory === 'backup'">
               <h3 class="st-h3">数据库备份</h3>
+              <!--
+                【第 31 轮 · 文案纠正】原文写"按间隔把整个数据库复制一份…需要恢复时
+                用它替换数据目录里的数据库文件即可"，两处都不准确：
+                  · 备份单元是**目录**（notes.db + uploads/ + manifest.json），
+                    只换 db 会让"备份之后新增的附件"留在 uploads 里成为孤儿，
+                    而"备份之前就有的附件"必须靠 uploads 才能显示 —— 用户按这句话
+                    操作，恢复出来的笔记会大面积裂图（这正是 5.12.2 要避免的）；
+                  · 没有提 `-wal` / `-shm`：它们属于被替换的那个库，留着会被 SQLite
+                    当成自己的 WAL 重放。
+                真正的恢复路径是 CLI 子命令（它会做完整性校验、原库只改名不删除、
+                并打印回滚命令），文案直接指向它，不要让用户手工拼操作。
+              -->
               <p class="st-desc">
-                按间隔把<strong>整个数据库</strong>复制一份到备份目录。需要恢复时，用它替换
-                数据目录里的数据库文件即可。
+                每次备份是<strong>一份自包含快照</strong>：数据库 + <code>uploads/</code>
+                附件 + <code>manifest.json</code>（篇数、附件数、schema 版本、校验结果）。
+                产出前先折叠 WAL，产出后立刻做 <code>quick_check</code> 与
+                外键检查 —— 列表里「已校验」标记来自这里，不是猜的。
               </p>
               <div class="st-row">
                 <div class="st-row-text">
@@ -1496,6 +1581,11 @@ function goto(path: string): void {
                 <code>notes-server restore --from 该.zip</code>，原库只改名不删除，
                 出错可用打印出的回滚命令退回。
               </p>
+              <p class="st-hint">
+                会话密钥 <code>.jwt-secret</code> <strong>不在备份里</strong>（它不该随
+                数据包外流），所以还原后需要在各设备重新登录一次。附件路径会在启动时
+                自动对齐到新的数据目录，换机器后不会裂图。
+              </p>
             </template>
 
             <!-- ── 附件（4.9 / 5.10）── -->
@@ -1557,9 +1647,70 @@ function goto(path: string): void {
                 修改密码
               </button>
               <p class="st-hint">
-                忘记密码时，在可执行文件所在目录运行
-                <code>notes-server-&lt;平台&gt; reset-password &lt;新密码&gt;</code>
-                后重启服务。
+                忘记密码？重置方式见部署文档的「重置密码」章节。
+              </p>
+
+              <!--
+                【第 31 轮 · 补登出入口】用户提问："我发现没有登出按钮，设置里面只有
+                修改密码，没有退出登陆，请问这合规吗？"
+
+                不合规，而且是**功能缺失**：`POST /api/auth/logout` 早就存在（5.1），
+                但此前唯一的前端入口是脚手架页 HomeView 上的按钮 —— 那页在正式应用里
+                根本不可达。于是用户在公用电脑上只能"清 Cookie"或"关浏览器"，
+                前者要开开发者工具、后者不保证清掉会话（会话 Cookie 之外还有
+                localStorage 里的偏好镜像）。
+
+                行业口径：设置 → 账户/安全 里必须有 Sign out（Notion / Obsidian
+                的 Account 页、VS Code 的 Accounts 菜单、GitHub 的 Settings →
+                Sessions）。位置放「安全」而不是新开一个「账户」分类：本产品是
+                单用户自托管，没有账号资料、没有多用户，为一个按钮开一个分类
+                反而把导航撑长。
+              -->
+              <h4 class="st-h4 st-h4-2">退出登录</h4>
+              <p class="st-hint">
+                清除本机的登录状态并回到登录页。笔记与草稿都留在原处，
+                下次登录后继续；<strong>其它设备不受影响</strong>。
+              </p>
+              <button
+                v-if="!logoutConfirm"
+                type="button"
+                class="st-btn st-btn-block st-btn-danger"
+                :disabled="logoutBusy"
+                @click="armLogout"
+              >
+                退出登录
+              </button>
+              <button
+                v-else
+                type="button"
+                class="st-btn st-btn-block st-btn-danger"
+                :disabled="logoutBusy"
+                @click="doLogout"
+              >
+                {{ logoutBusy ? '正在退出…' : '确认退出登录' }}
+              </button>
+            </template>
+
+            <template v-else-if="activeCategory === 'about'">
+              <h3 class="st-h3">关于 Notes</h3>
+              <p class="st-desc">
+                自托管的个人笔记软件。笔记、附件与全文索引全部保存在你自己的设备上，
+                不依赖任何第三方服务。
+              </p>
+              <p class="st-desc"><strong>当前版本</strong> {{ appInfo.version || '读取中…' }}</p>
+              <p class="st-desc">
+                <strong>发布通道</strong>
+                {{
+                  appInfo.version
+                    ? appInfo.prerelease
+                      ? 'Release Candidate（预览版）'
+                      : '正式版'
+                    : '读取中…'
+                }}
+              </p>
+              <p class="st-hint">
+                版本号遵循 SemVer 2.0.0。预览版阶段每修复一个问题递增 rc 序号，
+                正式版之后递增修订号；完整更新记录见项目根目录的 CHANGELOG.md。
               </p>
             </template>
 
@@ -1642,7 +1793,7 @@ function goto(path: string): void {
   background: var(--c-bg);
   border: 1px solid var(--c-border);
   border-radius: var(--radius-lg);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  box-shadow: var(--shadow-3);
   overflow: hidden;
 }
 .st-head {
@@ -1799,6 +1950,25 @@ function goto(path: string): void {
 .st-h4-2 {
   margin-top: 20px;
 }
+/*
+ * 【第 31 轮】分组标题：比条目标题**重一档**（字号同、色值用正文色 + 上分隔线），
+ * 让"排版 / 编辑行为 / 打开方式"三节在视觉上先于条目被识别。
+ * 不用 h3：h3 是分类标题（"编辑器"），同层级会让人以为又进了一个分类。
+ */
+.st-group {
+  margin: var(--sp-5) 0 4px;
+  padding-top: var(--sp-4);
+  border-top: 1px solid var(--c-border);
+  font-size: var(--fs-14);
+  font-weight: 600;
+  color: var(--c-text);
+}
+/* 第一组紧跟活样本，上面那条线会与样本的边框叠成双线。 */
+.st-type-sample + .st-group {
+  margin-top: var(--sp-4);
+  padding-top: 0;
+  border-top: none;
+}
 .st-desc {
   margin: 4px 0 16px;
   font-size: var(--fs-12);
@@ -1910,7 +2080,7 @@ function goto(path: string): void {
   height: 20px;
   border-radius: 50%;
   background: var(--c-on-accent, #fff);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+  box-shadow: var(--shadow-1);
   transition: transform var(--transition);
 }
 .st-switch[aria-checked='true'] .st-switch-dot {
@@ -2191,6 +2361,15 @@ function goto(path: string): void {
   background: var(--c-danger);
   color: var(--c-on-danger, #fff);
 }
+/* 【第 31 轮】悬停态必须单独写：`.st-btn:hover` 的优先级高于 `.st-btn-danger`，
+   不覆盖的话危险按钮一悬停就变回普通灰底 —— 用户看到的是"这个按钮其实没危险"。 */
+.st-btn-danger:hover {
+  background: var(--c-danger);
+  filter: brightness(1.08);
+}
+.st-btn-danger:disabled:hover {
+  filter: none;
+}
 .st-btn-block {
   display: block;
   width: 100%;
@@ -2324,7 +2503,7 @@ function goto(path: string): void {
   background: var(--c-surface);
   border: 1px solid var(--c-danger);
   border-radius: var(--radius-md);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+  box-shadow: var(--shadow-2);
 }
 .st-confirm-text {
   margin: 0 0 12px;

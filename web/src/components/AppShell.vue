@@ -1211,7 +1211,7 @@ onBeforeUnmount(() => {
 }
 .shell-drawer .shell-side {
   transform: none;
-  box-shadow: 0 0 24px rgba(0, 0, 0, 0.18);
+  box-shadow: var(--shadow-2);
 }
 
 /*
@@ -1453,7 +1453,7 @@ onBeforeUnmount(() => {
    * 一丁点浮起。不要多余的光（历次被否的都不是缺光，而是光太多）。 */
   box-shadow:
     inset 0 0 0 1px var(--c-border),
-    0 2px 8px rgb(0 0 0 / 10%);
+    var(--shadow-1);
 }
 .shell-rail:hover .shell-rail-ico,
 .shell-rail:focus-visible .shell-rail-ico {

@@ -27,12 +27,16 @@ import (
 	"notes/internal/apierr"
 	"notes/internal/db"
 	"notes/internal/util"
+	"notes/internal/version"
 )
 
 // AppVersion 写进 manifest.json，供用户在多个备份之间辨认。
 //
-// 单一来源，main 可在启动时按构建信息覆盖（ldflags -X）。
-var AppVersion = "1.0.0"
+// 【预览版发布】不再在这里硬编码第二份版本号：全应用唯一真源是
+// internal/version.Version（SemVer 2.0.0），/api/version 与备份清单都读它。
+// 保留这个包级变量是为了不改变既有调用点与 ldflags 覆盖能力；链接期若用
+// -X notes/internal/version.Version=... 注入，这里在包初始化时即可取到新值。
+var AppVersion = version.Version
 
 // manifestName 是备份目录内的清单文件名（5.12.2）。
 const manifestName = "manifest.json"
@@ -656,7 +660,24 @@ func DeleteBackup(backupDir, name string) *apierr.Error {
 	return nil
 }
 
-// rotate 按 backup_retain_count 淘汰最旧的超出部分（**按目录时间，不按名字解析**）。
+// rotate 按 backup_retain_count 淘汰多余的备份（**按目录时间，不按名字解析**）。
+//
+// 【第 31 轮 · 修 B31-4】**失败目录不得挤掉好备份**。
+//
+// 旧实现把所有 `backup-*` 目录一视同仁，按 mtime 从旧到新删到只剩 `retain` 个。
+// 而失败时是**故意保留**目录的（留给用户看现场，`verified=false`），于是一条
+// 很容易命中的路径就会出现：磁盘快满 → 每 24 h 自动备份连续失败 N 次 →
+// 攒下 N 个失败目录 → 下一次（哪怕成功了）轮换按时间删掉最旧的 N 个，
+// **把仅存的好备份删了**。用户以为"我在轮换里保留了 7 份"，实际一份可恢复的
+// 都没剩下 —— 这与 5.12 写明的"一次失败不得让用户失去已有的东西"直接冲突。
+//
+// 现在的取舍：
+//
+//	· 通过校验的（verified）按 `retain` 保留最新的若干份；
+//	· 未通过校验的最多保留**最新 1 份**（现场可查即可），且**不占** retain 名额；
+//	· 其余删除。
+//
+// 这条规则下"失败"永远是加法（多一个可查的现场），代价只由失败目录自己承担。
 func rotate(backupDir string, retain int) error {
 	if retain <= 0 {
 		retain = 7
@@ -669,8 +690,9 @@ func rotate(backupDir string, retain int) error {
 		return err
 	}
 	type cand struct {
-		path string
-		mt   time.Time
+		path     string
+		mt       time.Time
+		verified bool
 	}
 	var list []cand
 	for _, e := range entries {
@@ -681,13 +703,24 @@ func rotate(backupDir string, retain int) error {
 		if err != nil {
 			continue
 		}
-		list = append(list, cand{path: filepath.Join(backupDir, e.Name()), mt: fi.ModTime()})
+		full := filepath.Join(backupDir, e.Name())
+		m, ok := readManifest(full)
+		list = append(list, cand{path: full, mt: fi.ModTime(), verified: ok && m.Verified})
 	}
-	if len(list) <= retain {
-		return nil
-	}
-	sort.Slice(list, func(a, b int) bool { return list[a].mt.Before(list[b].mt) })
-	for _, c := range list[:len(list)-retain] {
+	// 新的在前：先满足保留名额的都是"最值得留"的那几份。
+	sort.Slice(list, func(a, b int) bool { return list[a].mt.After(list[b].mt) })
+
+	keptVerified, keptFailed := 0, 0
+	for _, c := range list {
+		if c.verified {
+			if keptVerified < retain {
+				keptVerified++
+				continue
+			}
+		} else if keptFailed < 1 {
+			keptFailed++
+			continue
+		}
 		if err := os.RemoveAll(c.path); err != nil {
 			return err
 		}

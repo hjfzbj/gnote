@@ -21,6 +21,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { Clock, CornerDownLeft, FileText, Search } from '@lucide/vue'
 import { api } from '../api/client'
+import { logoutNow } from '../state/session'
 import { prettyCombo } from '../composables/useKeybindings'
 import { type RecentNote, recentNotes, recentSearches } from '../state/recents'
 import type { SearchItem, SearchResult } from '@shared/types'
@@ -160,6 +161,9 @@ const COMMANDS: Command[] = [
   { id: 'editor.tableAddColumn', text: '表格：新增列', hint: '光标需位于表格单元格内', needsNote: true, keys: ['table', 'column'] },
   { id: 'editor.tableRemoveRow', text: '表格：删除行', hint: '光标需位于表格单元格内', needsNote: true, keys: ['table', 'row'] },
   { id: 'security.password', text: '修改密码', hint: '会下线所有设备', keys: ['password', 'security'] },
+  /* 【第 31 轮】登出从"只有脚手架页可达"变成常驻命令：命令面板是键盘党的
+     唯一入口，缺了它就得"设置 → 安全 → 退出登录"点三次。 */
+  { id: 'security.logout', text: '退出登录', hint: '清除本机登录状态，其它设备不受影响', keys: ['logout', 'signout', '退出', '登出'] },
   { id: 'shortcuts', text: '快捷键参考', hint: '查看与自定义键位', combo: 'Ctrl+/', keys: ['keybinding', 'shortcut'] },
 ]
 
@@ -489,6 +493,13 @@ async function run(row: Row): Promise<void> {
     case 'security.password':
       void router.push({ path: '/change-password' })
       return
+    case 'security.logout':
+      // 直接执行（命令面板本身就是"明确的意图"，再确认一次反而啰嗦）；
+      // 失败时回一条 Toast，不整页跳转 —— 跳过去也会被守卫送回来。
+      void logoutNow().catch((e: unknown) => {
+        dispatch('toast', { text: e instanceof Error ? e.message : '退出登录失败，请重试' })
+      })
+      return
     case 'view.tasks':
       void router.push({ path: '/tasks' })
       return
@@ -656,7 +667,7 @@ const searchBusy = computed(() => searching.value)
   background: var(--c-bg);
   border: 1px solid var(--c-border);
   border-radius: var(--radius-lg);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  box-shadow: var(--shadow-3);
   overflow: hidden;
 }
 .cp-input-row {

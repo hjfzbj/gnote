@@ -64,6 +64,13 @@ func Search(ctx context.Context, d *sql.DB, p SearchParams) (*SearchResult, erro
 	if p.Offset < 0 || p.Offset > SearchMaxOffset {
 		return nil, apierr.New(apierr.InvalidArgument, "offset 必须在 0–1000 之间")
 	}
+	// 【第 30 轮】单字 CJK 走有界 LIKE 回退，见 searchSingleCJK.go 顶部的因果链说明：
+	// 索引侧只对"孤立单字"产单字 token，单字 MATCH 会静默漏检几乎全部文档。
+	// 这里必须在 BuildMatchExpr 之前分流 —— 生成了 `"笔"` 这样的表达式再去判，
+	// 就只能在"空结果"和"改表达式"之间二选一，而 FTS5 无法表达这个语义。
+	if r, ok := singleCJKQuery(p.Q); ok {
+		return searchSingleCJK(ctx, d, p, r)
+	}
 	expr := BuildMatchExpr(p.Q)
 	// 【审查修正 M1.2-F7】纯标点 / 空白 → 空表达式。此时**不发起查询、不返回 400**，
 	// 直接返回空结果集：用户只是敲了几个标点，报 400 会让他以为系统坏了。

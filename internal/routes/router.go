@@ -76,6 +76,8 @@ func New(d Deps) *gin.Engine {
 	// 5.11 导入导出
 	exportH := handlers.NewExportHandler(d.DB, d.Cfg.DataDir)
 	importH := handlers.NewImportHandler(d.DB, d.Cfg.DataDir)
+	// 应用版本元数据：单一真源在 internal/version，需鉴权后才可见。
+	appInfoH := handlers.NewAppInfoHandler()
 
 	// tokenVersion 供鉴权中间件比对（5.1）：tv 与库中不一致 → 401 TOKEN_VERSION_MISMATCH。
 	// 每次请求读一次 users 单行表：单用户系统下这是一次主键点查，成本可忽略，
@@ -112,6 +114,10 @@ func New(d Deps) *gin.Engine {
 	// 而不是让请求先走到业务代码去碰库。
 	api.Use(middleware.Auth(d.Secret, tokenVersion), middleware.CSRF(), middleware.ReadOnlyGuard())
 	{
+		// 应用版本号只给已登录用户看（设置 → 关于）。不放在 authPub：
+		// 预览版发布后，免鉴权路径不得向匿名访问者暴露任何部署信息。
+		api.GET("/version", appInfoH.Info)
+
 		auth := api.Group("/auth")
 		{
 			auth.POST("/logout", authH.Logout)
@@ -158,6 +164,9 @@ func New(d Deps) *gin.Engine {
 		notes := api.Group("/notes")
 		{
 			notes.GET("/trash", noteH.ListTrash)
+			// 第 30 轮：清空确认框要拿准确总数，不能拿"已加载的一页"冒充。
+			// 静态子段与 /trash 同层，仍排在 /:uid 之前。
+			notes.GET("/trash/count", noteH.CountTrash)
 			notes.DELETE("/trash", noteH.EmptyTrash)
 			notes.POST("/batch", noteH.Batch)
 			notes.POST("/merge", noteH.Merge)

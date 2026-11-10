@@ -1046,7 +1046,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--c-border);
   border-radius: var(--radius-sm);
   background: var(--c-surface);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+  box-shadow: var(--shadow-2);
 }
 .gv-zoom-btn {
   display: flex;

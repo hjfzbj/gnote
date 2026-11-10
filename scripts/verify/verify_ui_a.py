@@ -287,8 +287,10 @@ MUST_HAVE = [
     ("A157 回收站剩余天数",          "web/src/views/TrashView.vue", "remainingDays"),
     # 4.10：回收站条目可打开但只读，顶部提示条 + 只有恢复/彻底删除两个主操作。
     ("A158 回收站只读提示条",        "web/src/views/NoteEditorView.vue", "ro-bar"),
-    # 4.11：顶部固定提示"保留最近 30 个版本"（不得承诺 30 天内任意版本）。
-    ("A159 版本历史 30 版本提示",    "web/src/components/VersionHistoryDialog.vue", "保留最近 30 个版本"),
+    # 4.11：顶部提示按**当前配置**渲染（保留最近 N 个版本 · 最长 D 天，不得承诺
+    # D 天内任意版本）。【第 32 轮】原先钉的是字面量「保留最近 30 个版本」，
+    # 那恰好把"写死 30、用户改了设置也不变"钉成正确行为，已改为钉绑定。
+    ("A159 版本历史保留策略按配置渲染", "web/src/components/VersionHistoryDialog.vue", "{{ retainText }}"),
     # 4.11：导出 PDF 必须有菜单入口（Ctrl+P 已被命令面板占用，见 4.7）。
     ("A160 导出 PDF 有命令面板入口", "web/src/components/CommandPalette.vue", "editor.exportPdf"),
     # 5.13：快速捕获保存至**收件箱系统文件夹**，不落到当前文件夹。

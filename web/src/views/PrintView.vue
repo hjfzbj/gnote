@@ -297,6 +297,10 @@ window.addEventListener('afterprint', () => {
   min-height: 297mm;
   margin: 0 auto;
   padding: 15mm;
+  /* 【第 30 轮 · 打印介质的显式例外】这里的白纸黑字与纸张投影是**固定**的：
+     打印预览模拟的是一张物理 A4 纸，输出到纸面时主题色反而是错的（深色主题
+     会打出一整页黑墨）。与 print.css 的 @media print 同源，不跟随 data-theme，
+     属于经过审计的介质例外，不是漏接主题变量的死角。 */
   background: #fff;
   color: #1c1b19;
   box-shadow: 0 2px 8px rgb(0 0 0 / 8%), 0 18px 48px rgb(0 0 0 / 12%);

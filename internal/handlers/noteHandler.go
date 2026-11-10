@@ -161,6 +161,19 @@ func (h *NoteHandler) ListTrash(c *gin.Context) {
 	c.JSON(http.StatusOK, apierr.NewListBody(items, cursor))
 }
 
+// CountTrash 返回回收站总篇数（4.12：清空确认框要写准确数字）。
+//
+// 独立端点而不是塞进 ListTrash 的响应体：后者走 apierr.NewListBody，
+// 前端按 `data` 是数组来解；往里加字段会破坏既有分页契约。
+func (h *NoteHandler) CountTrash(c *gin.Context) {
+	n, err := services.CountTrash(c.Request.Context(), h.db)
+	if err != nil {
+		WriteError(c, err)
+		return
+	}
+	WriteData(c, gin.H{"total": n})
+}
+
 // Update 是 PUT /api/notes/:uid（乐观锁，3.1）。
 func (h *NoteHandler) Update(c *gin.Context) {
 	uid := c.Param("uid")

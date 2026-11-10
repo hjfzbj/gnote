@@ -254,7 +254,7 @@ const actionIds = ACTION_IDS
   background: var(--c-bg);
   border: 1px solid var(--c-border);
   border-radius: var(--radius-lg);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  box-shadow: var(--shadow-3);
   overflow: hidden;
 }
 .sc-head {

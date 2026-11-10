@@ -545,17 +545,19 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  border: 1px solid rgba(255, 255, 255, 0.35);
+  /* 压在用户图片上的控件，固定「深底浅字」语义：见 tokens.css 的
+     --scrim-ctrl-*。这里不跟随主题反色，但也绝不写死色值。 */
+  border: 1px solid var(--scrim-ctrl-border);
   border-radius: var(--radius-md);
-  background: rgba(0, 0, 0, 0.45);
-  color: #fff;
+  background: var(--scrim-ctrl-bg);
+  color: var(--scrim-ctrl-fg);
   font-size: var(--fs-24);
   line-height: 1;
   cursor: pointer;
 }
 
 .lightbox-close:hover {
-  background: rgba(0, 0, 0, 0.7);
+  background: var(--scrim-ctrl-bg-hover);
 }
 
 /* 4.12：模态框打开时**锁滚动**。由 `lightbox.ts` 加在 `<html>` 上。
@@ -640,6 +642,32 @@
   background: var(--c-surface);
   color: var(--c-muted);
   font-size: var(--fs-12);
+}
+
+/* ──【第 30 轮】mermaid 连线标签的颜色收口 ────────────────────────────
+ *
+ * mermaid 的 `dark` 主题自带 edgeLabel 配色是 #cccccc on #585858 = **4.43:1**，
+ * 差 0.07 不达 WCAG AA。这个颜色写死在 mermaid 内部（svg 的行内样式 +
+ * foreignObject 里的 div.labelBkg），既不在 tokens.css 里，也不受 data-theme
+ * 影响 —— 属于第三方渲染器造成的主题死角，静态判据完全看不见，只有把图渲染
+ * 出来量对比度才会暴露。
+ *
+ * 为什么用 `!important`：mermaid 把背景写进**行内 style**
+ * （`background-color: rgb(88,88,88)`），普通声明优先级不够。这里覆盖的是
+ * 明确的单一用途选择器（标签底 / 标签文字），不涉及布局，不会牵连其他规则。
+ *
+ * 标签底必须**不透明**（要遮住从标签下面穿过的连线），所以用实色令牌
+ * `--c-surface-2` 而不是半透明叠加；文字用 `--c-text`。两族都落在令牌上，
+ * 换主题自动跟随，后续新增主题也不需要再改这里。
+ */
+.markdown-body .mermaid .labelBkg {
+  background-color: var(--c-surface-2) !important;
+}
+
+.markdown-body .mermaid .edgeLabel,
+.markdown-body .mermaid .edgeLabel p,
+.markdown-body .mermaid .edgeLabel span {
+  color: var(--c-text) !important;
 }
 
 /* 5.3.5：公式语法错误显示原始表达式 + **红色标记**。 */

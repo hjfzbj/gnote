@@ -7,8 +7,8 @@
 //  ② **右侧与当前版本的 diff**（双栏）：`GET /api/notes/:uid/versions/:vid/diff`
 //     返回**两段全文**，diff 在前端算（5.9.1）；支持 `?against=<vid>` 对比
 //     任意两个历史版本；
-//  ③ 顶部固定提示"保留最近 30 个版本"——**不得承诺 30 天内任意版本可回滚**
-//     （5.9：双上限取交集，数量上限通常先触发）；
+//  ③ 顶部提示按**当前配置**渲染（保留最近 N 个版本 · 最长 D 天）——**不得承诺
+//     D 天内任意版本可回滚**（5.9：双上限取交集，数量上限通常先触发）；
 //  ④ 底部"恢复此版本"**二次确认**（4.12：破坏性操作），恢复前服务端会自动
 //     把当前内容存入历史；恢复走乐观锁（5.9 验收 C）。
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
@@ -41,6 +41,38 @@ const cursor = ref<string | null>(null)
 const loading = ref(false)
 const loadingMore = ref(false)
 const errorText = ref('')
+
+/**
+ * 版本历史相关的四项偏好（4.9 / 5.9）。
+ *
+ * 【第 32 轮 · 修真实缺陷】此前对话框把保留策略那句话（"保留最近 30 个版本 / 约
+ * 7.5 小时连续编辑"）**写死在模板里**。可设置 →「历史版本」允许改的是四个值：开关、
+ * 保留天数、单篇上限、去重间隔 —— 用户把上限改成 200、去重改成 0（每次保存都记）
+ * 之后，顶部那句提示仍然自称 30 个版本 / 7.5 小时。这是**界面在描述一个已经不存在的
+ * 配置**，比不写更糟：用户会按这句话判断"还翻得到多久以前"，据此决定要不要先导出一份。
+ *
+ * 口径（5.9，不得违背）：双上限取交集 ⇒ 只能承诺"最近 N 个版本"与"最长 D 天"，
+ * **不得**说成"D 天内的任意版本都能回滚"。所以提示按配置拼，两条限制都写出来。
+ */
+type VersionPrefs = {
+  history_enabled?: boolean
+  history_retain_days?: number
+  history_max_versions?: number
+  history_dedup_minutes?: number
+}
+const prefs = ref<VersionPrefs>({})
+/** 偏好还没回来时为 true：不要拿默认值冒充用户配置。 */
+const prefsUnknown = ref(true)
+
+async function loadPrefs(): Promise<void> {
+  try {
+    prefs.value = (await api.get<VersionPrefs>('/api/preferences')) ?? {}
+  } catch {
+    /* 取不到就按默认值渲染 —— 与 5.9 的默认值一致，且下面会标注"按默认配置显示" */
+  } finally {
+    prefsUnknown.value = false
+  }
+}
 
 /** 左侧选中的版本 id；null = 与当前版本对比。 */
 const selected = ref<number | null>(null)
@@ -155,7 +187,41 @@ async function load(reset: boolean): Promise<void> {
 
 onMounted(() => {
   void load(true)
+  void loadPrefs()
 })
+
+/**
+ * 顶部保留策略提示 —— **按当前配置渲染**，不再写死 30。
+ *
+ * 三种形态（都由真实偏好驱动）：
+ *  ① 开关关闭：明说"不会记录新的版本"，否则用户改完正文回来看到列表没变会以为坏了；
+ *  ② 去重间隔 0：每次保存都记，此时"约 N 小时"没有意义，改为直述；
+ *  ③ 正常：`保留最近 N 个版本 · 最长 D 天（去重 M 分钟，约 X 小时连续编辑）`。
+ *
+ * 注意 ③ 里的两条限制是**交集**（5.9）：N 个版本通常先触发，所以主句写 N，
+ * 天数只能作为上限出现，不能反过来说"D 天内的版本都还在"。
+ */
+const retainText = computed(() => {
+  if (!prefsUnknown.value && prefs.value.history_enabled === false) {
+    return '历史版本已关闭：不会记录新的版本，已有版本仍可查看与恢复'
+  }
+  const max = prefs.value.history_max_versions ?? 30
+  const days = prefs.value.history_retain_days ?? 30
+  const dedup = prefs.value.history_dedup_minutes ?? 15
+  const head = `保留最近 ${max} 个版本 · 最长 ${days} 天`
+  if (dedup <= 0) return `${head}（每次保存都记一版）`
+  const hours = (max * dedup) / 60
+  const span =
+    hours >= 1 ? `约 ${Number(hours.toFixed(1))} 小时` : `约 ${max * dedup} 分钟`
+  return `${head}（去重 ${dedup} 分钟，${span}连续编辑）`
+})
+
+/** 空版本库的说明：关闭状态下不能再说"继续编辑会自动记录"（那是假的）。 */
+const emptyText = computed(() =>
+  !prefsUnknown.value && prefs.value.history_enabled === false
+    ? '历史版本已关闭，可在「设置 → 历史版本」重新开启'
+    : '暂无历史版本，继续编辑会自动记录',
+)
 
 /** 右侧标题：说明左右两侧各是什么版本。 */
 const rightTitle = computed(() => {
@@ -370,8 +436,9 @@ async function doRestore(): Promise<void> {
     <div class="vh-dialog" role="dialog" aria-modal="true" aria-label="版本历史">
       <header class="vh-head">
         <h2>版本历史</h2>
-        <!-- 5.9：双上限取交集，数量上限通常先触发 → 文案统一写"保留最近 30 个版本"。 -->
-        <p class="vh-retain">保留最近 30 个版本（约 7.5 小时连续编辑）</p>
+        <!-- 5.9：双上限取交集，数量上限通常先触发 → 文案以"最近 N 个版本"为主句，
+             且 N / 天数 / 去重间隔都读**当前配置**（第 32 轮修：原来写死 30）。 -->
+        <p class="vh-retain">{{ retainText }}</p>
         <!--
           【第四十七轮 · 图标统一】关闭按钮原来是 `✕`（U+2715）**字符**：
           它是文本，随字体渲染，与全站 lucide 线性图标的线宽 / 圆角 / 视觉重量
@@ -390,7 +457,7 @@ async function doRestore(): Promise<void> {
           <p v-if="loading" class="vh-loading">加载中…</p>
           <!-- 空版本库不该是"一片空白 + 一个加载更多"，专业软件都给一句解释。 -->
           <p v-else-if="items.length === 0" class="vh-list-empty">
-            暂无历史版本，继续编辑会自动记录
+            {{ emptyText }}
           </p>
           <ul v-else>
             <li

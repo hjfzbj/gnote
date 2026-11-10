@@ -40,6 +40,13 @@ import ConfirmDialog from '../components/ConfirmDialog.vue'
 const router = useRouter()
 
 const items = ref<TrashItem[]>([])
+/**
+ * 【第 30 轮 · B9】回收站**总篇数**（不是已加载条数）。
+ * 列表是游标分页，未点「加载更多」时 items.length 只是第一页；后端
+ * `DELETE /api/notes/trash` 删的却是全部。标题与清空确认框都曾用
+ * items.length，会出现「确认框写 50 篇、实际删 200 篇」的谎报。
+ */
+const trashTotal = ref<number | null>(null)
 const cursor = ref<string | null>(null)
 const loading = ref(false)
 const loadingMore = ref(false)
@@ -100,11 +107,23 @@ async function load(reset: boolean, silent = false): Promise<void> {
     if (reset) items.value = data
     else items.value.push(...data)
     cursor.value = next
+    if (reset) void loadTotal()
   } catch (e) {
     errorText.value = e instanceof ApiRequestError ? e.message : '加载失败'
   } finally {
     loading.value = false
     loadingMore.value = false
+  }
+}
+
+/** 取回收站总数（4.12：破坏性确认框必须写准确篇数）。 */
+async function loadTotal(): Promise<void> {
+  try {
+    const r = await api.get<{ total?: number }>('/api/notes/trash/count')
+    const n = Number(r?.total)
+    trashTotal.value = Number.isFinite(n) && n >= 0 ? n : null
+  } catch {
+    trashTotal.value = null
   }
 }
 
@@ -244,10 +263,17 @@ function askPurge(uids: string[]): void {
 }
 
 /** 清空回收站：二次确认 + 写明受影响篇数（4.12 明文）。 */
-function askEmpty(): void {
+async function askEmpty(): Promise<void> {
+  // 确认框打开前**重新取一次总数**：用户可能刚在别的标签页删了笔记，
+  // 也可能列表还停在旧缓存上。拿不到时才退回已加载条数，并明确写"已加载"。
+  await loadTotal()
+  const n = trashTotal.value
+  const scope = n === null
+    ? `已加载的 ${items.value.length} 篇笔记（总数获取失败，实际将清空全部）`
+    : `${n} 篇笔记`
   confirm.value = {
     title: '清空回收站？',
-    detail: `回收站中的 ${items.value.length} 篇笔记将被永久删除，此操作不可恢复。`,
+    detail: `回收站中的 ${scope}将被永久删除，此操作不可恢复。`,
     confirmText: '全部彻底删除',
     run: async () => {
       await api.del('/api/notes/trash')
@@ -286,7 +312,7 @@ async function onConfirm(): Promise<void> {
         <h1 class="tr-h1">
           回收站
           <!-- 篇数是回收站唯一的"规模感"：没有它，用户不知道还剩多少要清理。 -->
-          <span v-if="items.length > 0" class="tr-total">{{ items.length }}</span>
+          <span v-if="(trashTotal ?? items.length) > 0" class="tr-total">{{ trashTotal ?? items.length }}</span>
         </h1>
         <p class="tr-note">
           删除的笔记先放在这里，{{ retainDays > 0 ? retainDays + ' 天内可恢复' : '保留期内可恢复' }}，到期自动清理

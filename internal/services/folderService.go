@@ -410,6 +410,11 @@ WITH RECURSIVE tree(id, path) AS (
 UPDATE notes
 SET deleted_at          = ?,
     trashed_folder_path = (SELECT path FROM tree WHERE tree.id = notes.folder_id),
+    /* 【第 31 轮】每日笔记被移进文件夹后再删文件夹，同样要留住日期身份，
+       否则恢复后它从那一天的日历上永久消失（见 016 迁移）。 */
+    trashed_daily_date  = COALESCE(
+        (SELECT date FROM daily_notes WHERE note_id = notes.id),
+        trashed_daily_date),
     folder_id           = NULL
 WHERE folder_id IN (` + joinPlaceholders(ph) + `) AND deleted_at IS NULL`
 			if _, err := conn.ExecContext(ctx, q, args...); err != nil {

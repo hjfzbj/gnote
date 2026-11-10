@@ -19,9 +19,15 @@ import (
 // 三条关键口径：
 //  1. 版本在**每次改动之前**插入**旧**内容 —— 否则"回滚"回不到改动前的状态；
 //  2. 去重窗口默认 15 分钟：同一笔记窗口内的连续编辑只记录首个版本；
-//  3. 保留策略是**双上限取交集**：最近 30 天 ∩ 单篇最近 30 个版本。
-//     数量上限通常先触发，故 UI 文案统一写"保留最近 30 个版本"，
+//  3. 保留策略是**双上限取交集**：最近 30 天 ∩ 单篇最近 30 个版本（默认值，可在
+//     设置里改）。数量上限通常先触发，故 UI 只承诺"保留最近 N 个版本 · 最长 D 天"，
 //     **不得承诺"30 天内的任意版本都可回滚"**。
+//
+// 【第 32 轮 · 补齐两条安全语义】
+//   · `recordVersion` 的 `force` 必须连 `history_enabled` 一起绕开：5.9 写的是
+//     "回滚前**强制**把当前内容插入历史"，"强制"不能被一个省磁盘的开关关掉；
+//   · 正文与标题都没变的保存不记快照：保存端点也承载"只改属性"，而快照里没有
+//     metadata，那种行恢复不出任何东西，只会挤掉"单篇最近 N 版"的名额。
 
 // versionDiffTruncateBytes 是 5.9.1 的单侧截断阈值（500 KB）。
 const versionDiffTruncateBytes = 500 * 1024
@@ -213,7 +219,19 @@ func truncateUTF8(s string, n int) (string, bool) {
 // 行业内所有带版本历史的编辑器（Notion / Google Docs / Obsidian 的 file recovery）
 // 都把 restore 单独记为一次**必留**的快照，不参与节流。`force` 就是这条规则。
 func recordVersion(ctx context.Context, conn *sql.Conn, noteID int64, title, content, now string, force bool) error {
-	if !prefBool(ctx, conn, "history_enabled", true) {
+	// 【第 32 轮 · 修真实缺陷】force 必须连 `history_enabled` 一起绕开。
+	//
+	// 5.9 原文是"回滚前**强制**把当前内容插入历史"。"强制"如果被一个"省磁盘"的
+	// 开关关掉，恢复就变成**永久不可撤销**的操作 —— 而对话框在"恢复此版本"按钮
+	// 旁边正写着"恢复前会自动把当前内容存入版本历史"。那是界面在替后端撒谎，
+	// 而且撒谎的时机恰是用户最需要反悔的时候。
+	//
+	// 开关的语义必须收窄成一句话：**它只关掉"普通编辑的自动快照"**，不关安全网。
+	// 恢复（restore）与合并（merge）都是用户此刻主动发起的破坏性动作，各留一版
+	// 的代价可以忽略，而丢掉的信任补不回来。这与 Obsidian 的取舍一致：它的
+	// file recovery 关闭后确实不再快照，但它**没有**"恢复前自动留一版"这条承诺；
+	// 本项目既然写了，就必须做到。
+	if !force && !prefBool(ctx, conn, "history_enabled", true) {
 		return nil
 	}
 	dedupMin := prefInt(ctx, conn, "history_dedup_minutes", 15)
@@ -492,6 +510,12 @@ func RestoreVersion(ctx context.Context, d *sql.DB, noteID, vid int64, version i
 	// 与 UpdateNote 对称，提交后也要即时释放这些附件，否则它们会一直挂在 note_id 上。
 	var oldContent string
 	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+		// 【第 30 轮 · B4】4.10 回收站只读：版本回滚会改正文 / 标题 / version
+		// 并制造一条新历史，与只读约定直接冲突。此前只有 UpdateNote 拦了，
+		// 这条链路（POST /api/notes/:uid/restore/:vid）完全敞开。
+		if err := requireEditableID(ctx, conn, noteID); err != nil {
+			return err
+		}
 		var curTitle, curContent, curUID, curMeta string
 		var curVersion int
 		err := conn.QueryRowContext(ctx,

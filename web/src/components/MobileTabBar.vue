@@ -323,7 +323,7 @@ function gotoTasks(): void {
   border-radius: 50%;
   background: var(--c-accent);
   color: var(--c-on-accent, #fff);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+  box-shadow: var(--shadow-1);
   cursor: pointer;
   transition: transform 120ms ease;
   -webkit-tap-highlight-color: transparent;

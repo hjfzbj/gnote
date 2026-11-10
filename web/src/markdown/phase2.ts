@@ -7,6 +7,7 @@
 import type { ShikiTransformer } from 'shiki/core'
 import { THEME_CHANGE_EVENT } from '../theme'
 import { getHighlighter } from './shiki'
+import { transformerColorContrast } from './contrast'
 // 【审查修正 M3.2-R7】transformers 原本直接 `import('@shikijs/transformers')`，
 // 绕过了 lazy.ts —— 而 lazy.ts 里已经定义了 loadShikiTransformers 却无人调用。
 // 统一走 lazy.ts：懒加载入口只有一处，vite.config 的分片规则才好对齐（2.3）。
@@ -79,6 +80,18 @@ async function highlightCode(container: HTMLElement, signal?: AbortSignal): Prom
    */
   const shikiThemes = { light: 'github-light', dark: 'github-dark' }
 
+  /*
+   * 【第 30 轮 · 主题死角】github 两套配色里本来就有低于 WCAG AA 的 token 色
+   * （浅色族常量色 #e36209 在 #ffffff 上 3.49:1、深色族注释色 #6a737d 在
+   * #24292e 上 3.05:1）。它们不在 tokens.css 的令牌体系内，静态判据看不见，
+   * 只有把页面渲染出来量真实前景/背景才会暴露。
+   *
+   * 校正器只微调**不达标的那些**，达标颜色原样返回，因此视觉上几乎没有变化，
+   * 但整套高亮从此满足 AA。放在 transformers 里而不是事后遍历 DOM：这里
+   * 每个 token 只算一次，且与行号 transformer 同一批产物，不会二次改动 DOM。
+   */
+  const contrast = transformerColorContrast(hl, shikiThemes)
+
   for (const pre of nodes) {
     if (aborted(signal)) return
     const lang = pre.getAttribute('data-shiki-lang') || 'plaintext'
@@ -87,7 +100,10 @@ async function highlightCode(container: HTMLElement, signal?: AbortSignal): Prom
     const code = pre.textContent ?? ''
 
     let html: string | null = null
-    const transformers: ShikiTransformer[] = makeLineNumbers ? [makeLineNumbers()] : []
+    const transformers: ShikiTransformer[] = [
+      ...(makeLineNumbers ? [makeLineNumbers()] : []),
+      contrast,
+    ]
     try {
       html = hl.codeToHtml(code, { lang, themes: shikiThemes, defaultColor: false, transformers })
     } catch {

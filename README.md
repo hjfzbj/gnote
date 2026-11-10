@@ -1,111 +1,385 @@
 # Notes
 
-自托管的个人笔记软件：单文件原生二进制，前端产物在构建期嵌入（11.1），数据全部落在一个 SQLite 库里。
+![version](https://img.shields.io/badge/version-1.0.0--rc.1-blue)
+![channel](https://img.shields.io/badge/channel-RC-orange)
+![stack](https://img.shields.io/badge/Go%201.27%20%2B%20Vue%203%20%2B%20SQLite-informational)
 
-当前处于 **M2 后端 API** 阶段（15.4）。M1 数据层四个子阶段（M1.0 迁移框架 / M1.1 建库与连接池 / M1.2 全文检索 / M1.3 基准脚本）**已全部完成并准出**。M0 技术验证已准出（2.5 的 15 项赌注，唯一遗留项是"目标机 HTTPS 下载"，须在**实际部署机器**上完成，开发机不算）；**M1.0 迁移框架（8.4）、M1.1 建库与连接池（7.1–7.4、8.1–8.3）、M1.2 全文检索（5.4.4 查询端 + 5.4.5 索引开关）、M1.3 基准脚本（9.6）均已完成**。
+> 自托管的个人笔记软件。**单用户、本地优先、内容为王**：笔记、附件与全文索引
+> 全部保存在你自己的设备上，不依赖任何第三方服务，也没有账号体系。
 
-**M1.0 / M1.1 已落地的内容**（口径见方案书第 7、8 章）：16 张表 + `notes_fts` 与三个带 `fts_enabled` 开关的触发器（`001_init.sql`）、22 个索引（`002_indexes.sql`）、19 项 preferences 默认值（`003_preferences.sql`）；主池 + 任务池双连接池、`BEGIN IMMEDIATE` 写事务封装（含 panic 与 COMMIT 失败回滚）、五项 PRAGMA 断言（`synchronous=FULL`，按 8.2 而非 8.1.1 示例的 NORMAL）、连接级 `cjk_bigram` 注册 + 双池启动自检、迁移前自动备份与 `quick_check`、`wal_checkpoint(TRUNCATE)` 空闲 30 min 折叠 WAL。
+Notes 是一个把前端产物在构建期嵌入单文件服务端二进制的笔记应用。它用
+SQLite（WAL + FTS5）做存储与检索，用 CodeMirror 6 做编辑，支持 GFM 全语法、
+Mermaid、KaTeX、双向链接、版本历史、导入导出与六套主题。
 
-**尚未接线**：`OpenWithMigrations` 目前只被数据层自身使用，**M2.0（11.4 运行与配置）才把它接进启动流程**；`cmd/server/main.go` 仍是 M0 的占位入口（`net/http` + SPA 回退）。
+> **当前为预览版 `1.0.0-rc.3`（Release Candidate）**。版本号规则见
+> [版本与发布](#-版本与发布)，更新记录见 [CHANGELOG.md](CHANGELOG.md)。
 
-**M1.2 已落地的内容**（口径见方案书 5.4.4 / 5.4.5 / 8.3）：`internal/services/searchService.go` 的 `BuildMatchExpr`（查询串预处理七条规则，其中第 7 条按【M0 实测修正】把引号短语在 Go 侧展开为相邻 bigram 的 AND，**不是**交给 FTS5 原生短语查询）；`internal/db/fts.go` 的 `fts_enabled` 开关与 `rebuild` 原语，含 `WithFTSOff` —— 把 5.4.5 的"关→插入→rebuild→恢复"四步收成一个调用，**恢复由 defer 保证，调用方没有机会忘记**（不恢复＝此后所有保存都不再进 FTS，属静默数据丢失）。
+---
 
-> `scripts/spikes/spikeutil/matchexpr.go` 里仍有一份 **M0 烟囱的旧实现**，其第 7 条是修正前的写法。这是刻意的（烟囱须能原样重跑，见 15.3 / 2.4），文件头已标注作废，**严禁复制到生产代码**。
+## ✨ 特性
 
-**M1.3 已落地的内容**：`scripts/bench/`（9.6 基准脚本入库）。入口是 `node scripts/bench/run.mjs`，跑 Go 侧实测程序 `scripts/bench/db` 并汇总成 JSON 报告（`tmp/bench/report.json`，`tmp/` 已被 `.gitignore` 忽略）。9.6 阈值表 11 行拆为 12 项，**每项只有 pass / fail / skipped 三态**：DB 层可测的 7 项实测判定；依赖后续阶段能力的 5 项（冷启动的倒排表、保存的提及扫描、前端首屏 LCP、目标机 HTTPS、离线保存可靠性）**一律标 skipped 并写明归属阶段**，不存在"测不了就算通过"的分支。加 `--strict` 可让 skipped 也判失败（M4.1 全量基准用）。
+- **编辑** — CodeMirror 6 源码编辑 + 实时预览；GFM（表格、任务列表、脚注、删除线、
+  自动链接）、GitHub 风格告警块、Mermaid 流程图、KaTeX 公式、代码高亮（Shiki 双主题）、
+  大纲跳转与滚动高亮、实时字词统计。
+- **附件** — 本地图片 / PDF / 文本粘贴、拖放、工具栏上传；50 MB 流式上限、SHA-256
+  去重、孤儿回收与 30 天宽限期；正文删除即释放引用，历史版本仍引用则保留文件。
+- **组织** — 多层文件夹、标签（含颜色）、置顶、收藏、归档、回收站、每日笔记、
+  `[[双向链接]]`、关系图谱、命令面板与全局快捷键。
+- **检索** — SQLite FTS5 + 自研 `cjk_bigram` 中文分词器（索引侧与查询侧同源改写），
+  BM25 相关性排序、标题 / 全文两种范围、文件夹与标签过滤、服务端纯文本高亮偏移。
+- **数据安全** — 乐观锁 + 409 冲突弹窗、版本历史（保存前自动快照、差异与全文对比、
+  回滚本身也留快照因此可撤销；保留策略按设置实时渲染）、离线草稿与
+  待发队列双落盘、断线重连退避、只读降级态、目录级备份与完整性校验。
+- **导入导出** — Markdown / ZIP 批量导入（`source`、`assetPolicy`、`cleanup`、
+  `inlineTags`、`frontmatter`、`folderId` 等选项）；`archive` / `portable` 两种导出包、
+  九种范围、单篇 DOCX / PDF；附件随包迁移且支持跨笔记引用。
+- **外观** — 6 套主题（浅色 3 / 深色 3）、跟随系统、字号 / 字体 / 行距 / 行宽偏好、
+  响应式布局与容器查询。
+- **安全** — bcrypt 口令、HS256 JWT（HttpOnly Cookie）、CSRF、登录限流、
+  CSP nonce、SSRF 逐跳复验、上传 MIME 白名单与魔数校验。
 
-**M2 第 1 批（M2.0 认证骨架 + M2.1 文件夹与模板）已落地的内容**：`internal/config/`（11.4.2 配置分层）、`internal/apierr/`（3.2 错误码）、`internal/auth/`（bcrypt + HS256 JWT + Cookie）、`internal/middleware/`（鉴权 / CSRF / 登录限流）、`internal/routes/`（路由装配）、`internal/handlers/` 与 `internal/services/` 的认证 / 文件夹 / 模板部分；`cmd/server/main.go` 改为 gin 入口（含优雅退出）。共 **17 个端点**：6.1 的 5 个认证端点、`GET /api/ping`（5.17.2）、6.3 的 7 个文件夹端点与 4 个模板端点，另在首次启动创建 `key='inbox'` 的收件箱系统文件夹（5.2 + 7.4）与四份内置模板（5.15.3）。
+---
 
-> **依赖提示**：本批新增 gin / jwt / crypto / time 四个直接依赖，`go.sum` 校验和需由本地执行一次 `go mod tidy` 生成（沙箱无 Go 工具链）。
+## 🚀 快速开始
 
-**验证步骤**：见 **`docs/M1.0_M1.1_验证步骤.md`**、**`docs/M1.2_验证步骤.md`**、**`docs/M1.3_验证步骤.md`**、**`docs/M2.0_M2.1_验证步骤.md
-docs/M2.2_M2.3_M2.7_验证步骤.md`、`docs/M2.4_M2.5_验证步骤.md`**（均为 Windows PowerShell + Linux bash 双平台教程，判据相同；验证程序在 `scripts/verify/`，一条 `go run` 即可；基准入口 `node scripts/bench/run.mjs`。运行时数据落在 `<项目根>/tmp/`，已被 `.gitignore` 忽略）。
+### 环境要求
 
-## 一、三条置顶提示（11.2.3，按此顺序）
+| 依赖 | 版本 | 说明 |
+| --- | --- | --- |
+| Go | 1.27+ | 服务端（含 `//go:embed` 打包前端产物） |
+| Node.js | 20.19+ 或 22.12+ | 前端构建（Vite 8 要求） |
+| npm | 随 Node 发行 | 使用 `npm ci` 保证 lockfile 一致 |
+| 浏览器 | Chrome / Edge / Safari / Firefox 近两个大版本 | 需支持 ES 模块与 `crypto.randomUUID` |
 
-1. **双击 = 前台进程，关掉窗口即停止服务。** 需要长期后台运行请自行配置系统服务（Windows `sc.exe` / 任务计划程序，Linux systemd，macOS launchd），本方案不内置服务注册逻辑。
-2. **首次访问请打开 `http://localhost:8080`。**
-3. **数据全部在 `./data` 目录**（`DATA_DIR` 默认值，基准是**可执行文件所在目录**，不是工作目录）。备份就是复制这个目录；服务运行中请勿直接复制，用 5.12 的备份功能。
+> 无需单独安装数据库：SQLite 由 Go 驱动内置，数据文件由程序自行创建。
 
-## 二、已知边界（5.17.0，必须事前知道，不得让用户事后才发现）
+### 从源码运行
 
-这三条是"数据可靠性"的边界声明。用户只有**事前**知道才会改用手动备份；事后才知道就是数据丢失事故。
-
-1. **草稿不跨设备。** 草稿存在浏览器 localStorage。离线改了 A 笔记、然后换一台设备打开，看到的是服务端旧内容，**本地草稿不会跟过去**。这是"服务端唯一数据源 + 不做离线优先"（11.6 / 14.4）的直接结论，不是缺陷。
-2. **离线期间粘贴 / 拖放的图片会丢失。** 附件上传不进 outbox（5.10.2），二进制无法塞进 localStorage 配额。此路径已做到提前拦截 + 明确告知，但做不到保留图片本身。
-3. **关闭页面后没有任何后台能力。** 本系统不引入 Service Worker（14.4），标签页一旦关闭，探活循环、退避计时、重试**全部随之消失**。恢复的唯一途径是下次打开页面时的草稿恢复（5.13 + 5.17.4）。
-
-## 三、多设备同步的已知边界（11.6）
-
-服务端是**唯一权威数据源**，不存在 Joplin / Trilium 那类数据同步问题。
-
-**本系统不支持实时协同编辑**（1.0）。多设备同时编辑由乐观锁（5.2）与冲突弹窗（3.1 / 4.12）处理：后保存者收到 409 并看到服务端最新内容，由**用户**选择保留哪一边。跨设备的一致性靠"下次打开或保存时的 409"保证，这是 1.0 的既定设计，不是缺陷。
-
-**不要误以为能实时同步。** 也不存在 WebSocket 推送（14.7 已排除）。
-
-## 四、数据迁移（11.5）
-
-迁移前先备份，迁移后先校验。顺序不可颠倒——迁移是最容易把"还能用的库"变成"用不了的库"的操作，而它发生在用户主动折腾的时候，此时最需要一份刚验证过的备份。
-
-1. **迁移前先备份**：按 5.12.3 执行一次 `POST /api/backup` 并确认 `lastBackupOk = true`，再动数据目录。
-2. **迁移后先校验**：在新机器上确认 `quick_check` 通过。
-3. **迁移操作**：复制 `DATA_DIR` 整个目录（含 `notes.db`、`uploads/`），保持 `JWT_SECRET` 不变。恢复备份时**务必删除 `-wal` 与 `-shm` 文件**。
-4. **目标位置不得是网络文件系统**：把 `DATA_DIR` 放到 NAS 的 SMB/NFS 挂载点上，WAL 的并发语义不成立，损坏只是时间问题。启动时已有检测并阻断（5.12.5）。
-
-## 五、构建与运行（13 章 / 15.3）
-
-构建顺序不可颠倒：`npm run build` 必须先于 `go build`（`//go:embed` 在编译期读目录，缺 `web/dist` 则编译直接失败）。`make build-local` / `make build` / `scripts/build.sh` 已内置 13.1.4 的兜底两步（建目录 + 写占位 `index.html`），Windows 用原始命令时需自行先建 `web/dist`。
-
-```bash
-# Linux / macOS
-make build-local            # 只编本机平台（日常开发与验收用）
-make build                  # 六平台交叉编译（仅发布用，11.2.2）
-sh scripts/build.sh         # 无 make 时的等价入口
-
-# Windows（默认没有 make，用原始命令，15.3.2）
-npm ci --prefix web
-npm run build --prefix web
-set CGO_ENABLED=0
-go build -ldflags="-s -w" -o notes-server.exe ./cmd/server
-```
-
-新机器恢复依赖：`go mod download` 与 `cd web && npm ci`（注意是 `ci` 不是 `install`，后者会按 `^` 解析并改动 lock，见 13.1.1）。
-
-## 六、跑 M0 烟囱测试（2.5）
+**构建顺序不可颠倒**：`web/dist` 必须在 Go 编译前生成，否则 `//go:embed` 会直接失败。
 
 ```bash
-node scripts/spikes/run-all.mjs          # 全部 Go 侧 + Vite 8 烟囱（2.5，退出码即凭证）
-node scripts/spikes/verify-versions.mjs  # 2.4 版本核验（只取数，无通过/失败）
-npm test --prefix web                    # markdown-it 插件渲染（2.5 #4/#5/#6）
-golangci-lint run ./...                  # 2.5「Go 1.27.1」赌注要求的工具链可得性
+# 1) 安装依赖并构建前端
+cd web
+npm ci
+npm run build
+cd ..
+
+# 2) 启动服务（数据目录固定到项目根下的 data/）
+go run ./cmd/server -data-dir ./data
 ```
 
-当前结果：**7 / 7 烟囱套件通过**（DSN-PRAGMA 11/11、JSON 3/3、tokenizer 17/17、跨池并发 7/7、FTS 性能 3/3、中文短语召回 21/21、Vite 14/14），web 测试 13/13，`golangci-lint` 0 issues。
+Windows 下若使用绝对路径：
 
-**未完成项**：目标机 HTTPS 下载（2.5）是手工项，必须在**实际部署的机器上**执行，不是开发机。
+```powershell
+go run ./cmd/server -data-dir D:\trae_project\gnote\data
+```
 
-## 七、目录结构
+打开 <http://localhost:8080>，首次访问会引导设置管理员密码。设置完成后该入口永久关闭。
 
-见方案书第十三章。要点：
+> 本机 HTTP 访问需要 `COOKIE_SECURE=false`（自动生成的配置模板已默认该值）。
+> 通过 HTTPS 部署时请改为 `true`。
 
-- `cmd/server/` 入口（tzdata、CLI 子命令、启动自检）
-- `web/embed.go` **`//go:embed all:dist` 落在这里，不在 `cmd/server/main.go`** —— 原因见下节第七条
-- `internal/` 后端（config / middleware / routes / handlers / services / db / jobs / shared）
-- `web/` 前端（Vite root 是 `web/`，产物 `web/dist`）
-- `shared/` 前后端共用的口径真源（`types.ts` / `count.ts` / `keys.ts`，12 章手动同步）
-- `scripts/spikes/` M0 一次性烟囱、`scripts/bench/` 性能基准、`scripts/acceptance/` 黑盒验收
+### 发布包（预览版）
 
-## 八、M0 实测结论（2.5 回填，详见方案书 2.5 表）
+解压后双击 `start.bat`（Windows）或在终端执行 `./start.sh`（Linux / macOS），
+再打开 <http://localhost:8080>。发布包内的 `README.txt` 是面向部署者的简明说明。
 
-已完成并回填的关键结论：
+---
 
-- **ncruces/go-sqlite3（WASM 版 SQLite）通过**：5,000 篇全量建索引 5.7 s（阈值 45 s）、20 组查询 P95 117.6 ms（阈值 150 ms）、1 万行列表面查询 P95 6.8 ms（阈值 50 ms）。
-- **FTS5 自定义 tokenizer 注册通过**，但实现上有一条**必须遵守**的硬约束：逐字 bigram 的字节区间天然重叠，除首个 token 外必须带 `TOKEN_COLOCATED`，否则 FTS5 会静默丢弃除最后两个以外的全部 token（不报错、`integrity-check` 也照常通过）。
-- **Vite 8（Rolldown）通过**，但 2.3 的分片写法需修正：给"仅被动态 import 的依赖"指定命名分组，会把它们变成入口的静态 chunk 并写进 `index.html` 的 `modulepreload`，首屏实测多出约 1.1 MB gzip。改为只给静态 vendor 分组后首屏为 129.6 KB gzip（入口静态闭包 = index 24.5 + vue-vendor 22.9 + md-vendor 81.8 + runtime 0.4）。`cm6-vendor` 组当前是空转的：M0 的 `App.vue` 只是占位、尚未引入编辑器，M3 接入 CodeMirror 6 后该组才会产出 chunk。
-- 另两处设计层缺陷已在烟囱中暴露并修正：`notes_fts` 的 `aliases` 必须是 `notes` 的真实列（否则 5.4.5 的 `rebuild` 报 `no such column`）；`@mdit/plugin-tasklist` 0.22.x 不支持 markdown-it 15（peer 只到 ^14.1.0）。
-- **`//go:embed` 的位置与方案书 11.1 的字面写法不同，必须按此实现**：13 章的目录树把入口放在 `cmd/server/main.go`，而 `//go:embed` 的模式是**相对所在包目录**解析、且**不允许 `..`**。照字面把 `//go:embed all:web/dist` 写进 `cmd/server/main.go`，编译器会去找 `cmd/server/web/dist` 并直接失败（`pattern all:web/dist: no matching files found`）。故 embed 下沉到 `web` 包（`//go:embed all:dist`），`cmd/server` 通过 `import "notes/web"` 取用。嵌入的仍是 `web/dist`，11.1 的"二进制自包含"语义不变，13.1.4 的兜底两步也仍然适用。
-- **构建期硬约束已实测**：`web/dist` 缺失时 `go build` 立刻失败（不是运行时才报错），与 13.1.4 描述一致；`mkdir -p web/dist` + 占位 `index.html` 两步兜底后编译通过。六平台交叉编译（11.2）在 `CGO_ENABLED=0` 下全部产出，本机二进制 10.6 MB（`-ldflags="-s -w"`）。
-- **构建必须零警告**，两处为此调整：① Vite 8 的 `advancedChunks` 已改名 `codeSplitting`（否则打印 deprecation）；② mermaid 的异步 chunk 为 662 kB，超过默认 500 kB 阈值会报警，故 `build.chunkSizeWarningLimit` 抬到 700。**首屏体积的真正闸门不是这个阈值**，而是烟囱脚本读 `manifest.json` 算入口静态闭包并断言 gzip < 250 KB（实测 129.6 KB），阈值只兜"异步块异常膨胀"一类回归，不是静音。
-- **产物里有两个 katex chunk，属预期、不要去 dedupe**：我们锁的是 `katex@0.18.11`，mermaid 自带 `katex@0.16.47`（其 `dependencies` 写死 `^0.16.47`）。两者大版本不同，放进 `resolve.dedupe` 会破坏 mermaid。它们都是异步 chunk，不影响首屏。
-- **中文短语召回 20/20 = 100%**（阈值 90%），5.4.4 第 2/3/4/6 条的查询串改写规则已实现并验证（`spikeutil.BuildMatchExpr`）。但**顺带测出 5.4.4 第 7 条不成立**：带引号的短语交给 FTS5 原生短语查询时，正序 `"笔记软件"` 与逆序 `"软件笔记"` 在只含「笔记软件」的文档上**都命中第 1 名**——因为 `TOKEN_COLOCATED` 让同段 bigram 共享 position，短语查询退化为 AND，不表达"相邻同序"。方案书已修正为：引号短语在 Go 侧按相邻 bigram 展开为 AND 组合。
-- **`golangci-lint` 配置必须写 `version: "2"`**：当前 latest 是 v2.14.0，它拒绝无 version 字段的 v1 格式（报 `unsupported version of the configuration: ""`），且 v1 的 `run.skip-dirs` / `issues.exclude-rules` 已改为 `linters.exclusions.*`。本仓库 `.golangci.yml` 已按 v2 落地并跑到 0 issues。
+## ⚙️ 配置
+
+默认零配置即可启动。可选项写在与可执行文件同目录的 `notes-server.env`
+（首次启动自动生成，模板见 [`notes-server.env.example`](notes-server.env.example)）：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `DATA_DIR` | `./data` | 数据库、附件、密钥与备份的根目录 |
+| `PORT` | `8080` | HTTP 监听端口 |
+| `COOKIE_SECURE` | `false` | 本机 HTTP 必须为 `false`；HTTPS 部署改为 `true` |
+| `JWT_SECRET` | 空 | 留空则首次启动生成 32 字节随机串并落盘 |
+| `ADMIN_INITIAL_PASSWORD` | 空 | 留空则走网页首次设置流程 |
+
+配置文件是 `KEY=VALUE` 纯文本，不支持行尾注释、引号包裹与转义。
+
+---
+
+## 📦 常用命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `npm run dev` | 前端开发服务器（`web/` 目录内执行） |
+| `npm run build` | 构建前端到 `web/dist` |
+| `npm run typecheck` | `vue-tsc --noEmit` 类型检查 |
+| `npm run test` | Vitest 前端单元测试 |
+| `go vet ./...` | Go 静态检查 |
+| `go test ./... -count=1` | Go 全量单元测试 |
+| `make build-local` | 构建本机平台单文件二进制 |
+| `make build` | 六平台交叉编译（仅发布用） |
+| `notes-server restore --from <zip\|目录>` | 停服状态下从备份还原（可回滚） |
+| `notes-server reset-password '<新密码>'` | 重置管理员口令，所有设备下线 |
+| `node scripts/verify/m34sup/check_p.mjs` | 全量静态判据 |
+| `node scripts/spikes/run-all.mjs` | M0 技术烟囱套件 |
+| `node scripts/bench/run.mjs` | DB 层性能基准 |
+
+> 前端命令请在 `web/` 目录内执行（Vitest 依赖该目录下的 `vite.config.ts`）。
+> 日常开发不需要构建生产部署二进制，`go run` 即可。
+
+---
+
+## 🗂 目录结构
+
+```text
+.
+├── cmd/server/             # 服务入口：配置、CLI 子命令、定时任务、优雅退出
+├── internal/
+│   ├── config/             # 配置分层与首次启动模板
+│   ├── db/                 # 迁移、连接池、FTS5、cjk_bigram 分词器
+│   ├── handlers/           # HTTP 编排层
+│   ├── services/           # 业务逻辑（笔记、附件、导入导出、备份、搜索…）
+│   ├── middleware/         # 鉴权 / CSRF / 限流 / CSP / 只读降级
+│   └── version/            # 应用版本号唯一真源（SemVer）
+├── web/                    # Vue 3 + Vite 前端（产物由 Go 嵌入）
+│   ├── src/styles/tokens.css   # 设计令牌与 6 套主题（唯一真源）
+│   └── dist/                   # 构建产物（不入库）
+├── shared/                 # 前后端共用的类型与口径真源
+├── scripts/                # 验证判据、性能基准、构建脚本
+├── docs/                   # 分阶段验证步骤
+├── 笔记软件设计方案书v69.md   # 完整设计规格
+└── CHANGELOG.md            # 版本更新记录
+```
+
+---
+
+## 🔍 核心能力
+
+### 搜索
+
+FTS5 默认的 `unicode61` 对连续汉字不切词，中文子串检索会退化成整段匹配。
+本项目改为自定义 `cjk_bigram` 分词器：索引侧把 CJK 段切成相邻二元组并标记
+`TOKEN_COLOCATED`，查询侧按同样规则把中文串展开为 bigram 组合，ASCII 词走
+原生词匹配，两者之间用 `AND` 连接。排序使用 `bm25(notes_fts, 10.0, 1.0, 5.0)`
+（标题权重最高），摘要由 `snippet()` 生成后再由服务端剥离标记、返回纯文本与
+码点偏移，前端不拼 HTML。
+
+搜索是**全库检索**：归档笔记会命中并显示「已归档」徽标，回收站笔记始终排除。
+
+### 导入导出
+
+- **导入**：`POST /api/import` 返回 `jobId`，轮询 `GET /api/import/:jobId` 查看进度与报告，
+  `DELETE` 可取消。支持 UTF-8 / UTF-16 BOM / GB18030 自动识别、8 MiB 单条目上限、
+  YAML Frontmatter 剥离、`![[嵌入]]` 转换、行内 `#tag` 提取、Joplin / Notion / Obsidian
+  资源路径归一化。外链下载默认不联网（`assetPolicy=local`），显式 `import` 才下载，
+  且逐跳做 SSRF 复验。
+- **导出**：`archive` 模式下 `notes/<uid>.md` 严格等于库内 `content`；`portable` 模式只把
+  **链接 URL 段**里的附件地址改成 `../attachments/<uid>.<ext>`，代码块示例与裸文本原样
+  保留。包内含 `metadata.json`（笔记 / 文件夹 / 标签 / 附件）与 `README.txt`。
+  九种范围：`all`、`inbox`、`archived`、`favorite`、`daily`、`folder`、`folders`、`tag`、`ids`。
+  整包导出一律排除回收站；`all` / `folder` / `tag` 等范围默认包含归档并保留 `isArchived`。
+
+### 数据可靠性
+
+服务端是唯一权威数据源，多设备并发编辑由乐观锁与 409 冲突弹窗处理，
+不做实时协同。回收站保留 30 天后凌晨自动清理，彻底删除时附件、版本历史、
+标签关联与全文索引一并释放。
+
+**回收站恢复会回到原位**：删除时记录完整文件夹路径（`["工作","项目A"]`）与
+每日笔记归属日期，恢复时逐级查找、缺哪级补哪级。批量删除、删除整个文件夹、
+归档笔记、每日笔记走的是同一套记录与恢复逻辑，不存在「单篇能恢复、多选不
+能」这种按入口分裂的行为。
+
+### 备份
+
+备份单元是**目录**而不是单个文件，因为附件在 `uploads/` 下、只在数据库里
+记录路径：只备份 `.db` 会让恢复后的笔记大面积裂图，比整篇丢失更难发现。
+
+一次备份产出 `backup-<YYYYMMDD-HHmmss>/`：
+
+```text
+backup-20261109-040000/
+├── notes.db          # VACUUM INTO 产出的自包含快照（无 -wal / -shm 依赖）
+├── uploads/          # 附件（同分区优先硬链接，零额外占用；失败退化为复制）
+└── manifest.json     # 建立时间、篇数、附件数、schema 版本、校验结果、应用版本
+```
+
+- 产出前 `PRAGMA wal_checkpoint(TRUNCATE)`，产出后立刻 `quick_check` +
+  `foreign_key_check`；**校验通过才标记 `verified` 并执行轮换**，否则一次失败
+  会把最后一个好备份挤掉。
+- 轮换只淘汰**已校验**的旧备份；未通过校验的目录最多留最新一份供排查，不占
+  保留名额。
+- 备份可在设置 →「数据库备份」里查看、手动触发、下载为 zip（含数据库与附件）。
+  下载是迁移的前置动作 —— 备份落在服务端目录里，拿不走就等于没有。
+
+---
+
+## 💾 备份恢复与服务器迁移
+
+### 恢复（同一台机器 / 新机器都适用）
+
+```bash
+# 1) 停止服务（必须：数据库被占用时替换会失败，WAL 也会打架）
+# 2) 从归档或备份目录还原
+./notes-server-<平台> restore --from backup-20261109-040000.zip --data-dir ./data
+
+# 3) 启动服务
+./notes-server-<平台> -data-dir ./data
+```
+
+`restore` 的行为是**可回滚**的，不是"覆盖删除"：
+
+1. 先把来源解包到临时目录（zip 里若带一层 `backup-.../` 会自动下探）；
+2. 校验库能打开（`quick_check` + 外键）且 schema 版本不高于本程序 ——
+   "用旧程序打开新库"会被明确拒绝，而不是启动后崩在半路；
+3. 现有 `notes.db` 与 `uploads/` 只**改名**为 `*.pre-restore-<时间戳>`，不删除；
+4. 写入新库与附件，删掉属于旧库的 `-wal` / `-shm`；
+5. 打印回滚命令 —— 反悔时先停服，把两个改名的路径 `mv` 回来即可。
+
+不加 `--yes` 只打印将要执行的动作，不动任何文件。
+
+### 迁移到另一台服务器 / 换个挂载点
+
+```bash
+# 旧机器
+#   设置 →「数据库备份」→ 立即备份 → 下载 zip
+# 新机器
+./notes-server-<平台> restore --from backup-xxx.zip --data-dir /srv/gnote/data
+```
+
+需要知道的四点：
+
+1. **`.jwt-secret` 不在备份里**，它不进数据包（避免密钥随备份外流）。
+   还原后各设备需要重新登录一次；也可以在旧机器上把 `DATA_DIR/.jwt-secret`
+   一并拷到新机器的同位置，会话就能延续。
+2. **附件路径会自动对齐**：数据库里存的是绝对路径，启动时的重定位会把它们
+   改指到当前 `DATA_DIR`（幂等）。此前换机器后附件全部 404、磁盘对账永久
+   跳过，现在无需手工改库。
+3. **不要只拷 `notes.db`**：附件在 `uploads/`，版本历史、标签、偏好都在库里，
+   两者必须同批搬。整目录拷贝也完全可行 —— `DATA_DIR` 是自包含的。
+4. **不要放在 NAS 的 SMB/NFS 挂载点上**：SQLite WAL 的并发语义不成立，
+   启动时已检测并阻断。
+
+> 还原后如果发现某张图片裂了，先看设置 →「附件」里的待清理队列与
+> 「附件管理」的丢失标记，再用较早的备份还原 —— 备份是目录级快照，
+> 不存在"只恢复了库、没恢复附件"的半成品状态。
+
+---
+
+## 🔐 安全与隐私
+
+- 单一管理员口令（bcrypt），JWT 存于 HttpOnly Cookie，改密后其它设备立即下线。
+- 所有非 GET/HEAD 的 `/api/*` 请求需要 CSRF 头；登录限流按远端 IP（不信任代理头）。
+- 上传走 MIME 白名单 + 魔数校验，50 MB 上限在流式复制时强制，不落半成品文件。
+- 导入外链下载只允许 `http/https` 的 80/443，拒绝私网、回环、链路本地与元数据地址，
+  重定向每一跳重新校验。
+- 未归类错误统一返回 500 且不回显内部细节；无需鉴权的页面不暴露部署结构信息。
+
+---
+
+## 🧩 版本与发布
+
+**不需要前后端分开的版本号。** 前端产物由 `//go:embed` 编译进同一个二进制，
+用户部署的是一个产物、一次升级同时替换前后端。分别维护版本只会产生
+「前端 rc.2 + 后端 rc.1」这类无法复现的组合。因此：
+
+- 应用只有**一个**版本号，唯一可写点是 [`internal/version/version.go`](internal/version/version.go)。
+- `web/package.json` / `package-lock.json` / `web/public/manifest.json` 中的 version 只是
+  私有 npm 包元数据，必须与唯一真源逐字一致（由静态判据校验）。
+- `GET /api/version`（需登录）与备份 `manifest.json` 都从唯一真源读取；
+  设置 → 「关于」展示当前版本与发布通道。
+
+遵循 [SemVer 2.0.0](https://semver.org/lang/zh-CN/)：
+
+| 阶段 | 动作 | 版本变化 |
+| --- | --- | --- |
+| RC（当前） | 每修复一个 bug | `1.0.0-rc.1` → `1.0.0-rc.2` → … |
+| RC → 正式 | 准出 | `1.0.0-rc.N` → `1.0.0` |
+| 正式版 | 每修复一个 bug | `1.0.0` → `1.0.1`（PATCH） |
+| 正式版 | 新增向后兼容功能 | `1.0.1` → `1.1.0`（MINOR） |
+| 正式版 | 不兼容变更 | `1.1.0` → `2.0.0`（MAJOR） |
+
+> RC 阶段的最小可辨识单位是 `rc.N` 而不是 PATCH：预发布版本按 SemVer 规则
+> 不参与补丁号比较，`1.0.0-rc.2` 已经明确表达「比 rc.1 新且含新修复」。
+> **每次递增必须同时改四处版本元数据并写一条 CHANGELOG 记录。**
+
+---
+
+## 🧪 测试与验证
+
+```bash
+go vet ./...
+go test ./... -count=1
+cd web && npm run typecheck && npm run build && npm run test && cd ..
+node scripts/verify/m34sup/check_p.mjs
+```
+
+项目采用「静态判据 + 单测 + 真实 API / 浏览器探针」三层验证：静态判据钉住
+架构不变量（如主题槽位完整性、正文改写只落在 URL 段、附件引用单一真源），
+功能判据通过真实 HTTP 请求与服务端回读做 A → B → A′ 的状态流转对照。
+
+---
+
+## 🩺 运维与故障排查
+
+### 忘记管理员密码
+
+登录页不提供找回入口（没有邮箱、没有第三方账号）。请在**部署机**上使用服务端的
+命令行重置子命令：
+
+```bash
+./notes-server-<平台> reset-password '<新密码>'
+```
+
+执行后子命令会更新口令哈希、递增 `token_version` 并退出，**不启动 HTTP 服务**；
+随后重新启动服务即可用新密码登录。二进制文件名带 `GOOS-GOARCH` 后缀
+（如 `notes-server-linux-amd64`、Windows 为 `.exe`），具体名称见发布包。
+
+> 重置前建议先做一次备份。该操作会让所有已登录设备下线。
+
+### 登录成功立刻跳回登录页
+
+本机 HTTP 访问时 `COOKIE_SECURE` 必须为 `false`，否则 Secure Cookie 不会被浏览器
+回传。HTTPS 部署时改为 `true`。
+
+### 页面白屏
+
+应用内建离线诊断卡会显示原因、安全上下文、地址与浏览器标识。最常见的原因是
+通过 `http://<局域网 IP>` 明文访问 —— 这不属于安全上下文，`crypto.randomUUID`
+等 API 不存在，脚本会直接中断。请改用 `localhost` 或启用 HTTPS。
+
+### 数据迁移
+
+见上文 **💾 备份恢复与服务器迁移**。一句话版本：旧机器做一次备份并下载 zip，
+新机器停服后 `restore --from 该.zip`，其余交给程序。
+
+> 迁移后若发现"笔记都在、图片全裂"，说明跑的是不含路径重定位的旧版本 ——
+> 升级到当前版本再启动一次即自愈（它会把库里的绝对路径改指到新的数据目录）。
+
+---
+
+## ⚠️ 已知边界
+
+- **不做实时协同编辑**，也不引入 CRDT / WebSocket / Service Worker；多设备一致靠
+  下次打开或保存时的乐观锁 409 保证。
+- **浏览器草稿不跨设备**：草稿在 localStorage，离线改的内容不会同步到另一台设备。
+- **离线期间粘贴 / 拖放的图片无法保留**：二进制不能进 localStorage 队列，
+  此路径会提前拦截并明确提示。
+- 导入时 `srcset` 与 `assetPolicy=keep` 下的参考式资源链接不做本地化，报告会明确告警。
+- 前端 `html: false`，原始 `<img>` 标签以源码文本呈现（渲染请改用 Markdown 图片语法）。
+- 单篇 DOCX / PDF 导出的图片解析未过滤 MIME。
+
+完整规格与「明确不纳入」清单见 [`笔记软件设计方案书v69.md`](笔记软件设计方案书v69.md)
+第 1 章与第 14 章。
+
+---
+
+## 🤝 贡献
+
+当前处于发布候选阶段，优先修复缺陷与文档问题。提交前请确保
+`go test ./... -count=1`、前端三条命令与 `check_p.mjs` 全量通过，
+并在 `CHANGELOG.md` 的「未发布」区补一条记录。
+
+---
+
+## 📄 许可证
+
+预览版阶段尚未指定开源许可证；正式发布时补充。当前按「按现状提供」用于个人
+自托管与预览评估。

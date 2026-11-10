@@ -119,6 +119,11 @@ func DuplicateNote(ctx context.Context, d *sql.DB, uid, now string) (*Note, erro
 		if err != nil {
 			return err
 		}
+		// 【第 30 轮】4.10 回收站只读：复制虽不改源笔记，但仍不允许把一篇
+		// 只读笔记变成新的可编辑副本（绕过只读约定的等价路径）。
+		if err := requireEditableID(ctx, conn, src.ID); err != nil {
+			return err
+		}
 
 		// 附件复制：新建行指向副本，物理文件共用（sha256 去重）
 		var atts []attachmentRow
@@ -423,6 +428,16 @@ func MergeNotes(ctx context.Context, d *sql.DB, in MergeInput, now string) (*Not
 		if src.ID == tgt.ID {
 			return apierr.New(apierr.InvalidArgument, "不能把笔记合并到自身")
 		}
+		// 【第 30 轮 · B3】4.10 回收站只读。此前合并既不过滤 deleted_at，
+		// 还会把**已在回收站的源笔记**的 deleted_at 覆盖成 now（等于重置/延长
+		// 30 天保留期，界面剩余天数与清理 cutoff 一起被改写）。源与目标都必须是
+		// 活动笔记；合并产生的软删仍由本函数末尾那条 UPDATE 负责。
+		if err := requireEditableID(ctx, conn, src.ID); err != nil {
+			return err
+		}
+		if err := requireEditableID(ctx, conn, tgt.ID); err != nil {
+			return err
+		}
 		if src.Version != in.SourceVersion || tgt.Version != in.TargetVersion {
 			conflict = &MergeConflict{
 				Source: &ConflictPayload{UID: in.SourceUID, Version: src.Version,
@@ -651,6 +666,13 @@ func BatchNotes(ctx context.Context, d *sql.DB, in BatchInput, now string) (*Bat
 	 * 只给数量。所以在事务里先查出"传入 uid ∩ 确实在回收站"的交集。
 	 */
 	var purgedIDs []int64
+	/*
+	 * 【第 31 轮】批量软删 / 恢复要拿**实际改变了状态的那批 id**，理由同上：
+	 * 提交后要逐条维护倒排表（软删 DropMentionIndex、恢复 UpdateMentionIndex），
+	 * 而 `RowsAffected` 只给数量。此处两个切片分别是两条支路的"真的动了"集合。
+	 */
+	var trashedIDs []int64
+	var restoredIDs []int64
 	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
 		ids := make([]int64, 0, len(in.UIDs))
 		for _, u := range in.UIDs {
@@ -664,11 +686,58 @@ func BatchNotes(ctx context.Context, d *sql.DB, in BatchInput, now string) (*Bat
 			}
 			ids = append(ids, id)
 		}
+		// 【第 30 轮 · B2】4.10 回收站只读。trash / restore / purge 这三个动作
+		// 本身就以 deleted_at 为 SQL 条件（重复 trash、混入活动笔记都只是幂等
+		// 忽略），无需守卫；其余动作（归档 / 取消归档 / 移动 / 加标签 / 去标签）
+		// 一条 deleted_at 判断都没有，此前能静默改掉回收站笔记，恢复后凭空多出
+		// 状态或分类。整批一次 COUNT，保持"全成功或全失败"的事务语义。
+		if in.Action != "trash" && in.Action != "restore" && in.Action != "purge" {
+			if err := requireAllEditable(ctx, conn, ids); err != nil {
+				return err
+			}
+		}
 		switch in.Action {
 		case "trash":
-			rs, err := conn.ExecContext(ctx, fmt.Sprintf(
-				`UPDATE notes SET deleted_at = ? WHERE id IN (%s) AND deleted_at IS NULL`,
-				placeholders(len(ids))), append([]interface{}{now}, toArgs(ids)...)...)
+			/*
+			 * 【第 31 轮 · 修 B31-1】批量软删必须与单篇 `TrashNote` 记同样两列。
+			 *
+			 * 此前这里是一条裸的 `UPDATE notes SET deleted_at = ?`：
+			 *   · `trashed_folder_path` 没写 ⇒ 多选删除的笔记恢复后全部落到
+			 *     "未归类"（单篇删除却能回去），用户看到的是"同样点删除，
+			 *     有的能回原位有的不能"；
+			 *   · `trashed_daily_date` 没写 ⇒ 批量删掉的每日笔记恢复后从日历上
+			 *     永久消失。
+			 * 而多选删除恰恰是"清理一批"的主力路径，比单篇更常用。
+			 *
+			 * 先查"真的还在活动状态"的那批 id（已进回收站的不重复计入），
+			 * 与 purge 分支同一手法。
+			 */
+			rows, err := conn.QueryContext(ctx, fmt.Sprintf(
+				`SELECT id FROM notes WHERE id IN (%s) AND deleted_at IS NULL`,
+				placeholders(len(ids))), toArgs(ids)...)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var id int64
+				if err := rows.Scan(&id); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				trashedIDs = append(trashedIDs, id)
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			_ = rows.Close()
+			if len(trashedIDs) == 0 {
+				// 全都已经在回收站里：不是错误，就是空操作（幂等重试会走到这里）。
+				break
+			}
+			rs, err := conn.ExecContext(ctx, trashOriginSQL()+fmt.Sprintf(
+				`id IN (%s) AND deleted_at IS NULL`, placeholders(len(trashedIDs))),
+				append([]interface{}{now}, toArgs(trashedIDs)...)...)
 			if err != nil {
 				return err
 			}
@@ -679,15 +748,49 @@ func BatchNotes(ctx context.Context, d *sql.DB, in BatchInput, now string) (*Bat
 				return err
 			}
 		case "restore":
-			rs, err := conn.ExecContext(ctx, fmt.Sprintf(
-				`UPDATE notes SET deleted_at = NULL WHERE id IN (%s) AND deleted_at IS NOT NULL`,
+			/*
+			 * 【第 31 轮 · 修 B31-2】批量恢复必须逐篇走 `restoreOneNoteTx`。
+			 *
+			 * 此前是一条 `UPDATE notes SET deleted_at = NULL`：不重建原文件夹、
+			 * 也不清 `trashed_folder_path` / `trashed_daily_date`。后果有三层：
+			 *   ① 多选恢复的笔记全部落到"未归类"（单篇恢复能回原位）；
+			 *   ② 残留的路径列会被下一次 `COALESCE` 当成"原位置"复活 ——
+			 *      用户把笔记移到收件箱后再删，恢复时却飞回几年前那个文件夹；
+			 *   ③ 每日笔记从日历上永久消失。
+			 *
+			 * 逐篇处理是可接受的代价：批量上限 200 条（3.3），且只有真正需要
+			 * 重建文件夹的那几篇才会多出几条 SQL（`restoreOneNoteTx` 内部按需）。
+			 */
+			rows, err := conn.QueryContext(ctx, fmt.Sprintf(
+				`SELECT id FROM notes WHERE id IN (%s) AND deleted_at IS NOT NULL`,
 				placeholders(len(ids))), toArgs(ids)...)
 			if err != nil {
 				return err
 			}
-			affected, err = rs.RowsAffected()
-			if err != nil {
+			for rows.Next() {
+				var id int64
+				if err := rows.Scan(&id); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				restoredIDs = append(restoredIDs, id)
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
 				return err
+			}
+			_ = rows.Close()
+			if len(restoredIDs) == 0 {
+				break
+			}
+			for _, id := range restoredIDs {
+				ok, rerr := restoreOneNoteTx(ctx, conn, id)
+				if rerr != nil {
+					return rerr
+				}
+				if ok {
+					affected++
+				}
 			}
 		case "archive", "unarchive":
 			v := 1
@@ -851,6 +954,26 @@ func BatchNotes(ctx context.Context, d *sql.DB, in BatchInput, now string) (*Bat
 	// noteWrite.SetFlag 的 M2.10-C2 说明）。表格本身也写了"清空也不算错"。
 	// move / addTag / removeTag **不清**：与图谱无关。
 	// 只在**确实影响到了行**时清，空操作不清（缓存重建有成本）。
+	// 【第 31 轮 · 修 B31-3】批量软删 / 恢复必须与单篇一样维护倒排表。
+	//
+	// 单篇 TrashNote 摘 key、RestoreNote 重新登记 key，批量两条支路此前只清了
+	// 图谱缓存：结果 `[[` 补全与"未链接的提及"里，**批量删掉的笔记仍然在列**，
+	// 点进去 404。倒排表是内存结构，重启才会自愈，所以这种不一致能持续几天。
+	if len(trashedIDs) > 0 {
+		for _, id := range trashedIDs {
+			DropMentionIndex(id)
+		}
+	}
+	if len(restoredIDs) > 0 {
+		for _, id := range restoredIDs {
+			var uid, title, aliases string
+			if e := d.QueryRowContext(ctx,
+				`SELECT uid, title, aliases FROM notes WHERE id = ?`, id).
+				Scan(&uid, &title, &aliases); e == nil {
+				UpdateMentionIndex(id, uid, title, aliases)
+			}
+		}
+	}
 	if res.Succeeded > 0 && (in.Action == "trash" || in.Action == "restore" ||
 		in.Action == "archive" || in.Action == "unarchive") {
 		ClearGraphCache()

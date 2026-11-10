@@ -466,19 +466,36 @@ func partC(root string) {
 		return
 	}
 
-	// 4.11 验收 C：登录页底部常驻 CLI 重置密码提示。
-	// 不写这行，用户忘记密码时会误以为数据永久锁死，而 reset-password 一直可用。
-	check(strings.Contains(login, "reset-password"),
-		"C2 登录页含 CLI reset-password 提示（4.11 验收 C）", "未找到")
-	check(strings.Contains(login, "notes-server-windows-amd64.exe"),
-		"C3 提示含 Windows 平台文件名示例", "未找到")
-	check(strings.Contains(login, "notes-server-linux-amd64"),
-		"C4 提示含 Linux 平台文件名示例", "未找到")
-	check(strings.Contains(login, "忘记密码"),
-		"C5 提示以「忘记密码」起首（用户搜的就是这句话）", "未找到")
-	// 常驻 = 不受条件渲染控制。用 v-if 包裹会在某些状态下消失。
-	check(regexp.MustCompile(`<p\s+class="auth-cli-hint">`).MatchString(login),
-		"C6 CLI 提示是常驻元素（无 v-if，任何状态下都可见）", "带条件渲染")
+	// 【预览版发布 · 信息泄露收敛】原 4.11 验收 C「登录页底部常驻 CLI 重置密码
+	// 提示」已被产品口径取代：登录页是唯一免鉴权可见的页面，把可执行文件名、
+	// 目标平台/CPU 架构、内部 CLI 子命令、"重启服务"这类部署形态摆在这里，
+	// 等于向每个访问者递一份服务器结构说明。重置密码的操作说明移到 README
+	// 「运维与故障排查」章节（面向部署者）。以下 C2~C6 全部反转为反向判据。
+	//
+	// 只检查模板段：设计说明注释里允许出现旧写法的描述，否则会假红。
+	tpl := login
+	if i := strings.Index(tpl, "<template>"); i >= 0 {
+		tpl = tpl[i:]
+	}
+	noLeak := func(items []string, name string) {
+		for _, s := range items {
+			if strings.Contains(tpl, s) {
+				check(false, name, "仍暴露: "+s)
+				return
+			}
+		}
+		check(true, name, "")
+	}
+	noLeak([]string{"reset-password", "notes-server-", "linux-amd64", "windows-amd64", ".exe"},
+		"C2 登录页不暴露 CLI 子命令 / 可执行文件名 / 平台架构")
+	noLeak([]string{"可执行文件", "重启服务", "数据目录", "数据库文件"},
+		"C3 登录页不暴露部署形态描述")
+	noLeak([]string{"DATA_DIR", "notes.db", "uploads/", "JWT_SECRET", "SQLite", "/api/"},
+		"C4 登录页不暴露数据目录 / 数据库 / 内部端点")
+	noLeak([]string{"auth-cli-hint"},
+		"C5 旧 CLI 提示元素已整体删除（含样式）")
+	check(strings.Contains(tpl, `type="password"`) && strings.Contains(tpl, "auth-submit"),
+		"C6 登录页保留密码输入与提交按钮", "认证要素缺失")
 
 	// 4.11：401 → 红字「密码错误」；429 → 禁用按钮 + 倒计时（Retry-After 驱动）。
 	check(strings.Contains(login, "密码错误"),

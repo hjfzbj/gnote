@@ -9186,7 +9186,7 @@ watch(
   backdrop-filter: blur(8px) saturate(1.4);
   color: var(--c-text);
   font-size: var(--fs-12);
-  box-shadow: 0 1px 6px rgb(0 0 0 / 10%);
+  box-shadow: var(--shadow-1);
   cursor: pointer;
   /* 常态略透：不挡住正文太狠；hover/聚焦回到不透明（桌面用）。 */
   opacity: 0.92;

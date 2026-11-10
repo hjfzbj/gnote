@@ -326,8 +326,22 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 			return apierr.New(apierr.VersionConflict, "笔记已在其他设备被修改")
 		}
 		// 5.9：每次改动**前**插入旧内容（普通编辑，参与 15 分钟去重窗口）
-		if err := recordVersion(ctx, conn, id, curTitle, curContent, now, false); err != nil {
-			return err
+		//
+		// 【第 32 轮 · 修真实缺陷】正文与标题**都没变**时不记。
+		//
+		// 保存端点同时承载"改正文"和"改属性"两种意图：改封面 / 改标签 / 改别名 /
+		// 收藏归档都可能带着未变的 title+content 走一次 PUT。快照里**只有
+		// title + content**（没有 metadata），所以这种保存会落一条与上一版逐字节
+		// 相同的快照 —— 它恢复不出任何东西（封面不会因为恢复而回来），却实打实
+		// 占掉"单篇最近 N 版"里的一个名额。用户反复换封面 30 次，正文的真实历史
+		// 就被这 30 条空快照挤光了，而那才是版本历史存在的理由。
+		//
+		// 这与 Obsidian File Recovery 的口径一致：它按文件内容判定，内容没变不产
+		// 快照。`force=true`（恢复 / 合并）不受此限 —— 那是"必留凭据"，见 recordVersion。
+		if in.Title != curTitle || in.Content != curContent {
+			if err := recordVersion(ctx, conn, id, curTitle, curContent, now, false); err != nil {
+				return err
+			}
 		}
 		meta := curMeta
 		oldMeta = curMeta
@@ -439,6 +453,46 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 
 // ── 回收站（5.2.2）──────────────────────────────────────────────────
 
+/*
+trashKeepOriginCTE 是"软删除时把**原位置**一并记下来"的唯一 SQL 出口。
+
+为什么必须收成一个常量：软删除有三个入口 —— 单篇 `TrashNote`、批量
+`BatchNotes{trash}`、以及"删除文件夹"那条路径（folderService，语义不同，
+它把整棵子树的笔记一起收进回收站）。前两个改的是**同一批列**，只要有一个
+入口漏写，用户就会遇到"从这里删掉的笔记恢复后位置不对、从那里删的又对"这种
+按入口分裂的行为 —— 而这正是第 30 轮只修单篇、批量仍然漏写的后果：
+
+	· `trashed_folder_path`（011）：恢复时挂回原文件夹；
+	· `trashed_daily_date`（016）：恢复时挂回原本那一天的日历/时间线。
+
+两列都用 COALESCE：笔记没有文件夹 / 不是每日笔记时，不能把已有的值抹掉
+（例如"删除文件夹"已经写过路径，用户又在回收站里再删一次）。
+
+递归 CTE 算**全表路径**（`json_array` 逐级追加），因为恢复要按整条路径
+逐级查找、缺哪级补哪级。`parent_id IS NULL` 的判法等见 restoreFolderPath。
+*/
+const trashKeepOriginCTE = `
+WITH RECURSIVE tree(id, path) AS (
+    SELECT id, json_array(name) FROM folders WHERE parent_id IS NULL
+    UNION ALL
+    SELECT f.id, json_insert(tree.path, '$[#]', f.name)
+    FROM folders f JOIN tree ON f.parent_id = tree.id
+)`
+
+// trashOriginSQL 拼出"记录原位置"的两列赋值，参数只有 `now`。
+func trashOriginSQL() string {
+	return trashKeepOriginCTE + `
+UPDATE notes
+SET deleted_at          = ?,
+    trashed_folder_path = COALESCE(
+        (SELECT path FROM tree WHERE tree.id = notes.folder_id),
+        trashed_folder_path),
+    trashed_daily_date  = COALESCE(
+        (SELECT date FROM daily_notes WHERE note_id = notes.id),
+        trashed_daily_date)
+WHERE `
+}
+
 // TrashNote 软删除。附件**不受影响**（保留关联，恢复后立即可用）。
 func TrashNote(ctx context.Context, d *sql.DB, uid, now string) error {
 	var id int64
@@ -450,8 +504,18 @@ func TrashNote(ctx context.Context, d *sql.DB, uid, now string) error {
 			}
 			return err
 		}
-		res, err := conn.ExecContext(ctx,
-			`UPDATE notes SET deleted_at = ? WHERE uid = ? AND deleted_at IS NULL`, now, uid)
+		// 【第 30 轮 · B15】软删时把**当前文件夹路径**一并记进
+		// trashed_folder_path。此前只有"删除文件夹"那条路径会写它（011 迁移），
+		// 而用户直接删除笔记时 folder_id 仍指向原文件夹、路径列为空；之后若该
+		// 文件夹被删除，`ON DELETE SET NULL` 会把 folder_id 抹成 NULL，恢复时
+		// 既没有 folder_id 也没有路径 ⇒ 笔记静默落到"未归类"，界面还显示不出
+		// 原位置。两者取其一即可复原，故这里补齐另一半。
+		//
+		// 【第 31 轮】同一处再补 `trashed_daily_date`（016）：每日笔记的映射行
+		// 在软删除时不会被清掉，但下一次点「今日笔记」就会被 GetOrCreate 删掉
+		// 并另建一篇 —— 之后恢复回来，那一天的日历与时间线仍然是空的。
+		res, err := conn.ExecContext(ctx, trashOriginSQL()+
+			`uid = ? AND deleted_at IS NULL`, now, uid)
 		if err != nil {
 			return err
 		}
@@ -486,53 +550,28 @@ func TrashNote(ctx context.Context, d *sql.DB, uid, now string) error {
 // 不会因为反复恢复同一批笔记而堆出一排同名文件夹。
 //
 // 用户直接删除的笔记（不经文件夹）这一列为 NULL，行为与从前完全一致。
+//
+// 【第 31 轮】恢复逻辑收进 `restoreOneNoteTx`：批量恢复（`BatchNotes{restore}`）
+// 此前是 `UPDATE notes SET deleted_at = NULL` 一条 SQL 打天下 —— 既不按原路径
+// 挂回，也不清 `trashed_folder_path`，于是"单篇删除能恢复到位、多选删除恢复后
+// 全落未归类"。同一件事必须只有一份实现，否则两个入口迟早会分裂。
 func RestoreNote(ctx context.Context, d *sql.DB, uid string) error {
+	var id int64
 	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
-		var folderID sql.NullInt64
-		var pathJSON sql.NullString
-		qerr := conn.QueryRowContext(ctx,
-			`SELECT folder_id, trashed_folder_path FROM notes
-			 WHERE uid = ? AND deleted_at IS NOT NULL`, uid).Scan(&folderID, &pathJSON)
-		if qerr == sql.ErrNoRows {
-			return apierr.New(apierr.NotFound, "笔记不在回收站")
-		}
-		if qerr != nil {
-			return qerr
-		}
-
-		// 只有当笔记当前没有归属、且确实记了原路径时，才需要重建。
-		var restoreTo sql.NullInt64
-		if !folderID.Valid && pathJSON.Valid && pathJSON.String != "" {
-			var segs []string
-			if err := json.Unmarshal([]byte(pathJSON.String), &segs); err == nil && len(segs) > 0 {
-				id, err := restoreFolderPath(ctx, conn, segs, NowISO())
-				if err != nil {
-					return err
-				}
-				restoreTo = sql.NullInt64{Int64: id, Valid: true}
+		if err := conn.QueryRowContext(ctx,
+			`SELECT id FROM notes WHERE uid = ?`, uid).Scan(&id); err != nil {
+			if err == sql.ErrNoRows {
+				return apierr.New(apierr.NotFound, "笔记不存在")
 			}
+			return err
 		}
-
-		var res sql.Result
-		var err error
-		if restoreTo.Valid {
-			res, err = conn.ExecContext(ctx,
-				`UPDATE notes SET deleted_at = NULL, folder_id = ?, trashed_folder_path = NULL
-				 WHERE uid = ? AND deleted_at IS NOT NULL`, restoreTo.Int64, uid)
-		} else {
-			// 路径缺失（或文件夹还在）：清掉残留标记，行为同旧版。
-			res, err = conn.ExecContext(ctx,
-				`UPDATE notes SET deleted_at = NULL, trashed_folder_path = NULL
-				 WHERE uid = ? AND deleted_at IS NOT NULL`, uid)
-		}
+		ok, err := restoreOneNoteTx(ctx, conn, id)
 		if err != nil {
 			return err
 		}
-		n, rerr := res.RowsAffected()
-		if rerr != nil {
-			return rerr
-		}
-		if n == 0 {
+		if !ok {
+			// 行在、但不在回收站：重复恢复必须报错而不是静默成功，
+			// 否则前端那句"已恢复"就成了谎话。
 			return apierr.New(apierr.NotFound, "笔记不在回收站")
 		}
 		return nil
@@ -541,15 +580,93 @@ func RestoreNote(ctx context.Context, d *sql.DB, uid string) error {
 		return err
 	}
 	// 恢复 → 重新登记倒排表 key + 清空图谱缓存（5.5.4 表格：恢复**必须清空**）
-	var id int64
 	var title, aliases string
 	if e := d.QueryRowContext(ctx,
-		`SELECT id, title, aliases FROM notes WHERE uid = ?`, uid).
-		Scan(&id, &title, &aliases); e == nil {
+		`SELECT title, aliases FROM notes WHERE id = ?`, id).
+		Scan(&title, &aliases); e == nil {
 		UpdateMentionIndex(id, uid, title, aliases)
 	}
 	ClearGraphCache()
 	return nil
+}
+
+/*
+restoreOneNoteTx 在**事务内**把一篇笔记恢复原位，返回"是否真的从回收站恢复了一篇"。
+
+三步，缺一步就会出现一类"恢复了但位置不对/身份没了"的静默缺陷：
+
+	① **文件夹**：`folder_id` 还指着现有文件夹就保持不动（用户删的只是笔记，
+	   文件夹没被删）；`folder_id` 为 NULL 且记了原路径，就按路径逐级重建并挂回。
+	② **每日笔记**：原本属于某一天的，把 `daily_notes` 映射写回去（`INSERT OR
+	   IGNORE`：那一天若已被新建的今日笔记占用，就让位，不抢占别人的映射）。
+	③ **清标记**：`trashed_folder_path` / `trashed_daily_date` 必须清空。不清的话，
+	   下一次删除（folder_id 为 NULL 时）会被 `COALESCE` 保留成陈旧值 —— 用户把
+	   笔记移到收件箱后再删，恢复时却飞回几年前那个文件夹。
+
+`WHERE ... AND deleted_at IS NOT NULL` 同时是并发保护：两个标签页同时点"恢复"，
+第二次的 RowsAffected 为 0，返回 false 由调用方报 404（幂等语义由调用方决定）。
+*/
+func restoreOneNoteTx(ctx context.Context, conn *sql.Conn, id int64) (bool, error) {
+	var folderID sql.NullInt64
+	var pathJSON, dailyDate sql.NullString
+	qerr := conn.QueryRowContext(ctx,
+		`SELECT folder_id, trashed_folder_path, trashed_daily_date FROM notes
+		 WHERE id = ? AND deleted_at IS NOT NULL`, id).Scan(&folderID, &pathJSON, &dailyDate)
+	if qerr == sql.ErrNoRows {
+		return false, nil
+	}
+	if qerr != nil {
+		return false, qerr
+	}
+
+	// ① 只有"当前没有归属、且确实记了原路径"时才需要重建文件夹。
+	var restoreTo sql.NullInt64
+	if !folderID.Valid && pathJSON.Valid && pathJSON.String != "" {
+		var segs []string
+		if err := json.Unmarshal([]byte(pathJSON.String), &segs); err == nil && len(segs) > 0 {
+			fid, err := restoreFolderPath(ctx, conn, segs, NowISO())
+			if err != nil {
+				return false, err
+			}
+			restoreTo = sql.NullInt64{Int64: fid, Valid: true}
+		}
+	}
+
+	var res sql.Result
+	var err error
+	if restoreTo.Valid {
+		res, err = conn.ExecContext(ctx,
+			`UPDATE notes SET deleted_at = NULL, folder_id = ?,
+			                  trashed_folder_path = NULL, trashed_daily_date = NULL
+			 WHERE id = ? AND deleted_at IS NOT NULL`, restoreTo.Int64, id)
+	} else {
+		// 路径缺失（或文件夹还在）：保持 folder_id 原样，只清残留标记。
+		res, err = conn.ExecContext(ctx,
+			`UPDATE notes SET deleted_at = NULL,
+			                  trashed_folder_path = NULL, trashed_daily_date = NULL
+			 WHERE id = ? AND deleted_at IS NOT NULL`, id)
+	}
+	if err != nil {
+		return false, err
+	}
+	n, rerr := res.RowsAffected()
+	if rerr != nil {
+		return false, rerr
+	}
+	if n == 0 {
+		return false, nil
+	}
+
+	// ② 每日笔记：把日期身份还给它。`INSERT OR IGNORE` 让"那天已经有新笔记"
+	// 的情况安全退化为"作为普通笔记恢复"，绝不覆盖现有映射。
+	if dailyDate.Valid && dailyDate.String != "" {
+		if _, err := conn.ExecContext(ctx,
+			`INSERT OR IGNORE INTO daily_notes(date, note_id) VALUES(?, ?)`,
+			dailyDate.String, id); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // restoreFolderPath 按路径逐级查找文件夹，缺哪级补哪级，返回最后一级的 id。
@@ -741,6 +858,19 @@ func toArgs(ids []int64) []interface{} {
 		out = append(out, v)
 	}
 	return out
+}
+
+// CountTrash 返回回收站里的**总篇数**（不受游标分页影响）。
+//
+// 【第 30 轮 · B9】4.12 要求破坏性操作的确认框写明受影响篇数，而 EmptyTrash
+// 删的是**全部**；前端手上只有"已加载的那一页"，拿 items.length 当总数会在
+// 未点「加载更多」时谎报（显示 50 篇、实际删 200 篇）。故给一个独立的轻量
+// 计数端点，让「清空」确认框拿到的数字与后端真正会删的行数一致。
+func CountTrash(ctx context.Context, d *sql.DB) (int, error) {
+	var n int
+	err := d.QueryRowContext(ctx,
+		`SELECT count(*) FROM notes WHERE deleted_at IS NOT NULL`).Scan(&n)
+	return n, err
 }
 
 // ListTrash 回收站列表，按**删除时间**倒序（5.2.2），走 idx_notes_trash。
@@ -953,14 +1083,21 @@ func EmptyTrash(ctx context.Context, d *sql.DB, now string) (int, error) {
 // 这样"删错了一篇又在回收站里找回来"的窗口期是连续可用的。
 func PruneTrash(ctx context.Context, d *sql.DB, now string) (int, error) {
 	retain := prefInt(ctx, d, "trash_retain_days", 30)
-	today := todayDate(ctx, d, now)
-	base, err := time.Parse("2006-01-02", today)
+	// 【第 30 轮 · B10】cutoff 与 remainingDays 必须**同一套口径**。
+	//
+	// 旧写法把"用户时区的日历日"减 retain 后直接拼成 UTC 的 T00:00:00Z：
+	// remainingDays 用的是 `now - deletedAt` 的绝对秒数（向下取整到整天），
+	// 而 cutoff 用的是日历零点，二者相差最多 1 天 + 时区偏移 —— 界面显示
+	// 「0 天后清理」时当天定时任务可能还没删，或反过来提前删掉本可恢复的笔记。
+	//
+	// 现在直接以传入的 now（UTC RFC3339）减去 retain×86400 秒，与
+	// remainingDays 的 `time.Since(t).Hours()/24` 完全同源；同为
+	// `2006-01-02T15:04:05Z` 格式时字典序即时间序，字符串比较成立。
+	base, err := time.Parse(time.RFC3339, now)
 	if err != nil {
 		return 0, err
 	}
-	// 与 `remainingDays` 的公式严格对齐（日子按用户时区的当天零点切）：
-	// 条件写 `< cutoff` 而不是 `<=`，与"严格超过保留天数才清理"一致。
-	cutoff := base.AddDate(0, 0, -retain).Format("2006-01-02") + "T00:00:00Z"
+	cutoff := base.UTC().Add(-time.Duration(retain) * 24 * time.Hour).Format(time.RFC3339)
 
 	var ids []int64
 	err = db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
@@ -1013,12 +1150,16 @@ func PruneTrash(ctx context.Context, d *sql.DB, now string) (int, error) {
 func SetFlag(ctx context.Context, d *sql.DB, uid, column string, value *bool, now string) (*Note, error) {
 	var id int64
 	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+		// 【第 30 轮】4.10 回收站只读：此前三个开关端点（pin / favorite /
+		// archive）都不带 deleted_at 判断，直接调 API 就能给回收站笔记打标记；
+		// 恢复后它会凭空出现在收藏 / 归档视图。前端 readOnly 只是 UI 拦截。
+		var e error
+		if id, e = requireEditableUID(ctx, conn, uid); e != nil {
+			return e
+		}
 		var cur int
 		if err := conn.QueryRowContext(ctx,
-			`SELECT id, `+column+` FROM notes WHERE uid = ?`, uid).Scan(&id, &cur); err != nil {
-			if err == sql.ErrNoRows {
-				return apierr.New(apierr.NotFound, "笔记不存在")
-			}
+			`SELECT `+column+` FROM notes WHERE id = ?`, id).Scan(&cur); err != nil {
 			return err
 		}
 		want := cur == 0
@@ -1063,6 +1204,11 @@ func SetFlag(ctx context.Context, d *sql.DB, uid, column string, value *bool, no
 // SetNoteTags 全量覆盖式写入（5.15.2：幂等）。
 func SetNoteTags(ctx context.Context, d *sql.DB, noteID int64, tagIDs []int64) error {
 	return db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+		// 【第 30 轮】4.10 回收站只读：这里的入参是 note_id（来自 GetNote，
+		// 而 GetNote 不过滤 deleted_at），必须显式守卫，否则能改回收站笔记的标签。
+		if err := requireEditableID(ctx, conn, noteID); err != nil {
+			return err
+		}
 		if len(tagIDs) > 0 {
 			rows, err := conn.QueryContext(ctx,
 				fmt.Sprintf(`SELECT id FROM tags WHERE id IN (%s)`, placeholders(len(tagIDs))),
@@ -1103,12 +1249,10 @@ func SetNoteTags(ctx context.Context, d *sql.DB, noteID int64, tagIDs []int64) e
 func MoveNote(ctx context.Context, d *sql.DB, uid string, folderID *int64, now string) (*Note, error) {
 	var id int64
 	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
-		if err := conn.QueryRowContext(ctx,
-			`SELECT id FROM notes WHERE uid = ?`, uid).Scan(&id); err != nil {
-			if err == sql.ErrNoRows {
-				return apierr.New(apierr.NotFound, "笔记不存在")
-			}
-			return err
+		// 【第 30 轮】4.10 回收站只读：移动会改 folder_id，不能绕过 UI 拦截。
+		var e error
+		if id, e = requireEditableUID(ctx, conn, uid); e != nil {
+			return e
 		}
 		if folderID != nil {
 			var n int

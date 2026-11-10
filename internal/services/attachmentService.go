@@ -1585,6 +1585,115 @@ func absKey(p string) string {
 	return pathKey(p)
 }
 
+/*
+RebaseAttachmentPaths 把库内 `attachments.filepath` 重新对齐到**当前** DATA_DIR。
+启动时跑一次（见 cmd/server），返回改写的行数。
+
+── 为什么必须有它（第 31 轮 · 迁移事故）────────────────────────────────
+
+`filepath` 列存的是**绝对路径**：上传时由 `filepath.Join(p.DataDir, "uploads", …)`
+算出来直接入库。这在同一台机器上没有问题，但换机器 / 换挂载点（`D:\data` →
+`/srv/gnote/data`）之后，库里每一条路径都指向**旧机器的位置**：
+
+	· 内容端点 `GetAttachmentFile` 拿这列直接 `os.Open` ⇒ **全部附件 404**
+	  （界面表现为"所有图片裂了"，而标题、正文、搜索一切正常，极难判断病因）；
+	· 磁盘对账 `SweepOrphanFiles` 的安全阀要求"库内路径全部落在当前 uploads 下"，
+	  不一致就整轮放弃 ⇒ 迁移后**清理任务永久跳过**，磁盘只增不减且不报错。
+
+`restore --from` 与"拷走整个数据目录"都是逐字节搬库，不会碰这一列，所以
+上面两条在迁移场景里是必然发生的，不是偶发。
+
+── 为什么是"重定位"而不是"改成相对路径" ──────────────────────────────
+
+存相对路径是更彻底的做法，但要把**全部** 15 处消费点（os.Open / os.Remove /
+os.Stat / 导出 / 备份复制）都改成 `join(dataDir, …)`，漏一处就是裂图或删错文件，
+风险远大于收益。重定位只动这一列的数据，消费侧一行不改，且**幂等**：
+路径已经对了就什么都不做。修好之后，磁盘对账的安全阀也会随之恢复。
+
+判定规则（宁可不动，也不猜）：
+ 1. 路径里必须有 `uploads` 这一段，取**最后一次**出现之后的相对部分；
+ 2. 相对部分拼到当前 uploads 下**必须真的存在**才改写；
+ 3. 已经等于目标路径的跳过（幂等）。
+
+任何一条不满足就保持原样 —— 路径是用户数据的定位信息，猜错等于删数据。
+*/
+func RebaseAttachmentPaths(ctx context.Context, d *sql.DB, dataDir string) (int, error) {
+	uploads := filepath.Join(dataDir, "uploads")
+	rows, err := d.QueryContext(ctx, `SELECT id, filepath FROM attachments`)
+	if err != nil {
+		return 0, err
+	}
+	type pend struct {
+		id   int64
+		from string
+		to   string
+	}
+	var list []pend
+	for rows.Next() {
+		var id int64
+		var p string
+		if err := rows.Scan(&id, &p); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		rel, ok := uploadsRelOf(p)
+		if !ok {
+			continue
+		}
+		want := filepath.Join(uploads, rel)
+		if pathKey(want) == pathKey(p) {
+			continue // 已经是当前数据目录下的路径
+		}
+		if !fileExists(want) {
+			continue // 目标位置没有这个文件：不改写，避免把行指向空气
+		}
+		list = append(list, pend{id: id, from: p, to: want})
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, err
+	}
+	_ = rows.Close()
+	if len(list) == 0 {
+		return 0, nil
+	}
+	n := 0
+	err = db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+		for _, it := range list {
+			// 条件里带上原值：期间若被别的写入改过，本行就跳过（不覆盖新事实）。
+			if _, err := conn.ExecContext(ctx,
+				`UPDATE attachments SET filepath = ? WHERE id = ? AND filepath = ?`,
+				it.to, it.id, it.from); err != nil {
+				return err
+			}
+			n++
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// uploadsRelOf 取路径里**最后一次** `uploads` 段之后的相对部分。
+//
+// 用"路径段"判断而不是子串：`D:\data\my-uploads\x.png` 里的 `my-uploads` 不是
+// 那个 uploads 目录，按子串判会把它当成上传根，进而算出错误的相对路径。
+func uploadsRelOf(p string) (string, bool) {
+	segs := strings.Split(filepath.ToSlash(p), "/")
+	idx := -1
+	for i, s := range segs {
+		if strings.EqualFold(s, "uploads") {
+			idx = i
+		}
+	}
+	if idx < 0 || idx == len(segs)-1 {
+		return "", false
+	}
+	return filepath.Join(segs[idx+1:]...), true
+}
+
 // SweepOrphanFiles 把 uploads/ 下"库里没有任何行指向它"的物理文件删掉（A10）。
 //
 // 为什么需要：库内删行有 removeIfUnreferenced 兜底（失败还会把行补回），但反过来

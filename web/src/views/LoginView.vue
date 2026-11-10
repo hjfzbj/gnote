@@ -1,16 +1,18 @@
 <script setup lang="ts">
 // 4.11 登录页。
 //
-// 三条硬性要求（4.11 表格"登录页"行 + 5.1）：
+// 两条硬性要求（4.11 表格"登录页"行 + 5.1）：
 //   1. `401 UNAUTHENTICATED` → 输入框下方红字"密码错误"；
 //   2. `429 RATE_LIMITED` → 禁用提交按钮 + "尝试过于频繁，请 N 秒后重试"，
-//      倒计时由 `Retry-After` 驱动（不自己估一个数，服务端给多少就是多少）；
-//   3. 底部**常驻一行小字**告知 CLI 重置密码方式 —— 不提供"忘记密码"入口，
-//      不写这行用户会以为数据永久锁死，而 reset-password 子命令一直可用。
+//      倒计时由 `Retry-After` 驱动（不自己估一个数，服务端给多少就是多少）。
 //
-// 第 3 条是 4.11 的验收 C 项（"登录页底部常驻一行 CLI 重置密码提示"），
-// 由 scripts/verify/m31 直接断言源码含该文案 —— 这是纯文案但**不可省**：
-// 它决定了用户忘记密码时能否自救。
+// 【预览版发布 · 信息泄露收敛】原 4.11 验收 C 要求底部常驻一行 CLI 重置密码
+// 提示，原文会逐字暴露可执行文件名、目标平台与 CPU 架构、内部 CLI 子命令、
+// "重启服务"这类部署形态。登录页是**唯一无需鉴权就能看到的页面**，把这些
+// 运维细节摆在这里等于给每个访问者递一份服务器结构说明，不符合发布口径。
+// 故该段整体删除；重置密码的操作说明移到 README「运维与故障排查」章节
+// （面向部署者，位置正确），登录页只保留纯认证信息与必要的网络诊断。
+// scripts/verify/m31 的 C2~C6 已同步反转为"不得出现内部结构字样"的反向判据。
 
 import { computed, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -96,13 +98,6 @@ async function submit() {
 
 /** 状态查询失败（服务未起）时的额外说明。 */
 const statusFailed = computed(() => route.query.err === 'status')
-
-// CLI 重置密码命令。用插值而不是模板里的字面文本：`<平台>` 这种尖括号包裹的
-// 中文在 Vue 模板里会被解析器当成标签，只能写成 &lt; 实体，而实体形式会让
-// "grep 源码断言文案存在"这类检查读到转义后的字符串。放常量里两全。
-const cliResetCmd = './notes-server-<平台> reset-password <新密码>'
-const cliSampleLinux = 'notes-server-linux-amd64'
-const cliSampleWindows = 'notes-server-windows-amd64.exe'
 </script>
 
 <template>
@@ -132,17 +127,6 @@ const cliSampleWindows = 'notes-server-windows-amd64.exe'
       </button>
 
       <p v-if="statusFailed" class="auth-note">无法连接服务，请确认服务已启动后重试。</p>
-
-      <!--
-        4.11 验收 C 项：底部常驻 CLI 重置密码提示。
-        纯文案、不改任何功能；不写这行，用户忘记密码时会误以为数据永久锁死。
-      -->
-      <p class="auth-cli-hint">
-        忘记密码？在可执行文件所在目录运行
-        <code>{{ cliResetCmd }}</code>
-        （如 <code>{{ cliSampleLinux }}</code>；Windows 为
-        <code>{{ cliSampleWindows }}</code>），然后重启服务。
-      </p>
     </form>
   </main>
 </template>
@@ -214,17 +198,4 @@ const cliSampleWindows = 'notes-server-windows-amd64.exe'
   color: var(--c-warning);
 }
 
-/* 常驻提示：小字、弱化，但**不得隐藏**（4.11 验收 C） */
-.auth-cli-hint {
-  margin: var(--sp-6) 0 0;
-  font-size: var(--fs-12);
-  line-height: var(--lh-body);
-  color: var(--c-muted);
-}
-
-.auth-cli-hint code {
-  font-family: var(--font-mono);
-  font-size: var(--fs-12);
-  word-break: break-all;
-}
 </style>
