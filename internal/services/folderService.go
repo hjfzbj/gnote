@@ -36,10 +36,16 @@ type FolderNode struct {
 // 一次查询取全部行再内存建树，而不是逐层递归查询：文件夹总量 ≤ 1000，
 // 递归查询会产生 N+1（9.3 明令禁止）。
 func ListFolders(ctx context.Context, d *sql.DB) ([]FolderNode, error) {
+	// P7：用 LEFT JOIN + GROUP BY 一次算出所有计数。
+	//
+	// 旧实现是相关标量子查询 `(SELECT count(*) ... WHERE n.folder_id = f.id)`：
+	// 文件夹树一次返回全量，N 个文件夹就是 N 次 notes 扫描（SQLite 对每个 f.id
+	// 都要走一遍）。个人库文件夹可达数百，这直接落在"一次返回全树"的路径上。
 	rows, err := d.QueryContext(ctx, `
-SELECT f.id, f.name, f.parent_id, f.is_system, f.sort_order,
-       (SELECT count(*) FROM notes n WHERE n.folder_id = f.id AND n.deleted_at IS NULL) AS note_count
+SELECT f.id, f.name, f.parent_id, f.is_system, f.sort_order, count(n.id) AS note_count
 FROM folders f
+LEFT JOIN notes n ON n.folder_id = f.id AND n.deleted_at IS NULL
+GROUP BY f.id, f.name, f.parent_id, f.is_system, f.sort_order
 ORDER BY f.sort_order ASC, f.id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("查询文件夹失败: %w", err)
