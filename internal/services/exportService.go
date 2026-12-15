@@ -273,13 +273,33 @@ func WriteExportIDs(ctx context.Context, d *sql.DB, w io.Writer, p ExportParams,
 	if err := writeZipFile(zw, "metadata.json", mustJSON(meta)); err != nil {
 		return nil, err
 	}
-	for _, n := range notes {
-		body := n.Content
-		if p.Mode == "portable" {
-			body = rewriteAttachLinks(body, extOf)
+	// P11：按批读取正文并写入 ZIP，不再先把全部笔记正文读进内存。
+	// 50,000 篇 × 5 KB ≈ 250 MB 常驻是方案书 1.1「常驻内存 < 120 MB」的硬冲突；
+	// 元数据（buildExportMeta）只读标题/文件夹/标签/时间，不读正文，故正文可以
+	// 在写 notes/ 时按批取。批内顺序仍为 notes 切片的 id 序，ZIP 条目顺序不变。
+	const exportBodyBatch = 500
+	for start := 0; start < len(notes); start += exportBodyBatch {
+		end := start + exportBodyBatch
+		if end > len(notes) {
+			end = len(notes)
 		}
-		if err := writeZipFile(zw, "notes/"+n.UID+".md", []byte(body)); err != nil {
+		batch := notes[start:end]
+		ids := make([]int64, len(batch))
+		for i, n := range batch {
+			ids[i] = n.ID
+		}
+		bodies, err := loadExportBodies(ctx, d, ids)
+		if err != nil {
 			return nil, err
+		}
+		for _, n := range batch {
+			body := bodies[n.ID]
+			if p.Mode == "portable" {
+				body = rewriteAttachLinks(body, extOf)
+			}
+			if err := writeZipFile(zw, "notes/"+n.UID+".md", []byte(body)); err != nil {
+				return nil, err
+			}
 		}
 	}
 	for _, a := range atts {
@@ -501,7 +521,6 @@ type exportNoteRow struct {
 	ID         int64
 	UID        string
 	Title      string
-	Content    string
 	Metadata   string
 	FolderID   sql.NullInt64
 	IsPinned   bool
@@ -522,7 +541,7 @@ func loadExportNotes(ctx context.Context, d *sql.DB, ids []int64) ([]exportNoteR
 		ph[i] = "?"
 		args[i] = id
 	}
-	rows, err := d.QueryContext(ctx, `SELECT id, uid, title, content,
+	rows, err := d.QueryContext(ctx, `SELECT id, uid, title,
 			COALESCE(metadata,'{}'), folder_id, is_pinned, is_favorite, is_archived,
 			created_at, updated_at
 		  FROM notes WHERE id IN (`+strings.Join(ph, ",")+`) ORDER BY id`, args...)
@@ -532,12 +551,45 @@ func loadExportNotes(ctx context.Context, d *sql.DB, ids []int64) ([]exportNoteR
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var r exportNoteRow
-		if err := rows.Scan(&r.ID, &r.UID, &r.Title, &r.Content, &r.Metadata,
+		if err := rows.Scan(&r.ID, &r.UID, &r.Title, &r.Metadata,
 			&r.FolderID, &r.IsPinned, &r.IsFavorite, &r.IsArchived,
 			&r.CreatedAt, &r.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// loadExportBodies 按 id 批读取正文（P11）。
+//
+// 只给 WriteExportIDs 的写 ZIP 阶段使用；`ExportResult.NoteCount` 仍用
+// len(notes)（元数据行数），不用 len(ids)，避免"范围解析后被删的笔记"造成
+// 与实际写出篇数不一致。
+func loadExportBodies(ctx context.Context, d *sql.DB, ids []int64) (map[int64]string, error) {
+	out := make(map[int64]string, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	ph := make([]string, len(ids))
+	args := make([]interface{}, len(ids))
+	for i, id := range ids {
+		ph[i] = "?"
+		args[i] = id
+	}
+	rows, err := d.QueryContext(ctx,
+		`SELECT id, content FROM notes WHERE id IN (`+strings.Join(ph, ",")+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var id int64
+		var body string
+		if err := rows.Scan(&id, &body); err != nil {
+			return nil, err
+		}
+		out[id] = body
 	}
 	return out, rows.Err()
 }
