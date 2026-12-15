@@ -70,6 +70,13 @@ export interface ConflictPayload {
   serverContent: string
   localTitle: string
   localContent: string
+  /**
+   * D8：本地这次编辑的属性快照（随 OutboxItem.metadata 走同一把乐观锁）。
+   *
+   * 冲突「另存为副本」用它补齐副本的图标 / 封面 / 别名 / 自定义属性；
+   * 缺失时回落到 GET 到的服务端 metadata。
+   */
+  localMetadata?: Record<string, unknown>
 }
 
 export class ConflictError extends Error {
@@ -245,6 +252,7 @@ async function putOnce(it: outbox.OutboxItem): Promise<boolean> {
         serverContent: s?.content ?? '',
         localTitle: it.title,
         localContent: it.content,
+        localMetadata: it.metadata,
       })
     }
     throw e
@@ -324,6 +332,7 @@ async function resolveAndPut(it: outbox.OutboxItem): Promise<boolean> {
     serverContent: sv.content,
     localTitle: it.title,
     localContent: it.content,
+    localMetadata: it.metadata,
   })
 }
 
