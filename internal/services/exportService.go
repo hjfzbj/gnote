@@ -655,40 +655,59 @@ func loadExportAttachments(ctx context.Context, d *sql.DB, ids []int64) ([]expor
 	if len(ids) == 0 {
 		return out, nil
 	}
-	ph := make([]string, len(ids))
-	args := make([]interface{}, len(ids))
-	for i, id := range ids {
-		ph[i] = "?"
-		args[i] = id
-	}
-	inIDs := strings.Join(ph, ",")
-	// 【第 28 轮修复】附件可能由**别的笔记**上传、却被本次导出的笔记正文/封面引用
-	// （跨笔记引用是方案书承认的形态）。只按 `a.note_id IN (...)` 收集会漏掉这些
-	// 文件，portable 包里的链接指向包内不存在的附件 —— 导出后离线打开或迁移回导
-	// 必裂图。引用判定复用唯一谓词 noteRefsAttachmentExpr，与删除守卫同源。
-	//
-	// 两处 IN 占位符各要一份参数；第二份用副本，避免 append 复用底层数组时被覆盖。
-	qargs := append(append([]interface{}{}, args...), args...)
-	rows, err := d.QueryContext(ctx, `SELECT a.uid, COALESCE(a.note_id, 0), COALESCE(n.uid,''),
-		  a.filename, a.filepath, a.mime_type, a.size, a.sha256
-		  FROM attachments a LEFT JOIN notes n ON n.id = a.note_id
-		  WHERE a.note_id IN (`+inIDs+`)
-		     OR EXISTS (SELECT 1 FROM notes nx WHERE nx.id IN (`+inIDs+`)
-		                AND `+noteRefsAttachmentExpr("nx", "a.uid")+`)
-		  ORDER BY a.id`, qargs...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
 	idSet := make(map[int64]bool, len(ids))
 	for _, id := range ids {
 		idSet[id] = true
 	}
+	// P10：不再用 `EXISTS (... instr ...)` 相关子查询让 SQLite 对每个附件行
+	// 遍历导出范围内的全部正文（O(附件数 × 导出笔记数 × 平均正文长度)）。
+	// 先取全部附件行，再用 P1 的批量映射（只扫导出范围内的笔记）判断引用，
+	// 最后在内存里按「归属在范围内 或 被范围内笔记引用」过滤。口径与
+	// noteRefsAttachmentExpr 的裸 instr 一致（见 collectAttachmentRefs）。
+	rows, err := d.QueryContext(ctx,
+		`SELECT a.uid, COALESCE(a.note_id, 0), COALESCE(n.uid,''),
+		        a.filename, a.filepath, a.mime_type, a.size, a.sha256
+		   FROM attachments a LEFT JOIN notes n ON n.id = a.note_id
+		  ORDER BY a.id`)
+	if err != nil {
+		return nil, err
+	}
+	all := []exportAttachRow{}
+	uidSet := make(map[string]struct{}, 16)
 	for rows.Next() {
 		var r exportAttachRow
 		if err := rows.Scan(&r.UID, &r.NoteID, &r.NoteUID, &r.Filename,
 			&r.Filepath, &r.Mime, &r.Size, &r.Sha); err != nil {
+			_ = rows.Close()
 			return nil, err
+		}
+		all = append(all, r)
+		uidSet[r.UID] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	refs, _, err := collectAttachmentRefs(ctx, d, uidSet, ids)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range all {
+		referenced := false
+		if len(refs[r.UID]) > 0 {
+			// 必须判交集而不是只看首项：首个引用者可能在导出范围外，
+			// 而范围内另有一篇引用了它（漏出包会导致 portable 包裂图）。
+			for _, nid := range refs[r.UID] {
+				if idSet[nid] {
+					referenced = true
+					break
+				}
+			}
+		}
+		if !idSet[r.NoteID] && !referenced {
+			continue
 		}
 		// 归属笔记不在导出范围时不要写外部笔记的 uid：导入侧按 NoteUID 重建归属，
 		// 指向包里不存在的笔记会失败。空值表示「仅被引用，归属在包外」。
@@ -697,7 +716,7 @@ func loadExportAttachments(ctx context.Context, d *sql.DB, ids []int64) ([]expor
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // ── metadata 组装 ────────────────────────────────────────────────────
