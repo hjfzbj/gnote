@@ -2,7 +2,9 @@ package services
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -368,14 +370,17 @@ func downloadAll(ctx context.Context, tmpDir string, urls []string) map[string]a
 	return out
 }
 
-// dedupKey 是下载去重键。
+// dedupKey 是下载去重键（B10）。
 //
-// data URI 很长，取前 64 字符足够区分且不会让 key 膨胀到几十 MB。
+// 旧实现取 URL / data URI 前 64 字符。data URI 的形态是
+// `data:image/png;base64,<payload>` —— 同类型图片的前 64 字符完全相同，于是
+// 一批 data URI 会被误判成同一张：只解码第一张，其余在 `got` 里查不到，
+// 落盘阶段报「读取解码结果失败」，正文改写失败。
+//
+// 改为整串 SHA-256：长度固定、无前缀碰撞，也不让 map key 膨胀到几十 MB。
 func dedupKey(u string) string {
-	if len(u) > 64 {
-		return u[:64]
-	}
-	return u
+	sum := sha256.Sum256([]byte(u))
+	return hex.EncodeToString(sum[:])
 }
 
 // ── 相对路径解析（5.11.3.3）──────────────────────────────────────────

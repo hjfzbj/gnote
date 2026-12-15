@@ -2476,7 +2476,13 @@ func rewriteNoteAssets(ctx context.Context, d *sql.DB, p ImportParams, n *pendin
 				st.SkippedExternal++
 				continue
 			}
-			res := got[r.url]
+			res, ok := got[r.url]
+			if !ok {
+				// B10：HTTP 侧同样有前缀去重键的问题（短 URL 前 64 字符相同）。
+				st.KeptOriginal++
+				failed[r.url] = "资源下载结果缺失（去重键冲突）"
+				continue
+			}
 			if res.Err != nil {
 				st.KeptOriginal++
 				failed[r.url] = res.Err.Error()
@@ -2524,7 +2530,14 @@ func rewriteNoteAssets(ctx context.Context, d *sql.DB, p ImportParams, n *pendin
 				st.KeptOriginal++
 				continue
 			}
-			res := got[r.url]
+			res, ok := got[r.url]
+			if !ok {
+				// B10：去重键撞车 / 结果缺失时不能拿零值 assetResult 去 os.Open("")，
+				// 否则报出误导性的「读取解码结果失败」。
+				st.KeptOriginal++
+				failed[r.url] = "资源下载结果缺失（去重键冲突）"
+				continue
+			}
 			if res.Err != nil {
 				st.KeptOriginal++
 				failed[r.url] = res.Err.Error()
