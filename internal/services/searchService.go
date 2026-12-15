@@ -3,11 +3,124 @@
 package services
 
 import (
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 	"unicode"
 
 	"notes/internal/db/bigram"
 )
+
+// ── 搜索有界缓存（P6）────────────────────────────────────────────────
+//
+// 搜索端点仍是 `LIMIT/OFFSET`（3.3 的既定取舍），而 BM25 分数与排序会随
+// FTS 索引内容变化：翻页期间只要有命中列的写入，OFFSET 分页就可能重复或漏项。
+// 这里缓存**一次查询的完整有序结果集**（最多 1200 条 = offset 上限 1000 +
+// limit 上限 200），翻页从同一份序列切片，等价于 search_after 的稳定性；
+// `offset` 参数与 `{data,total,hasMore}` 响应形状均不变。
+//
+// 边界（必须明确）：缓存只保证**两次失效事件之间**的翻页稳定。写路径调用
+// InvalidateSearchCache 后，下一次请求等价于重新发起搜索（用新候选集重新排序），
+// 与旧序列之间允许出现一条重复或漏 —— 这是"写入后结果本就该更新"的既定折衷。
+const (
+	searchCacheKeep    = 32
+	searchCacheTTL     = 30 * time.Second
+	searchCacheMaxRows = SearchMaxOffset + 200
+)
+
+type searchEntry struct {
+	items  []SearchItem
+	expire time.Time
+}
+
+var (
+	searchMu         sync.RWMutex
+	searchCache      = map[string]*searchEntry{}
+	searchCacheOrder []string
+)
+
+// searchCacheKey 生成缓存键。folderId / tagId 的 nil 与 0 必须可区分，
+// 否则"根目录"与"无标签"会撞同一份缓存。
+func searchCacheKey(p SearchParams) string {
+	var b strings.Builder
+	b.WriteString(p.Q)
+	b.WriteByte('|')
+	b.WriteString(p.Scope)
+	if p.FolderID == nil {
+		b.WriteString("|f:nil")
+	} else {
+		b.WriteString("|f:")
+		b.WriteString(strconv.FormatInt(*p.FolderID, 10))
+	}
+	if p.TagID == nil {
+		b.WriteString("|t:nil")
+	} else {
+		b.WriteString("|t:")
+		b.WriteString(strconv.FormatInt(*p.TagID, 10))
+	}
+	b.WriteString("|l:")
+	b.WriteString(strconv.Itoa(p.Limit))
+	return b.String()
+}
+
+func getSearchCache(key string) ([]SearchItem, bool) {
+	now := time.Now()
+	searchMu.RLock()
+	e, ok := searchCache[key]
+	searchMu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+	if now.After(e.expire) {
+		searchMu.Lock()
+		delete(searchCache, key)
+		searchMu.Unlock()
+		return nil, false
+	}
+	return e.items, true
+}
+
+func putSearchCache(key string, items []SearchItem) {
+	searchMu.Lock()
+	defer searchMu.Unlock()
+	if _, ok := searchCache[key]; !ok {
+		searchCacheOrder = append(searchCacheOrder, key)
+	}
+	searchCache[key] = &searchEntry{items: items, expire: time.Now().Add(searchCacheTTL)}
+	for len(searchCacheOrder) > searchCacheKeep {
+		old := searchCacheOrder[0]
+		searchCacheOrder = searchCacheOrder[1:]
+		if old != key {
+			delete(searchCache, old)
+		}
+	}
+}
+
+// InvalidateSearchCache 清空搜索缓存。
+//
+// 必须在所有改变 notes 可见字段或搜索过滤维度的写路径提交后调用：
+// 新建 / 保存 / 软删除 / 恢复 / 合并 / 批量操作 / 每日笔记新建（B4）/
+// 归档状态 / 移动文件夹 / 增删标签 / 导入完成 / 任务勾选 / 版本回滚 / 移除封面。
+// 置顶与收藏不在搜索响应里，无需专门失效（TTL 兜底）。
+func InvalidateSearchCache() {
+	searchMu.Lock()
+	searchCache = map[string]*searchEntry{}
+	searchCacheOrder = nil
+	searchMu.Unlock()
+}
+
+// sliceSearchItems 按 offset/limit 切片。越界按 Go 语义截到末条，空切片返回 []。
+func sliceSearchItems(items []SearchItem, offset, limit int) []SearchItem {
+	if offset >= len(items) {
+		return []SearchItem{}
+	}
+	end := offset + limit
+	if end > len(items) {
+		end = len(items)
+	}
+	return items[offset:end]
+}
 
 // BuildMatchExpr 把用户输入的查询串改写成 FTS5 MATCH 表达式。
 //

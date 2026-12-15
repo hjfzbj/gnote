@@ -578,6 +578,8 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 		// 5.11 验收 C②：导入完成后重建内存倒排表。
 		_ = RebuildMentionIndex(ctx, d)
 		ClearGraphCache()
+		// P6：导入写入大量 notes，搜索缓存必须全部失效。
+		InvalidateSearchCache()
 		importMu.Lock()
 		j.Status = status
 		j.Error = errMsg

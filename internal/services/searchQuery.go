@@ -114,35 +114,43 @@ func Search(ctx context.Context, d *sql.DB, p SearchParams) (*SearchResult, erro
 		total = SearchTotalCap
 	}
 
-	listArgs := append(append([]interface{}{}, args...), p.Limit, p.Offset) //nolint:gocritic
-	rows, err := d.QueryContext(ctx,
-		`SELECT n.uid, n.title, n.is_archived,
-		        snippet(notes_fts, 1, '<mark>', '</mark>', '…', 64) AS excerpt,
-		        bm25(notes_fts, 10.0, 1.0, 5.0)                    AS score`+where+`
-		 ORDER BY score, n.id
-		 LIMIT ? OFFSET ?`, listArgs...)
-	if err != nil {
-		return nil, matchErr(err)
-	}
-	defer func() { _ = rows.Close() }()
+	// P6：缓存完整有序结果集，翻页从同一份序列切片（等价于 search_after 的稳定性）。
+	cacheKey := searchCacheKey(p)
+	items, ok := getSearchCache(cacheKey)
+	if !ok {
+		listArgs := append(append([]interface{}{}, args...), searchCacheMaxRows) //nolint:gocritic
+		rows, err := d.QueryContext(ctx,
+			`SELECT n.uid, n.title, n.is_archived,
+			        snippet(notes_fts, 1, '<mark>', '</mark>', '…', 64) AS excerpt,
+			        bm25(notes_fts, 10.0, 1.0, 5.0)                    AS score`+where+`
+			 ORDER BY score, n.id
+			 LIMIT ?`, listArgs...)
+		if err != nil {
+			return nil, matchErr(err)
+		}
+		defer func() { _ = rows.Close() }()
 
-	out := []SearchItem{}
-	for rows.Next() {
-		var uid, title, raw string
-		var score float64
-		var arch int
-		if err := rows.Scan(&uid, &title, &arch, &raw, &score); err != nil {
+		items = []SearchItem{}
+		for rows.Next() {
+			var uid, title, raw string
+			var score float64
+			var arch int
+			if err := rows.Scan(&uid, &title, &arch, &raw, &score); err != nil {
+				return nil, err
+			}
+			excerpt, matches := stripMarks(raw)
+			items = append(items, SearchItem{
+				UID: uid, Title: title, Excerpt: excerpt, Matches: matches,
+				Score: score, IsArchived: arch != 0,
+			})
+		}
+		if err := rows.Err(); err != nil {
 			return nil, err
 		}
-		excerpt, matches := stripMarks(raw)
-		out = append(out, SearchItem{
-			UID: uid, Title: title, Excerpt: excerpt, Matches: matches,
-			Score: score, IsArchived: arch != 0,
-		})
+		putSearchCache(cacheKey, items)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
+	// 无论命中与否、offset 是否为 0，一律在同一份序列上切片。
+	out := sliceSearchItems(items, p.Offset, p.Limit)
 	return &SearchResult{Data: out, Total: total, HasMore: hasMore}, nil
 }
 

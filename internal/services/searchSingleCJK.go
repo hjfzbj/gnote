@@ -99,34 +99,42 @@ func searchSingleCJK(ctx context.Context, d *sql.DB, p SearchParams, r rune) (*S
 		total = SearchTotalCap
 	}
 
-	listArgs := append(append([]interface{}{}, args...), p.Limit, p.Offset) //nolint:gocritic
-	rows, err := d.QueryContext(ctx,
-		`SELECT n.uid, n.title, n.is_archived, n.content`+where+`
-		 ORDER BY n.updated_at DESC, n.id DESC
-		 LIMIT ? OFFSET ?`, listArgs...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-
-	out := []SearchItem{}
-	for rows.Next() {
-		var uid, title, content string
-		var arch int
-		if err := rows.Scan(&uid, &title, &arch, &content); err != nil {
+	// P6：与 FTS 主路径共用同一份有界缓存（key 含查询串，天然隔离），
+	// 先缓存完整有序结果集（最多 1200 条），再按 offset/limit 切片。
+	cacheKey := searchCacheKey(p)
+	items, ok := getSearchCache(cacheKey)
+	if !ok {
+		listArgs := append(append([]interface{}{}, args...), searchCacheMaxRows) //nolint:gocritic
+		rows, err := d.QueryContext(ctx,
+			`SELECT n.uid, n.title, n.is_archived, n.content`+where+`
+			 ORDER BY n.updated_at DESC, n.id DESC
+			 LIMIT ?`, listArgs...)
+		if err != nil {
 			return nil, err
 		}
-		excerpt, matches := singleCJKExcerpt(title, content, r)
-		out = append(out, SearchItem{
-			UID: uid, Title: title, Excerpt: excerpt, Matches: matches,
-			// 无相关性分数：LIKE 路径没有 bm25。给 0 而不是编一个假分数，
-			// 前端排序恒用服务端顺序，不会因为 0 而错乱。
-			Score: 0, IsArchived: arch != 0,
-		})
+		defer func() { _ = rows.Close() }()
+
+		items = []SearchItem{}
+		for rows.Next() {
+			var uid, title, content string
+			var arch int
+			if err := rows.Scan(&uid, &title, &arch, &content); err != nil {
+				return nil, err
+			}
+			excerpt, matches := singleCJKExcerpt(title, content, r)
+			items = append(items, SearchItem{
+				UID: uid, Title: title, Excerpt: excerpt, Matches: matches,
+				// 无相关性分数：LIKE 路径没有 bm25。给 0 而不是编一个假分数，
+				// 前端排序恒用服务端顺序，不会因为 0 而错乱。
+				Score: 0, IsArchived: arch != 0,
+			})
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		putSearchCache(cacheKey, items)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
+	out := sliceSearchItems(items, p.Offset, p.Limit)
 	return &SearchResult{Data: out, Total: total, HasMore: hasMore}, nil
 }
 

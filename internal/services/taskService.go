@@ -858,6 +858,7 @@ func SetTaskStatus(ctx context.Context, d *sql.DB, uid string, in TaskStatusInpu
 	}
 	// 正文变化会影响图谱的悬空链接判定（5.5.4 表格：保存 → 清空整个缓存）
 	ClearGraphCache()
+	InvalidateSearchCache()
 	return res, nil, nil, nil
 }
 

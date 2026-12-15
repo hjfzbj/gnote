@@ -202,5 +202,7 @@ func RemoveNoteCover(ctx context.Context, d *sql.DB, uid, now string) (*Note, er
 			_ = MarkOrphan(ctx, d, coverUID, now)
 		}
 	}
+	// P6：移除封面会改 metadata/aliases（可能影响搜索的 aliases 命中）。
+	InvalidateSearchCache()
 	return GetNoteByID(ctx, d, id)
 }

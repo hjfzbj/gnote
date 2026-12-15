@@ -610,6 +610,8 @@ func RestoreVersion(ctx context.Context, d *sql.DB, noteID, vid int64, version i
 		return nil, nil, err
 	}
 	ReleaseRemovedBodyAttachments(ctx, d, oldContent, n.Content, now)
+	// P6：回滚改了 title/content，搜索候选集与摘要必须按新正文重算。
+	InvalidateSearchCache()
 	return n, nil, nil
 }
 

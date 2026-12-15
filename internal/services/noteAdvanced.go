@@ -228,7 +228,16 @@ func DuplicateNote(ctx context.Context, d *sql.DB, uid, now string) (*Note, erro
 	if err != nil {
 		return nil, err
 	}
-	return GetNoteByID(ctx, d, newID)
+	n, err := GetNoteByID(ctx, d, newID)
+	if err != nil {
+		return nil, err
+	}
+	// 副本是绕过 CreateNote 的直接 INSERT：必须补登记内存索引，否则副本标题在
+	// 重启前无法被 `[[标题]]` 解析、也进不了提及面板；搜索缓存同样要失效。
+	UpdateMentionIndex(n.ID, n.UID, n.Title, aliasesFromMetadata(string(n.Metadata)), n.UpdatedAt)
+	ClearGraphCache()
+	InvalidateSearchCache()
+	return n, nil
 }
 
 // attachmentRow 是复制时需要逐条重建的附件行。
@@ -608,6 +617,7 @@ func MergeNotes(ctx context.Context, d *sql.DB, in MergeInput, now string) (*Not
 	// source 已软删除 → 从倒排表摘掉；图谱缓存整体清空（5.5.4 的"合并"行）
 	DropMentionIndex(sourceID)
 	ClearGraphCache()
+	InvalidateSearchCache()
 	n, err := GetNoteByID(ctx, d, targetID)
 	if err != nil {
 		return nil, nil, err
@@ -988,6 +998,10 @@ func BatchNotes(ctx context.Context, d *sql.DB, in BatchInput, now string) (*Bat
 			DropMentionIndex(id)
 		}
 		ClearGraphCache()
+	}
+	// P6：批量删除 / 恢复 / 归档 / 移动 / 打标签都会改变搜索候选集或过滤维度。
+	if res.Succeeded > 0 {
+		InvalidateSearchCache()
 	}
 	return res, nil
 }

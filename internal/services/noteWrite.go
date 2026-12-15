@@ -273,6 +273,7 @@ func CreateNote(ctx context.Context, d *sql.DB, in CreateNoteInput, now string) 
 	// 与上面的 StageMentionKeys 幂等：先按 mentionKeys[newID] 摘掉旧值再登记。
 	UpdateMentionIndex(newID, uid, in.Title, "", now)
 	ClearGraphCache()
+	InvalidateSearchCache()
 	return GetNoteByID(ctx, d, newID)
 }
 
@@ -454,6 +455,7 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 	// 直接读回可保证与库中一致。
 	UpdateMentionIndex(id, n.UID, n.Title, aliasesFromMetadata(string(n.Metadata)), n.UpdatedAt)
 	ClearGraphCache()
+	InvalidateSearchCache()
 	// 【第十七轮 · A11】封面被替换时，旧附件若全库零引用就立刻进待清理队列。
 	// 放在提交后：标记 orphan 是另一笔写事务，且失败不该回滚这次保存。
 	ReleaseReplacedCover(ctx, d, oldMeta, string(n.Metadata), now)
@@ -551,6 +553,7 @@ func TrashNote(ctx context.Context, d *sql.DB, uid, now string) error {
 	// + 清空图谱缓存（5.5.4 表格：软删除**必须清空**）
 	DropMentionIndex(id)
 	ClearGraphCache()
+	InvalidateSearchCache()
 	return nil
 }
 
@@ -603,6 +606,7 @@ func RestoreNote(ctx context.Context, d *sql.DB, uid string) error {
 		UpdateMentionIndex(id, uid, title, aliases, updatedAt)
 	}
 	ClearGraphCache()
+	InvalidateSearchCache()
 	return nil
 }
 
@@ -755,6 +759,7 @@ func DeletePermanent(ctx context.Context, d *sql.DB, uid, now string) error {
 	}
 	DropMentionIndex(id)
 	ClearGraphCache()
+	InvalidateSearchCache()
 	return nil
 }
 
@@ -1082,6 +1087,7 @@ func EmptyTrash(ctx context.Context, d *sql.DB, now string) (int, error) {
 		DropMentionIndex(id)
 	}
 	ClearGraphCache()
+	InvalidateSearchCache()
 	return deleted, nil
 }
 
@@ -1210,6 +1216,8 @@ func SetFlag(ctx context.Context, d *sql.DB, uid, column string, value *bool, no
 	// 对 `is_archived` 单独清空。pin / favorite 不在图谱响应里，无需清。
 	if column == "is_archived" {
 		ClearGraphCache()
+		// 归档状态在搜索响应里（IsArchived），必须同步失效搜索缓存。
+		InvalidateSearchCache()
 	}
 	_ = now
 	return GetNoteByID(ctx, d, id)
@@ -1219,7 +1227,7 @@ func SetFlag(ctx context.Context, d *sql.DB, uid, column string, value *bool, no
 
 // SetNoteTags 全量覆盖式写入（5.15.2：幂等）。
 func SetNoteTags(ctx context.Context, d *sql.DB, noteID int64, tagIDs []int64) error {
-	return db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
 		// 【第 30 轮】4.10 回收站只读：这里的入参是 note_id（来自 GetNote，
 		// 而 GetNote 不过滤 deleted_at），必须显式守卫，否则能改回收站笔记的标签。
 		if err := requireEditableID(ctx, conn, noteID); err != nil {
@@ -1257,6 +1265,12 @@ func SetNoteTags(ctx context.Context, d *sql.DB, noteID int64, tagIDs []int64) e
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	// tagId 是搜索的收窄维度，改标签必须失效缓存（P6）。
+	InvalidateSearchCache()
+	return nil
 }
 
 // ── 移动 ─────────────────────────────────────────────────────────────
@@ -1287,5 +1301,7 @@ func MoveNote(ctx context.Context, d *sql.DB, uid string, folderID *int64, now s
 	if err != nil {
 		return nil, err
 	}
+	// folderId 是搜索的收窄维度，移动必须失效缓存（P6）。
+	InvalidateSearchCache()
 	return GetNoteByID(ctx, d, id)
 }
