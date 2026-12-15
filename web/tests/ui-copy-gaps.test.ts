@@ -6,6 +6,7 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
+import { countChildTags } from '../src/tags/hierarchy'
 
 const read = (rel: string) =>
   readFileSync(fileURLToPath(new URL(`../src/components/${rel}`, import.meta.url)), 'utf8')
@@ -19,8 +20,21 @@ describe('能力边界说明', () => {
 
   it('D2 标签改名不级联时会提示子标签数量', () => {
     const src = read('SidebarNav.vue')
-    expect(src).toContain("startsWith(oldName + '/')")
+    expect(src).toContain('countChildTags(tags.value, oldName)')
     expect(src).toContain('个子标签未跟随改名')
+
+    // 计数判定本身是纯函数：只认 `旧名/` 前缀，不误伤 `工作台` 这类同前缀异名标签。
+    const tags = [
+      { name: '工作' },
+      { name: '工作/会议' },
+      { name: '工作/项目/周报' },
+      { name: '工作台' },
+      { name: '生活' },
+    ]
+    expect(countChildTags(tags, '工作')).toBe(2)
+    expect(countChildTags(tags, '生活')).toBe(0)
+    expect(countChildTags(tags, '')).toBe(0)
+    expect(countChildTags([], '工作')).toBe(0)
   })
 
   it('D3 搜索语法说明是独立静态元素，不受最近搜索是否为空影响', () => {
@@ -29,5 +43,7 @@ describe('能力边界说明', () => {
     const line = src.split('\n').find(l => l.includes('class="sp-syntax-hint"'))
     expect(line, '未找到语法说明元素').toBeTruthy()
     expect(line).not.toContain('v-if')
+    // 语法说明与 1000 条上限提示必须能同时出现，而不是互相替代。
+    expect(src).toContain('结果过多，仅显示前 1000 条')
   })
 })

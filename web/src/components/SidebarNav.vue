@@ -81,6 +81,7 @@ import PickerDialog from './PickerDialog.vue'
 import WritingStatsPanel from './WritingStatsPanel.vue'
 import { recentNotes } from '../state/recents'
 import { DEFAULT_TAG_COLOR } from '../tags/palette'
+import { countChildTags } from '../tags/hierarchy'
 import { pushToast } from '../ui/toast'
 
 /** 4.4.1：快速访问六项，顺序固定。 */
@@ -1021,7 +1022,7 @@ async function onMenuSelect(key: string): Promise<void> {
         await loadTags()
         // D2：标签层级是纯前端按 `/` 拆段的表达（5.15.2），改名**刻意不级联**。
         // 不提示的话，用户会以为 `工作/会议` 跟着变成了 `职场/会议`。
-        const childCount = tags.value.filter(tg => tg.name.startsWith(oldName + '/')).length
+        const childCount = countChildTags(tags.value, oldName)
         if (childCount > 0) {
           pushToast(`有 ${childCount} 个子标签未跟随改名，请在标签管理中逐个调整`, 'info')
         }
