@@ -271,7 +271,7 @@ func CreateNote(ctx context.Context, d *sql.DB, in CreateNoteInput, now string) 
 	committed = true
 	// 提交后再正式更新内存倒排表（5.5.2："同事务提交后更新内存"）。
 	// 与上面的 StageMentionKeys 幂等：先按 mentionKeys[newID] 摘掉旧值再登记。
-	UpdateMentionIndex(newID, uid, in.Title, "")
+	UpdateMentionIndex(newID, uid, in.Title, "", now)
 	ClearGraphCache()
 	return GetNoteByID(ctx, d, newID)
 }
@@ -452,7 +452,7 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 	// 提交后：更新倒排表（旧 key 摘掉、新 key 登记）+ 清空图谱缓存（5.5.4）。
 	// 别名取**写库后**的 metadata：客户端未传Metadata时 meta 沿用旧值，
 	// 直接读回可保证与库中一致。
-	UpdateMentionIndex(id, n.UID, n.Title, aliasesFromMetadata(string(n.Metadata)))
+	UpdateMentionIndex(id, n.UID, n.Title, aliasesFromMetadata(string(n.Metadata)), n.UpdatedAt)
 	ClearGraphCache()
 	// 【第十七轮 · A11】封面被替换时，旧附件若全库零引用就立刻进待清理队列。
 	// 放在提交后：标记 orphan 是另一笔写事务，且失败不该回滚这次保存。
@@ -596,11 +596,11 @@ func RestoreNote(ctx context.Context, d *sql.DB, uid string) error {
 		return err
 	}
 	// 恢复 → 重新登记倒排表 key + 清空图谱缓存（5.5.4 表格：恢复**必须清空**）
-	var title, aliases string
+	var title, aliases, updatedAt string
 	if e := d.QueryRowContext(ctx,
-		`SELECT title, aliases FROM notes WHERE id = ?`, id).
-		Scan(&title, &aliases); e == nil {
-		UpdateMentionIndex(id, uid, title, aliases)
+		`SELECT title, aliases, COALESCE(updated_at, '') FROM notes WHERE id = ?`, id).
+		Scan(&title, &aliases, &updatedAt); e == nil {
+		UpdateMentionIndex(id, uid, title, aliases, updatedAt)
 	}
 	ClearGraphCache()
 	return nil

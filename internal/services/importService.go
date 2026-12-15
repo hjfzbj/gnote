@@ -901,6 +901,15 @@ func (j *ImportJob) run(ctx context.Context, d *sql.DB, p ImportParams) {
 
 	// ── 第三趟：笔记链接重写 + 索引重建（5.11.4 / 5.11.5）──────────────
 	j.setStatus(ImportLinking)
+	// P2：第三趟的 RebuildLinks 会用进程内标题索引解析 `[[标题]]`。导入的笔记在
+	// 第一趟才写入，索引若仍是导入前的快照，同批笔记之间的 wiki 链接会全部悬空
+	// （SQL 时代能看见未提交/新写入的行，索引不能）。故先做一次全量重建，
+	// 让本批标题/别名可解析；导入结束的 finish() 仍会再重建一次兜底。
+	if len(imported) > 0 {
+		if err := RebuildMentionIndex(ctx, d); err != nil {
+			j.warn(fmt.Sprintf("导入期重建标题索引失败：%v（同批笔记之间的 [[链接]] 可能显示为悬空）", err))
+		}
+	}
 	for i, n := range imported {
 		if j.cancelled() {
 			break

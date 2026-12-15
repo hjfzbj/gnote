@@ -613,7 +613,7 @@ func MergeNotes(ctx context.Context, d *sql.DB, in MergeInput, now string) (*Not
 		return nil, nil, err
 	}
 	// target 正文已变（拼接），倒排表的 key 未变但保持同步更新一次，成本可忽略
-	UpdateMentionIndex(targetID, n.UID, n.Title, aliasesFromMetadata(string(n.Metadata)))
+	UpdateMentionIndex(targetID, n.UID, n.Title, aliasesFromMetadata(string(n.Metadata)), n.UpdatedAt)
 	return n, nil, nil
 }
 
@@ -966,11 +966,11 @@ func BatchNotes(ctx context.Context, d *sql.DB, in BatchInput, now string) (*Bat
 	}
 	if len(restoredIDs) > 0 {
 		for _, id := range restoredIDs {
-			var uid, title, aliases string
+			var uid, title, aliases, updatedAt string
 			if e := d.QueryRowContext(ctx,
-				`SELECT uid, title, aliases FROM notes WHERE id = ?`, id).
-				Scan(&uid, &title, &aliases); e == nil {
-				UpdateMentionIndex(id, uid, title, aliases)
+				`SELECT uid, title, aliases, COALESCE(updated_at, '') FROM notes WHERE id = ?`, id).
+				Scan(&uid, &title, &aliases, &updatedAt); e == nil {
+				UpdateMentionIndex(id, uid, title, aliases, updatedAt)
 			}
 		}
 	}
