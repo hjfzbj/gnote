@@ -625,8 +625,12 @@ async function doRestore(): Promise<void> {
       </div>
 
       <footer class="vh-foot">
-        <!-- 恢复的后果写在按钮旁边（行业口径：破坏性动作的原因要贴着动作说）。 -->
-        <span class="vh-foot-hint">恢复前会自动把当前内容存入版本历史</span>
+        <!-- 恢复的后果写在按钮旁边（行业口径：破坏性动作的原因要贴着动作说）。
+             D1：版本快照只存 title + content（方案书 5.9），恢复不会带回 metadata /
+             标签 / 文件夹 / 归档状态。必须在这里如实说明，避免用户以为"整篇都回到过去"。 -->
+        <span class="vh-foot-hint">
+          恢复前会自动把当前内容存入版本历史；仅恢复正文与标题，封面 / 别名 / 自定义属性 / 标签 / 文件夹 / 归档状态保持当前值
+        </span>
         <div class="vh-foot-acts">
           <button type="button" class="vh-btn" @click="emit('close')">关闭</button>
           <button
