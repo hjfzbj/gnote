@@ -735,11 +735,6 @@ type queryQuerier interface {
 // 必须分片；400 既远离上限，也不会让单条 SQL 过长。
 const refNoteChunk = 400
 
-type uidBucket struct {
-	length  int
-	byFirst [256][]string
-}
-
 // collectAttachmentRefs 返回两张映射：
 //
 //	refs    : uid → **全部**现行引用它的 note_id（正文或封面，含回收站笔记）
@@ -756,40 +751,39 @@ func collectAttachmentRefs(ctx context.Context, q queryQuerier, uidSet map[strin
 		return refs, version, nil
 	}
 
-	groups := make(map[int]*uidBucket)
+	// 按 uid 长度分组：滑窗长度必须与候选一致。实际 uid 固定 22 字符，
+	// 这里保持通用（导入测试会造不同长度的 uid）；starts 用于跳过不可能
+	// 成为 uid 首字节的位置。
+	lengths := []int{}
 	var starts [256]bool
+	seenLen := map[int]bool{}
 	for uid := range uidSet {
-		if uid == "" {
+		if uid == "" || seenLen[len(uid)] {
 			continue
 		}
-		g := groups[len(uid)]
-		if g == nil {
-			g = &uidBucket{length: len(uid)}
-			groups[len(uid)] = g
+		seenLen[len(uid)] = true
+		lengths = append(lengths, len(uid))
+	}
+	for uid := range uidSet {
+		if uid != "" {
+			starts[uid[0]] = true
 		}
-		g.byFirst[uid[0]] = append(g.byFirst[uid[0]], uid)
-		starts[uid[0]] = true
 	}
 
 	// match 对一段文本做逐位置滑窗。必须逐位置，不能只取连续 base64url 串：
 	// uid 嵌在更长的连续串里时裸 `instr` 仍会命中，滑窗才能保持等价。
+	// 用 uidSet 直接哈希查窗（而不是按首字节挂候选再逐个比较）：清理路径只有
+	// 200 个候选，导出可能一次带上万附件；候选列表线性比较会退化成
+	// O(正文长度 × 候选数)，哈希查表则始终 O(正文长度)。
 	match := func(s string, into map[string]struct{}) {
-		for _, g := range groups {
-			l := g.length
+		for _, l := range lengths {
 			for pos := 0; pos+l <= len(s); pos++ {
 				if !starts[s[pos]] {
 					continue
 				}
-				cands := g.byFirst[s[pos]]
-				if len(cands) == 0 {
-					continue
-				}
 				win := s[pos : pos+l]
-				for _, uid := range cands {
-					if win == uid {
-						into[uid] = struct{}{}
-						break
-					}
+				if _, ok := uidSet[win]; ok {
+					into[win] = struct{}{}
 				}
 			}
 		}
