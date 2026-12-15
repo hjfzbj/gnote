@@ -160,7 +160,7 @@ func (h *ImportHandler) Create(c *gin.Context) {
 		return
 	}
 
-	jobID := services.StartImport(c.Request.Context(), h.db, services.ImportParams{
+	jobID, startErr := services.StartImport(c.Request.Context(), h.db, services.ImportParams{
 		DataDir:         h.dataDir,
 		AssetPolicy:     policy,
 		Cleanup:         cleanup,
@@ -171,6 +171,13 @@ func (h *ImportHandler) Create(c *gin.Context) {
 		Source:          src,
 		KeepFrontmatter: keepFM,
 	})
+	if startErr != nil {
+		// 互斥拒绝时上传物已落盘：必须清掉本次专属临时目录，否则每次被拒都会
+		// 在系统临时目录留下一份完整上传包。
+		_ = os.RemoveAll(tmpDir)
+		WriteError(c, startErr)
+		return
+	}
 	c.JSON(http.StatusAccepted, apierr.DataBody(gin.H{"jobId": jobID}))
 }
 

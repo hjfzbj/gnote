@@ -36,6 +36,7 @@ const (
 	TaskLineMoved        = "TASK_LINE_MOVED"
 	RateLimited          = "RATE_LIMITED"
 	BackupInProgress     = "BACKUP_IN_PROGRESS"
+	ImportInProgress     = "IMPORT_IN_PROGRESS"
 	DBBusy               = "DB_BUSY"
 	DatabaseCorrupt      = "DATABASE_CORRUPT"
 	UIDExists            = "UID_EXISTS"
@@ -63,6 +64,7 @@ var ErrorCodes = []string{
 	TaskLineMoved,
 	RateLimited,
 	BackupInProgress,
+	ImportInProgress,
 	DBBusy,
 	DatabaseCorrupt,
 	UIDExists,

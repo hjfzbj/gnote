@@ -17,6 +17,7 @@ import { useRouter } from 'vue-router'
 import { ChevronDown, Download, Upload } from '@lucide/vue'
 import { api, ApiRequestError, downloadFile, exportZipFallbackName } from '../api/client'
 import type { ImportJob } from '@shared/types'
+import { ErrorCode } from '@shared/types'
 import { pushToast } from '../ui/toast'
 
 const router = useRouter()
@@ -368,7 +369,13 @@ async function submitImport(): Promise<void> {
     pollTimer = window.setInterval(() => void pollJob(), 800)
     void pollJob()
   } catch (e) {
-    pushToast(`提交失败：${e instanceof Error ? e.message : '未知错误'}`, 'error')
+    if (e instanceof ApiRequestError && e.code === ErrorCode.IMPORT_IN_PROGRESS) {
+      // B2：服务端单进程内只允许一个导入任务；这里给出比原始 message 更明确的
+      // 下一步动作，避免用户反复点击上传。
+      pushToast('已有导入任务正在运行，请等待它完成后再提交新的导入', 'error')
+    } else {
+      pushToast(`提交失败：${e instanceof Error ? e.message : '未知错误'}`, 'error')
+    }
   } finally {
     submitting.value = false
   }

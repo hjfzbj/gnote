@@ -27,6 +27,12 @@ const (
 	TaskLineMoved    = "TASK_LINE_MOVED"
 	RateLimited      = "RATE_LIMITED"
 	BackupInProgress = "BACKUP_IN_PROGRESS"
+	// ImportInProgress 是【B2】补录的 409 码：已有导入任务在运行。
+	//
+	// 导入期会关闭全库 FTS 开关并做一次全量 rebuild，两个导入并发会让开关状态
+	// 交错、重建两次长事务，还会让后一个导入的写入重新触发 FTS 触发器。与
+	// BACKUP_IN_PROGRESS 同口径：单进程内互斥，跨进程/CLI 属固有限制。
+	ImportInProgress = "IMPORT_IN_PROGRESS"
 	DBBusy           = "DB_BUSY"
 	// DatabaseCorrupt 是【审查修正 M2.11-B1】补录的 503 码：运行期检测到库损坏。
 	//
@@ -79,8 +85,8 @@ func status(code string) int {
 		return http.StatusUnauthorized
 	case Forbidden:
 		return http.StatusForbidden
-	case VersionConflict, TaskLineMoved, UIDExists, BackupInProgress, AlreadyExists,
-		JobNotCancellable, AttachmentInUse:
+	case VersionConflict, TaskLineMoved, UIDExists, BackupInProgress, ImportInProgress,
+		AlreadyExists, JobNotCancellable, AttachmentInUse:
 		return http.StatusConflict
 	case RateLimited:
 		return http.StatusTooManyRequests

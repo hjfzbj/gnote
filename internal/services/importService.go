@@ -365,8 +365,18 @@ func ParseTargetFolderID(ctx context.Context, d *sql.DB, raw string) (*int64, *a
 //
 // 导入在**后台**跑：2,000 篇 + 2,000 个资源的导入可能持续数十秒，
 // 同步返回会让请求挂住并被代理超时切断。
-func StartImport(ctx context.Context, d *sql.DB, p ImportParams) string {
+//
+// B2：同一进程内**同时只允许一个非终态导入任务**。导入期会关闭全库 FTS 开关并
+// 做一次全量 rebuild，两个任务并发会让开关状态交错、重复重建，还会让后一个任务
+// 的写入重新触发 FTS 触发器。互斥判定与 importJobs 表同锁，不使用独立布尔标记。
+func StartImport(ctx context.Context, d *sql.DB, p ImportParams) (string, *apierr.Error) {
 	importMu.Lock()
+	for _, existing := range importJobs {
+		if !importTerminal(existing.Status) {
+			importMu.Unlock()
+			return "", apierr.New(apierr.ImportInProgress, "已有导入任务正在运行，请等待完成后再试")
+		}
+	}
 	importSeq++
 	id := fmt.Sprintf("imp-%d-%d", importSeq, time.Now().Unix())
 	j := &ImportJob{
@@ -399,7 +409,7 @@ func StartImport(ctx context.Context, d *sql.DB, p ImportParams) string {
 		}()
 		j.run(context.Background(), d, p)
 	}()
-	return id
+	return id, nil
 }
 
 // trimImportJobs 丢弃旧任务，只保留最近 importJobKeep 个（调用方持写锁）。
@@ -418,8 +428,17 @@ func trimImportJobs() {
 	sort.Slice(keys, func(i, j int) bool {
 		return importJobs[keys[i]].seq < importJobs[keys[j]].seq
 	})
-	for _, k := range keys[:len(keys)-importJobKeep] {
-		delete(importJobs, k)
+	// 只淘汰**终态**任务：正在跑的任务被移出表会让轮询立刻 404 JOB_NOT_FOUND，
+	// 表现为"导入任务凭空消失"（B2）。淘汰顺序仍按创建序号从旧到新。
+	excess := len(importJobs) - importJobKeep
+	for _, k := range keys {
+		if excess <= 0 {
+			break
+		}
+		if importTerminal(importJobs[k].Status) {
+			delete(importJobs, k)
+			excess--
+		}
 	}
 }
 
