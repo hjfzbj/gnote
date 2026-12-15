@@ -46,9 +46,16 @@ type GraphResult struct {
 // 一律"清空整个缓存"而非增量失效：缓存 key 是 center，而一次保存可能影响任意 center
 // 的子图，增量失效的判定成本高于重建成本。
 
+// graphCacheKeep 是图谱缓存的条目上限（P4）。
+//
+// 缓存 key 含中心笔记 uid，浏览不同笔记时会持续累积；每条最多 500 节点 + 2000 边。
+// 与 backupJobKeep=64 同量级，按插入序淘汰（ClearGraphCache 的整体替换语义不变）。
+const graphCacheKeep = 64
+
 var (
-	graphMu    sync.RWMutex
-	graphCache = map[string]*GraphResult{}
+	graphMu         sync.RWMutex
+	graphCache      = map[string]*GraphResult{}
+	graphCacheOrder []string
 )
 
 // ClearGraphCache 清空整个图谱缓存。
@@ -58,7 +65,25 @@ var (
 func ClearGraphCache() {
 	graphMu.Lock()
 	graphCache = map[string]*GraphResult{}
+	graphCacheOrder = nil
 	graphMu.Unlock()
+}
+
+// putGraphCache 写入缓存并按插入序淘汰，调用方不得持锁。
+func putGraphCache(key string, res *GraphResult) {
+	graphMu.Lock()
+	defer graphMu.Unlock()
+	if _, ok := graphCache[key]; !ok {
+		graphCacheOrder = append(graphCacheOrder, key)
+	}
+	graphCache[key] = res
+	for len(graphCacheOrder) > graphCacheKeep {
+		old := graphCacheOrder[0]
+		graphCacheOrder = graphCacheOrder[1:]
+		if old != key {
+			delete(graphCache, old)
+		}
+	}
 }
 
 // ── BFS ──────────────────────────────────────────────────────────────
@@ -110,9 +135,7 @@ func Graph(ctx context.Context, d *sql.DB, center string, depth, limit int, all 
 	if err2 != nil {
 		return nil, err2
 	}
-	graphMu.Lock()
-	graphCache[key] = res
-	graphMu.Unlock()
+	putGraphCache(key, res)
 	return res, nil
 }
 
@@ -266,6 +289,10 @@ func bfsGraph(ctx context.Context, d *sql.DB, centerID int64, depth, limit int, 
 			if err != nil {
 				return nil, err
 			}
+			// P4：累积阶段设硬上界。hub 节点的出入链可能远超 2000 条，
+			// 旧写法会先把全部行读进内存、最后再截断；这里一达到上限就关闭
+			// 游标并停止扩散，避免把全图边集读进来。
+			edgeCapped := false
 			for rows.Next() {
 				// a 恒为 **本层这一侧**（= col，即 IN 里命中的那一列），
 				// b 恒为 **对侧**（= other，即待扩散的邻居）。
@@ -298,6 +325,11 @@ func bfsGraph(ctx context.Context, d *sql.DB, centerID int64, depth, limit int, 
 				if !seenEdge[key] {
 					seenEdge[key] = true
 					rawEdges = append(rawEdges, struct{ from, to int64 }{from, to})
+					if len(rawEdges) >= GraphMaxEdges {
+						truncated = true
+						edgeCapped = true
+						break
+					}
 				}
 				// 扩散的是**对侧**，与方向无关
 				if !visited[b] {
@@ -307,6 +339,9 @@ func bfsGraph(ctx context.Context, d *sql.DB, centerID int64, depth, limit int, 
 			_ = rows.Close()
 			if err := rows.Err(); err != nil {
 				return nil, err
+			}
+			if edgeCapped {
+				break
 			}
 		}
 		// 每轮结束后若累计节点已达 limit，立即停止并置 truncated
