@@ -1121,4 +1121,6 @@ const exportReadme = `本压缩包由 notes 导出，可直接回导本系统。
      记录在 metadata.json 的 title 中。
   2. 归档笔记会被一并导出，其 isArchived 标记保存在 metadata.json 中。
   3. 回收站中的笔记不包含在导出包内。
+  4. 代码块示例与裸文本里的 /api/attachments/... 是示例文本，不是链接，
+     包内没有对应文件，可原样保留。
 `
