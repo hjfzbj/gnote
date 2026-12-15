@@ -752,12 +752,13 @@ func SetTaskStatus(ctx context.Context, d *sql.DB, uid string, in TaskStatusInpu
 
 	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
 		var id int64
-		var title, content string
+		var title, content, updatedAt string
 		var version int
 		var deleted sql.NullString
 		if err := conn.QueryRowContext(ctx,
-			`SELECT id, title, content, version, deleted_at FROM notes WHERE uid = ?`, uid).
-			Scan(&id, &title, &content, &version, &deleted); err != nil {
+			`SELECT id, title, content, version, COALESCE(updated_at,''), deleted_at
+			   FROM notes WHERE uid = ?`, uid).
+			Scan(&id, &title, &content, &version, &updatedAt, &deleted); err != nil {
 			if err == sql.ErrNoRows {
 				return apierr.New(apierr.NotFound, "笔记不存在")
 			}
@@ -767,8 +768,7 @@ func SetTaskStatus(ctx context.Context, d *sql.DB, uid string, in TaskStatusInpu
 			return apierr.New(apierr.InvalidArgument, "笔记在回收站中，请先恢复再编辑")
 		}
 		if version != in.Version {
-			conflict = &ConflictPayload{UID: uid, Version: version,
-				Title: title, Content: content}
+			conflict = newConflictPayload(uid, version, title, content, updatedAt)
 			return apierr.New(apierr.VersionConflict, "笔记已在其他设备被修改")
 		}
 
@@ -807,8 +807,7 @@ func SetTaskStatus(ctx context.Context, d *sql.DB, uid string, in TaskStatusInpu
 			return err
 		}
 		if n == 0 {
-			conflict = &ConflictPayload{UID: uid, Version: version,
-				Title: title, Content: content}
+			conflict = newConflictPayload(uid, version, title, content, updatedAt)
 			return apierr.New(apierr.VersionConflict, "笔记已在其他设备被修改")
 		}
 		// 正文变了 → 三个派生索引必须同步重建（与 UpdateNote 一致）

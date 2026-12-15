@@ -29,6 +29,15 @@ type ConflictPayload struct {
 	UpdatedAt string `json:"updatedAt"`
 }
 
+// newConflictPayload 统一构造 409 载荷（B6）。
+//
+// UpdatedAt 必须与 Version 同源、在同一事务里读取：前端冲突弹窗用"服务端最后
+// 更新时间"告诉用户对方是什么时候改的。漏填会让 B 端看到 0001-01-01 或空串。
+func newConflictPayload(uid string, version int, title, content, updatedAt string) *ConflictPayload {
+	return &ConflictPayload{UID: uid, Version: version, Title: title,
+		Content: content, UpdatedAt: updatedAt}
+}
+
 // ── uid ──────────────────────────────────────────────────────────────
 
 // uidRe 是 1.3 / 5.17.3 的 uid 格式：22 字符 base64url（16 字节随机数）。
@@ -308,12 +317,13 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 		}
 	}()
 	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
-		var curTitle, curContent, curMeta string
+		var curTitle, curContent, curMeta, curUpdated string
 		var curVersion int
 		var deleted sql.NullString
 		err := conn.QueryRowContext(ctx,
-			`SELECT id, title, content, metadata, version, deleted_at FROM notes WHERE uid = ?`, uid).
-			Scan(&id, &curTitle, &curContent, &curMeta, &curVersion, &deleted)
+			`SELECT id, title, content, metadata, version, COALESCE(updated_at,''), deleted_at
+			   FROM notes WHERE uid = ?`, uid).
+			Scan(&id, &curTitle, &curContent, &curMeta, &curVersion, &curUpdated, &deleted)
 		if err == sql.ErrNoRows {
 			return apierr.New(apierr.NotFound, "笔记不存在")
 		}
@@ -324,8 +334,7 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 			return apierr.New(apierr.InvalidArgument, "笔记在回收站中，请先恢复再编辑")
 		}
 		if curVersion != in.Version {
-			conflict = &ConflictPayload{UID: uid, Version: curVersion,
-				Title: curTitle, Content: curContent}
+			conflict = newConflictPayload(uid, curVersion, curTitle, curContent, curUpdated)
 			return apierr.New(apierr.VersionConflict, "笔记已在其他设备被修改")
 		}
 		// P3：派生索引只在正文真正变化时重算。改封面 / 别名 / 自定义属性时
@@ -382,8 +391,7 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 			return err
 		}
 		if n == 0 {
-			conflict = &ConflictPayload{UID: uid, Version: curVersion,
-				Title: curTitle, Content: curContent}
+			conflict = newConflictPayload(uid, curVersion, curTitle, curContent, curUpdated)
 			return apierr.New(apierr.VersionConflict, "笔记已在其他设备被修改")
 		}
 		// 5.5.1：链接与提及与正文在同一事务内同步重建
