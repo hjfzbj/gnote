@@ -504,14 +504,19 @@ export function save(
   const gen = (saveGen.get(it.uid) ?? 0) + 1
   saveGen.set(it.uid, gen)
   // ② 所有网络事务串行执行（B3）。
-  const run = saveChain.then(() => saveItem(it, gen, opts.manual === true, draftOk))
-  saveChain = run.catch(() => false)
-  // 最新一发收尾后清掉序号，避免 Map 无界增长。
-  void run
-    .finally(() => {
-      if (saveGen.get(it.uid) === gen) saveGen.delete(it.uid)
-    })
+  //
+  // 链尾再兜一层 `catch(() => false)`：`save()` 的契约是 `Promise<boolean>`，
+  // `saveItem` 的 catch 分支里仍可能抛出（典型是 `handleConflict` 调用 UI 回调时
+  // 抛错）。若不兜住，调用方拿到的是 rejected Promise，未 await 的调用会触发
+  // `unhandledrejection`，而保存失败的正确语义是"没保存成功"，不是崩溃。
+  const run = saveChain
+    .then(() => saveItem(it, gen, opts.manual === true, draftOk))
     .catch(() => false)
+  saveChain = run
+  // 最新一发收尾后清掉序号，避免 Map 无界增长。run 已保证不会 reject。
+  void run.finally(() => {
+    if (saveGen.get(it.uid) === gen) saveGen.delete(it.uid)
+  })
   return run
 }
 
