@@ -1014,10 +1014,17 @@ async function onMenuSelect(key: string): Promise<void> {
     if (!t) return
     switch (key) {
       case 'rename': {
+        const oldName = t.name
         const name = window.prompt('重命名为', t.name)
         if (!name || name === t.name) return
         await api.put(`/api/tags/${t.id}`, { name })
         await loadTags()
+        // D2：标签层级是纯前端按 `/` 拆段的表达（5.15.2），改名**刻意不级联**。
+        // 不提示的话，用户会以为 `工作/会议` 跟着变成了 `职场/会议`。
+        const childCount = tags.value.filter(tg => tg.name.startsWith(oldName + '/')).length
+        if (childCount > 0) {
+          pushToast(`有 ${childCount} 个子标签未跟随改名，请在标签管理中逐个调整`, 'info')
+        }
         return
       }
       case 'color': {
