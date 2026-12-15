@@ -10,15 +10,29 @@ import (
 	"testing"
 )
 
-func TestTitleIndexLookupSemantics(t *testing.T) {
+// preserveIndexGlobals 快照并还原包级标题/提及索引。
+// 重建过索引的用例（导入全流程、每日笔记挂钩）必须调用，否则会把其它用例
+// 逼出"索引未构建 → 回落 SQL"的路径，产生与改动无关的连锁失败。
+func preserveIndexGlobals(t *testing.T) {
+	t.Helper()
 	titleMu.Lock()
 	prevIndex, prevKeys, prevBuilt := titleIndex, titleKeys, titleBuilt
 	titleMu.Unlock()
+	mentionMu.Lock()
+	prevMentionIndex, prevMentionKeys := mentionIndex, mentionKeys
+	mentionMu.Unlock()
 	t.Cleanup(func() {
 		titleMu.Lock()
 		titleIndex, titleKeys, titleBuilt = prevIndex, prevKeys, prevBuilt
 		titleMu.Unlock()
+		mentionMu.Lock()
+		mentionIndex, mentionKeys = prevMentionIndex, prevMentionKeys
+		mentionMu.Unlock()
 	})
+}
+
+func TestTitleIndexLookupSemantics(t *testing.T) {
+	preserveIndexGlobals(t)
 
 	replaceTitleIndex([]titleSeed{
 		{ID: 1, UID: "uid-1", Title: "Foo", UpdatedAt: "2026-01-01T00:00:00Z"},

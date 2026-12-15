@@ -8,6 +8,31 @@ import (
 	"unicode/utf8"
 )
 
+// TestExcerptMatchesListSubstr 锁定"短预览摘要"与"列表 SQL substr"同口径：
+// 列表端点用 SQLite substr(content,1,200)（按字符）后再 cleanExcerpt，
+// Go 实现必须给出相同结果，否则悬停预览与列表摘要会不一致。
+
+func TestExcerptMatchesListSubstr(t *testing.T) {
+	_, d := newCoverTestDB(t)
+	cases := []string{
+		"中文短句",
+		strings.Repeat("中", 201),
+		strings.Repeat("😀", 220),
+		strings.Repeat("a中", 150),
+		"第一行\n\n  第二行\t结尾",
+	}
+	for _, in := range cases {
+		var cut string
+		if err := d.QueryRow(`SELECT substr(?, 1, 200)`, in).Scan(&cut); err != nil {
+			t.Fatalf("SQLite substr 失败：%v", err)
+		}
+		want := cleanExcerpt(cut)
+		if got := ExcerptOf(in); got != want {
+			t.Fatalf("摘要与列表口径不一致：\n got=%q\nwant=%q", got, want)
+		}
+	}
+}
+
 func TestExcerptOfCutsOnRuneBoundary(t *testing.T) {
 	cases := []struct {
 		name string

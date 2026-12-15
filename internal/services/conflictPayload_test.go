@@ -4,7 +4,22 @@ package services
 
 import (
 	"testing"
+	"time"
 )
+
+// assertUpdatedAt 断言载荷带非空且可解析的 RFC3339 时间（3.1 契约）。
+func assertUpdatedAt(t *testing.T, got, want string) {
+	t.Helper()
+	if got == "" {
+		t.Fatalf("冲突载荷 updatedAt 为空")
+	}
+	if got != want {
+		t.Fatalf("冲突载荷 updatedAt = %q，期望 %q", got, want)
+	}
+	if _, err := time.Parse(time.RFC3339, got); err != nil {
+		t.Fatalf("冲突载荷 updatedAt 不是 RFC3339：%q（%v）", got, err)
+	}
+}
 
 func TestConflictPayloadCarriesUpdatedAt(t *testing.T) {
 	ctx, d := newCoverTestDB(t)
@@ -33,9 +48,7 @@ func TestConflictPayloadCarriesUpdatedAt(t *testing.T) {
 		if c == nil || err == nil {
 			t.Fatalf("期望版本冲突，实际 conflict=%v err=%v", c, err)
 		}
-		if c.UpdatedAt != n.UpdatedAt {
-			t.Fatalf("冲突载荷 updatedAt = %q，期望 %q", c.UpdatedAt, n.UpdatedAt)
-		}
+		assertUpdatedAt(t, c.UpdatedAt, n.UpdatedAt)
 	})
 
 	t.Run("SetTaskStatus", func(t *testing.T) {
@@ -45,9 +58,7 @@ func TestConflictPayloadCarriesUpdatedAt(t *testing.T) {
 		if c == nil || err == nil {
 			t.Fatalf("期望版本冲突，实际 conflict=%v err=%v", c, err)
 		}
-		if c.UpdatedAt != n.UpdatedAt {
-			t.Fatalf("冲突载荷 updatedAt = %q，期望 %q", c.UpdatedAt, n.UpdatedAt)
-		}
+		assertUpdatedAt(t, c.UpdatedAt, n.UpdatedAt)
 	})
 
 	t.Run("RestoreVersion", func(t *testing.T) {
@@ -61,8 +72,33 @@ func TestConflictPayloadCarriesUpdatedAt(t *testing.T) {
 		if c == nil || err == nil {
 			t.Fatalf("期望版本冲突，实际 conflict=%v err=%v", c, err)
 		}
-		if c.UpdatedAt != n.UpdatedAt {
-			t.Fatalf("冲突载荷 updatedAt = %q，期望 %q", c.UpdatedAt, n.UpdatedAt)
+		assertUpdatedAt(t, c.UpdatedAt, n.UpdatedAt)
+	})
+
+	t.Run("MergeNotes", func(t *testing.T) {
+		src, err := CreateNote(ctx, d, CreateNoteInput{
+			Title: "合并源", Content: "源正文",
+		}, "2026-12-15T10:00:00Z")
+		if err != nil {
+			t.Fatalf("建源笔记失败：%v", err)
 		}
+		tgt, err := CreateNote(ctx, d, CreateNoteInput{
+			Title: "合并目标", Content: "目标正文",
+		}, "2026-12-15T10:00:00Z")
+		if err != nil {
+			t.Fatalf("建目标笔记失败：%v", err)
+		}
+		_, mc, err := MergeNotes(ctx, d, MergeInput{
+			SourceUID: src.UID, SourceVersion: src.Version + 5,
+			TargetUID: tgt.UID, TargetVersion: tgt.Version,
+		}, "2026-12-15T10:05:00Z")
+		if mc == nil || err == nil {
+			t.Fatalf("期望合并冲突，实际 conflict=%v err=%v", mc, err)
+		}
+		if mc.Source == nil || mc.Target == nil {
+			t.Fatalf("合并冲突必须同时带 source/target：%+v", mc)
+		}
+		assertUpdatedAt(t, mc.Source.UpdatedAt, src.UpdatedAt)
+		assertUpdatedAt(t, mc.Target.UpdatedAt, tgt.UpdatedAt)
 	})
 }
