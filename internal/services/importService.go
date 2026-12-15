@@ -156,6 +156,11 @@ type ImportReport struct {
 // ImportJob 是一个导入任务。
 //
 // 导出给 HTTP 的字段直接由 JSON tag 决定；带小写字段的均为内部状态。
+// ImportJob 是一次导入任务的内存状态。
+//
+// 并发约定（B1）：后台 run 侧在 importMu 写锁下**只整体替换** Notes / Assets /
+// Options 指针与 Warnings 切片，不原地改写指针对象或切片底层数组；读取侧因此
+// 可以在同一把读锁内做浅拷贝 + 指针/切片复制，复制完成后不再持有共享引用。
 type ImportJob struct {
 	ID           string             `json:"id"`
 	Status       string             `json:"status"`
@@ -423,9 +428,14 @@ func trimImportJobs() {
 // 返回**副本**：直接把内部对象交给 HTTP 层会让并发的后台 goroutine 改写它时
 // 产生数据竞争（`-race` 下必挂）。
 func GetImportJob(id string) (*ImportJob, *apierr.Error) {
+	// B1：查表与复制必须在**同一个读锁区间**内完成。
+	//
+	// 原实现的锁只包住 importJobs[id]，随后的 cp := *j 与 Warnings / Assets /
+	// Notes 复制都在锁外；而后台 run 的 setStatus / setProgress / warn 等会并发
+	// 改写这些字段，轮询端点与导入执行并发时属必然发生的竞态（-race 必现）。
 	importMu.RLock()
+	defer importMu.RUnlock()
 	j, ok := importJobs[id]
-	importMu.RUnlock()
 	if !ok {
 		return nil, apierr.New(apierr.JobNotFound, "导入任务不存在（可能服务已重启）")
 	}

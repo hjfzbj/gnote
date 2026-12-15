@@ -2,6 +2,9 @@
 web/node_modules/
 node_modules/
 
+# 交互工具上传的原始附件目录（评审报告已归档到 docs/，此处不重复入库）
+/.uploads/
+
 # 构建产物
 web/dist/
 /dist/
