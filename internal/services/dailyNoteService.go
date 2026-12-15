@@ -97,6 +97,19 @@ func GetOrCreateDailyNote(ctx context.Context, d *sql.DB, date, now string) (*Da
 	if err != nil {
 		return nil, err
 	}
+	// B4：每日笔记由定时 / 用户触发的**新建**走的是裸 INSERT，绕过了 UpdateNote 的
+	// 提交后链路。不补这几步会出现：
+	//   · 新建的今日笔记在搜索缓存里不可见（最长 30 s，或直到下一次写入）；
+	//   · `[[2026-12-15]]` 解析不到当天笔记（标题索引缺项）；
+	//   · 图谱缓存仍停留在"这天没有笔记"的旧视图；
+	//   · 今日统计少一次新建编辑，热图当天空白。
+	if out.Created && out.Note != nil {
+		n := out.Note
+		UpdateMentionIndex(n.ID, n.UID, n.Title,
+			aliasesFromMetadata(string(n.Metadata)), n.UpdatedAt)
+		ClearGraphCache()
+		InvalidateSearchCache()
+	}
 	return out, nil
 }
 
@@ -123,6 +136,10 @@ func createDailyNote(ctx context.Context, conn *sql.Conn, date, now string, out 
 	if err != nil {
 		return err
 	}
+	// B4：新建也是一次编辑，必须进今日统计（与所有写正文路径同口径）。
+	// 统计失败**不得回滚笔记创建**：日记本身是用户要的结果，热图少一格是次要损失。
+	// 故显式忽略错误（recordDailyStat 内部是 upsert，不会留下半行）。
+	_ = recordDailyStat(ctx, conn, noteID, "", "", now)
 	if _, err := conn.ExecContext(ctx,
 		`INSERT INTO daily_notes(date, note_id) VALUES(?, ?)`, date, noteID); err != nil {
 		return err
