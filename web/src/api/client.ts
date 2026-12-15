@@ -407,6 +407,23 @@ export async function downloadFile(path: string, fallbackName: string): Promise<
   }
 
   const name = filenameFromDisposition(res.headers.get('Content-Disposition')) ?? fallbackName
+  /*
+   * P8：大文件提示。
+   *
+   * `fetch → Blob` 必须先把整个响应收进内存才能触发保存，导出包含 500 MB 资源时
+   * 浏览器会在一段时间里"看起来卡住"。这里在开始落盘时给出可解释的反馈，
+   * 用户不会误以为页面挂了而反复点击。
+   * 动态 import：API 层不静态依赖 UI 层，避免循环引用与首屏包体增加。
+   */
+  const LARGE_DOWNLOAD_BYTES = 50 * 1024 * 1024
+  if (blob.size >= LARGE_DOWNLOAD_BYTES) {
+    void import('../ui/toast').then(({ pushToast }) => {
+      pushToast(
+        `文件较大（${Math.round(blob.size / 1024 / 1024)} MB），已接收完成，正在保存；浏览器短暂卡顿属正常现象`,
+        'info',
+      )
+    })
+  }
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
