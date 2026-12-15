@@ -364,7 +364,8 @@ node scripts/verify/m34sup/check_p.mjs
   此路径会提前拦截并明确提示。
 - 导入时 `srcset` 与 `assetPolicy=keep` 下的参考式资源链接不做本地化，报告会明确告警。
 - 前端 `html: false`，原始 `<img>` 标签以源码文本呈现（渲染请改用 Markdown 图片语法）。
-- 单篇 DOCX / PDF 导出的图片解析未过滤 MIME。
+- 单篇 DOCX / PDF 导出只嵌入登记为 `image/png`、`image/jpeg`、`image/gif` 的附件；
+  webp / avif 等按「未嵌入」降级，不会为读文件白跑一次。
 
 完整规格与「明确不纳入」清单见 [`笔记软件设计方案书v69.md`](笔记软件设计方案书v69.md)
 第 1 章与第 14 章。
