@@ -417,6 +417,14 @@ function openRecent(uid: string): void {
       </div>
 
       <!--
+        D3：查询串语法边界。
+        这是**独立静态元素**，不挂进 sp-recents、也不带 v-if：
+        最近搜索为空（首次使用）时也必须能看到，避免用户反复尝试
+        `foo AND bar` 却得不到预期结果。
+      -->
+      <p class="sp-syntax-hint">支持空格分词与引号短语；不支持 AND / OR / NOT 等操作符</p>
+
+      <!--
         4.8：未输入时展示**最近搜索**（最多 10 条，纯本地）。
         独立成行而不是塞进输入框那一排：输入框右侧已有范围分段控件，
         再挤进几个词会让顶栏在小屏上换行，而这一行本身只在空输入时出现。
@@ -683,6 +691,13 @@ function openRecent(uid: string): void {
   font-size: var(--fs-12);
   color: var(--c-warning);
   background: var(--c-surface);
+}
+/* D3：查询语法说明行（静态、始终可见）。 */
+.sp-syntax-hint {
+  margin: 0;
+  padding: var(--sp-2) var(--sp-4);
+  font-size: var(--fs-12);
+  color: var(--c-muted);
 }
 .sp-err {
   margin: 0;
