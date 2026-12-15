@@ -183,13 +183,18 @@ func cleanExcerpt(s string) string {
 func codePoints(s string) int { return utf8.RuneCountInString(s) }
 
 // ExcerptOf 供 ?fields=excerpt 复用同一套摘要规则（6.2 的悬停预览）。
-func ExcerptOf(content string) string { return cleanExcerpt(content[:min(len(content), 200)]) }
+func ExcerptOf(content string) string { return cleanExcerpt(truncateRuneCount(content, 200)) }
 
-func min(a, b int) int {
-	if a < b {
-		return a
+// truncateRuneCount 按 **Unicode 码点**截断（B5）。
+//
+// 旧写法 `content[:min(len(content), 200)]` 按字节切：中文 3 字节/字，200 字节
+// 正好落在第 67 个汉字的中间，摘要是非法 UTF-8，JSON 编码后显示为乱码 / 替换符。
+// 先数字符数未超限直接返回，避免为大正文无谓分配 []rune。
+func truncateRuneCount(s string, n int) string {
+	if utf8.RuneCountInString(s) <= n {
+		return s
 	}
-	return b
+	return string([]rune(s)[:n])
 }
 
 // ── 列表 ─────────────────────────────────────────────────────────────
