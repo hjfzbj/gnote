@@ -295,6 +295,8 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 	// 【第二十六轮】保存前的正文快照：提交后要拿它算出"本次被删掉的附件引用"。
 	// curContent 是事务闭包内的局部变量，必须提升出来才能跨提交边界使用。
 	var oldContent string
+	// P3：正文是否变化，事务内赋值、提交后还要用于跳过附件复查。
+	var contentChanged bool
 	// 同 CreateNote 的 F6：定向回填在事务内跑，新 key 需先临时登记；
 	// 未提交（含 COMMIT 失败）时靠 undo 撤销。
 	var undoStage func()
@@ -325,6 +327,11 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 				Title: curTitle, Content: curContent}
 			return apierr.New(apierr.VersionConflict, "笔记已在其他设备被修改")
 		}
+		// P3：派生索引只在正文真正变化时重算。改封面 / 别名 / 自定义属性时
+		// title+content 逐字节未变，全量删插 note_links / tasks 与重写提及
+		// 都是无效写放大（note_links/tasks 的 DELETE+INSERT 会产生 WAL 帧）。
+		// ClearGraphCache / UpdateMentionIndex 等提交后链路仍无条件执行。
+		contentChanged = curContent != in.Content
 		// 5.9：每次改动**前**插入旧内容（普通编辑，参与 15 分钟去重窗口）
 		//
 		// 【第 32 轮 · 修真实缺陷】正文与标题**都没变**时不记。
@@ -379,8 +386,10 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 			return apierr.New(apierr.VersionConflict, "笔记已在其他设备被修改")
 		}
 		// 5.5.1：链接与提及与正文在同一事务内同步重建
-		if err := RebuildLinks(ctx, conn, id, in.Content, now); err != nil {
-			return err
+		if contentChanged {
+			if err := RebuildLinks(ctx, conn, id, in.Content, now); err != nil {
+				return err
+			}
 		}
 		// 【第二十轮 · P1】正文 / metadata 重新引用了待清理队列里的附件 ⇒ 就地拉回。
 		// 与 MarkUnusedAttachments 成对：删了又加回来、补插刚上传的附件，都不该
@@ -403,8 +412,10 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 				return err
 			}
 		}
-		if err := WriteMentions(ctx, conn, id, hits, now); err != nil {
-			return err
+		if contentChanged {
+			if err := WriteMentions(ctx, conn, id, hits, now); err != nil {
+				return err
+			}
 		}
 		// 5.5.2 定向回填：本笔记**新出现或内容变了**的 key（5.5.2 末段判定口径），
 		// 历史笔记中可能已提到它。未变化与已删除的 key 不处理。
@@ -419,8 +430,10 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 			}
 		}
 		// 5.7.1：正文变了 → tasks 必须重建（先删后插）。
-		if err := RebuildTasks(ctx, conn, id, in.Content, now); err != nil {
-			return err
+		if contentChanged {
+			if err := RebuildTasks(ctx, conn, id, in.Content, now); err != nil {
+				return err
+			}
 		}
 		// 5.8.2：增量统计只累计正增量，删除内容不倒扣目标进度。
 		if err := recordDailyStat(ctx, conn, id, curContent, in.Content, now); err != nil {
@@ -447,7 +460,10 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 	// 【第二十六轮】正文里被整段删掉的图片 markdown 同理：用户已经保存，
 	// 这张图就必须立刻出现在待清理队列，而不是等次日 04:00 的补标（还被
 	// 24 h 宽限与版本闸门卡住）。只处理"旧有、新无"的 uid，不动一直在用的图。
-	ReleaseRemovedBodyAttachments(ctx, d, oldContent, in.Content, now)
+	// P3：正文未变时不可能有"本次删掉的附件引用"，跳过这次全表复查。
+	if contentChanged {
+		ReleaseRemovedBodyAttachments(ctx, d, oldContent, in.Content, now)
+	}
 	return n, nil, nil
 }
 
