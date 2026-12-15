@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"net/http"
@@ -204,6 +205,13 @@ func (h *NoteHandler) Update(c *gin.Context) {
 		WriteError(c, apierr.New(apierr.InvalidArgument, "version 必须大于等于 1（1.0 乐观锁红线）"))
 		return
 	}
+	// B8：metadata 必须是 JSON 对象。缺失（nil）表示不更新；显式提交非对象
+	// （字符串 / 数字 / 数组 / null）必须拒绝，否则 SetMentionTruncated 会把
+	// 反序列化失败的输入归一成 `{}`，表现为"静默清空整篇属性"且 version 照常推进。
+	if req.Metadata != nil && !isJSONObject(req.Metadata) {
+		WriteError(c, apierr.New(apierr.InvalidArgument, "metadata 必须是 JSON 对象"))
+		return
+	}
 	n, conflict, err := services.UpdateNote(c.Request.Context(), h.db, uid,
 		services.UpdateNoteInput{Title: req.Title, Content: req.Content,
 			Metadata: req.Metadata, Version: req.Version}, services.NowISO())
@@ -216,6 +224,15 @@ func (h *NoteHandler) Update(c *gin.Context) {
 		return
 	}
 	WriteData(c, n)
+}
+
+// isJSONObject 判断原始请求体是否为合法 JSON 对象（首非空白字符为 `{`）。
+//
+// 只做入口校验，不替代 services.SetMentionTruncated 的读侧兜底：后者防御库里
+// 已存在的脏数据，删掉会让 json.Unmarshal 错误冒泡成 500。
+func isJSONObject(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && trimmed[0] == '{' && json.Valid(trimmed)
 }
 
 // Trash / Restore 是软删除与恢复。
