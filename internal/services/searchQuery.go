@@ -121,7 +121,7 @@ func Search(ctx context.Context, d *sql.DB, p SearchParams) (*SearchResult, erro
 		listArgs := append(append([]interface{}{}, args...), searchCacheMaxRows) //nolint:gocritic
 		rows, err := d.QueryContext(ctx,
 			`SELECT n.uid, n.title, n.is_archived,
-			        snippet(notes_fts, 1, '<mark>', '</mark>', '…', 64) AS excerpt,
+			        snippet(notes_fts, 1, char(1), char(2), '…', 64) AS excerpt,
 			        bm25(notes_fts, 10.0, 1.0, 5.0)                    AS score`+where+`
 			 ORDER BY score, n.id
 			 LIMIT ?`, listArgs...)
@@ -177,13 +177,23 @@ func matchErr(err error) error {
 
 // ── 摘要（5.4.3.1 的 XSS 防线）───────────────────────────────────────
 //
-// snippet() 返回的是**带 <mark> 的原文片段，原文不做任何转义**。若原样返回前端并用
+// snippet() 返回的是**带高亮标记的原文片段，原文不做任何转义**。若原样返回前端并用
 // v-html 渲染高亮，正文里写一句 <img src=x onerror=...> 就会执行 —— 这是自托管单用户
 // 系统里最容易被忽视的存储型 XSS。
 //
 // 本项目的**唯一实现**是"服务端返回纯文本 + 偏移量"，不存在服务端拼 HTML 的第二条路径。
+//
+// B7：高亮标记必须用**正文里不可能出现的哨兵字符**（U+0001 / U+0002），不能用
+// `<mark>`/`</mark>`。后者是合法正文：用户写一段 `<mark>示例</mark>`，旧实现会把
+// 用户自己的标签当高亮标记剥掉，并生成一段并不存在的命中区间。
 
-// stripMarks 剥掉 <mark> / </mark>，返回纯文本与相对**最终 excerpt** 的码点区间。
+// searchMarkStart / searchMarkEnd 与 snippet() 的第 3、4 个参数必须保持一致。
+const (
+	searchMarkStart = "\x01"
+	searchMarkEnd   = "\x02"
+)
+
+// stripMarks 剥掉哨兵标记，返回纯文本与相对**最终 excerpt** 的码点区间。
 //
 // 顺序不可颠倒：必须先剥标记、再计算区间。剥标记会改变字符位置，
 // 先算区间再剥标记必然错位（5.4.3.1）。
@@ -193,12 +203,10 @@ func stripMarks(raw string) (string, []SearchMatch) {
 	matches := []SearchMatch{}
 	out := 0 // 输出码点计数
 	for i := 0; i < len(runes); {
-		if runes[i] == '<' && runeHasPrefix(runes, i, "<mark>") {
-			i += len("<mark>")
+		if runes[i] == '\x01' {
+			i++
 			start := out
-			// 注意：此处**不要**写成 !(A && B) 的德摩根等价式之外的形式；
-			// staticcheck 的 QF1001 会要求展开为 !A || !B，两者等价但后者是惯用写法。
-			for i < len(runes) && (runes[i] != '<' || !runeHasPrefix(runes, i, "</mark>")) {
+			for i < len(runes) && runes[i] != '\x02' {
 				b.WriteRune(runes[i])
 				out++
 				i++
@@ -207,7 +215,7 @@ func stripMarks(raw string) (string, []SearchMatch) {
 				matches = append(matches, SearchMatch{Start: start, End: out})
 			}
 			if i < len(runes) {
-				i += len("</mark>")
+				i++ // 跳过 \x02
 			}
 			continue
 		}
@@ -219,16 +227,4 @@ func stripMarks(raw string) (string, []SearchMatch) {
 		matches = []SearchMatch{}
 	}
 	return b.String(), matches
-}
-
-func runeHasPrefix(runes []rune, i int, p string) bool {
-	if i+len(p) > len(runes) {
-		return false
-	}
-	for k := 0; k < len(p); k++ {
-		if runes[i+k] != rune(p[k]) {
-			return false
-		}
-	}
-	return true
 }
