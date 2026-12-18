@@ -109,10 +109,11 @@ func CSRF() gin.HandlerFunc {
 // LoginLimiter 登录端点限流：按来源 IP **5 次/分钟**，触发返回 429 带 Retry-After；
 // 连续 10 次失败后对该 IP **加倍退避**（内存计数，无需持久化）。
 type LoginLimiter struct {
-	mu      sync.Mutex
-	perIP   map[string]*ipState
-	perMin  int // 每分钟允许次数（5.1：5）
-	failMax int // 连续失败达此值后开始加倍退避
+	mu        sync.Mutex
+	perIP     map[string]*ipState
+	perMin    int // 每分钟允许次数（5.1：5）
+	failMax   int // 连续失败达此值后开始加倍退避
+	lastSweep time.Time
 }
 
 type ipState struct {
@@ -141,9 +142,15 @@ func (l *LoginLimiter) Allow(ip string) (bool, int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	now := time.Now()
+	// B9：顺手清理完全空闲的 IP 状态。每个 IP 一个 rate.Limiter + 退避字段，
+	// 长期运行下会随来源 IP 单调增长（NAT / 扫描器 / 爬虫都在制造新 IP）。
+	// 不用独立 ticker goroutine：测试里会留下永不停止的定时器，且服务关闭时
+	// 还要额外管理生命周期；挂在 Allow 上每分钟最多扫一次，代价可忽略。
+	l.sweepLocked(now)
+
 	st, ok := l.perIP[ip]
 	if !ok {
-		// rate.Every 控制补充间隔，burst 允许一次突发（首次登录连点几次不该被拒）。
 		// rate.Every 控制补充间隔，burst 允许一次突发（首次登录连点几次不该被拒）。
 		st = &ipState{lim: rate.NewLimiter(
 			rate.Every(time.Minute/time.Duration(l.perMin)), l.perMin)}
@@ -151,7 +158,7 @@ func (l *LoginLimiter) Allow(ip string) (bool, int) {
 	}
 
 	// 退避期内一律拒绝。
-	if !st.until.IsZero() && time.Now().Before(st.until) {
+	if !st.until.IsZero() && now.Before(st.until) {
 		return false, int(time.Until(st.until).Seconds()) + 1
 	}
 	st.until = time.Time{}
@@ -160,6 +167,31 @@ func (l *LoginLimiter) Allow(ip string) (bool, int) {
 		return false, 60
 	}
 	return true, 0
+}
+
+// sweepLocked 删除完全空闲的 IP 状态（调用方持锁）。
+//
+// 判据必须同时满足：没有失败计数、没有退避、没有未到期的封禁、令牌桶已回满。
+// 只按"最后一次访问时间"清会让正在退避的 IP 提前解禁；只看 tokens 会漏掉
+// 处于 backoff 但近期没请求的 IP。
+func (l *LoginLimiter) sweepLocked(now time.Time) {
+	if !l.lastSweep.IsZero() && now.Sub(l.lastSweep) < time.Minute {
+		return
+	}
+	l.lastSweep = now
+	for ip, st := range l.perIP {
+		if st.fails != 0 || st.backoff != 0 {
+			continue
+		}
+		if !st.until.IsZero() && now.Before(st.until) {
+			continue
+		}
+		// 令牌桶未回满说明这一分钟内还有请求，保留。
+		if st.lim.Tokens() < float64(l.perMin) {
+			continue
+		}
+		delete(l.perIP, ip)
+	}
 }
 
 // RecordFailure 记录一次失败；连续达到上限后启动/加倍退避。

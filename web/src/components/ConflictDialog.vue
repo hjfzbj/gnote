@@ -5,9 +5,9 @@
 // 二选一意味着必有一方的编辑成果消失——"放弃我的"这一侧从未成功 PUT 过，因此
 // 不在版本历史里，一旦丢弃就是无任何痕迹的永久丢失。先保证两边都还在，再谈取舍。
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { api } from '../api/client'
 import { pushToast } from '../ui/toast'
 import type { ConflictPayload } from '../sync/save'
+import { createCopyFromConflict } from '../sync/conflictCopy'
 import { diffRows, type DiffRow } from '../markdown/difflines'
 import DiffTable from './DiffTable.vue'
 
@@ -84,11 +84,18 @@ async function saveAsCopy(): Promise<void> {
   if (!p || saving.value) return
   saving.value = true
   try {
-    // 零后端改动：复用已有的 POST /api/notes。
-    await api.post('/api/notes', {
-      title: `${p.localTitle || p.title}（冲突副本）`,
-      content: p.localContent,
-    })
+    /*
+     * D8：副本不再只有标题 + 正文。
+     *
+     * 顺序写死在 createCopyFromConflict：GET 原笔记 → POST 副本 → PUT metadata →
+     * PUT tags。GET / POST 失败时副本尚未创建，必须保持弹窗打开（绝不能 emit，
+     * 否则调用方会 settleConflict 清掉队列与草稿，内容三无）；副本建成后属性
+     * 补齐失败只提示、不阻塞收口 —— 正文已经安全落库。
+     */
+    const r = await createCopyFromConflict(p)
+    if (r.partial) {
+      pushToast('副本已创建，但部分属性未复制（metadata / 标签）；正文已保存', 'info')
+    }
     emit('resolve', 'copy')
   } catch (e) {
     pushToast(

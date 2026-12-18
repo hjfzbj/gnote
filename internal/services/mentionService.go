@@ -47,17 +47,19 @@ var (
 // 而倒排表是进程内结构、只由单篇保存路径维护，不重建会让提及面板停留在导入前的数据。
 func RebuildMentionIndex(ctx context.Context, d *sql.DB) error {
 	rows, err := d.QueryContext(ctx,
-		`SELECT id, uid, title, aliases FROM notes WHERE deleted_at IS NULL`)
+		`SELECT id, uid, title, aliases, COALESCE(updated_at, '')
+		   FROM notes WHERE deleted_at IS NULL`)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = rows.Close() }()
 	idx := map[string][]mentionRef{}
 	keys := map[int64][]string{}
+	seeds := []titleSeed{}
 	for rows.Next() {
 		var id int64
-		var uid, title, aliases string
-		if err := rows.Scan(&id, &uid, &title, &aliases); err != nil {
+		var uid, title, aliases, updatedAt string
+		if err := rows.Scan(&id, &uid, &title, &aliases, &updatedAt); err != nil {
 			return err
 		}
 		ref := mentionRef{ID: id, UID: uid, Title: title}
@@ -65,6 +67,8 @@ func RebuildMentionIndex(ctx context.Context, d *sql.DB) error {
 			idx[k] = append(idx[k], ref)
 			keys[id] = append(keys[id], k)
 		}
+		seeds = append(seeds, titleSeed{ID: id, UID: uid, Title: title,
+			Aliases: aliases, UpdatedAt: updatedAt})
 	}
 	if err := rows.Err(); err != nil {
 		return err
@@ -73,6 +77,8 @@ func RebuildMentionIndex(ctx context.Context, d *sql.DB) error {
 	mentionIndex = idx
 	mentionKeys = keys
 	mentionMu.Unlock()
+	// P2：同一次扫描顺带全量重建标题索引，避免启动 / 导入完成后再扫一遍 notes。
+	replaceTitleIndex(seeds)
 	return nil
 }
 
@@ -100,9 +106,11 @@ func mentionKeysOf(title, aliases string) []string {
 // 先摘掉该笔记**已登记**的旧 key（靠反向索引 mentionKeys 精确定位，不必遍历全表），
 // 再登记新 key。改名后旧键对应的 note_mentions 行按 5.5.3 方案 A 保留（最终一致），
 // 但**内存倒排表的 key 必须更新**，否则旧标题会继续被识别成指向本笔记。
-func UpdateMentionIndex(noteID int64, uid, title, aliases string) {
+//
+// P2：同时更新标题索引（wiki 链接解析），二者必须在同一处挂钩，否则改名 / 新建后
+// `[[标题]]` 在重启前解析不到。updatedAt 是本次写库后的 updated_at（RFC3339）。
+func UpdateMentionIndex(noteID int64, uid, title, aliases, updatedAt string) {
 	mentionMu.Lock()
-	defer mentionMu.Unlock()
 	for _, k := range mentionKeys[noteID] {
 		refs := mentionIndex[k]
 		kept := refs[:0]
@@ -127,6 +135,9 @@ func UpdateMentionIndex(noteID int64, uid, title, aliases string) {
 	} else {
 		mentionKeys[noteID] = newKeys
 	}
+	mentionMu.Unlock()
+	// 锁外更新标题索引：两者不共享锁，避免嵌套顺序问题。
+	updateTitleIndex(noteID, uid, title, aliases, updatedAt)
 }
 
 // StageMentionKeys 在**事务内**把本笔记的标题 / 别名临时登记进倒排表，
@@ -180,7 +191,6 @@ func StageMentionKeys(noteID int64, uid, title, aliases string) func() {
 // DropMentionIndex 摘掉一篇笔记（软删除 / 彻底删除后调用）。
 func DropMentionIndex(noteID int64) {
 	mentionMu.Lock()
-	defer mentionMu.Unlock()
 	for _, k := range mentionKeys[noteID] {
 		refs := mentionIndex[k]
 		kept := refs[:0]
@@ -196,6 +206,10 @@ func DropMentionIndex(noteID int64) {
 		}
 	}
 	delete(mentionKeys, noteID)
+	mentionMu.Unlock()
+	// P2：标题索引必须与倒排表同步摘除，否则软删除 / 合并 / 批量删除后
+	// `[[标题]]` 仍会解析到已删笔记（与 SQL 的 deleted_at IS NULL 口径冲突）。
+	dropTitleIndex(noteID)
 }
 
 // ── 扫描 ─────────────────────────────────────────────────────────────

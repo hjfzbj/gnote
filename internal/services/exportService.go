@@ -273,13 +273,33 @@ func WriteExportIDs(ctx context.Context, d *sql.DB, w io.Writer, p ExportParams,
 	if err := writeZipFile(zw, "metadata.json", mustJSON(meta)); err != nil {
 		return nil, err
 	}
-	for _, n := range notes {
-		body := n.Content
-		if p.Mode == "portable" {
-			body = rewriteAttachLinks(body, extOf)
+	// P11：按批读取正文并写入 ZIP，不再先把全部笔记正文读进内存。
+	// 50,000 篇 × 5 KB ≈ 250 MB 常驻是方案书 1.1「常驻内存 < 120 MB」的硬冲突；
+	// 元数据（buildExportMeta）只读标题/文件夹/标签/时间，不读正文，故正文可以
+	// 在写 notes/ 时按批取。批内顺序仍为 notes 切片的 id 序，ZIP 条目顺序不变。
+	const exportBodyBatch = 500
+	for start := 0; start < len(notes); start += exportBodyBatch {
+		end := start + exportBodyBatch
+		if end > len(notes) {
+			end = len(notes)
 		}
-		if err := writeZipFile(zw, "notes/"+n.UID+".md", []byte(body)); err != nil {
+		batch := notes[start:end]
+		ids := make([]int64, len(batch))
+		for i, n := range batch {
+			ids[i] = n.ID
+		}
+		bodies, err := loadExportBodies(ctx, d, ids)
+		if err != nil {
 			return nil, err
+		}
+		for _, n := range batch {
+			body := bodies[n.ID]
+			if p.Mode == "portable" {
+				body = rewriteAttachLinks(body, extOf)
+			}
+			if err := writeZipFile(zw, "notes/"+n.UID+".md", []byte(body)); err != nil {
+				return nil, err
+			}
 		}
 	}
 	for _, a := range atts {
@@ -501,7 +521,6 @@ type exportNoteRow struct {
 	ID         int64
 	UID        string
 	Title      string
-	Content    string
 	Metadata   string
 	FolderID   sql.NullInt64
 	IsPinned   bool
@@ -522,7 +541,7 @@ func loadExportNotes(ctx context.Context, d *sql.DB, ids []int64) ([]exportNoteR
 		ph[i] = "?"
 		args[i] = id
 	}
-	rows, err := d.QueryContext(ctx, `SELECT id, uid, title, content,
+	rows, err := d.QueryContext(ctx, `SELECT id, uid, title,
 			COALESCE(metadata,'{}'), folder_id, is_pinned, is_favorite, is_archived,
 			created_at, updated_at
 		  FROM notes WHERE id IN (`+strings.Join(ph, ",")+`) ORDER BY id`, args...)
@@ -532,12 +551,45 @@ func loadExportNotes(ctx context.Context, d *sql.DB, ids []int64) ([]exportNoteR
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var r exportNoteRow
-		if err := rows.Scan(&r.ID, &r.UID, &r.Title, &r.Content, &r.Metadata,
+		if err := rows.Scan(&r.ID, &r.UID, &r.Title, &r.Metadata,
 			&r.FolderID, &r.IsPinned, &r.IsFavorite, &r.IsArchived,
 			&r.CreatedAt, &r.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// loadExportBodies 按 id 批读取正文（P11）。
+//
+// 只给 WriteExportIDs 的写 ZIP 阶段使用；`ExportResult.NoteCount` 仍用
+// len(notes)（元数据行数），不用 len(ids)，避免"范围解析后被删的笔记"造成
+// 与实际写出篇数不一致。
+func loadExportBodies(ctx context.Context, d *sql.DB, ids []int64) (map[int64]string, error) {
+	out := make(map[int64]string, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	ph := make([]string, len(ids))
+	args := make([]interface{}, len(ids))
+	for i, id := range ids {
+		ph[i] = "?"
+		args[i] = id
+	}
+	rows, err := d.QueryContext(ctx,
+		`SELECT id, content FROM notes WHERE id IN (`+strings.Join(ph, ",")+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var id int64
+		var body string
+		if err := rows.Scan(&id, &body); err != nil {
+			return nil, err
+		}
+		out[id] = body
 	}
 	return out, rows.Err()
 }
@@ -655,40 +707,59 @@ func loadExportAttachments(ctx context.Context, d *sql.DB, ids []int64) ([]expor
 	if len(ids) == 0 {
 		return out, nil
 	}
-	ph := make([]string, len(ids))
-	args := make([]interface{}, len(ids))
-	for i, id := range ids {
-		ph[i] = "?"
-		args[i] = id
-	}
-	inIDs := strings.Join(ph, ",")
-	// 【第 28 轮修复】附件可能由**别的笔记**上传、却被本次导出的笔记正文/封面引用
-	// （跨笔记引用是方案书承认的形态）。只按 `a.note_id IN (...)` 收集会漏掉这些
-	// 文件，portable 包里的链接指向包内不存在的附件 —— 导出后离线打开或迁移回导
-	// 必裂图。引用判定复用唯一谓词 noteRefsAttachmentExpr，与删除守卫同源。
-	//
-	// 两处 IN 占位符各要一份参数；第二份用副本，避免 append 复用底层数组时被覆盖。
-	qargs := append(append([]interface{}{}, args...), args...)
-	rows, err := d.QueryContext(ctx, `SELECT a.uid, COALESCE(a.note_id, 0), COALESCE(n.uid,''),
-		  a.filename, a.filepath, a.mime_type, a.size, a.sha256
-		  FROM attachments a LEFT JOIN notes n ON n.id = a.note_id
-		  WHERE a.note_id IN (`+inIDs+`)
-		     OR EXISTS (SELECT 1 FROM notes nx WHERE nx.id IN (`+inIDs+`)
-		                AND `+noteRefsAttachmentExpr("nx", "a.uid")+`)
-		  ORDER BY a.id`, qargs...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
 	idSet := make(map[int64]bool, len(ids))
 	for _, id := range ids {
 		idSet[id] = true
 	}
+	// P10：不再用 `EXISTS (... instr ...)` 相关子查询让 SQLite 对每个附件行
+	// 遍历导出范围内的全部正文（O(附件数 × 导出笔记数 × 平均正文长度)）。
+	// 先取全部附件行，再用 P1 的批量映射（只扫导出范围内的笔记）判断引用，
+	// 最后在内存里按「归属在范围内 或 被范围内笔记引用」过滤。口径与
+	// noteRefsAttachmentExpr 的裸 instr 一致（见 collectAttachmentRefs）。
+	rows, err := d.QueryContext(ctx,
+		`SELECT a.uid, COALESCE(a.note_id, 0), COALESCE(n.uid,''),
+		        a.filename, a.filepath, a.mime_type, a.size, a.sha256
+		   FROM attachments a LEFT JOIN notes n ON n.id = a.note_id
+		  ORDER BY a.id`)
+	if err != nil {
+		return nil, err
+	}
+	all := []exportAttachRow{}
+	uidSet := make(map[string]struct{}, 16)
 	for rows.Next() {
 		var r exportAttachRow
 		if err := rows.Scan(&r.UID, &r.NoteID, &r.NoteUID, &r.Filename,
 			&r.Filepath, &r.Mime, &r.Size, &r.Sha); err != nil {
+			_ = rows.Close()
 			return nil, err
+		}
+		all = append(all, r)
+		uidSet[r.UID] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	refs, _, err := collectAttachmentRefs(ctx, d, uidSet, ids)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range all {
+		referenced := false
+		if len(refs[r.UID]) > 0 {
+			// 必须判交集而不是只看首项：首个引用者可能在导出范围外，
+			// 而范围内另有一篇引用了它（漏出包会导致 portable 包裂图）。
+			for _, nid := range refs[r.UID] {
+				if idSet[nid] {
+					referenced = true
+					break
+				}
+			}
+		}
+		if !idSet[r.NoteID] && !referenced {
+			continue
 		}
 		// 归属笔记不在导出范围时不要写外部笔记的 uid：导入侧按 NoteUID 重建归属，
 		// 指向包里不存在的笔记会失败。空值表示「仅被引用，归属在包外」。
@@ -697,7 +768,7 @@ func loadExportAttachments(ctx context.Context, d *sql.DB, ids []int64) ([]expor
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // ── metadata 组装 ────────────────────────────────────────────────────
@@ -1050,4 +1121,6 @@ const exportReadme = `本压缩包由 notes 导出，可直接回导本系统。
      记录在 metadata.json 的 title 中。
   2. 归档笔记会被一并导出，其 isArchived 标记保存在 metadata.json 中。
   3. 回收站中的笔记不包含在导出包内。
+  4. 代码块示例与裸文本里的 /api/attachments/... 是示例文本，不是链接，
+     包内没有对应文件，可原样保留。
 `

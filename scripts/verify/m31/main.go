@@ -262,9 +262,9 @@ func partA(root string) {
 
 	// 【审查修正 M3.1-R4】错误码常量必须与 status / action 常量**分开比对**。
 	//
-	// goConsts 抓的是 types.go 里全部 `Name = "value"`，共 28 项 = 21 个错误码
-	// + 3 个 status + 4 个 action。原先直接把这 28 项整体与前端 ErrorCode
-	//（21 项）比对，于是 "active" / "create" 之类被报成"仅后端有" ——
+	// goConsts 抓的是 types.go 里全部 `Name = "value"`，共 29 项 = 22 个错误码
+	// + 3 个 status + 4 个 action。原先直接把这 29 项整体与前端 ErrorCode
+	//（22 项）比对，于是 "active" / "create" 之类被报成"仅后端有" ——
 	// **两边都正确的代码也会被判失败**。这是"脚本自身有缺陷"类的误报，
 	// 危害在于把正确实现说成不一致。
 	//

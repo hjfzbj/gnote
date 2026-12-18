@@ -11,6 +11,7 @@ import (
 	"database/sql"
 	"regexp"
 	"strings"
+	"sync"
 
 	"notes/internal/apierr"
 )
@@ -65,6 +66,185 @@ type rowQueryer interface {
 	QueryRowContext(ctx context.Context, query string, args ...interface{}) *sql.Row
 }
 
+// ── 标题索引（P2）────────────────────────────────────────────────────
+//
+// 旧实现在保存事务内对每个 `[[标题]]` 执行一次全表扫描：
+//
+//	WHERE lower(trim(title)) = lower(?) OR instr(' '||lower(aliases)||' ', ' '||lower(?)||' ')
+//	ORDER BY (lower(trim(title))=lower(?)) DESC, updated_at DESC, id LIMIT 1
+//
+// `lower(trim(title))` 与 `instr(...)` 都是表达式，无法命中 idx_notes_title，
+// 一篇含 N 个 wiki 链接就是 N 次万行级全表扫描，直接冲击「单篇保存 < 120 ms」。
+//
+// 改为进程内标题/别名索引：全量构建挂在 RebuildMentionIndex（启动、导入完成），
+// 增量更新与 UpdateMentionIndex 同处调用；删除与 DropMentionIndex 同处调用。
+// 语义必须与 SQL 等价：
+//   - key 是 lower(trim(title))，别名按空格分词后取 lower(trim(token))；
+//   - 「标题命中优先于别名命中」不能做成 ref 的静态字段（同一篇标题 Foo、别名 Bar，
+//     查 Foo 时是标题命中、查 Bar 时是别名命中），故用 ViaTitle 记录"这条 ref 是
+//     经标题 key 还是别名 key 登记的"，查询时先取标题组、为空再取别名组；
+//   - 组内按 updated_at DESC、id ASC 取首条。
+
+type titleRef struct {
+	ID        int64
+	UID       string
+	UpdatedAt string
+	ViaTitle  bool
+}
+
+// titleSeed 是全量重建时的一篇笔记输入。
+type titleSeed struct {
+	ID        int64
+	UID       string
+	Title     string
+	Aliases   string
+	UpdatedAt string
+}
+
+var (
+	titleMu    sync.RWMutex
+	titleIndex = map[string][]titleRef{}
+	titleKeys  = map[int64][]string{}
+	titleBuilt bool
+)
+
+func titleLookupKey(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
+
+// titleKeysOf 返回一篇笔记登记到索引的全部 key（标题 + 别名的定界词与连续多词短语），
+// 去重去空。
+//
+// 为什么别名还要登记「连续多词短语」：SQL 口径是
+// `instr(' ' || lower(aliases) || ' ', ' ' || lower(查询串) || ' ')`，
+// 当查询串本身含空格时（例如别名原文是 "two words"），整段是连续子串才会命中。
+// 只按 strings.Fields 登记单词会让 `[[two words]]` 在索引里查不到。
+func titleKeysOf(title, aliases string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	add := func(s string) {
+		k := titleLookupKey(s)
+		if k == "" || seen[k] {
+			return
+		}
+		seen[k] = true
+		out = append(out, k)
+	}
+	add(title)
+	tokens := strings.Fields(aliases)
+	for i := 0; i < len(tokens); i++ {
+		for j := i + 1; j <= len(tokens); j++ {
+			add(strings.Join(tokens[i:j], " "))
+		}
+	}
+	return out
+}
+
+// replaceTitleIndex 用全量数据替换索引（调用方已读完 rows）。
+func replaceTitleIndex(seeds []titleSeed) {
+	idx := make(map[string][]titleRef, len(seeds))
+	keysByID := make(map[int64][]string, len(seeds))
+	appendRef := func(k string, ref titleRef) {
+		idx[k] = append(idx[k], ref)
+	}
+	for _, s := range seeds {
+		noteKeys := titleKeysOf(s.Title, s.Aliases)
+		titleKey := titleLookupKey(s.Title)
+		for _, k := range noteKeys {
+			appendRef(k, titleRef{ID: s.ID, UID: s.UID, UpdatedAt: s.UpdatedAt,
+				ViaTitle: k == titleKey})
+		}
+		keysByID[s.ID] = noteKeys
+	}
+	titleMu.Lock()
+	titleIndex, titleKeys, titleBuilt = idx, keysByID, true
+	titleMu.Unlock()
+}
+
+// removeTitleRefsLocked 摘掉某篇笔记在给定 key 上的登记（调用方持写锁）。
+func removeTitleRefsLocked(id int64, keys []string) {
+	for _, k := range keys {
+		refs := titleIndex[k]
+		kept := refs[:0]
+		for _, r := range refs {
+			if r.ID != id {
+				kept = append(kept, r)
+			}
+		}
+		if len(kept) == 0 {
+			delete(titleIndex, k)
+		} else {
+			titleIndex[k] = kept
+		}
+	}
+}
+
+// updateTitleIndex 增量更新一篇笔记（与 UpdateMentionIndex 同处调用）。
+func updateTitleIndex(id int64, uid, title, aliases, updatedAt string) {
+	titleMu.Lock()
+	defer titleMu.Unlock()
+	if !titleBuilt {
+		// 启动全量重建之前的窗口：不建半份索引，查询会回落 SQL。
+		return
+	}
+	removeTitleRefsLocked(id, titleKeys[id])
+	newKeys := titleKeysOf(title, aliases)
+	for _, k := range newKeys {
+		viaTitle := k == titleLookupKey(title)
+		titleIndex[k] = append(titleIndex[k],
+			titleRef{ID: id, UID: uid, UpdatedAt: updatedAt, ViaTitle: viaTitle})
+	}
+	if len(newKeys) == 0 {
+		delete(titleKeys, id)
+	} else {
+		titleKeys[id] = newKeys
+	}
+}
+
+// dropTitleIndex 摘掉一篇笔记（与 DropMentionIndex 同处调用）。
+func dropTitleIndex(id int64) {
+	titleMu.Lock()
+	defer titleMu.Unlock()
+	removeTitleRefsLocked(id, titleKeys[id])
+	delete(titleKeys, id)
+}
+
+// lookupTitleInIndex 在索引中解析标题，返回 0 表示未命中。
+func lookupTitleInIndex(key string) (int64, string, bool) {
+	titleMu.RLock()
+	defer titleMu.RUnlock()
+	if !titleBuilt {
+		return 0, "", false
+	}
+	refs := titleIndex[key]
+	if len(refs) == 0 {
+		return 0, "", true
+	}
+	// 标题命中优先；没有标题命中时再取别名组。
+	var best *titleRef
+	for i := range refs {
+		r := &refs[i]
+		if !r.ViaTitle {
+			continue
+		}
+		if best == nil || r.UpdatedAt > best.UpdatedAt ||
+			(r.UpdatedAt == best.UpdatedAt && r.ID < best.ID) {
+			best = r
+		}
+	}
+	if best == nil {
+		for i := range refs {
+			r := &refs[i]
+			if best == nil || r.UpdatedAt > best.UpdatedAt ||
+				(r.UpdatedAt == best.UpdatedAt && r.ID < best.ID) {
+				best = r
+			}
+		}
+	}
+	if best == nil {
+		return 0, "", true
+	}
+	return best.ID, best.UID, true
+}
+
 /*
  * lookupNoteByTitle 把标题解析成笔记（供 wiki 链接与标题解析端点共用）。
  *
@@ -77,11 +257,16 @@ type rowQueryer interface {
  *
  * 这里**不掺 `is_pinned`**：置顶是浏览偏好，与"这个名字指哪篇笔记"无关，
  * 掺进来会让"置顶一篇同名笔记"改变所有旧链接的指向。
+ *
+ * P2：优先查进程内标题索引；索引尚未构建（启动窗口）时回落一次 SQL。
  */
 func lookupNoteByTitle(ctx context.Context, q rowQueryer, title string) (int64, string, error) {
 	title = strings.TrimSpace(title)
 	if title == "" {
 		return 0, "", nil
+	}
+	if id, uid, ok := lookupTitleInIndex(titleLookupKey(title)); ok {
+		return id, uid, nil
 	}
 	var id int64
 	var uid string

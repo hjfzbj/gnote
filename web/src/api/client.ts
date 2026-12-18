@@ -6,7 +6,7 @@
 //   · 503 DB_BUSY → 自动重试 2 次后提示（8.1：写锁由后台任务持有，短暂等待即可）；
 //   · **错误码到 UI 的映射只此一处**，页面组件不得各自 switch 错误码。
 //
-// 为什么必须有这一层：3.2 有 21 个错误码，若每个页面各自 switch，漏一个码就是
+// 为什么必须有这一层：3.2 有 22 个错误码，若每个页面各自 switch，漏一个码就是
 // "该码永远显示为未知错误"，而 3.2 的验收要求每个码都要有对应用例触发——分散
 // switch 让"漏实现"无法被发现。
 //
@@ -407,6 +407,23 @@ export async function downloadFile(path: string, fallbackName: string): Promise<
   }
 
   const name = filenameFromDisposition(res.headers.get('Content-Disposition')) ?? fallbackName
+  /*
+   * P8：大文件提示。
+   *
+   * `fetch → Blob` 必须先把整个响应收进内存才能触发保存，导出包含 500 MB 资源时
+   * 浏览器会在一段时间里"看起来卡住"。这里在开始落盘时给出可解释的反馈，
+   * 用户不会误以为页面挂了而反复点击。
+   * 动态 import：API 层不静态依赖 UI 层，避免循环引用与首屏包体增加。
+   */
+  const LARGE_DOWNLOAD_BYTES = 50 * 1024 * 1024
+  if (blob.size >= LARGE_DOWNLOAD_BYTES) {
+    void import('../ui/toast').then(({ pushToast }) => {
+      pushToast(
+        `文件较大（${Math.round(blob.size / 1024 / 1024)} MB），已接收完成，正在保存；浏览器短暂卡顿属正常现象`,
+        'info',
+      )
+    })
+  }
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url

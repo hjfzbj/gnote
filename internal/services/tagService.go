@@ -41,16 +41,22 @@ func likeEscape(s string) string {
 func ListTags(ctx context.Context, d *sql.DB, q string) ([]Tag, error) {
 	var rows *sql.Rows
 	var err error
-	sel := `SELECT t.id, t.name, COALESCE(t.color, ''),
-	               (SELECT count(*) FROM note_tags nt
-	                  JOIN notes n ON n.id = nt.note_id
-	                 WHERE nt.tag_id = t.id AND n.deleted_at IS NULL) AS note_count
-	          FROM tags t`
+	// P7：LEFT JOIN + GROUP BY 一次算出全部标签的笔记数。
+	// 旧的相关标量子查询会对每个标签扫一遍 note_tags ⋈ notes；标签数量
+	// 与自动补全无关时（全量列表）成本是 O(标签数 × 关联行数)。
+	// LIMIT 仍作用在分组之后，补全最多 20 条的口径不变。
+	sel := `SELECT t.id, t.name, COALESCE(t.color, ''), count(n.id) AS note_count
+	          FROM tags t
+	          LEFT JOIN note_tags nt ON nt.tag_id = t.id
+	          LEFT JOIN notes n ON n.id = nt.note_id AND n.deleted_at IS NULL`
 	if q != "" {
 		rows, err = d.QueryContext(ctx, sel+` WHERE t.name LIKE ? ESCAPE '\'
+	          GROUP BY t.id, t.name, t.color
 	          ORDER BY t.name LIMIT ?`, likeEscape(q)+"%", tagMaxAutocomplete)
 	} else {
-		rows, err = d.QueryContext(ctx, sel+` ORDER BY t.name`)
+		rows, err = d.QueryContext(ctx, sel+`
+	          GROUP BY t.id, t.name, t.color
+	          ORDER BY t.name`)
 	}
 	if err != nil {
 		return nil, err

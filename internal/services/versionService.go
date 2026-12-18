@@ -516,11 +516,12 @@ func RestoreVersion(ctx context.Context, d *sql.DB, noteID, vid int64, version i
 		if err := requireEditableID(ctx, conn, noteID); err != nil {
 			return err
 		}
-		var curTitle, curContent, curUID, curMeta string
+		var curTitle, curContent, curUID, curMeta, curUpdated string
 		var curVersion int
 		err := conn.QueryRowContext(ctx,
-			`SELECT uid, title, content, metadata, version FROM notes WHERE id = ?`, noteID).
-			Scan(&curUID, &curTitle, &curContent, &curMeta, &curVersion)
+			`SELECT uid, title, content, metadata, version, COALESCE(updated_at,'')
+			   FROM notes WHERE id = ?`, noteID).
+			Scan(&curUID, &curTitle, &curContent, &curMeta, &curVersion, &curUpdated)
 		if err == sql.ErrNoRows {
 			return apierr.New(apierr.NotFound, "笔记不存在")
 		}
@@ -528,9 +529,7 @@ func RestoreVersion(ctx context.Context, d *sql.DB, noteID, vid int64, version i
 			return err
 		}
 		if curVersion != version {
-			conflict = &ConflictPayload{
-				UID: curUID, Version: curVersion, Title: curTitle, Content: curContent,
-			}
+			conflict = newConflictPayload(curUID, curVersion, curTitle, curContent, curUpdated)
 			return apierr.New(apierr.VersionConflict, "笔记已在其他设备被修改")
 		}
 		oldContent = curContent
@@ -576,8 +575,7 @@ func RestoreVersion(ctx context.Context, d *sql.DB, noteID, vid int64, version i
 			return err
 		}
 		if n == 0 {
-			conflict = &ConflictPayload{UID: curUID, Version: curVersion,
-				Title: curTitle, Content: curContent}
+			conflict = newConflictPayload(curUID, curVersion, curTitle, curContent, curUpdated)
 			return apierr.New(apierr.VersionConflict, "笔记已在其他设备被修改")
 		}
 		// 正文被回滚改写 → 三个派生索引必须重建（与 UpdateNote 同一口径）。
@@ -610,6 +608,8 @@ func RestoreVersion(ctx context.Context, d *sql.DB, noteID, vid int64, version i
 		return nil, nil, err
 	}
 	ReleaseRemovedBodyAttachments(ctx, d, oldContent, n.Content, now)
+	// P6：回滚改了 title/content，搜索候选集与摘要必须按新正文重算。
+	InvalidateSearchCache()
 	return n, nil, nil
 }
 

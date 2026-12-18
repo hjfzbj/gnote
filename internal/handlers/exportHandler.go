@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"database/sql"
 	"os"
 	"strconv"
@@ -22,6 +23,33 @@ type ExportHandler struct {
 // NewExportHandler 构造导出 handler。
 func NewExportHandler(d *sql.DB, dataDir string) *ExportHandler {
 	return &ExportHandler{db: d, dataDir: dataDir}
+}
+
+// resolveEmbeddableImage 决定单篇 DOCX / PDF 导出时是否嵌入一张附件图（D6）。
+//
+// 入口按**服务端登记的 MIME** 收窄到下层真能嵌入的三种：PNG / JPEG / GIF。
+// webp / avif / pdf / txt 本来就会走 docxBuilder / pdfDoc 的降级文案，
+// 放行只会白读一次文件。`attachments.mime_type` 是上传时 `util.SniffMIME`
+// 的判定结果（不是客户端声称值），与落盘扩展名天然一致。
+//
+// 查询不到或文件缺失统一返回 ("", false)，由下层既有降级文案兜底：
+// 不丢正文、不返回 500。两处导出共用本函数，避免 DOCX / PDF 口径分裂。
+func (h *ExportHandler) resolveEmbeddableImage(ctx context.Context, url string) (string, bool) {
+	aid := services.AttachmentUIDFromURL(url)
+	if aid == "" {
+		return "", false
+	}
+	var path string
+	if err := h.db.QueryRowContext(ctx,
+		`SELECT filepath FROM attachments
+		  WHERE uid = ? AND mime_type IN ('image/png','image/jpeg','image/gif')`,
+		aid).Scan(&path); err != nil {
+		return "", false
+	}
+	if _, err := os.Stat(path); err != nil {
+		return "", false
+	}
+	return path, true
 }
 
 // Export 是 GET /api/export?scope=&id=&mode=（6.5）。
@@ -179,19 +207,7 @@ func (h *ExportHandler) NoteDOCX(c *gin.Context) {
 		// `?toc=0` 可关掉（有些用户只想拿一份干净正文）。
 		IncludeTOC: c.Query("toc") != "0",
 		ResolveImage: func(url string) (string, bool) {
-			aid := services.AttachmentUIDFromURL(url)
-			if aid == "" {
-				return "", false
-			}
-			var path string
-			if err := h.db.QueryRowContext(ctx,
-				`SELECT filepath FROM attachments WHERE uid = ?`, aid).Scan(&path); err != nil {
-				return "", false
-			}
-			if _, statErr := os.Stat(path); statErr != nil {
-				return "", false
-			}
-			return path, true
+			return h.resolveEmbeddableImage(ctx, url)
 		},
 	})
 	if err != nil {
@@ -245,19 +261,7 @@ func (h *ExportHandler) NotePDF(c *gin.Context) {
 	}, services.PdfOptions{
 		DataDir: h.dataDir,
 		ResolveImage: func(url string) (string, bool) {
-			aid := services.AttachmentUIDFromURL(url)
-			if aid == "" {
-				return "", false
-			}
-			var path string
-			if err := h.db.QueryRowContext(ctx,
-				`SELECT filepath FROM attachments WHERE uid = ?`, aid).Scan(&path); err != nil {
-				return "", false
-			}
-			if _, statErr := os.Stat(path); statErr != nil {
-				return "", false
-			}
-			return path, true
+			return h.resolveEmbeddableImage(ctx, url)
 		},
 	})
 	if err != nil {

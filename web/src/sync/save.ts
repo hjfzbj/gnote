@@ -70,6 +70,13 @@ export interface ConflictPayload {
   serverContent: string
   localTitle: string
   localContent: string
+  /**
+   * D8：本地这次编辑的属性快照（随 OutboxItem.metadata 走同一把乐观锁）。
+   *
+   * 冲突「另存为副本」用它补齐副本的图标 / 封面 / 别名 / 自定义属性；
+   * 缺失时回落到 GET 到的服务端 metadata。
+   */
+  localMetadata?: Record<string, unknown>
 }
 
 export class ConflictError extends Error {
@@ -245,6 +252,7 @@ async function putOnce(it: outbox.OutboxItem): Promise<boolean> {
         serverContent: s?.content ?? '',
         localTitle: it.title,
         localContent: it.content,
+        localMetadata: it.metadata,
       })
     }
     throw e
@@ -324,6 +332,7 @@ async function resolveAndPut(it: outbox.OutboxItem): Promise<boolean> {
     serverContent: sv.content,
     localTitle: it.title,
     localContent: it.content,
+    localMetadata: it.metadata,
   })
 }
 
@@ -339,7 +348,28 @@ let resuming = false
  * 探活 tick 触发的 flush 与编辑器自动保存恰好会在服务刚恢复的那一刻撞上。
  */
 let flushing: Promise<boolean> | null = null
-let savingNow: Promise<boolean> | null = null
+/**
+ * 保存串行链（B3）。
+ *
+ * 旧实现只靠 `savingNow` 让 flush 等待"最近一次"保存在途 Promise，但**两次连续
+ * 保存之间没有互斥**：用户快速输入时 save(A) 与 save(B) 会同时带同一个
+ * baseVersion 发 PUT —— 第一个把 version 推到 N+1，第二个立刻 409，界面弹出
+ * 「内容已在其它设备编辑」，可用户只是一个人连续敲字。
+ *
+ * 现在每次 save() 都挂到同一条链上：前一发（含重试）彻底结束后才开始下一发，
+ * 于是第二发读到的 outbox 快照已由 advanceBase 推进到最新 version。
+ * 链本身吞掉 rejection，避免一次异常让后续保存永远不执行。
+ */
+let saveChain: Promise<boolean> = Promise.resolve(true)
+
+/**
+ * 每篇笔记最近一次 save() 的序号（B3）。
+ *
+ * 排队中的旧保存如果已被同一篇的新保存覆盖，内容已由新快照接管：
+ * 旧任务直接跳过网络请求，避免把**旧正文**发给服务端、再用
+ * dequeueIfUnchanged 把新草稿删掉。
+ */
+const saveGen = new Map<string, number>()
 
 /**
  * flush 整个队列（5.17.3 标准动作序列第 5–6 步）。
@@ -356,7 +386,8 @@ export function flush(): Promise<boolean> {
 }
 
 async function doFlush(): Promise<boolean> {
-  if (savingNow) await savingNow.catch(() => false)
+  // 等待当前链上的保存收尾；saveChain 已吞掉 rejection，这里不会因单次失败中断。
+  await saveChain.catch(() => false)
   // 跳过贴了 blocked 标签的：它们发一次失败一次，重试只会刷服务端日志。
   const list = outbox.flushable()
   if (list.length === 0) {
@@ -462,37 +493,64 @@ export function save(
   it: Omit<outbox.OutboxItem, 'updatedAt' | 'clientId'>,
   opts: SaveOptions = {},
 ): Promise<boolean> {
-  // 与 flush 互斥（见 flush 上方注释）：登记本次在途 Promise，供 flush 等待。
-  const p = saveItem(it, opts.manual === true, opts.enqueueOnly === true)
-  savingNow = p.finally(() => {
-    if (savingNow === p) savingNow = null
+  // ① 先落草稿是硬约束（RPO=0）：必须在调用当下入队，不能等排到链首才写。
+  const draftOk = outbox.enqueue(it)
+  if (opts.enqueueOnly) {
+    // 只入队 / 落草稿，不发请求；后续由 flush() 做 GET + 三方比较。
+    markDirty()
+    if (!draftOk) setState('error', 'quota')
+    return Promise.resolve(true)
+  }
+  const gen = (saveGen.get(it.uid) ?? 0) + 1
+  saveGen.set(it.uid, gen)
+  // ② 所有网络事务串行执行（B3）。
+  //
+  // 链尾再兜一层 `catch(() => false)`：`save()` 的契约是 `Promise<boolean>`，
+  // `saveItem` 的 catch 分支里仍可能抛出（典型是 `handleConflict` 调用 UI 回调时
+  // 抛错）。若不兜住，调用方拿到的是 rejected Promise，未 await 的调用会触发
+  // `unhandledrejection`，而保存失败的正确语义是"没保存成功"，不是崩溃。
+  const run = saveChain
+    .then(() => saveItem(it, gen, opts.manual === true, draftOk))
+    .catch(() => false)
+  saveChain = run
+  // 最新一发收尾后清掉序号，避免 Map 无界增长。run 已保证不会 reject。
+  void run.finally(() => {
+    if (saveGen.get(it.uid) === gen) saveGen.delete(it.uid)
   })
-  return p
+  return run
 }
 
 async function saveItem(
   it: Omit<outbox.OutboxItem, 'updatedAt' | 'clientId'>,
+  gen: number,
   manual: boolean,
-  enqueueOnly: boolean,
+  draftOk: boolean,
 ): Promise<boolean> {
-  // ① 先落草稿，再发请求。顺序颠倒等于在请求在途期间裸奔。
+  // B3：本次保存已被同一篇更新的保存取代 —— 内容已在新快照里，跳过旧正文的发送。
+  if ((saveGen.get(it.uid) ?? 0) > gen) return true
+  // 排队期间上一发可能已成功并通过 advanceBase 推进 version；采用最新基准。
+  const prev = outbox.get(it.uid)
+  if (prev && prev.baseVersion > it.baseVersion) {
+    it = {
+      ...it,
+      baseVersion: prev.baseVersion,
+      baseContent: prev.baseContent,
+      baseTitle: prev.baseTitle,
+      isNew: prev.isNew,
+    }
+  } else if (!prev) {
+    const confirmedV = outbox.confirmedVersion(it.uid)
+    if (confirmedV != null && confirmedV > it.baseVersion) {
+      it = { ...it, baseVersion: confirmedV, isNew: false }
+    }
+  }
+  // ② 已入队 / 草稿已落（见 save()），这里只负责发送与结果分类。
   //
   // 【第五十九轮】草稿写不进去（本地配额 / 单篇超 512 K 字符）**不再中止保存**。
   // 原实现 return false 直接放弃发请求 —— 服务端其实接受任意长度的正文，于是
   // "本地存不下"被升级成"完全不保存"，长文只剩内存一份，关页面就没。
   // 现在照常发；只有**连请求也失败**时才把配额问题升格为可见的 error（见下方
   // 各失败分支），此时内容确实只剩内存，必须让用户看见。
-  const draftOk = outbox.enqueue(it)
-  if (enqueueOnly) {
-    // 内容已进 outbox 且（尽量）落草稿，到此为止：等 flush 做 GET + 三方比较再决定
-    // 提交还是弹窗（5.17.3）。
-    //
-    // 用 markDirty 而不是 setState('dirty')：后者会把 deferred / conflict 打回
-    // dirty，黄条随之消失（4.12 的可见判据是 deferred / error）。
-    markDirty()
-    if (!draftOk) setState('error', 'quota')
-    return true
-  }
   setState('saving')
   // 与 flush 互斥：flush 正在跑就等它结束。若它已把本篇成功提交并出队，
   // 本次无需再发 PUT（再发会带旧 version → 409 → 假冲突弹窗）。

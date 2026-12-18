@@ -334,7 +334,7 @@ func TestBatchTrashDropsMentionIndex(t *testing.T) {
 	if err := d.QueryRow(`SELECT id FROM notes WHERE uid = ?`, uid).Scan(&id); err != nil {
 		t.Fatalf("读回 id 失败：%v", err)
 	}
-	UpdateMentionIndex(id, uid, title, "")
+	UpdateMentionIndex(id, uid, title, "", coverTestNow)
 
 	mentionMu.Lock()
 	before := len(mentionIndex[title])

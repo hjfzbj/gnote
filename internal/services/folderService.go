@@ -36,10 +36,16 @@ type FolderNode struct {
 // 一次查询取全部行再内存建树，而不是逐层递归查询：文件夹总量 ≤ 1000，
 // 递归查询会产生 N+1（9.3 明令禁止）。
 func ListFolders(ctx context.Context, d *sql.DB) ([]FolderNode, error) {
+	// P7：用 LEFT JOIN + GROUP BY 一次算出所有计数。
+	//
+	// 旧实现是相关标量子查询 `(SELECT count(*) ... WHERE n.folder_id = f.id)`：
+	// 文件夹树一次返回全量，N 个文件夹就是 N 次 notes 扫描（SQLite 对每个 f.id
+	// 都要走一遍）。个人库文件夹可达数百，这直接落在"一次返回全树"的路径上。
 	rows, err := d.QueryContext(ctx, `
-SELECT f.id, f.name, f.parent_id, f.is_system, f.sort_order,
-       (SELECT count(*) FROM notes n WHERE n.folder_id = f.id AND n.deleted_at IS NULL) AS note_count
+SELECT f.id, f.name, f.parent_id, f.is_system, f.sort_order, count(n.id) AS note_count
 FROM folders f
+LEFT JOIN notes n ON n.folder_id = f.id AND n.deleted_at IS NULL
+GROUP BY f.id, f.name, f.parent_id, f.is_system, f.sort_order
 ORDER BY f.sort_order ASC, f.id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("查询文件夹失败: %w", err)
@@ -353,7 +359,8 @@ ORDER BY sort_order ASC, id ASC LIMIT 3`, id, id)
 // 不值得为它把 folders 整棵树改成软删除（那要动 tree / path / 搜索 / 统计
 // 全部查询的过滤条件）。
 func DeleteFolder(ctx context.Context, d *sql.DB, id int64, now string) error {
-	return db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+	var trashedNoteIDs []int64
+	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
 		f, err := loadFolder(ctx, conn, id)
 		if err != nil {
 			return err
@@ -400,6 +407,27 @@ SELECT id FROM down`, id)
 				ph = append(ph, "?")
 				args = append(args, cid)
 			}
+			// 先记下将被移入回收站的笔记 id：提交后要按这些 id 摘掉内存索引
+			// （标题索引 / 提及索引不会因 SQL UPDATE 自动更新）。
+			nrows, err := conn.QueryContext(ctx,
+				`SELECT id FROM notes WHERE folder_id IN (`+joinPlaceholders(ph)+`)
+				   AND deleted_at IS NULL`, toArgs(ids)...)
+			if err != nil {
+				return err
+			}
+			for nrows.Next() {
+				var nid int64
+				if err := nrows.Scan(&nid); err != nil {
+					_ = nrows.Close()
+					return err
+				}
+				trashedNoteIDs = append(trashedNoteIDs, nid)
+			}
+			if err := nrows.Err(); err != nil {
+				_ = nrows.Close()
+				return err
+			}
+			_ = nrows.Close()
 			q := `
 WITH RECURSIVE tree(id, path) AS (
     SELECT id, json_array(name) FROM folders WHERE parent_id IS NULL
@@ -425,6 +453,18 @@ WHERE folder_id IN (` + joinPlaceholders(ph) + `) AND deleted_at IS NULL`
 		_, err = conn.ExecContext(ctx, `DELETE FROM folders WHERE id = ?`, id)
 		return err
 	})
+	if err != nil {
+		return err
+	}
+	// 文件夹删除把笔记移入回收站 —— 与 TrashNote 同一口径维护内存索引与缓存。
+	for _, nid := range trashedNoteIDs {
+		DropMentionIndex(nid)
+	}
+	if len(trashedNoteIDs) > 0 {
+		ClearGraphCache()
+		InvalidateSearchCache()
+	}
+	return nil
 }
 
 // EnsureInboxFolder 首次启动创建 `key='inbox'` 的**系统文件夹**，并把它的 id

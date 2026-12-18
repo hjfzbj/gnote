@@ -711,6 +711,174 @@ func noteRefsAttachmentExpr(alias, uidExpr string) string {
 	         OR instr(` + noteCoverExpr(alias) + `, ` + uidExpr + `) > 0)`
 }
 
+// ── 附件引用的批量收集（P1 / P10）─────────────────────────────────────
+//
+// 旧实现在清理 / 导出路径上对每个附件执行 `instr` 全表扫描（`currentAttachmentRefNote`
+// / `versionRefNote` / `noteRefsAttachmentExpr` 相关子查询），200 个孤儿就是 200 次
+// 全表扫描；`PurgeOrphans` 还把整个循环包在 BEGIN IMMEDIATE 里，持写锁时间直接
+// 与候选数 × 笔记总量成正比。
+//
+// 这里改成**单趟**扫描：一次读出笔记的 id/content/metadata，在 Go 侧按 uid 长度
+// 逐个起始位置取滑窗与 uid 集合求交；封面同样按裸子串口径处理（等价于
+// `instr(noteCoverExpr(...), uid)`）；历史版本一次读出 attach_refs 按空格分词判定。
+// 语义与 `noteRefsAttachmentExpr` / `versionRefNote` 等价，只是把"N 次全表扫描"
+// 降为"一次全表扫描"。
+
+// queryQuerier 让批量收集既能跑在事务连接（*sql.Conn）上，也能跑在池（*sql.DB）上。
+type queryQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// refNoteChunk 是 `WHERE id IN (...)` 的分片大小。
+//
+// SQLite 的绑定参数有上限（不同编译选项 999 / 32766），导出范围可达 5 万篇，
+// 必须分片；400 既远离上限，也不会让单条 SQL 过长。
+const refNoteChunk = 400
+
+// collectAttachmentRefs 返回两张映射：
+//
+//	refs    : uid → **全部**现行引用它的 note_id（正文或封面，含回收站笔记）
+//	version : uid → 是否仍被任一历史版本引用
+//
+// noteIDs 为 nil 时扫描全部 notes（清理路径必须含回收站）；非 nil 时只扫描给定
+// id（导出路径只关心导出范围）。同一个 uid 在一篇笔记里出现多次只记一次。
+func collectAttachmentRefs(ctx context.Context, q queryQuerier, uidSet map[string]struct{},
+	noteIDs []int64) (map[string][]int64, map[string]bool, error) {
+
+	refs := make(map[string][]int64, len(uidSet))
+	version := make(map[string]bool)
+	if len(uidSet) == 0 {
+		return refs, version, nil
+	}
+
+	// 按 uid 长度分组：滑窗长度必须与候选一致。实际 uid 固定 22 字符，
+	// 这里保持通用（导入测试会造不同长度的 uid）；starts 用于跳过不可能
+	// 成为 uid 首字节的位置。
+	lengths := []int{}
+	var starts [256]bool
+	seenLen := map[int]bool{}
+	for uid := range uidSet {
+		if uid == "" || seenLen[len(uid)] {
+			continue
+		}
+		seenLen[len(uid)] = true
+		lengths = append(lengths, len(uid))
+	}
+	for uid := range uidSet {
+		if uid != "" {
+			starts[uid[0]] = true
+		}
+	}
+
+	// match 对一段文本做逐位置滑窗。必须逐位置，不能只取连续 base64url 串：
+	// uid 嵌在更长的连续串里时裸 `instr` 仍会命中，滑窗才能保持等价。
+	// 用 uidSet 直接哈希查窗（而不是按首字节挂候选再逐个比较）：清理路径只有
+	// 200 个候选，导出可能一次带上万附件；候选列表线性比较会退化成
+	// O(正文长度 × 候选数)，哈希查表则始终 O(正文长度)。
+	match := func(s string, into map[string]struct{}) {
+		for _, l := range lengths {
+			for pos := 0; pos+l <= len(s); pos++ {
+				if !starts[s[pos]] {
+					continue
+				}
+				win := s[pos : pos+l]
+				if _, ok := uidSet[win]; ok {
+					into[win] = struct{}{}
+				}
+			}
+		}
+	}
+
+	scanNotes := func(rows *sql.Rows) error {
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var id int64
+			var content, meta string
+			if err := rows.Scan(&id, &content, &meta); err != nil {
+				return err
+			}
+			hit := make(map[string]struct{}, 4)
+			match(content, hit)
+			// 封面口径与 noteCoverExpr 一致：取 metadata.cover 原串做裸子串匹配，
+			// 不能换成 AttachmentUIDFromCover（它只认结构化形态，会漏判）。
+			if cover := coverValue(meta); cover != "" {
+				match(cover, hit)
+			}
+			for uid := range hit {
+				refs[uid] = append(refs[uid], id)
+			}
+		}
+		return rows.Err()
+	}
+
+	if noteIDs == nil {
+		rows, err := q.QueryContext(ctx,
+			`SELECT id, content, COALESCE(metadata, '') FROM notes ORDER BY id`)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := scanNotes(rows); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		for start := 0; start < len(noteIDs); start += refNoteChunk {
+			end := start + refNoteChunk
+			if end > len(noteIDs) {
+				end = len(noteIDs)
+			}
+			chunk := noteIDs[start:end]
+			ph := make([]string, len(chunk))
+			args := make([]any, len(chunk))
+			for i, id := range chunk {
+				ph[i] = "?"
+				args[i] = id
+			}
+			rows, err := q.QueryContext(ctx,
+				`SELECT id, content, COALESCE(metadata, '') FROM notes
+				  WHERE id IN (`+strings.Join(ph, ",")+`) ORDER BY id`, args...)
+			if err != nil {
+				return nil, nil, err
+			}
+			if err := scanNotes(rows); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+
+	rows, err := q.QueryContext(ctx,
+		`SELECT attach_refs FROM note_versions WHERE attach_refs IS NOT NULL`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, nil, err
+		}
+		for _, tok := range strings.Fields(raw) {
+			if _, ok := uidSet[tok]; ok {
+				version[tok] = true
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	return refs, version, nil
+}
+
+// uidSetOf 把 uid 列表转成集合（去空、去重）。
+func uidSetOf(uids []string) map[string]struct{} {
+	set := make(map[string]struct{}, len(uids))
+	for _, uid := range uids {
+		if uid != "" {
+			set[uid] = struct{}{}
+		}
+	}
+	return set
+}
+
 // AttachmentRefs 是"这个附件还被哪些地方引用"的只读统计（第七十三轮）。
 //
 // 两处引用形态不同，必须分开数：
@@ -925,9 +1093,28 @@ func removedAttachUIDs(oldContent, newContent string) []string {
 // 放在事务提交后：标记是另一笔写事务，失败不该回滚这次保存（最坏只是多留一行，
 // 由定时任务补标兜住）。
 func ReleaseRemovedBodyAttachments(ctx context.Context, d *sql.DB, oldContent, newContent, now string) {
-	for _, uid := range removedAttachUIDs(oldContent, newContent) {
-		// 别的笔记 / 封面还在用 ⇒ 不是"脱离"，不能标。复查失败也保守不动。
-		if id, err := currentAttachmentRefNote(ctx, d, uid); err != nil || id != 0 {
+	removed := removedAttachUIDs(oldContent, newContent)
+	if len(removed) == 0 {
+		return
+	}
+	// P1：本次删掉多个附件时，用一次批量映射替代逐个全表复查；单个 uid 仍走
+	// currentAttachmentRefNote 的 LIMIT 1 短路（一次索引友好的单行查询更划算）。
+	var refs map[string][]int64
+	if len(removed) > 1 {
+		var err error
+		refs, _, err = collectAttachmentRefs(ctx, d, uidSetOf(removed), nil)
+		if err != nil {
+			// 复查失败保守不动：宁可多留一行，由定时任务补标兜住。
+			return
+		}
+	}
+	for _, uid := range removed {
+		if len(removed) == 1 {
+			// 别的笔记 / 封面还在用 ⇒ 不是"脱离"，不能标。复查失败也保守不动。
+			if id, err := currentAttachmentRefNote(ctx, d, uid); err != nil || id != 0 {
+				continue
+			}
+		} else if len(refs[uid]) > 0 {
 			continue
 		}
 		// 已在队列、用户显式恢复过关联（kept_at）、或行不存在 ⇒ 不重写意图。
@@ -1300,43 +1487,67 @@ func MarkUnusedAttachments(ctx context.Context, conn *sql.Conn, now string, batc
 		batch = 200
 	}
 	graceBefore := parseTS(now).Add(-unusedAttachGrace).UTC().Format("2006-01-02T15:04:05Z")
+	// P1：先取候选行（不再用 NOT EXISTS 逐行全表扫描），再用一次批量映射
+	// 过滤零引用候选。候选顺序仍按 a.id，与旧实现的 LIMIT batch 口径一致：
+	// 只是把"SQL 里过滤"改成"内存里过滤"，避免每个候选都扫一遍 notes。
 	rows, err := conn.QueryContext(ctx,
-		`SELECT a.id FROM attachments a
+		`SELECT a.id, a.uid FROM attachments a
 		  WHERE a.orphaned_at IS NULL
 		    AND a.kept_at IS NULL
 		    AND a.note_id IS NOT NULL
 		    AND a.created_at < ?
-		    AND NOT EXISTS (SELECT 1 FROM notes n WHERE `+noteRefsAttachmentExpr("n", "a.uid")+`)
-		  ORDER BY a.id
-		  LIMIT ?`, graceBefore, batch)
+		  ORDER BY a.id`, graceBefore)
 	if err != nil {
 		return 0, err
 	}
-	var ids []int64
+	type unusedCand struct {
+		id  int64
+		uid string
+	}
+	var cands []unusedCand
 	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
+		var c unusedCand
+		if err := rows.Scan(&c.id, &c.uid); err != nil {
 			_ = rows.Close()
 			return 0, err
 		}
-		ids = append(ids, id)
+		cands = append(cands, c)
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
 		return 0, err
 	}
-	// 必须读完并关闭游标再写：SQLite 单写连接上未结束的读游标会挡住后续 UPDATE。
+	// 必须读完并关闭游标再查 notes / 写：SQLite 单写连接上未结束的读游标会挡住后续写。
 	_ = rows.Close()
-	for _, id := range ids {
+	if len(cands) == 0 {
+		return 0, nil
+	}
+	uids := make([]string, 0, len(cands))
+	for _, c := range cands {
+		uids = append(uids, c.uid)
+	}
+	refs, _, err := collectAttachmentRefs(ctx, conn, uidSetOf(uids), nil)
+	if err != nil {
+		return 0, err
+	}
+	marked := 0
+	for _, c := range cands {
+		if len(refs[c.uid]) > 0 {
+			continue
+		}
 		// 【第二十四轮】系统补标不是"用户确认过的删除"：显式清掉可能残留的
 		// force_deleted_at，否则这条系统孤儿会在清理时跳过引用复查。
 		if _, err := conn.ExecContext(ctx,
 			`UPDATE attachments SET note_id = NULL, orphaned_at = ?, force_deleted_at = NULL
-			  WHERE id = ?`, now, id); err != nil {
+			  WHERE id = ?`, now, c.id); err != nil {
 			return 0, err
 		}
+		marked++
+		if marked >= batch {
+			break
+		}
 	}
-	return len(ids), nil
+	return marked, nil
 }
 
 // removeIfUnreferenced 无其他行引用同一 sha256 时才删物理文件（5.10）。
@@ -1394,8 +1605,18 @@ func filterOrphanVictims(ctx context.Context, conn *sql.Conn, victims []attachRo
 		log.Printf("WARN: note_versions.attach_refs 尚未回填完成，本轮跳过附件清理")
 		return nil, len(victims), nil
 	}
-	var deletable []attachRow
+	// P1：一次建立 uid → 现行引用笔记 / 历史版本引用映射，替代逐条
+	// currentAttachmentRefNote + versionRefNote 的全表扫描。
 	held := 0
+	uids := make([]string, 0, len(victims))
+	for _, v := range victims {
+		uids = append(uids, v.UID)
+	}
+	refs, version, err := collectAttachmentRefs(ctx, conn, uidSetOf(uids), nil)
+	if err != nil {
+		return nil, held, err
+	}
+	var deletable []attachRow
 	for _, v := range victims {
 		// 【第二十三轮】用户显式删除的行**跳过复查**。
 		//
@@ -1408,24 +1629,17 @@ func filterOrphanVictims(ctx context.Context, conn *sql.Conn, victims []attachRo
 			deletable = append(deletable, v)
 			continue
 		}
-		curID, err := currentAttachmentRefNote(ctx, conn, v.UID)
-		if err != nil {
-			return nil, held, err
-		}
-		if curID != 0 {
+		if ids := refs[v.UID]; len(ids) > 0 {
 			// 现行仍被引用：重绑 + 清脱离标记，避免被定时任务 ① 补记反复标成孤儿。
+			// 原 currentAttachmentRefNote 带 LIMIT 1，语义是"任取一篇引用者"。
 			if _, e := conn.ExecContext(ctx,
 				`UPDATE attachments SET note_id = ?, orphaned_at = NULL,
-				        force_deleted_at = NULL WHERE id = ?`, curID, v.ID); e != nil {
+				        force_deleted_at = NULL WHERE id = ?`, ids[0], v.ID); e != nil {
 				return nil, held, e
 			}
 			continue
 		}
-		verID, err := versionRefNote(ctx, conn, v.UID)
-		if err != nil {
-			return nil, held, err
-		}
-		if verID != 0 {
+		if version[v.UID] {
 			// 只剩历史版本在引用：不删、**也不重绑**。重绑会清掉 orphaned_at，
 			// 让队列条目静默消失而磁盘没变（第 23 轮 409 文案讲的正是这个坑）。
 			// 保留在队列里如实呈现，版本裁剪后下一轮即可释放。

@@ -29,6 +29,15 @@ type ConflictPayload struct {
 	UpdatedAt string `json:"updatedAt"`
 }
 
+// newConflictPayload 统一构造 409 载荷（B6）。
+//
+// UpdatedAt 必须与 Version 同源、在同一事务里读取：前端冲突弹窗用"服务端最后
+// 更新时间"告诉用户对方是什么时候改的。漏填会让 B 端看到 0001-01-01 或空串。
+func newConflictPayload(uid string, version int, title, content, updatedAt string) *ConflictPayload {
+	return &ConflictPayload{UID: uid, Version: version, Title: title,
+		Content: content, UpdatedAt: updatedAt}
+}
+
 // ── uid ──────────────────────────────────────────────────────────────
 
 // uidRe 是 1.3 / 5.17.3 的 uid 格式：22 字符 base64url（16 字节随机数）。
@@ -271,8 +280,9 @@ func CreateNote(ctx context.Context, d *sql.DB, in CreateNoteInput, now string) 
 	committed = true
 	// 提交后再正式更新内存倒排表（5.5.2："同事务提交后更新内存"）。
 	// 与上面的 StageMentionKeys 幂等：先按 mentionKeys[newID] 摘掉旧值再登记。
-	UpdateMentionIndex(newID, uid, in.Title, "")
+	UpdateMentionIndex(newID, uid, in.Title, "", now)
 	ClearGraphCache()
+	InvalidateSearchCache()
 	return GetNoteByID(ctx, d, newID)
 }
 
@@ -295,6 +305,8 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 	// 【第二十六轮】保存前的正文快照：提交后要拿它算出"本次被删掉的附件引用"。
 	// curContent 是事务闭包内的局部变量，必须提升出来才能跨提交边界使用。
 	var oldContent string
+	// P3：正文是否变化，事务内赋值、提交后还要用于跳过附件复查。
+	var contentChanged bool
 	// 同 CreateNote 的 F6：定向回填在事务内跑，新 key 需先临时登记；
 	// 未提交（含 COMMIT 失败）时靠 undo 撤销。
 	var undoStage func()
@@ -305,12 +317,13 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 		}
 	}()
 	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
-		var curTitle, curContent, curMeta string
+		var curTitle, curContent, curMeta, curUpdated string
 		var curVersion int
 		var deleted sql.NullString
 		err := conn.QueryRowContext(ctx,
-			`SELECT id, title, content, metadata, version, deleted_at FROM notes WHERE uid = ?`, uid).
-			Scan(&id, &curTitle, &curContent, &curMeta, &curVersion, &deleted)
+			`SELECT id, title, content, metadata, version, COALESCE(updated_at,''), deleted_at
+			   FROM notes WHERE uid = ?`, uid).
+			Scan(&id, &curTitle, &curContent, &curMeta, &curVersion, &curUpdated, &deleted)
 		if err == sql.ErrNoRows {
 			return apierr.New(apierr.NotFound, "笔记不存在")
 		}
@@ -321,10 +334,14 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 			return apierr.New(apierr.InvalidArgument, "笔记在回收站中，请先恢复再编辑")
 		}
 		if curVersion != in.Version {
-			conflict = &ConflictPayload{UID: uid, Version: curVersion,
-				Title: curTitle, Content: curContent}
+			conflict = newConflictPayload(uid, curVersion, curTitle, curContent, curUpdated)
 			return apierr.New(apierr.VersionConflict, "笔记已在其他设备被修改")
 		}
+		// P3：派生索引只在正文真正变化时重算。改封面 / 别名 / 自定义属性时
+		// title+content 逐字节未变，全量删插 note_links / tasks 与重写提及
+		// 都是无效写放大（note_links/tasks 的 DELETE+INSERT 会产生 WAL 帧）。
+		// ClearGraphCache / UpdateMentionIndex 等提交后链路仍无条件执行。
+		contentChanged = curContent != in.Content
 		// 5.9：每次改动**前**插入旧内容（普通编辑，参与 15 分钟去重窗口）
 		//
 		// 【第 32 轮 · 修真实缺陷】正文与标题**都没变**时不记。
@@ -374,13 +391,14 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 			return err
 		}
 		if n == 0 {
-			conflict = &ConflictPayload{UID: uid, Version: curVersion,
-				Title: curTitle, Content: curContent}
+			conflict = newConflictPayload(uid, curVersion, curTitle, curContent, curUpdated)
 			return apierr.New(apierr.VersionConflict, "笔记已在其他设备被修改")
 		}
 		// 5.5.1：链接与提及与正文在同一事务内同步重建
-		if err := RebuildLinks(ctx, conn, id, in.Content, now); err != nil {
-			return err
+		if contentChanged {
+			if err := RebuildLinks(ctx, conn, id, in.Content, now); err != nil {
+				return err
+			}
 		}
 		// 【第二十轮 · P1】正文 / metadata 重新引用了待清理队列里的附件 ⇒ 就地拉回。
 		// 与 MarkUnusedAttachments 成对：删了又加回来、补插刚上传的附件，都不该
@@ -403,8 +421,10 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 				return err
 			}
 		}
-		if err := WriteMentions(ctx, conn, id, hits, now); err != nil {
-			return err
+		if contentChanged {
+			if err := WriteMentions(ctx, conn, id, hits, now); err != nil {
+				return err
+			}
 		}
 		// 5.5.2 定向回填：本笔记**新出现或内容变了**的 key（5.5.2 末段判定口径），
 		// 历史笔记中可能已提到它。未变化与已删除的 key 不处理。
@@ -419,8 +439,10 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 			}
 		}
 		// 5.7.1：正文变了 → tasks 必须重建（先删后插）。
-		if err := RebuildTasks(ctx, conn, id, in.Content, now); err != nil {
-			return err
+		if contentChanged {
+			if err := RebuildTasks(ctx, conn, id, in.Content, now); err != nil {
+				return err
+			}
 		}
 		// 5.8.2：增量统计只累计正增量，删除内容不倒扣目标进度。
 		if err := recordDailyStat(ctx, conn, id, curContent, in.Content, now); err != nil {
@@ -439,15 +461,19 @@ func UpdateNote(ctx context.Context, d *sql.DB, uid string, in UpdateNoteInput, 
 	// 提交后：更新倒排表（旧 key 摘掉、新 key 登记）+ 清空图谱缓存（5.5.4）。
 	// 别名取**写库后**的 metadata：客户端未传Metadata时 meta 沿用旧值，
 	// 直接读回可保证与库中一致。
-	UpdateMentionIndex(id, n.UID, n.Title, aliasesFromMetadata(string(n.Metadata)))
+	UpdateMentionIndex(id, n.UID, n.Title, aliasesFromMetadata(string(n.Metadata)), n.UpdatedAt)
 	ClearGraphCache()
+	InvalidateSearchCache()
 	// 【第十七轮 · A11】封面被替换时，旧附件若全库零引用就立刻进待清理队列。
 	// 放在提交后：标记 orphan 是另一笔写事务，且失败不该回滚这次保存。
 	ReleaseReplacedCover(ctx, d, oldMeta, string(n.Metadata), now)
 	// 【第二十六轮】正文里被整段删掉的图片 markdown 同理：用户已经保存，
 	// 这张图就必须立刻出现在待清理队列，而不是等次日 04:00 的补标（还被
 	// 24 h 宽限与版本闸门卡住）。只处理"旧有、新无"的 uid，不动一直在用的图。
-	ReleaseRemovedBodyAttachments(ctx, d, oldContent, in.Content, now)
+	// P3：正文未变时不可能有"本次删掉的附件引用"，跳过这次全表复查。
+	if contentChanged {
+		ReleaseRemovedBodyAttachments(ctx, d, oldContent, in.Content, now)
+	}
 	return n, nil, nil
 }
 
@@ -535,6 +561,7 @@ func TrashNote(ctx context.Context, d *sql.DB, uid, now string) error {
 	// + 清空图谱缓存（5.5.4 表格：软删除**必须清空**）
 	DropMentionIndex(id)
 	ClearGraphCache()
+	InvalidateSearchCache()
 	return nil
 }
 
@@ -580,13 +607,14 @@ func RestoreNote(ctx context.Context, d *sql.DB, uid string) error {
 		return err
 	}
 	// 恢复 → 重新登记倒排表 key + 清空图谱缓存（5.5.4 表格：恢复**必须清空**）
-	var title, aliases string
+	var title, aliases, updatedAt string
 	if e := d.QueryRowContext(ctx,
-		`SELECT title, aliases FROM notes WHERE id = ?`, id).
-		Scan(&title, &aliases); e == nil {
-		UpdateMentionIndex(id, uid, title, aliases)
+		`SELECT title, aliases, COALESCE(updated_at, '') FROM notes WHERE id = ?`, id).
+		Scan(&title, &aliases, &updatedAt); e == nil {
+		UpdateMentionIndex(id, uid, title, aliases, updatedAt)
 	}
 	ClearGraphCache()
+	InvalidateSearchCache()
 	return nil
 }
 
@@ -739,6 +767,7 @@ func DeletePermanent(ctx context.Context, d *sql.DB, uid, now string) error {
 	}
 	DropMentionIndex(id)
 	ClearGraphCache()
+	InvalidateSearchCache()
 	return nil
 }
 
@@ -1066,6 +1095,7 @@ func EmptyTrash(ctx context.Context, d *sql.DB, now string) (int, error) {
 		DropMentionIndex(id)
 	}
 	ClearGraphCache()
+	InvalidateSearchCache()
 	return deleted, nil
 }
 
@@ -1194,6 +1224,8 @@ func SetFlag(ctx context.Context, d *sql.DB, uid, column string, value *bool, no
 	// 对 `is_archived` 单独清空。pin / favorite 不在图谱响应里，无需清。
 	if column == "is_archived" {
 		ClearGraphCache()
+		// 归档状态在搜索响应里（IsArchived），必须同步失效搜索缓存。
+		InvalidateSearchCache()
 	}
 	_ = now
 	return GetNoteByID(ctx, d, id)
@@ -1203,7 +1235,7 @@ func SetFlag(ctx context.Context, d *sql.DB, uid, column string, value *bool, no
 
 // SetNoteTags 全量覆盖式写入（5.15.2：幂等）。
 func SetNoteTags(ctx context.Context, d *sql.DB, noteID int64, tagIDs []int64) error {
-	return db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
+	err := db.WithWriteTx(ctx, d, func(conn *sql.Conn) error {
 		// 【第 30 轮】4.10 回收站只读：这里的入参是 note_id（来自 GetNote，
 		// 而 GetNote 不过滤 deleted_at），必须显式守卫，否则能改回收站笔记的标签。
 		if err := requireEditableID(ctx, conn, noteID); err != nil {
@@ -1241,6 +1273,12 @@ func SetNoteTags(ctx context.Context, d *sql.DB, noteID int64, tagIDs []int64) e
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	// tagId 是搜索的收窄维度，改标签必须失效缓存（P6）。
+	InvalidateSearchCache()
+	return nil
 }
 
 // ── 移动 ─────────────────────────────────────────────────────────────
@@ -1271,5 +1309,7 @@ func MoveNote(ctx context.Context, d *sql.DB, uid string, folderID *int64, now s
 	if err != nil {
 		return nil, err
 	}
+	// folderId 是搜索的收窄维度，移动必须失效缓存（P6）。
+	InvalidateSearchCache()
 	return GetNoteByID(ctx, d, id)
 }
